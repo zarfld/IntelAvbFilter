@@ -543,6 +543,88 @@ static __inline int tas_hold_call_transitions(const TAS_HOLD_CALL *c)
     return -1;
 }
 
+/* ---- One accepted HOLD that must commit (#379 STALE PRIOR, PR #536 review; the success control of #460): one call's completion ----
+ * The single-call counterpart of tas_hold_commit, from the same TAS_HOLD_CALL evidence and the same acceptance rule
+ * (tas_hold_out_expect, #365 R4). Observed violations come first and are FAIL whatever else is missing; a missing measurement is
+ * INCONCLUSIVE, never PASS (TC-MOCK-083). */
+typedef enum {
+    TAS_ONE_COMMIT_PASS = 0,         /* PASS: a complete success with the required bit 0 and exactly one transition in one context */
+    TAS_ONE_COMMIT_NOT_SUCCESS,      /* FAIL: a captured completion other than STATUS_SUCCESS (also one whose write advanced the generation) */
+    TAS_ONE_COMMIT_BAD_SUCCESS,      /* FAIL: STATUS_SUCCESS without the 144-byte reply, inputs not echoed, reserved1 or another output bit */
+    TAS_ONE_COMMIT_OUT_FLAGS,        /* FAIL: bit 0 not as the measured tier and the sent acceptance require */
+    TAS_ONE_COMMIT_GENERATION,       /* FAIL: a measured success without a forward transition in the same context */
+    TAS_ONE_COMMIT_NOT_CAPTURED,     /* INCONCLUSIVE: the raw NTSTATUS was not captured */
+    TAS_ONE_COMMIT_PAIR_UNMEASURED,  /* INCONCLUSIVE: a pair not reported (0) or not valid before or after, or a changed epoch */
+    TAS_ONE_COMMIT_PAIR_MOVED,       /* INCONCLUSIVE: more than one transition; another writer is not excluded */
+    TAS_ONE_COMMIT_OUT_UNJUDGED      /* INCONCLUSIVE: the required bit 0 is not established (tier not reported, query not valid,
+                                        or the acceptance flag not sent) */
+} TAS_ONE_COMMIT_CLASS;
+
+/* The bit 0 a success of a request carrying (accept_sent) AVB_TAS_F_ACCEPT_UNVERIFIED must return, from the valid pre-operation
+ * query's tier (tas_hold_out_expect). Without the flag no expectation is established here */
+static __inline TAS_HOLD_OUT_EXPECT tas_one_out_expect(BOOL accept_sent, BOOL pre_valid, avb_u32 tier_hold)
+{
+    return accept_sent ? tas_hold_out_expect(pre_valid, tier_hold) : TAS_HOLD_OUT_UNJUDGED;
+}
+
+static __inline TAS_ONE_COMMIT_CLASS tas_one_commit(const TAS_HOLD_CALL *c, BOOL accept_sent, BOOL pre_valid, avb_u32 tier_hold,
+                                                    avb_u64 pre_generation, avb_u64 pre_epoch, BOOL post_valid,
+                                                    avb_u64 post_generation, avb_u64 post_epoch)
+{
+    const TAS_HOLD_OUT_EXPECT out = tas_one_out_expect(accept_sent, pre_valid, tier_hold);
+    const BOOL pairs = pre_valid && post_valid && pre_generation != 0 && pre_epoch != 0 && post_generation != 0 && post_epoch != 0 &&
+                       post_epoch == pre_epoch;
+
+    if (!c->captured) {
+        return TAS_ONE_COMMIT_NOT_CAPTURED;
+    }
+    if (c->status != 0) {
+        return TAS_ONE_COMMIT_NOT_SUCCESS;
+    }
+    if (c->information != (DWORD)sizeof(AVB_TAS_OP_REQUEST) || !c->echoed || c->reserved1 != 0 ||
+        (c->out_flags & ~AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE) != 0) {
+        return TAS_ONE_COMMIT_BAD_SUCCESS;
+    }
+    if (out != TAS_HOLD_OUT_UNJUDGED &&
+        (c->out_flags & AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE) != (out == TAS_HOLD_OUT_BIT0 ? AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE : 0u)) {
+        return TAS_ONE_COMMIT_OUT_FLAGS;
+    }
+    if (pairs && post_generation <= pre_generation) {
+        return TAS_ONE_COMMIT_GENERATION;   /* a commit attempted writes: exactly one transition (#352 R1 L7) */
+    }
+    if (!pairs) {
+        return TAS_ONE_COMMIT_PAIR_UNMEASURED;
+    }
+    if (post_generation != pre_generation + 1) {
+        return TAS_ONE_COMMIT_PAIR_MOVED;
+    }
+    return out == TAS_HOLD_OUT_UNJUDGED ? TAS_ONE_COMMIT_OUT_UNJUDGED : TAS_ONE_COMMIT_PASS;
+}
+
+/* The verdict of a TAS_ONE_COMMIT_CLASS: 0 PASS, 1 FAIL, 2 INCONCLUSIVE */
+static __inline int tas_one_commit_verdict(TAS_ONE_COMMIT_CLASS k)
+{
+    if (k == TAS_ONE_COMMIT_PASS) {
+        return 0;
+    }
+    return k <= TAS_ONE_COMMIT_GENERATION ? 1 : 2;
+}
+
+static __inline const char *tas_one_commit_name(TAS_ONE_COMMIT_CLASS k)
+{
+    switch (k) {
+    case TAS_ONE_COMMIT_PASS:            return "a complete success with the required out_flags and exactly one transition in one context";
+    case TAS_ONE_COMMIT_NOT_SUCCESS:     return "not STATUS_SUCCESS (a generation step does not make an error completion a successful HOLD)";
+    case TAS_ONE_COMMIT_BAD_SUCCESS:     return "STATUS_SUCCESS without the complete 144-byte reply, the echoed inputs, reserved1 0 or only bit 0";
+    case TAS_ONE_COMMIT_OUT_FLAGS:       return "out_flags bit 0 not as the measured tier and the sent acceptance require (#365 R4)";
+    case TAS_ONE_COMMIT_GENERATION:      return "a measured success without a forward generation transition in the same context";
+    case TAS_ONE_COMMIT_NOT_CAPTURED:    return "the raw NTSTATUS was not captured";
+    case TAS_ONE_COMMIT_PAIR_UNMEASURED: return "the pair before or after is not measured (0 or no valid query) or the epoch changed";
+    case TAS_ONE_COMMIT_PAIR_MOVED:      return "more than one generation transition: another writer is not excluded";
+    default:                             return "the required out_flags bit 0 is not established (tier not reported, query not valid, or no acceptance sent)";
+    }
+}
+
 /* COMMIT of the race (#369 amendments; #365 R1/R2/R4/R5/R7): exactly one complete success (Information 144, inputs echoed,
  * reserved1 0, no output bit but bit 0, bit 0 as tas_hold_out_expect requires) and one BUSY or STATE refusal with no output.
  * Observed violations come first and are kept whatever else is missing. A tier refusal of the accepted control is FAIL (the flag

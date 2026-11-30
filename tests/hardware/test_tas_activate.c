@@ -282,9 +282,14 @@
  *              Expected record (#352 decision, Debug F1): FAILED_RESTORED 3, STATUS_IO_DEVICE_ERROR, stage SCHEDULE_WRITE 11, hw_effect
  *                          RESTORED 3, op_flags WRITE_ATTEMPTED 0x2 only, no commit samples, the actual epoch and generation + 1.
  *            Case TC-TASAPI-014-STALE (Release-legal, Debug and Release):
- *              PRIOR       a real prior mutation of the test's own: the accepted HOLD (debug_fault 0) with the pre-state pair, then a
- *                          query in the same context with the generation + 1 proves the current pair. Not proved: INCONCLUSIVE, the
- *                          stale request is not sent and the later lines are BLOCKED.
+ *              PRIOR       a real prior mutation of the test's own: the accepted HOLD (debug_fault 0) with the pre-state pair must
+ *                          COMMIT (tas_one_commit, TC-MOCK-083; PR #536 review): raw STATUS_SUCCESS, the complete 144-byte reply with
+ *                          bytes 0-135 as sent, reserved1 0, no output bit but bit 0, bit 0 as the pre-state query's tier_hold and the
+ *                          sent acceptance require (tas_hold_out_expect, #365 R4), and the next query in the same context with exactly
+ *                          the generation + 1 (the proved current pair). An error completion, also one that advanced the generation, a
+ *                          malformed success, a wrong bit 0 or a success without a transition is FAIL; a missing measurement (status not
+ *                          captured, a pair not reported, another epoch, more than one transition, the tier not reported) INCONCLUSIVE.
+ *                          Not PASS: the stale request is not sent and the later lines are BLOCKED.
  *              COMPLETION  an otherwise valid request carrying the old generation and the current epoch: STATUS_INVALID_DEVICE_STATE,
  *                          Information 0, and the next query shows the pair unchanged. PASS only then; a success or another status is
  *                          FAIL; a refusal whose unchanged pair is not shown INCONCLUSIVE. NOT_CLEAN shares the status (the adapter is
@@ -5581,9 +5586,11 @@ static void run_failret_fault(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPT
 static void run_failret_stale(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const QUERY_READ *qbefore,
                               long long base, avb_u32 frame)
 {
-    AVB_TAS_OP_REQUEST prior, stale;
+    AVB_TAS_OP_REQUEST prior, prior_sent, stale;
     QUERY_READ qp, qa;
     TAS_LK_EXPECT x;
+    TAS_HOLD_CALL pc;
+    TAS_ONE_COMMIT_CLASS pk;
     DWORD pinfo = 0, sinfo = 0;
     LONG pst, sst;
     BOOL pcap, scap, proved, refused, unchanged, executed;
@@ -5596,19 +5603,30 @@ static void run_failret_stale(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPT
     printf("    prior request: op=0x%016llX pre=HOLD base=%lld flags=0x%X debug_fault=0 gen=%llu%s epoch=%llu%s\n", prior.client_op_id,
            base, prior.flags, prior.expected_generation, prior.expected_generation == 0 ? " (not reported)" : "", prior.context_epoch,
            prior.context_epoch == 0 ? " (not reported)" : "");
+    prior_sent = prior;   /* the request as sent: the reply's bytes 0-135 are compared with it */
     pst = avb_ioctl_ntstatus(h, IOCTL_AVB_TAS_ACTIVATE_80C, &prior, sizeof(prior), &prior, sizeof(prior), &pinfo);
     pcap = pst != AVB_NTSTATUS_UNAVAILABLE;
     tas_fv_status_text(pcap, pst, ptext, sizeof(ptext));
-    printf("    prior operation: %s information=%lu out_flags=0x%X\n", ptext, pinfo, pinfo == sizeof(prior) ? prior.out_flags : 0u);
+    printf("    prior operation: %s information=%lu out_flags=0x%X reserved1=0x%X\n", ptext, pinfo, prior.out_flags, prior.reserved1);
     query(h, &qp);
     print_query("after the prior operation", &qp);
-    proved = pcap && query_valid(qbefore) && query_valid(&qp) && qbefore->q.generation != 0 && qbefore->q.context_epoch != 0 &&
-             qp.q.context_epoch == qbefore->q.context_epoch && qp.q.generation == qbefore->q.generation + 1;
-    sprintf_s(reason, sizeof(reason), "prior op 0x%016llX %s information %lu; pair (epoch %llu, generation %llu) -> (epoch %llu, generation "
-              "%llu), query %s", prior.client_op_id, ptext, pinfo, qbefore->q.context_epoch, qbefore->q.generation,
+    ZeroMemory(&pc, sizeof(pc));
+    pc.captured = pcap;
+    pc.status = pst;
+    pc.information = pinfo;
+    pc.echoed = memcmp(&prior, &prior_sent, FIELD_OFFSET(AVB_TAS_OP_REQUEST, out_flags)) == 0;
+    pc.out_flags = prior.out_flags;
+    pc.reserved1 = prior.reserved1;
+    pk = tas_one_commit(&pc, (prior_sent.flags & AVB_TAS_F_ACCEPT_UNVERIFIED) != 0, query_valid(qbefore), qbefore->q.limits.tier_hold,
+                        qbefore->q.generation, qbefore->q.context_epoch, query_valid(&qp), qp.q.generation, qp.q.context_epoch);
+    proved = pk == TAS_ONE_COMMIT_PASS;
+    sprintf_s(reason, sizeof(reason), "%s; prior op 0x%016llX %s information %lu, bytes 0-135 %s, out_flags 0x%X reserved1 0x%X, tier_hold %u "
+              "(pre-state query %s); pair (epoch %llu, generation %llu) -> (epoch %llu, generation %llu), query %s", tas_one_commit_name(pk),
+              prior.client_op_id, ptext, pinfo, pc.echoed ? "as sent" : "changed", prior.out_flags, prior.reserved1,
+              qbefore->q.limits.tier_hold, query_valid(qbefore) ? "valid" : "not valid", qbefore->q.context_epoch, qbefore->q.generation,
               query_valid(&qp) ? qp.q.context_epoch : 0ull, query_valid(&qp) ? qp.q.generation : 0ull, query_valid(&qp) ? "valid" : "not valid");
     if (!proved) {
-        verdict("INCONCLUSIVE", "PRIOR", index, id->device_id, reason);
+        verdict(tas_one_commit_verdict(pk) == 1 ? "FAIL" : "INCONCLUSIVE", "PRIOR", index, id->device_id, reason);
         verdict("BLOCKED", "COMPLETION", index, id->device_id, "no real prior mutation with a proved current pair (see PRIOR): the stale "
                 "request is not sent, no lookup is judged");
         CloseHandle(h2);

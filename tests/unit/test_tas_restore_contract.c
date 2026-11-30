@@ -5234,6 +5234,91 @@ static void test_81_failure_lookup(void)
     EXPECT_EQ("reversed bracket: FAIL", tas_lk_content(&r, &x).mismatch & TAS_LK_F_BRACKET, TAS_LK_F_BRACKET);
 }
 
+/* TC-MOCK-083: one accepted HOLD that must commit (#379 STALE PRIOR, PR #536 review; tests/ioctl/tas_activate_eval.h tas_one_commit).
+ * Test logic only: the hardware run observed only the successful path */
+static void m83_ok(TAS_HOLD_CALL *c)
+{
+    ZeroMemory(c, sizeof(*c));
+    c->captured = TRUE;
+    c->status = 0;
+    c->information = (DWORD)sizeof(AVB_TAS_OP_REQUEST);
+    c->echoed = TRUE;
+    c->out_flags = AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE;
+    c->reserved1 = 0;
+}
+
+static void test_83_one_commit(void)
+{
+    const avb_u32 U = AVB_TAS_TIER_IMPLEMENTED_UNVERIFIED, V = AVB_TAS_TIER_IMPLEMENTED_VERIFIED;
+    TAS_HOLD_CALL c;
+
+    printf("\n[TC-MOCK-083] #379 PRIOR / #460 COMMIT: one accepted HOLD that must commit (test logic only)\n");
+    m83_ok(&c);
+    EXPECT_EQ("complete success, bit 0 for the unverified tier, +1 in one epoch: PASS",
+              tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_PASS);
+
+    /* PR #536 review: a write-attempted failure advances the generation, yet it is no successful HOLD */
+    c.status = (LONG)STATUS_IO_DEVICE_ERROR;
+    c.information = 0;
+    c.out_flags = 0;
+    EXPECT_EQ("error completion with generation + 1: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_NOT_SUCCESS);
+    c.status = (LONG)STATUS_IO_TIMEOUT;
+    EXPECT_EQ("BASE_PASSED (R5) with generation + 1: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_NOT_SUCCESS);
+    c.status = (LONG)STATUS_INVALID_DEVICE_STATE;
+    EXPECT_EQ("a refusal: FAIL, whatever the pair", tas_one_commit(&c, TRUE, FALSE, 0, 0, 0, FALSE, 0, 0), TAS_ONE_COMMIT_NOT_SUCCESS);
+
+    /* Malformed successes */
+    m83_ok(&c);
+    c.information = 0;
+    EXPECT_EQ("success with no output: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    c.information = 136;
+    EXPECT_EQ("success with a short reply: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    m83_ok(&c);
+    c.echoed = FALSE;
+    EXPECT_EQ("success with modified input bytes: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    m83_ok(&c);
+    c.reserved1 = 1;
+    EXPECT_EQ("success with reserved1 set: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    m83_ok(&c);
+    c.out_flags = AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE | 0x2u;
+    EXPECT_EQ("success with another output bit: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    c.information = 0;
+    EXPECT_EQ("a malformed success stays FAIL with the pair unmeasured", tas_one_commit(&c, TRUE, FALSE, 0, 0, 0, FALSE, 0, 0),
+              TAS_ONE_COMMIT_BAD_SUCCESS);
+
+    /* Wrong output flags (#365 R4: bit 0 exactly when acceptance acted) */
+    m83_ok(&c);
+    c.out_flags = 0;
+    EXPECT_EQ("unverified tier, bit 0 cleared: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_OUT_FLAGS);
+    EXPECT_EQ("verified tier, bit 0 cleared: PASS", tas_one_commit(&c, TRUE, TRUE, V, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_PASS);
+    c.out_flags = AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE;
+    EXPECT_EQ("verified tier, bit 0 set: FAIL", tas_one_commit(&c, TRUE, TRUE, V, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_OUT_FLAGS);
+    EXPECT_EQ("tier not reported: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, 0, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_OUT_UNJUDGED);
+    EXPECT_EQ("acceptance not sent: no expectation, INCONCLUSIVE", tas_one_commit(&c, FALSE, TRUE, U, 5, 77, TRUE, 6, 77),
+              TAS_ONE_COMMIT_OUT_UNJUDGED);
+    c.out_flags = 0;
+    EXPECT_EQ("tier not reported, bit 0 cleared: INCONCLUSIVE, not PASS", tas_one_commit(&c, TRUE, TRUE, 0, 5, 77, TRUE, 6, 77),
+              TAS_ONE_COMMIT_OUT_UNJUDGED);
+
+    /* The transition */
+    m83_ok(&c);
+    EXPECT_EQ("success without a transition: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 5, 77), TAS_ONE_COMMIT_GENERATION);
+    EXPECT_EQ("success with the generation going back: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 4, 77), TAS_ONE_COMMIT_GENERATION);
+    EXPECT_EQ("two transitions: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 7, 77), TAS_ONE_COMMIT_PAIR_MOVED);
+    EXPECT_EQ("another epoch: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 78), TAS_ONE_COMMIT_PAIR_UNMEASURED);
+    EXPECT_EQ("query after not valid: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, FALSE, 6, 77), TAS_ONE_COMMIT_PAIR_UNMEASURED);
+    EXPECT_EQ("pair before not reported: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 0, 0, TRUE, 6, 77), TAS_ONE_COMMIT_PAIR_UNMEASURED);
+    c.captured = FALSE;
+    EXPECT_EQ("status not captured: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_NOT_CAPTURED);
+
+    /* Verdict mapping */
+    EXPECT_EQ("PASS maps to PASS", tas_one_commit_verdict(TAS_ONE_COMMIT_PASS), 0);
+    EXPECT_EQ("malformed success maps to FAIL", tas_one_commit_verdict(TAS_ONE_COMMIT_BAD_SUCCESS), 1);
+    EXPECT_EQ("generation maps to FAIL", tas_one_commit_verdict(TAS_ONE_COMMIT_GENERATION), 1);
+    EXPECT_EQ("not captured maps to INCONCLUSIVE", tas_one_commit_verdict(TAS_ONE_COMMIT_NOT_CAPTURED), 2);
+    EXPECT_EQ("unjudged bit maps to INCONCLUSIVE", tas_one_commit_verdict(TAS_ONE_COMMIT_OUT_UNJUDGED), 2);
+}
+
 int main(void) {
     printf("=======================================================================\n");
     printf(" TAS State-Restoration Contract — Mock Unit Tests\n");
@@ -5304,6 +5389,7 @@ int main(void) {
     test_78_link_status();
     test_80_pause_status();
     test_81_failure_lookup();
+    test_83_one_commit();
 
     printf("\n=======================================================================\n");
     printf(" Mock Test Summary\n");
