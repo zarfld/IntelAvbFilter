@@ -5234,6 +5234,63 @@ static void test_81_failure_lookup(void)
     EXPECT_EQ("reversed bracket: FAIL", tas_lk_content(&r, &x).mismatch & TAS_LK_F_BRACKET, TAS_LK_F_BRACKET);
 }
 
+/* TC-MOCK-082: the success record's bracket and the attributed comparison (TC-TASAPI-020, #460; tests/ioctl/tas_lookup_eval.h). Test
+ * logic only: no store exists, so these paths are reachable offline only until the #352 store */
+static void test_82_success_lookup(void)
+{
+    AVB_TAS_OP_RECORD r;
+    AVB_TAS_QUERY_HW_REQUEST q;
+
+    printf("\n[TC-MOCK-082] #460 success-record bracket and attribution (test logic only)\n");
+    ZeroMemory(&r, sizeof(r));
+    r.context_epoch = 777;
+    r.generation_after = 2;
+    r.op_flags = 0x3Fu;
+    r.phc_before_commit_ns = 1000;
+    r.phc_after_commit_ns = 1200;
+    EXPECT_EQ("bracket inside the test's readings: PASS", tas_lk_bracket_window(&r, TRUE, 900, 1300), TAS_LK_PASS);
+    EXPECT_EQ("bracket equal to the readings: PASS", tas_lk_bracket_window(&r, TRUE, 1000, 1200), TAS_LK_PASS);
+    EXPECT_EQ("before earlier than the request: FAIL", tas_lk_bracket_window(&r, TRUE, 1001, 1300), TAS_LK_FAIL);
+    EXPECT_EQ("after later than the first query: FAIL", tas_lk_bracket_window(&r, TRUE, 900, 1199), TAS_LK_FAIL);
+    EXPECT_EQ("test readings missing: INCONCLUSIVE", tas_lk_bracket_window(&r, FALSE, 900, 1300), TAS_LK_INCONCLUSIVE);
+    EXPECT_EQ("a PHC step between the readings: INCONCLUSIVE", tas_lk_bracket_window(&r, TRUE, 1300, 900), TAS_LK_INCONCLUSIVE);
+    r.op_flags = 0x1Fu;   /* PHC_AFTER_COMMIT_VALID (0x20) clear */
+    EXPECT_EQ("after-commit validity bit missing on a COMMITTED record: FAIL", tas_lk_bracket_window(&r, TRUE, 900, 1300), TAS_LK_FAIL);
+    r.op_flags = 0x2Fu;   /* PHC_BEFORE_COMMIT_VALID (0x10) clear */
+    EXPECT_EQ("before validity bit missing: FAIL", tas_lk_bracket_window(&r, TRUE, 900, 1300), TAS_LK_FAIL);
+    r.op_flags = 0x3Fu;
+    r.phc_before_commit_ns = 1201;
+    EXPECT_EQ("reversed bracket: FAIL even without readings", tas_lk_bracket_window(&r, FALSE, 0, 0), TAS_LK_FAIL);
+    r.phc_before_commit_ns = 1000;
+
+    ZeroMemory(&q, sizeof(q));
+    q.context_epoch = 777;
+    q.generation = 2;
+    q.current_commit.state = AVB_TAS_COMMIT_RETAINED;
+    q.current_commit.phc_before_commit_ns = 1000;
+    q.current_commit.phc_after_commit_ns = 1200;
+    EXPECT_EQ("attributed, equal bracket: PASS", tas_lk_attributed(&r, TRUE, &q, 777, 2), TAS_LK_PASS);
+    q.current_commit.phc_after_commit_ns = 1201;
+    EXPECT_EQ("attributed, different bracket: FAIL", tas_lk_attributed(&r, TRUE, &q, 777, 2), TAS_LK_FAIL);
+    q.current_commit.phc_after_commit_ns = 1200;
+    q.current_commit.phc_before_commit_ns = 999;
+    EXPECT_EQ("attributed, different before: FAIL", tas_lk_attributed(&r, TRUE, &q, 777, 2), TAS_LK_FAIL);
+    q.current_commit.phc_before_commit_ns = 1000;
+    EXPECT_EQ("a later generation (another mutation): not compared", tas_lk_attributed(&r, TRUE, &q, 777, 1), TAS_LK_INCONCLUSIVE);
+    q.generation = 3;
+    q.current_commit.phc_after_commit_ns = 5;
+    EXPECT_EQ("the query advanced past the operation: not compared, even with a different bracket", tas_lk_attributed(&r, TRUE, &q, 777, 2),
+              TAS_LK_INCONCLUSIVE);
+    q.generation = 2;
+    q.current_commit.phc_after_commit_ns = 1200;
+    EXPECT_EQ("another epoch: not compared", tas_lk_attributed(&r, TRUE, &q, 778, 2), TAS_LK_INCONCLUSIVE);
+    EXPECT_EQ("epoch not proved (0): not compared", tas_lk_attributed(&r, TRUE, &q, 0, 2), TAS_LK_INCONCLUSIVE);
+    EXPECT_EQ("generation not proved (0): not compared", tas_lk_attributed(&r, TRUE, &q, 777, 0), TAS_LK_INCONCLUSIVE);
+    EXPECT_EQ("query not valid: not compared", tas_lk_attributed(&r, FALSE, &q, 777, 2), TAS_LK_INCONCLUSIVE);
+    q.current_commit.state = AVB_TAS_COMMIT_PHC_DISCONTINUOUS;
+    EXPECT_EQ("retained commit no longer RETAINED: not compared", tas_lk_attributed(&r, TRUE, &q, 777, 2), TAS_LK_INCONCLUSIVE);
+}
+
 /* TC-MOCK-083: one accepted HOLD that must commit (#379 STALE PRIOR, PR #536 review; tests/ioctl/tas_activate_eval.h tas_one_commit).
  * Test logic only: the hardware run observed only the successful path */
 static void m83_ok(TAS_HOLD_CALL *c)
@@ -5389,6 +5446,7 @@ int main(void) {
     test_78_link_status();
     test_80_pause_status();
     test_81_failure_lookup();
+    test_82_success_lookup();
     test_83_one_commit();
 
     printf("\n=======================================================================\n");

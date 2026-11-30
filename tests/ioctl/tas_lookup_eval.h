@@ -202,4 +202,38 @@ static __inline TAS_LK_OUT tas_lk_content_out(TAS_LK_CONTENT c, unsigned mask)
     return (c.unmeasured & mask) != 0 ? TAS_LK_INCONCLUSIVE : TAS_LK_PASS;
 }
 
+/* #460 (TC-TASAPI-020): the success record's operation-owned commit bracket, and the comparison with the query's retained commit only
+ * under attribution (#352 decision 2026-11-26: "comparing against a later adapter query requires attribution to this operation") */
+
+/** BRACKET of a COMMITTED record: both validity bits set, the pair ordered, and inside the test's own PHC readings taken immediately
+ *  before the request (t0) and after its first query (t1). Missing bits or a reversed pair is FAIL; without both test readings, or
+ *  with t1 below t0 (a PHC step between them), the window is not established: INCONCLUSIVE */
+static __inline TAS_LK_OUT tas_lk_bracket_window(const AVB_TAS_OP_RECORD *r, BOOL t_known, avb_u64 t0, avb_u64 t1)
+{
+    const avb_u32 both = TAS_LK_X_FLAG_PHC_BEFORE_VALID | TAS_LK_X_FLAG_PHC_AFTER_VALID;
+
+    if ((r->op_flags & both) != both || r->phc_before_commit_ns > r->phc_after_commit_ns) {
+        return TAS_LK_FAIL;
+    }
+    if (!t_known || t0 > t1) {
+        return TAS_LK_INCONCLUSIVE;
+    }
+    return (t0 <= r->phc_before_commit_ns && r->phc_after_commit_ns <= t1) ? TAS_LK_PASS : TAS_LK_FAIL;
+}
+
+/** ATTRIBUTED: the query's retained commit is this operation's only when the reply is valid, in the epoch the test proved, at exactly
+ *  the generation the test proved after the operation (every later write-attempted mutation or invalidating event would have advanced
+ *  it, #352 R1 L7/L9/L10) and with current_commit RETAINED. Only then must its bracket equal the record's; otherwise nothing is
+ *  compared (INCONCLUSIVE) */
+static __inline TAS_LK_OUT tas_lk_attributed(const AVB_TAS_OP_RECORD *r, BOOL qvalid, const AVB_TAS_QUERY_HW_REQUEST *q,
+                                             avb_u64 epoch, avb_u64 generation)
+{
+    if (!qvalid || epoch == 0 || generation == 0 || q->context_epoch != epoch || q->generation != generation ||
+        q->current_commit.state != AVB_TAS_COMMIT_RETAINED) {
+        return TAS_LK_INCONCLUSIVE;
+    }
+    return (q->current_commit.phc_before_commit_ns == r->phc_before_commit_ns &&
+            q->current_commit.phc_after_commit_ns == r->phc_after_commit_ns) ? TAS_LK_PASS : TAS_LK_FAIL;
+}
+
 #endif /* TAS_LOOKUP_EVAL_H */
