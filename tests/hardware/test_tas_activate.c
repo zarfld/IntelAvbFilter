@@ -265,30 +265,48 @@
  *            independently measurable result is still taken and reported, and a check whose fault path was not reached is
  *            INCONCLUSIVE (not exercised), never PASS, unless a measured change makes it FAIL. Coverage limits (#482): N = 1 only;
  *            no late-write, partial-schedule, PHC-recheck or read-back-failure control.
- *   --failure-retrieval  TEST-TAS-API-014 (#379, Verifies #352), case TC-TASAPI-014: the record of a real failed operation, looked up
- *            by its client_op_id through IOCTL_AVB_TAS_QUERY_HW (#365 12.1/12.2; #352 AC1/AC2, its 2026-11-17 open-instance terminology).
- *            Per TAS adapter, with the proved pre-state, observer trial and owned NIC-cycle cleanup of every mode. The originating open
- *            instance A (bound by NET_LUID) sends the versioned HOLD with a distinct non-zero client_op_id, the pre-state query's
- *            generation and epoch, AVB_TAS_F_ACCEPT_UNVERIFIED and #482 F1's debug_fault (N = 1: the first schedule write fails,
- *            restore not failed). The obligation to record it is published: a failed TAS operation whose error completion carries no
- *            output (#352 SHALL, #365 13.1/13.4). Debug only: a Release driver gets no request and the case is BLOCKED (no
- *            Release-legal trigger of a write-attempted failure; whether a refusal before any write is recorded is not decided, #352
- *            2026-11-17). Every lookup is judged by tests/ioctl/tas_lookup_eval.h (TC-MOCK-081):
+ *   --failure-retrieval  TEST-TAS-API-014 (#379, Verifies #352), the record of a real failed or refused operation, looked up by its
+ *            client_op_id through IOCTL_AVB_TAS_QUERY_HW (#365 12.1/12.2; #352 AC1/AC2, its 2026-11-17 open-instance terminology, its
+ *            store decision of 2026-11-26 and the #365 supplement of that day). Per TAS adapter two complete cases, each with the proved
+ *            pre-state, observer trial and owned NIC-cycle cleanup of every mode:
+ *            Case TC-TASAPI-014 (the hardware RED of dbbe3bd, Debug only): the originating open instance A (bound by NET_LUID) sends
+ *            the versioned HOLD with a distinct non-zero client_op_id, the pre-state query's generation and epoch,
+ *            AVB_TAS_F_ACCEPT_UNVERIFIED and #482 F1's debug_fault (N = 1: the first schedule write fails, restore not failed). A
+ *            Release driver gets no request and the case is BLOCKED.
  *              OPERATION   the failure control: STATUS_IO_DEVICE_ERROR, Information 0, the next query in the same context with the
  *                          generation + 1 (a write was attempted, #352 R1 L7), every restoration-set register as before and the record
  *                          CLEAN: FAILED_RESTORED observed independently. PASS only then; a write-attempted failure with another
- *                          observation is INCONCLUSIVE (the record's result is then not compared); no write-attempted failure
+ *                          observation is INCONCLUSIVE (the record's result and fields are then not compared); no write-attempted failure
  *                          established: INCONCLUSIVE, and the lookups below are BLOCKED (no recording obligation is shown for that
  *                          outcome), except an observed disclosure on another instance (FAIL).
+ *              Expected record (#352 decision, Debug F1): FAILED_RESTORED 3, STATUS_IO_DEVICE_ERROR, stage SCHEDULE_WRITE 11, hw_effect
+ *                          RESTORED 3, op_flags WRITE_ATTEMPTED 0x2 only, no commit samples, the actual epoch and generation + 1.
+ *            Case TC-TASAPI-014-STALE (Release-legal, Debug and Release):
+ *              PRIOR       a real prior mutation of the test's own: the accepted HOLD (debug_fault 0) with the pre-state pair must
+ *                          COMMIT (tas_one_commit, TC-MOCK-083; PR #536 review): raw STATUS_SUCCESS, the complete 144-byte reply with
+ *                          bytes 0-135 as sent, reserved1 0, no output bit but bit 0, bit 0 as the pre-state query's tier_hold and the
+ *                          sent acceptance require (tas_hold_out_expect, #365 R4), and the next query in the same context with exactly
+ *                          the generation + 1 (the proved current pair). An error completion, also one that advanced the generation, a
+ *                          malformed success, a wrong bit 0 or a success without a transition is FAIL; a missing measurement (status not
+ *                          captured, a pair not reported, another epoch, more than one transition, the tier not reported) INCONCLUSIVE.
+ *                          Not PASS: the stale request is not sent and the later lines are BLOCKED.
+ *              COMPLETION  an otherwise valid request carrying the old generation and the current epoch: STATUS_INVALID_DEVICE_STATE,
+ *                          Information 0, and the next query shows the pair unchanged. PASS only then; a success or another status is
+ *                          FAIL; a refusal whose unchanged pair is not shown INCONCLUSIVE. NOT_CLEAN shares the status (the adapter is
+ *                          armed by PRIOR); the record decides STATE_CONFLICT (R7: metadata before the clean state).
+ *              Expected record: STATE_CONFLICT 12, STATUS_INVALID_DEVICE_STATE, stage METADATA 5, hw_effect NONE 1, op_flags 0, no
+ *                          commit samples, the ACTUAL current epoch and generation (PRIOR's), never the stale request's generation.
+ *            In both cases every lookup is judged by tests/ioctl/tas_lookup_eval.h (TC-MOCK-081):
  *              ORIGIN      the first query after the operation, on A, before any further mutation: FOUND is PASS; NOT_FOUND FAIL;
  *                          lookup_result NOT_IMPLEMENTED (no #352 store, nothing searched) SKIP_NOT_IMPLEMENTED, nonpassing; a failed
  *                          query INCONCLUSIVE; a reply not naming A's adapter INCONCLUSIVE; record bytes without FOUND, or
  *                          NOT_REQUESTED/undefined for a non-zero id, FAIL.
- *              CONTENT     with FOUND on A: client_op_id and net_luid as sent; context_epoch as sent; generation_after = the sent
- *                          generation + 1 (with OPERATION's write attempt); result FAILED_RESTORED (with OPERATION PASS); ntstatus the
- *                          raw completion. A compared difference is FAIL; a value not established INCONCLUSIVE. Otherwise BLOCKED.
- *              STAGE       with FOUND on A: #352 AC1 requires the stage, but no stage encoding is published, so it is printed raw and
- *                          INCONCLUSIVE (with operation, hw_effect, op_flags and the commit bracket, also unpublished). Otherwise BLOCKED.
+ *              CONTENT     with FOUND on A: client_op_id and net_luid as sent, the actual epoch and generation the test proved, result
+ *                          and ntstatus as observed. A compared difference is FAIL; a value not established INCONCLUSIVE. Otherwise
+ *                          BLOCKED.
+ *              STAGE       with FOUND on A: operation ACTIVATE 1, stage, hw_effect and op_flags as expected above (#352 decision
+ *                          2026-11-26), and the bracket: a value without its op_flags validity bit (fabricated timing) or a reversed
+ *                          pair is FAIL. Otherwise BLOCKED.
  *              DUPLICATE   a handle duplicated from A (DuplicateHandle, the same file object, #352 2026-11-17): judged as A; FOUND with
  *                          a record other than A's is FAIL. Closed before the cleanup.
  *              INSTANCE    an independent CreateFile instance bound to the same adapter before the operation: NOT_FOUND is PASS, FOUND
@@ -297,10 +315,11 @@
  *                          adapter without INTEL_CAP_TSN_TAS is SKIP_UNSUPPORTED, not counted: no lookup happened there, so isolation is
  *                          not exercised on it (never relabelled NOT_FOUND); by an adapter advertising it FAIL.
  *              CLEANUP, RESTORE  as below (the owned NIC cycle, the restoration set against the pre-state query).
- *            Expected RED against the producer stage without the #352 store: OPERATION PASS, ORIGIN, DUPLICATE and INSTANCE
- *            SKIP_NOT_IMPLEMENTED, CONTENT and STAGE BLOCKED, OTHER_ADAPTER SKIP_UNSUPPORTED for adapters without TSN_TAS. Not covered:
- *            Release, a failure after a mode write, inherited handles, a second process, eviction, cleanup and lifetime (#401),
- *            successful-operation records (#460).
+ *            Expected RED against a driver without the #352 store: TC-TASAPI-014 as at dbbe3bd; TC-TASAPI-014-STALE PRIOR and COMPLETION
+ *            PASS, ORIGIN, DUPLICATE and INSTANCE SKIP_NOT_IMPLEMENTED, CONTENT and STAGE BLOCKED, OTHER_ADAPTER SKIP_UNSUPPORTED for
+ *            adapters without TSN_TAS. Not covered: a failure after a mode write, inherited handles, a second process, eviction and id
+ *            reuse, rebinding, cleanup and lifetime (#401), successful-operation records (#460). The stale refusal is not coverage of
+ *            the Debug write/rollback path.
  *
  * Pre-state and setup (#369 "pre-state proved by the test itself through the TAS query"; #365 13.7, tests own setup): before
  * TAS_ACTIVATE the driver record is CLEAN (GET_TAS_STATE) and IOCTL_AVB_TAS_QUERY_HW returns a readable, clean reply (hw_read
@@ -461,6 +480,7 @@ static RUN_MODE g_mode;
 #define META_STATUS_STEP_NS   (100LL * NS_PER_MS)     /* STATUS_OFFSET: a step that can be measured against wall time (META-003: back) */
 static int g_meta_case;                              /* --metadata-events: 1 to 7 = META-001 to -007 (the run_adapter call in progress) */
 static int g_fault_case;                             /* --fault-versioned: 1 = F1, 2 = F2 (the run_adapter call in progress) */
+static int g_fr_case;                                /* --failure-retrieval: 1 = TC-TASAPI-014, 2 = -STALE (the run_adapter call in progress) */
 static const char *g_case;
 static int g_failed, g_blocked, g_ran;   /* g_ran: case executions (run_adapter calls); --fault-versioned runs F1 and F2 per adapter */
 static int g_tas_adapters;                /* physical TAS-capable adapters run, counted once each (PR #489) */
@@ -5372,34 +5392,126 @@ static void lk_verdict(const char *check, UINT32 index, avb_u16 did, TAS_LK_OUT 
     }
 }
 
-/* #379 TC-TASAPI-014 (--failure-retrieval): a real failed ACTIVATE on the originating open instance h and the lookup of its record.
- * h2 is an independent instance bound to the same adapter before the operation. Every handle used here, h2 included, is closed here,
- * so that no reference to this adapter's open instances but h remains when the caller's owned NIC-cycle cleanup closes h */
-static void run_failret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const QUERY_READ *qbefore,
-                        long long base, avb_u32 frame)
+/* The lookup lines of one --failure-retrieval case (#379), from the first query after the operation (qa, on the originating instance h):
+ * ORIGIN, CONTENT, STAGE, DUPLICATE, INSTANCE, OTHER_ADAPTER. executed: the operation's record is owed (#352 decision 2026-11-26).
+ * x: what that record must contain. Closes h2 and every handle it opens; h stays open for the caller's owned cleanup */
+static void fr_judge_lookups(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, avb_u64 op_id,
+                             const QUERY_READ *qa, BOOL executed, const TAS_LK_EXPECT *x)
 {
-    AVB_TAS_OP_REQUEST op;
-    IOCTL_VERSION version = {0};
-    QUERY_READ qa, qd, qi, qo;
-    AVB_TAS_STATE s;
+    QUERY_READ qd, qi, qo;
     TAS_LK_CONTENT c;
     TAS_LK_OUT o_origin, o;
     HANDLE hd = NULL;
+    unsigned others = 0;
+    UINT32 k;
+    BOOL found;
+    char reason[1200];
+    const AVB_TAS_OP_RECORD *rec = &qa->q.lookup;
+
+    /* ORIGIN, CONTENT, STAGE */
+    o_origin = tas_lk_reply(TRUE, qa->status, qa->got, &qa->q, id->net_luid, TRUE, TRUE);
+    lk_verdict("ORIGIN", index, id->device_id, o_origin, qa, TRUE, executed, "originating open instance");
+    found = executed && o_origin == TAS_LK_PASS;
+    if (!found) {
+        verdict("BLOCKED", "CONTENT", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
+        verdict("BLOCKED", "STAGE", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
+    } else {
+        c = tas_lk_content(rec, x);
+        sprintf_s(reason, sizeof(reason), "differing 0x%X, not established 0x%X (0x1 id, 0x2 luid, 0x4 epoch, 0x8 generation_after, 0x10 "
+                  "result, 0x20 ntstatus); expected op 0x%016llX luid 0x%016llX epoch %llu generation_after %llu result %u ntstatus "
+                  "0x%08lX (%s); record op 0x%016llX luid 0x%016llX epoch %llu generation_after %llu result %u ntstatus 0x%08X",
+                  c.mismatch & TAS_LK_IDENTITY, c.unmeasured & TAS_LK_IDENTITY, x->client_op_id, x->net_luid, x->context_epoch,
+                  x->generation_after, x->result, (unsigned long)x->ntstatus, x->outcome_known ? "outcome established" :
+                  "outcome not established", rec->client_op_id, rec->net_luid, rec->context_epoch, rec->generation_after, rec->result,
+                  rec->ntstatus);
+        o = tas_lk_content_out(c, TAS_LK_IDENTITY);
+        verdict(o == TAS_LK_PASS ? "PASS" : o == TAS_LK_FAIL ? "FAIL" : "INCONCLUSIVE", "CONTENT", index, id->device_id, reason);
+        sprintf_s(reason, sizeof(reason), "differing 0x%X, not established 0x%X (0x40 operation, 0x80 stage, 0x100 hw_effect, 0x200 "
+                  "op_flags, 0x400 bracket without its validity bit or reversed); expected operation %u stage %u hw_effect %u op_flags "
+                  "0x%X (#352 decision 2026-11-26); record operation %u stage %u hw_effect %u op_flags 0x%X bracket [%llu, %llu]",
+                  c.mismatch & TAS_LK_FIELDS, c.unmeasured & TAS_LK_FIELDS, x->operation, x->stage, x->hw_effect, x->op_flags,
+                  rec->operation, rec->stage, rec->hw_effect, rec->op_flags, rec->phc_before_commit_ns, rec->phc_after_commit_ns);
+        o = tas_lk_content_out(c, TAS_LK_FIELDS);
+        verdict(o == TAS_LK_PASS ? "PASS" : o == TAS_LK_FAIL ? "FAIL" : "INCONCLUSIVE", "STAGE", index, id->device_id, reason);
+    }
+
+    /* DUPLICATE: the same file object through another handle value */
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &hd, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        sprintf_s(reason, sizeof(reason), "DuplicateHandle failed (error %lu): the duplicated-handle lookup was not measured", GetLastError());
+        verdict("INCONCLUSIVE", "DUPLICATE", index, id->device_id, reason);
+        hd = NULL;
+    } else {
+        query_lookup(hd, op_id, &qd);
+        print_lookup("on a handle duplicated from the originating instance", &qd);
+        CloseHandle(hd);   /* before the cleanup: the duplicate references the same file object */
+        hd = NULL;
+        o = tas_lk_reply(TRUE, qd.status, qd.got, &qd.q, id->net_luid, TRUE, TRUE);
+        if (executed && o == TAS_LK_PASS && o_origin == TAS_LK_PASS && memcmp(&qd.q.lookup, rec, sizeof(*rec)) != 0) {
+            verdict("FAIL", "DUPLICATE", index, id->device_id, "FOUND, but a record other than the originating handle's: a duplicated "
+                    "handle is the same open instance (#352 2026-11-17)");
+        } else {
+            lk_verdict("DUPLICATE", index, id->device_id, o, &qd, TRUE, executed, "handle duplicated from the originating instance");
+        }
+    }
+
+    /* INSTANCE: an independent open instance on the same adapter, bound before the operation */
+    query_lookup(h2, op_id, &qi);
+    print_lookup("on an independent open instance of the same adapter", &qi);
+    CloseHandle(h2);
+    o = tas_lk_reply(TRUE, qi.status, qi.got, &qi.q, id->net_luid, TRUE, FALSE);
+    lk_verdict("INSTANCE", index, id->device_id, o, &qi, FALSE, executed, "independent open instance, same adapter");
+
+    /* OTHER_ADAPTER: an open instance bound to each other enumerated adapter */
+    for (k = 0; k < g_nall; k++) {
+        HANDLE ho;
+        char who[96];
+
+        if (g_all[k].net_luid == id->net_luid) {
+            continue;
+        }
+        others++;
+        sprintf_s(who, sizeof(who), "open instance bound to adapter:%u did=0x%04X", g_all[k].index, g_all[k].device_id);
+        ho = open_bound(GENERIC_READ | GENERIC_WRITE, g_all[k].net_luid);
+        if (ho == INVALID_HANDLE_VALUE) {
+            sprintf_s(reason, sizeof(reason), "%s: cannot open and bind an instance to it: the cross-adapter lookup was not measured", who);
+            verdict("INCONCLUSIVE", "OTHER_ADAPTER", g_all[k].index, g_all[k].device_id, reason);
+            continue;
+        }
+        query_lookup(ho, op_id, &qo);
+        CloseHandle(ho);
+        print_lookup(who, &qo);
+        o = tas_lk_reply(TRUE, qo.status, qo.got, &qo.q, g_all[k].net_luid, (g_all[k].capabilities & INTEL_CAP_TSN_TAS) != 0, FALSE);
+        lk_verdict("OTHER_ADAPTER", g_all[k].index, g_all[k].device_id, o, &qo, FALSE, executed, who);
+    }
+    if (others == 0) {
+        printf("[SKIP_UNSUPPORTED] %s-OTHER_ADAPTER/adapter:%u did=0x%04X: no other adapter enumerated: the cross-adapter lookup is not "
+               "exercised\n", g_case, index, id->device_id);
+    }
+}
+
+/* Case 1 (TC-TASAPI-014, the hardware RED of dbbe3bd): a real failed ACTIVATE on the originating open instance h, the Debug-only injected
+ * first-write failure of #482 F1, and the lookup of its record */
+static void run_failret_fault(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const QUERY_READ *qbefore,
+                              long long base, avb_u32 frame)
+{
+    AVB_TAS_OP_REQUEST op;
+    IOCTL_VERSION version = {0};
+    QUERY_READ qa;
+    AVB_TAS_STATE s;
+    TAS_LK_EXPECT x;
     DWORD br = 0, information = 0;
     LONG st;
-    BOOL captured, build_known, state_ok, executed, restored, found;
-    unsigned differing = 0, unread = 0, others = 0;
-    UINT32 k;
-    char reason[1200], status_text[96];
+    BOOL captured, build_known, state_ok, executed, restored;
+    unsigned differing = 0, unread = 0;
+    char status_text[96];
 
     build_known = DeviceIoControl(h, IOCTL_AVB_GET_VERSION, &version, sizeof(version), &version, sizeof(version), &br, NULL) &&
                   br >= sizeof(version);   /* only a complete reply carries Flags */
     if (!build_known || (version.Flags & AVB_VERSION_FLAG_DEBUG_BUILD) == 0) {
         verdict("BLOCKED", "OPERATION", index, id->device_id, !build_known
                 ? "GET_VERSION gave no complete reply: Debug or Release is unknown, so the failing operation is not sent"
-                : "Release driver: the failing operation is the Debug-only injected write failure (debug_fault, #365 13.3); a Release "
-                  "trigger of a write-attempted failure is not available, and whether a refusal before any write creates a record is not "
-                  "decided (#352 2026-11-17); nothing is sent and no lookup is judged");
+                : "Release driver: the failing operation is the Debug-only injected write failure (debug_fault, #365 13.3); nothing is "
+                  "sent and no lookup is judged. The Release-legal retrieval control is the separate case TC-TASAPI-014-STALE");
         CloseHandle(h2);
         return;
     }
@@ -5443,88 +5555,144 @@ static void run_failret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
     } else if (executed) {
         verdict("INCONCLUSIVE", "OPERATION", index, id->device_id, "a write-attempted failed operation (generation + 1, error completion "
                 "with no output), but FAILED_RESTORED is not established independently (see the evidence line): the lookups are judged, "
-                "the record's result is not compared");
+                "the record's result and fields are not compared");
     } else {
         verdict("INCONCLUSIVE", "OPERATION", index, id->device_id, !captured ? "the raw NTSTATUS was not captured: no failed operation "
                 "established" : "no write-attempted failed operation established (completion, output, or the generation + 1 in the same "
                 "context missing; see the evidence line): no recording obligation is shown, the lookups are not judged");
     }
 
-    /* ORIGIN, CONTENT, STAGE */
-    o_origin = tas_lk_reply(TRUE, qa.status, qa.got, &qa.q, id->net_luid, TRUE, TRUE);
-    lk_verdict("ORIGIN", index, id->device_id, o_origin, &qa, TRUE, executed, "originating open instance");
-    found = executed && o_origin == TAS_LK_PASS;
-    if (!found) {
-        verdict("BLOCKED", "CONTENT", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
-        verdict("BLOCKED", "STAGE", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
+    /* #352 decision 2026-11-26, Debug F1: FAILED_RESTORED, stage SCHEDULE_WRITE, RESTORED (the record stayed CLEAN, so the mode write
+     * did not reach the adapter), WRITE_ATTEMPTED only, no commit samples; the actual pair after the operation's own transition */
+    ZeroMemory(&x, sizeof(x));
+    x.client_op_id = op.client_op_id;
+    x.net_luid = id->net_luid;
+    x.context_epoch = executed ? qa.q.context_epoch : 0u;
+    x.generation_after = executed ? qa.q.generation : 0u;
+    x.outcome_known = restored;
+    x.result = AVB_TAS_ACT_FAILED_RESTORED;
+    x.operation = TAS_LK_X_OP_ACTIVATE;
+    x.stage = TAS_LK_X_STAGE_SCHEDULE_WRITE;
+    x.hw_effect = TAS_LK_X_EFFECT_RESTORED;
+    x.op_flags = TAS_LK_X_FLAG_WRITE_ATTEMPTED;
+    x.ntstatus_known = captured;
+    x.ntstatus = st;
+    fr_judge_lookups(h, h2, index, id, op.client_op_id, &qa, executed, &x);
+}
+
+/* Case 2 (TC-TASAPI-014-STALE, Release-legal; #352 decision 2026-11-26): a real prior mutation advances the pair, the test proves the
+ * current pair, then an otherwise valid request carrying the old generation is refused STATE_CONFLICT at METADATA. Its record must carry
+ * the actual current pair, never the stale request's */
+static void run_failret_stale(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const QUERY_READ *qbefore,
+                              long long base, avb_u32 frame)
+{
+    AVB_TAS_OP_REQUEST prior, prior_sent, stale;
+    QUERY_READ qp, qa;
+    TAS_LK_EXPECT x;
+    TAS_HOLD_CALL pc;
+    TAS_ONE_COMMIT_CLASS pk;
+    DWORD pinfo = 0, sinfo = 0;
+    LONG pst, sst;
+    BOOL pcap, scap, proved, refused, unchanged, executed;
+    char reason[900], ptext[96], stext[96];
+
+    /* PRIOR: a real write-attempted operation of the test's own (the accepted HOLD; Release serves it) */
+    build_op(&prior, id->net_luid, &qbefore->q, base, frame);
+    prior.flags = AVB_TAS_F_ACCEPT_UNVERIFIED;
+    printf("\n  --- #379 STALE: a prior HOLD advances the pair, then a request with the old generation ---\n");
+    printf("    prior request: op=0x%016llX pre=HOLD base=%lld flags=0x%X debug_fault=0 gen=%llu%s epoch=%llu%s\n", prior.client_op_id,
+           base, prior.flags, prior.expected_generation, prior.expected_generation == 0 ? " (not reported)" : "", prior.context_epoch,
+           prior.context_epoch == 0 ? " (not reported)" : "");
+    prior_sent = prior;   /* the request as sent: the reply's bytes 0-135 are compared with it */
+    pst = avb_ioctl_ntstatus(h, IOCTL_AVB_TAS_ACTIVATE_80C, &prior, sizeof(prior), &prior, sizeof(prior), &pinfo);
+    pcap = pst != AVB_NTSTATUS_UNAVAILABLE;
+    tas_fv_status_text(pcap, pst, ptext, sizeof(ptext));
+    printf("    prior operation: %s information=%lu out_flags=0x%X reserved1=0x%X\n", ptext, pinfo, prior.out_flags, prior.reserved1);
+    query(h, &qp);
+    print_query("after the prior operation", &qp);
+    ZeroMemory(&pc, sizeof(pc));
+    pc.captured = pcap;
+    pc.status = pst;
+    pc.information = pinfo;
+    pc.echoed = memcmp(&prior, &prior_sent, FIELD_OFFSET(AVB_TAS_OP_REQUEST, out_flags)) == 0;
+    pc.out_flags = prior.out_flags;
+    pc.reserved1 = prior.reserved1;
+    pk = tas_one_commit(&pc, (prior_sent.flags & AVB_TAS_F_ACCEPT_UNVERIFIED) != 0, query_valid(qbefore), qbefore->q.limits.tier_hold,
+                        qbefore->q.generation, qbefore->q.context_epoch, query_valid(&qp), qp.q.generation, qp.q.context_epoch);
+    proved = pk == TAS_ONE_COMMIT_PASS;
+    sprintf_s(reason, sizeof(reason), "%s; prior op 0x%016llX %s information %lu, bytes 0-135 %s, out_flags 0x%X reserved1 0x%X, tier_hold %u "
+              "(pre-state query %s); pair (epoch %llu, generation %llu) -> (epoch %llu, generation %llu), query %s", tas_one_commit_name(pk),
+              prior.client_op_id, ptext, pinfo, pc.echoed ? "as sent" : "changed", prior.out_flags, prior.reserved1,
+              qbefore->q.limits.tier_hold, query_valid(qbefore) ? "valid" : "not valid", qbefore->q.context_epoch, qbefore->q.generation,
+              query_valid(&qp) ? qp.q.context_epoch : 0ull, query_valid(&qp) ? qp.q.generation : 0ull, query_valid(&qp) ? "valid" : "not valid");
+    if (!proved) {
+        verdict(tas_one_commit_verdict(pk) == 1 ? "FAIL" : "INCONCLUSIVE", "PRIOR", index, id->device_id, reason);
+        verdict("BLOCKED", "COMPLETION", index, id->device_id, "no real prior mutation with a proved current pair (see PRIOR): the stale "
+                "request is not sent, no lookup is judged");
+        CloseHandle(h2);
+        return;
+    }
+    verdict("PASS", "PRIOR", index, id->device_id, reason);
+
+    /* STALE: the old generation with the current epoch, otherwise as valid as the prior request */
+    build_op(&stale, id->net_luid, &qbefore->q, base + CYCLE_NS, frame);
+    stale.flags = AVB_TAS_F_ACCEPT_UNVERIFIED;
+    printf("    stale request: op=0x%016llX gen=%llu (stale; current %llu) epoch=%llu (current)\n", stale.client_op_id,
+           stale.expected_generation, qp.q.generation, stale.context_epoch);
+    sst = avb_ioctl_ntstatus(h, IOCTL_AVB_TAS_ACTIVATE_80C, &stale, sizeof(stale), &stale, sizeof(stale), &sinfo);
+    scap = sst != AVB_NTSTATUS_UNAVAILABLE;
+    tas_fv_status_text(scap, sst, stext, sizeof(stext));
+    printf("    stale operation: %s information=%lu\n", stext, sinfo);
+
+    /* ORIGIN's query comes first after it; its pair shows that nothing was written */
+    query_lookup(h, stale.client_op_id, &qa);
+    print_query("lookup on the originating instance", &qa);
+    print_lookup("on the originating instance", &qa);
+    refused = scap && sst == (LONG)STATUS_INVALID_DEVICE_STATE && sinfo == 0;
+    unchanged = query_valid(&qa) && qa.q.context_epoch == qp.q.context_epoch && qa.q.generation == qp.q.generation;
+    sprintf_s(reason, sizeof(reason), "%s information %lu; pair after it (epoch %llu, generation %llu), query %s", stext, sinfo,
+              query_valid(&qa) ? qa.q.context_epoch : 0ull, query_valid(&qa) ? qa.q.generation : 0ull,
+              query_valid(&qa) ? "valid" : "not valid");
+    if (!scap) {
+        verdict("INCONCLUSIVE", "COMPLETION", index, id->device_id, "the raw NTSTATUS of the stale request was not captured");
+    } else if (refused && unchanged) {
+        strcat_s(reason, sizeof(reason), ": refused with nothing written and the pair unchanged; NOT_CLEAN shares the status, the record "
+                 "decides STATE_CONFLICT (R7 order: metadata before the clean state)");
+        verdict("PASS", "COMPLETION", index, id->device_id, reason);
+    } else if (refused) {
+        strcat_s(reason, sizeof(reason), ": refused, but the pair is not shown unchanged (another writer or no valid query)");
+        verdict("INCONCLUSIVE", "COMPLETION", index, id->device_id, reason);
     } else {
-        c = tas_lk_content(&qa.q.lookup, op.client_op_id, id->net_luid, op.context_epoch, op.expected_generation, captured, st, executed,
-                           restored);
-        sprintf_s(reason, sizeof(reason), "fields differing 0x%X, not established 0x%X (0x1 client_op_id, 0x2 net_luid, 0x4 context_epoch, "
-                  "0x8 generation_after = %llu + 1, 0x10 result FAILED_RESTORED 3, 0x20 ntstatus 0x%08lX); record: op 0x%016llX luid "
-                  "0x%016llX epoch %llu generation_after %llu result %u ntstatus 0x%08X", c.mismatch, c.unmeasured, op.expected_generation,
-                  (unsigned long)st, qa.q.lookup.client_op_id, qa.q.lookup.net_luid, qa.q.lookup.context_epoch, qa.q.lookup.generation_after,
-                  qa.q.lookup.result, qa.q.lookup.ntstatus);
-        o = tas_lk_content_out(c);
-        verdict(o == TAS_LK_PASS ? "PASS" : o == TAS_LK_FAIL ? "FAIL" : "INCONCLUSIVE", "CONTENT", index, id->device_id, reason);
-        sprintf_s(reason, sizeof(reason), "stage=%u printed raw: #352 AC1 requires the stage, but no stage encoding is published (#365 12.2 "
-                  "names the field only); operation=%u, hw_effect=%u, op_flags=0x%X and the bracket [%llu, %llu] are also unpublished and "
-                  "not judged", qa.q.lookup.stage, qa.q.lookup.operation, qa.q.lookup.hw_effect, qa.q.lookup.op_flags,
-                  qa.q.lookup.phc_before_commit_ns, qa.q.lookup.phc_after_commit_ns);
-        verdict("INCONCLUSIVE", "STAGE", index, id->device_id, reason);
+        strcat_s(reason, sizeof(reason), ": an otherwise valid request with a stale generation must be refused STATUS_INVALID_DEVICE_STATE "
+                 "with no output, nothing written (#352 R1 L2, #365 13.3)");
+        verdict("FAIL", "COMPLETION", index, id->device_id, reason);
     }
+    executed = refused && unchanged;
 
-    /* DUPLICATE: the same file object through another handle value */
-    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &hd, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        sprintf_s(reason, sizeof(reason), "DuplicateHandle failed (error %lu): the duplicated-handle lookup was not measured", GetLastError());
-        verdict("INCONCLUSIVE", "DUPLICATE", index, id->device_id, reason);
-        hd = NULL;
+    ZeroMemory(&x, sizeof(x));
+    x.client_op_id = stale.client_op_id;
+    x.net_luid = id->net_luid;
+    x.context_epoch = executed ? qp.q.context_epoch : 0u;     /* the actual current pair the test proved, not the request's */
+    x.generation_after = executed ? qp.q.generation : 0u;
+    x.outcome_known = executed;
+    x.result = AVB_TAS_ACT_STATE_CONFLICT;
+    x.operation = TAS_LK_X_OP_ACTIVATE;
+    x.stage = TAS_LK_X_STAGE_METADATA;
+    x.hw_effect = TAS_LK_X_EFFECT_NONE;
+    x.op_flags = 0u;
+    x.ntstatus_known = scap;
+    x.ntstatus = sst;
+    fr_judge_lookups(h, h2, index, id, stale.client_op_id, &qa, executed, &x);
+}
+
+/* #379 TC-TASAPI-014 (--failure-retrieval), one case per run_adapter call: 1 the injected failure, 2 the stale generation */
+static void run_failret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const QUERY_READ *qbefore,
+                        long long base, avb_u32 frame)
+{
+    if (g_fr_case == 2) {
+        run_failret_stale(h, h2, index, id, qbefore, base, frame);
     } else {
-        query_lookup(hd, op.client_op_id, &qd);
-        print_lookup("on a handle duplicated from the originating instance", &qd);
-        CloseHandle(hd);   /* before the cleanup: the duplicate references the same file object */
-        hd = NULL;
-        o = tas_lk_reply(TRUE, qd.status, qd.got, &qd.q, id->net_luid, TRUE, TRUE);
-        if (executed && o == TAS_LK_PASS && o_origin == TAS_LK_PASS && memcmp(&qd.q.lookup, &qa.q.lookup, sizeof(qa.q.lookup)) != 0) {
-            verdict("FAIL", "DUPLICATE", index, id->device_id, "FOUND, but a record other than the originating handle's: a duplicated "
-                    "handle is the same open instance (#352 2026-11-17)");
-        } else {
-            lk_verdict("DUPLICATE", index, id->device_id, o, &qd, TRUE, executed, "handle duplicated from the originating instance");
-        }
-    }
-
-    /* INSTANCE: an independent open instance on the same adapter, bound before the operation */
-    query_lookup(h2, op.client_op_id, &qi);
-    print_lookup("on an independent open instance of the same adapter", &qi);
-    CloseHandle(h2);
-    o = tas_lk_reply(TRUE, qi.status, qi.got, &qi.q, id->net_luid, TRUE, FALSE);
-    lk_verdict("INSTANCE", index, id->device_id, o, &qi, FALSE, executed, "independent open instance, same adapter");
-
-    /* OTHER_ADAPTER: an open instance bound to each other enumerated adapter */
-    for (k = 0; k < g_nall; k++) {
-        HANDLE ho;
-        char who[96];
-
-        if (g_all[k].net_luid == id->net_luid) {
-            continue;
-        }
-        others++;
-        sprintf_s(who, sizeof(who), "open instance bound to adapter:%u did=0x%04X", g_all[k].index, g_all[k].device_id);
-        ho = open_bound(GENERIC_READ | GENERIC_WRITE, g_all[k].net_luid);
-        if (ho == INVALID_HANDLE_VALUE) {
-            sprintf_s(reason, sizeof(reason), "%s: cannot open and bind an instance to it: the cross-adapter lookup was not measured", who);
-            verdict("INCONCLUSIVE", "OTHER_ADAPTER", g_all[k].index, g_all[k].device_id, reason);
-            continue;
-        }
-        query_lookup(ho, op.client_op_id, &qo);
-        CloseHandle(ho);
-        print_lookup(who, &qo);
-        o = tas_lk_reply(TRUE, qo.status, qo.got, &qo.q, g_all[k].net_luid, (g_all[k].capabilities & INTEL_CAP_TSN_TAS) != 0, FALSE);
-        lk_verdict("OTHER_ADAPTER", g_all[k].index, g_all[k].device_id, o, &qo, FALSE, executed, who);
-    }
-    if (others == 0) {
-        printf("[SKIP_UNSUPPORTED] %s-OTHER_ADAPTER/adapter:%u did=0x%04X: no other adapter enumerated: the cross-adapter lookup is not "
-               "exercised\n", g_case, index, id->device_id);
+        run_failret_fault(h, h2, index, id, qbefore, base, frame);
     }
 }
 
@@ -5533,6 +5701,7 @@ static void reset_case_state(const TAS_ACT_CASE *c)
     g_mode = c->mode;
     g_case = c->case_id;
     g_fault_case = 0;
+    g_fr_case = 0;
     g_meta_case = 0;
     g_failed = g_blocked = g_ran = 0;
     g_tas_adapters = 0;
@@ -5628,6 +5797,15 @@ static int run_case(void)
             g_case = "TC-TASACT-FAULT-001-F2";
             run_adapter(ids[i].index, &ids[i]);
             g_case = "TC-TASACT-FAULT-001";
+        } else if (g_mode == MODE_FAILRET) {
+            /* #379: the injected failure (the RED of dbbe3bd), then the Release-legal stale generation, each a complete run */
+            g_fr_case = 1;
+            g_case = "TC-TASAPI-014";
+            run_adapter(ids[i].index, &ids[i]);
+            g_fr_case = 2;
+            g_case = "TC-TASAPI-014-STALE";
+            run_adapter(ids[i].index, &ids[i]);
+            g_case = "TC-TASAPI-014";
         } else if (g_mode == MODE_META) {
             /* #357: the sequential events, the F1 interleaving twice and the FilterRestart, each a complete run with its own pre-state and cleanup */
             g_meta_case = 1;

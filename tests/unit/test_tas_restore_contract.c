@@ -5004,6 +5004,28 @@ static void m81_record(AVB_TAS_OP_RECORD *r)
     r->generation_after = 6;
     r->result = AVB_TAS_ACT_FAILED_RESTORED;
     r->ntstatus = (avb_u32)STATUS_IO_DEVICE_ERROR;
+    r->operation = TAS_LK_X_OP_ACTIVATE;              /* #352 decision 2026-11-26, Debug F1: */
+    r->stage = TAS_LK_X_STAGE_SCHEDULE_WRITE;         /* stage 11, RESTORED, WRITE_ATTEMPTED only, no commit samples */
+    r->hw_effect = TAS_LK_X_EFFECT_RESTORED;
+    r->op_flags = TAS_LK_X_FLAG_WRITE_ATTEMPTED;
+}
+
+/* What a test that observed F1 (generation 5 -> 6 in epoch 777, FAILED_RESTORED with the record CLEAN) expects */
+static void m81_expect_f1(TAS_LK_EXPECT *x)
+{
+    ZeroMemory(x, sizeof(*x));
+    x->client_op_id = 0x1111;
+    x->net_luid = 0x0006008006000000ull;
+    x->context_epoch = 777;
+    x->generation_after = 6;
+    x->outcome_known = TRUE;
+    x->result = AVB_TAS_ACT_FAILED_RESTORED;
+    x->operation = TAS_LK_X_OP_ACTIVATE;
+    x->stage = TAS_LK_X_STAGE_SCHEDULE_WRITE;
+    x->hw_effect = TAS_LK_X_EFFECT_RESTORED;
+    x->op_flags = TAS_LK_X_FLAG_WRITE_ATTEMPTED;
+    x->ntstatus_known = TRUE;
+    x->ntstatus = STATUS_IO_DEVICE_ERROR;
 }
 
 static void test_81_failure_lookup(void)
@@ -5013,6 +5035,7 @@ static void test_81_failure_lookup(void)
     AVB_TAS_QUERY_HW_REQUEST q;
     AVB_TAS_OP_RECORD r;
     TAS_LK_CONTENT c;
+    TAS_LK_EXPECT x;
 
     printf("\n[TC-MOCK-081] #379 failure-record lookup and record content (test logic only)\n");
 
@@ -5069,56 +5092,231 @@ static void test_81_failure_lookup(void)
     EXPECT_EQ("other TAS adapter refused NOT_SUPPORTED: FAIL", tas_lk_reply(TRUE, STATUS_NOT_SUPPORTED, 0, &q, OTHER, TRUE, FALSE),
               TAS_LK_FAIL);
 
-    /* Content of a FOUND record */
+    /* Content of a FOUND record (#352 store decision 2026-11-26): example A, the Debug F1 failure */
     m81_record(&r);
-    c = tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE);
-    EXPECT_EQ("content as sent and observed: nothing differs", c.mismatch, 0);
-    EXPECT_EQ("content as sent and observed: everything compared", c.unmeasured, 0);
-    EXPECT_EQ("content as sent and observed: PASS", tas_lk_content_out(c), TAS_LK_PASS);
+    m81_expect_f1(&x);
+    c = tas_lk_content(&r, &x);
+    EXPECT_EQ("F1 record as published: nothing differs", c.mismatch, 0);
+    EXPECT_EQ("F1 record as published: everything compared", c.unmeasured, 0);
+    EXPECT_EQ("F1 record: CONTENT PASS", tas_lk_content_out(c, TAS_LK_IDENTITY), TAS_LK_PASS);
+    EXPECT_EQ("F1 record: STAGE PASS", tas_lk_content_out(c, TAS_LK_FIELDS), TAS_LK_PASS);
     r.client_op_id = 0x1112;
-    EXPECT_EQ("another client_op_id", tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).mismatch, TAS_LK_F_ID);
+    EXPECT_EQ("another client_op_id", tas_lk_content(&r, &x).mismatch, TAS_LK_F_ID);
     m81_record(&r);
     r.net_luid = OTHER;
-    EXPECT_EQ("another net_luid", tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).mismatch, TAS_LK_F_LUID);
+    EXPECT_EQ("another net_luid", tas_lk_content(&r, &x).mismatch, TAS_LK_F_LUID);
     m81_record(&r);
     r.context_epoch = 778;
-    EXPECT_EQ("another context_epoch", tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).mismatch, TAS_LK_F_EPOCH);
+    EXPECT_EQ("another context_epoch", tas_lk_content(&r, &x).mismatch, TAS_LK_F_EPOCH);
     m81_record(&r);
     r.generation_after = 5;
-    EXPECT_EQ("generation_after not advanced", tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).mismatch,
-              TAS_LK_F_GEN);
+    EXPECT_EQ("generation_after not advanced", tas_lk_content(&r, &x).mismatch, TAS_LK_F_GEN);
     r.generation_after = 7;
-    EXPECT_EQ("generation_after advanced twice", tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).mismatch,
-              TAS_LK_F_GEN);
+    EXPECT_EQ("generation_after advanced twice", tas_lk_content(&r, &x).mismatch, TAS_LK_F_GEN);
     m81_record(&r);
     r.result = AVB_TAS_ACT_FAILED_NOT_RESTORED;
-    EXPECT_EQ("another result", tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).mismatch, TAS_LK_F_RESULT);
+    EXPECT_EQ("another result", tas_lk_content(&r, &x).mismatch, TAS_LK_F_RESULT);
     m81_record(&r);
     r.ntstatus = (avb_u32)STATUS_UNSUCCESSFUL;
-    c = tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE);
+    c = tas_lk_content(&r, &x);
     EXPECT_EQ("another ntstatus", c.mismatch, TAS_LK_F_NTSTATUS);
-    EXPECT_EQ("a difference: FAIL", tas_lk_content_out(c), TAS_LK_FAIL);
-    c = tas_lk_content(&r, 0x1111, L, 0, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE);
-    EXPECT_EQ("a difference stays FAIL when the epoch is not reported", tas_lk_content_out(c), TAS_LK_FAIL);
+    EXPECT_EQ("a completion difference: CONTENT FAIL", tas_lk_content_out(c, TAS_LK_IDENTITY), TAS_LK_FAIL);
+    EXPECT_EQ("a completion difference does not touch STAGE", tas_lk_content_out(c, TAS_LK_FIELDS), TAS_LK_PASS);
+    m81_record(&r);
+    r.operation = 2;
+    EXPECT_EQ("another operation", tas_lk_content(&r, &x).mismatch, TAS_LK_F_OPERATION);
+    m81_record(&r);
+    r.stage = 13;
+    c = tas_lk_content(&r, &x);
+    EXPECT_EQ("another stage", c.mismatch, TAS_LK_F_STAGE);
+    EXPECT_EQ("a stage difference: STAGE FAIL", tas_lk_content_out(c, TAS_LK_FIELDS), TAS_LK_FAIL);
+    EXPECT_EQ("a stage difference does not touch CONTENT", tas_lk_content_out(c, TAS_LK_IDENTITY), TAS_LK_PASS);
+    r.stage = 0;
+    EXPECT_EQ("stage 0 (undefined) is a difference", tas_lk_content(&r, &x).mismatch, TAS_LK_F_STAGE);
+    m81_record(&r);
+    r.hw_effect = 4;
+    EXPECT_EQ("RESTORED_MODE_UNKNOWN where the mode write did not reach the adapter", tas_lk_content(&r, &x).mismatch, TAS_LK_F_EFFECT);
+    m81_record(&r);
+    r.op_flags = TAS_LK_X_FLAG_WRITE_ATTEMPTED | TAS_LK_X_FLAG_MODE_WRITTEN;
+    EXPECT_EQ("MODE_WRITTEN set on F1", tas_lk_content(&r, &x).mismatch, TAS_LK_F_FLAGS);
+    r.op_flags = TAS_LK_X_FLAG_WRITE_ATTEMPTED | TAS_LK_X_FLAG_UNVERIFIED_ACTIVE;
+    EXPECT_EQ("bit 0 on a failure (R4: COMMITTED only)", tas_lk_content(&r, &x).mismatch, TAS_LK_F_FLAGS);
+    m81_record(&r);
+    r.phc_before_commit_ns = 123;
+    c = tas_lk_content(&r, &x);
+    EXPECT_EQ("a bracket value without its validity bit (fabricated timing)", c.mismatch, TAS_LK_F_BRACKET);
+    EXPECT_EQ("fabricated timing: STAGE FAIL", tas_lk_content_out(c, TAS_LK_FIELDS), TAS_LK_FAIL);
+    m81_record(&r);
+    r.phc_after_commit_ns = 9;
+    EXPECT_EQ("an after value without its validity bit", tas_lk_content(&r, &x).mismatch, TAS_LK_F_BRACKET);
 
+    /* Expected values not established: never compared, never assumed */
     m81_record(&r);
-    c = tas_lk_content(&r, 0x1111, L, 0, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE);
-    EXPECT_EQ("epoch 0: not compared", c.unmeasured, TAS_LK_F_EPOCH);
-    EXPECT_EQ("epoch 0: INCONCLUSIVE", tas_lk_content_out(c), TAS_LK_INCONCLUSIVE);
-    EXPECT_EQ("generation 0: not compared", tas_lk_content(&r, 0x1111, L, 777, 0, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).unmeasured,
-              TAS_LK_F_GEN);
-    EXPECT_EQ("write attempt not established: generation not compared",
-              tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, FALSE, TRUE).unmeasured, TAS_LK_F_GEN);
-    r.result = AVB_TAS_ACT_FAILED_NOT_RESTORED;
-    EXPECT_EQ("FAILED_RESTORED not established: result not compared",
-              tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, FALSE).unmeasured, TAS_LK_F_RESULT);
-    EXPECT_EQ("FAILED_RESTORED not established: no result difference",
-              tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, STATUS_IO_DEVICE_ERROR, TRUE, FALSE).mismatch, 0);
+    x.context_epoch = 0;
+    c = tas_lk_content(&r, &x);
+    EXPECT_EQ("epoch not established: not compared", c.unmeasured, TAS_LK_F_EPOCH);
+    EXPECT_EQ("epoch not established: CONTENT INCONCLUSIVE", tas_lk_content_out(c, TAS_LK_IDENTITY), TAS_LK_INCONCLUSIVE);
+    r.result = AVB_TAS_ACT_COMMITTED;
+    EXPECT_EQ("a difference stays FAIL when the epoch is not established", tas_lk_content_out(tas_lk_content(&r, &x), TAS_LK_IDENTITY),
+              TAS_LK_FAIL);
+    m81_expect_f1(&x);
     m81_record(&r);
-    EXPECT_EQ("completion not captured: ntstatus not compared",
-              tas_lk_content(&r, 0x1111, L, 777, 5, FALSE, STATUS_IO_DEVICE_ERROR, TRUE, TRUE).unmeasured, TAS_LK_F_NTSTATUS);
-    EXPECT_EQ("completion unavailable: ntstatus not compared",
-              tas_lk_content(&r, 0x1111, L, 777, 5, TRUE, (LONG)AVB_NTSTATUS_UNAVAILABLE, TRUE, TRUE).unmeasured, TAS_LK_F_NTSTATUS);
+    x.generation_after = 0;
+    EXPECT_EQ("generation not established: not compared", tas_lk_content(&r, &x).unmeasured, TAS_LK_F_GEN);
+    m81_expect_f1(&x);
+    x.outcome_known = FALSE;
+    r.stage = 13;
+    c = tas_lk_content(&r, &x);
+    EXPECT_EQ("outcome not established: result and fields not compared", c.unmeasured,
+              TAS_LK_F_RESULT | TAS_LK_F_OPERATION | TAS_LK_F_STAGE | TAS_LK_F_EFFECT | TAS_LK_F_FLAGS);
+    EXPECT_EQ("outcome not established: no field difference", c.mismatch, 0);
+    EXPECT_EQ("outcome not established: STAGE INCONCLUSIVE", tas_lk_content_out(c, TAS_LK_FIELDS), TAS_LK_INCONCLUSIVE);
+    r.phc_before_commit_ns = 5;
+    EXPECT_EQ("fabricated timing is FAIL even with the outcome unknown", tas_lk_content_out(tas_lk_content(&r, &x), TAS_LK_FIELDS),
+              TAS_LK_FAIL);
+    m81_expect_f1(&x);
+    m81_record(&r);
+    x.ntstatus_known = FALSE;
+    EXPECT_EQ("completion not captured: ntstatus not compared", tas_lk_content(&r, &x).unmeasured, TAS_LK_F_NTSTATUS);
+    m81_expect_f1(&x);
+    x.ntstatus = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    EXPECT_EQ("completion unavailable: ntstatus not compared", tas_lk_content(&r, &x).unmeasured, TAS_LK_F_NTSTATUS);
+
+    /* Example B, the Release stale-generation refusal: the actual current pair, never the request's stale generation */
+    ZeroMemory(&r, sizeof(r));
+    r.client_op_id = 0x2222;
+    r.net_luid = L;
+    r.context_epoch = 777;
+    r.generation_after = 3;
+    r.operation = TAS_LK_X_OP_ACTIVATE;
+    r.result = AVB_TAS_ACT_STATE_CONFLICT;
+    r.ntstatus = (avb_u32)STATUS_INVALID_DEVICE_STATE;
+    r.stage = TAS_LK_X_STAGE_METADATA;
+    r.hw_effect = TAS_LK_X_EFFECT_NONE;
+    ZeroMemory(&x, sizeof(x));
+    x.client_op_id = 0x2222;
+    x.net_luid = L;
+    x.context_epoch = 777;
+    x.generation_after = 3;
+    x.outcome_known = TRUE;
+    x.result = AVB_TAS_ACT_STATE_CONFLICT;
+    x.operation = TAS_LK_X_OP_ACTIVATE;
+    x.stage = TAS_LK_X_STAGE_METADATA;
+    x.hw_effect = TAS_LK_X_EFFECT_NONE;
+    x.op_flags = 0;
+    x.ntstatus_known = TRUE;
+    x.ntstatus = STATUS_INVALID_DEVICE_STATE;
+    c = tas_lk_content(&r, &x);
+    EXPECT_EQ("stale-generation record as published: nothing differs", c.mismatch, 0);
+    EXPECT_EQ("stale-generation record: CONTENT and STAGE PASS",
+              tas_lk_content_out(c, TAS_LK_IDENTITY) == TAS_LK_PASS && tas_lk_content_out(c, TAS_LK_FIELDS) == TAS_LK_PASS, 1);
+    r.generation_after = 2;
+    EXPECT_EQ("the request's stale generation relabelled as actual: FAIL", tas_lk_content(&r, &x).mismatch, TAS_LK_F_GEN);
+    r.generation_after = 3;
+    r.result = AVB_TAS_ACT_NOT_CLEAN;
+    EXPECT_EQ("NOT_CLEAN (same status) instead of STATE_CONFLICT: FAIL", tas_lk_content(&r, &x).mismatch, TAS_LK_F_RESULT);
+    r.result = AVB_TAS_ACT_STATE_CONFLICT;
+    r.hw_effect = 2;
+    EXPECT_EQ("READ_ONLY instead of NONE: FAIL", tas_lk_content(&r, &x).mismatch, TAS_LK_F_EFFECT);
+    r.hw_effect = TAS_LK_X_EFFECT_NONE;
+    r.stage = 10;
+    EXPECT_EQ("PRESTATE instead of METADATA: FAIL", tas_lk_content(&r, &x).mismatch, TAS_LK_F_STAGE);
+
+    /* Bracket validity with both bits: ordered values pass, reversed ones fail (the success record of #460 uses this rule) */
+    r.stage = TAS_LK_X_STAGE_METADATA;
+    r.op_flags = TAS_LK_X_FLAG_PHC_BEFORE_VALID | TAS_LK_X_FLAG_PHC_AFTER_VALID;
+    r.phc_before_commit_ns = 100;
+    r.phc_after_commit_ns = 100;
+    EXPECT_EQ("valid, equal bracket values are ordered", tas_lk_content(&r, &x).mismatch & TAS_LK_F_BRACKET, 0);
+    r.phc_before_commit_ns = 0;
+    EXPECT_EQ("a measured zero with its validity bit is not fabricated", tas_lk_content(&r, &x).mismatch & TAS_LK_F_BRACKET, 0);
+    r.phc_before_commit_ns = 101;
+    EXPECT_EQ("reversed bracket: FAIL", tas_lk_content(&r, &x).mismatch & TAS_LK_F_BRACKET, TAS_LK_F_BRACKET);
+}
+
+/* TC-MOCK-083: one accepted HOLD that must commit (#379 STALE PRIOR, PR #536 review; tests/ioctl/tas_activate_eval.h tas_one_commit).
+ * Test logic only: the hardware run observed only the successful path */
+static void m83_ok(TAS_HOLD_CALL *c)
+{
+    ZeroMemory(c, sizeof(*c));
+    c->captured = TRUE;
+    c->status = 0;
+    c->information = (DWORD)sizeof(AVB_TAS_OP_REQUEST);
+    c->echoed = TRUE;
+    c->out_flags = AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE;
+    c->reserved1 = 0;
+}
+
+static void test_83_one_commit(void)
+{
+    const avb_u32 U = AVB_TAS_TIER_IMPLEMENTED_UNVERIFIED, V = AVB_TAS_TIER_IMPLEMENTED_VERIFIED;
+    TAS_HOLD_CALL c;
+
+    printf("\n[TC-MOCK-083] #379 PRIOR / #460 COMMIT: one accepted HOLD that must commit (test logic only)\n");
+    m83_ok(&c);
+    EXPECT_EQ("complete success, bit 0 for the unverified tier, +1 in one epoch: PASS",
+              tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_PASS);
+
+    /* PR #536 review: a write-attempted failure advances the generation, yet it is no successful HOLD */
+    c.status = (LONG)STATUS_IO_DEVICE_ERROR;
+    c.information = 0;
+    c.out_flags = 0;
+    EXPECT_EQ("error completion with generation + 1: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_NOT_SUCCESS);
+    c.status = (LONG)STATUS_IO_TIMEOUT;
+    EXPECT_EQ("BASE_PASSED (R5) with generation + 1: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_NOT_SUCCESS);
+    c.status = (LONG)STATUS_INVALID_DEVICE_STATE;
+    EXPECT_EQ("a refusal: FAIL, whatever the pair", tas_one_commit(&c, TRUE, FALSE, 0, 0, 0, FALSE, 0, 0), TAS_ONE_COMMIT_NOT_SUCCESS);
+
+    /* Malformed successes */
+    m83_ok(&c);
+    c.information = 0;
+    EXPECT_EQ("success with no output: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    c.information = 136;
+    EXPECT_EQ("success with a short reply: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    m83_ok(&c);
+    c.echoed = FALSE;
+    EXPECT_EQ("success with modified input bytes: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    m83_ok(&c);
+    c.reserved1 = 1;
+    EXPECT_EQ("success with reserved1 set: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    m83_ok(&c);
+    c.out_flags = AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE | 0x2u;
+    EXPECT_EQ("success with another output bit: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_BAD_SUCCESS);
+    c.information = 0;
+    EXPECT_EQ("a malformed success stays FAIL with the pair unmeasured", tas_one_commit(&c, TRUE, FALSE, 0, 0, 0, FALSE, 0, 0),
+              TAS_ONE_COMMIT_BAD_SUCCESS);
+
+    /* Wrong output flags (#365 R4: bit 0 exactly when acceptance acted) */
+    m83_ok(&c);
+    c.out_flags = 0;
+    EXPECT_EQ("unverified tier, bit 0 cleared: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_OUT_FLAGS);
+    EXPECT_EQ("verified tier, bit 0 cleared: PASS", tas_one_commit(&c, TRUE, TRUE, V, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_PASS);
+    c.out_flags = AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE;
+    EXPECT_EQ("verified tier, bit 0 set: FAIL", tas_one_commit(&c, TRUE, TRUE, V, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_OUT_FLAGS);
+    EXPECT_EQ("tier not reported: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, 0, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_OUT_UNJUDGED);
+    EXPECT_EQ("acceptance not sent: no expectation, INCONCLUSIVE", tas_one_commit(&c, FALSE, TRUE, U, 5, 77, TRUE, 6, 77),
+              TAS_ONE_COMMIT_OUT_UNJUDGED);
+    c.out_flags = 0;
+    EXPECT_EQ("tier not reported, bit 0 cleared: INCONCLUSIVE, not PASS", tas_one_commit(&c, TRUE, TRUE, 0, 5, 77, TRUE, 6, 77),
+              TAS_ONE_COMMIT_OUT_UNJUDGED);
+
+    /* The transition */
+    m83_ok(&c);
+    EXPECT_EQ("success without a transition: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 5, 77), TAS_ONE_COMMIT_GENERATION);
+    EXPECT_EQ("success with the generation going back: FAIL", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 4, 77), TAS_ONE_COMMIT_GENERATION);
+    EXPECT_EQ("two transitions: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 7, 77), TAS_ONE_COMMIT_PAIR_MOVED);
+    EXPECT_EQ("another epoch: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 78), TAS_ONE_COMMIT_PAIR_UNMEASURED);
+    EXPECT_EQ("query after not valid: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, FALSE, 6, 77), TAS_ONE_COMMIT_PAIR_UNMEASURED);
+    EXPECT_EQ("pair before not reported: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 0, 0, TRUE, 6, 77), TAS_ONE_COMMIT_PAIR_UNMEASURED);
+    c.captured = FALSE;
+    EXPECT_EQ("status not captured: INCONCLUSIVE", tas_one_commit(&c, TRUE, TRUE, U, 5, 77, TRUE, 6, 77), TAS_ONE_COMMIT_NOT_CAPTURED);
+
+    /* Verdict mapping */
+    EXPECT_EQ("PASS maps to PASS", tas_one_commit_verdict(TAS_ONE_COMMIT_PASS), 0);
+    EXPECT_EQ("malformed success maps to FAIL", tas_one_commit_verdict(TAS_ONE_COMMIT_BAD_SUCCESS), 1);
+    EXPECT_EQ("generation maps to FAIL", tas_one_commit_verdict(TAS_ONE_COMMIT_GENERATION), 1);
+    EXPECT_EQ("not captured maps to INCONCLUSIVE", tas_one_commit_verdict(TAS_ONE_COMMIT_NOT_CAPTURED), 2);
+    EXPECT_EQ("unjudged bit maps to INCONCLUSIVE", tas_one_commit_verdict(TAS_ONE_COMMIT_OUT_UNJUDGED), 2);
 }
 
 int main(void) {
@@ -5191,6 +5389,7 @@ int main(void) {
     test_78_link_status();
     test_80_pause_status();
     test_81_failure_lookup();
+    test_83_one_commit();
 
     printf("\n=======================================================================\n");
     printf(" Mock Test Summary\n");
