@@ -326,9 +326,12 @@
  *            NIC-cycle cleanup. The originating instance A sends the versioned HOLD with a distinct non-zero client_op_id, the
  *            pre-state query's generation and epoch, AVB_TAS_F_ACCEPT_UNVERIFIED and debug_fault 0 (Debug and Release); the test
  *            reads the PHC immediately before the request and after its first query.
- *              COMMIT      the success control: STATUS_SUCCESS, Information 144, bytes 0-135 as sent, no out_flags bit but bit 0,
- *                          reserved1 0, and the first query in the same context with the generation + 1. PASS only then; anything else
- *                          is INCONCLUSIVE (never a success control) and the lookups are BLOCKED.
+ *              COMMIT      the success control, judged by tas_one_commit (PR #537 review): raw STATUS_SUCCESS, Information 144, bytes
+ *                          0-135 as sent, reserved1 0, no output bit but bit 0, bit 0 as the pre-state query's tier_hold and the sent
+ *                          acceptance require (tas_one_out_expect / tas_hold_out_expect, #365 R4: IMPLEMENTED_UNVERIFIED bit 0,
+ *                          IMPLEMENTED_VERIFIED 0), and the first query in the same context with exactly the generation + 1. A measured
+ *                          violation (error completion, malformed success, wrong bit 0, no transition) is FAIL; a missing measurement,
+ *                          the tier not reported included, INCONCLUSIVE. Not PASS: the lookups are BLOCKED.
  *              ORIGIN, CONTENT, STAGE, DUPLICATE, INSTANCE, OTHER_ADAPTER  as --failure-retrieval (fr_judge_lookups). Expected record:
  *                          COMMITTED 0, STATUS_SUCCESS, the actual epoch and generation + 1, operation ACTIVATE 1, stage READBACK 15,
  *                          hw_effect PROGRAMMED 6, op_flags WRITE_ATTEMPTED|MODE_WRITTEN|COMMIT_ATTEMPTED|both validity bits (0x3E),
@@ -5743,7 +5746,10 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
     DWORD information = 0;
     LONG st;
     long long t0 = 0, t1 = 0;
-    BOOL captured, t0_ok, t1_ok, output_ok, executed, found;
+    BOOL captured, t0_ok, t1_ok, executed, found;
+    TAS_HOLD_CALL oc;
+    TAS_HOLD_OUT_EXPECT out;
+    TAS_ONE_COMMIT_CLASS k;
     char reason[900], status_text[96];
 
     build_op(&op, id->net_luid, &qbefore->q, base, frame);
@@ -5766,27 +5772,36 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
     print_query("lookup on the originating instance", &qa);
     print_lookup("on the originating instance", &qa);
 
-    /* COMMIT: the success control. Only a complete COMMITTED reply (#365 13.1/R4) in the same context with the generation + 1 is one */
-    output_ok = information == sizeof(op) && memcmp(&op, &sent, FIELD_OFFSET(AVB_TAS_OP_REQUEST, out_flags)) == 0 &&
-                (op.out_flags & ~AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE) == 0 && op.reserved1 == 0;
-    executed = captured && st == (LONG)STATUS_SUCCESS && output_ok && query_valid(qbefore) && query_valid(&qa) &&
-               qbefore->q.generation != 0 && qbefore->q.context_epoch != 0 && qa.q.context_epoch == qbefore->q.context_epoch &&
-               qa.q.generation == qbefore->q.generation + 1;
-    sprintf_s(reason, sizeof(reason), "%s information %lu, output %s; pair (epoch %llu, generation %llu) -> (epoch %llu, generation %llu), "
-              "query %s", status_text, information, output_ok ? "complete" : "not complete", qbefore->q.context_epoch, qbefore->q.generation,
+    /* COMMIT: the success control (tas_one_commit, PR #537 review). The required bit 0 comes from the valid pre-operation query's tier
+     * and the request as sent, never from the reply being judged */
+    ZeroMemory(&oc, sizeof(oc));
+    oc.captured = captured;
+    oc.status = st;
+    oc.information = information;
+    oc.echoed = memcmp(&op, &sent, FIELD_OFFSET(AVB_TAS_OP_REQUEST, out_flags)) == 0;
+    oc.out_flags = op.out_flags;
+    oc.reserved1 = op.reserved1;
+    out = tas_one_out_expect((sent.flags & AVB_TAS_F_ACCEPT_UNVERIFIED) != 0, query_valid(qbefore), qbefore->q.limits.tier_hold);
+    k = tas_one_commit(&oc, (sent.flags & AVB_TAS_F_ACCEPT_UNVERIFIED) != 0, query_valid(qbefore), qbefore->q.limits.tier_hold,
+                       qbefore->q.generation, qbefore->q.context_epoch, query_valid(&qa), qa.q.generation, qa.q.context_epoch);
+    executed = k == TAS_ONE_COMMIT_PASS;
+    sprintf_s(reason, sizeof(reason), "%s; %s information %lu, bytes 0-135 %s, out_flags 0x%X reserved1 0x%X, required bit 0: %s (tier_hold %u, "
+              "pre-state query %s); pair (epoch %llu, generation %llu) -> (epoch %llu, generation %llu), query %s", tas_one_commit_name(k),
+              status_text, information, oc.echoed ? "as sent" : "changed", op.out_flags, op.reserved1,
+              out == TAS_HOLD_OUT_BIT0 ? "set" : out == TAS_HOLD_OUT_ZERO ? "clear" : "not established", qbefore->q.limits.tier_hold,
+              query_valid(qbefore) ? "valid" : "not valid", qbefore->q.context_epoch, qbefore->q.generation,
               query_valid(&qa) ? qa.q.context_epoch : 0ull, query_valid(&qa) ? qa.q.generation : 0ull, query_valid(&qa) ? "valid" : "not valid");
     if (executed) {
         strcat_s(reason, sizeof(reason), ": a real, complete successful operation (COMMITTED); its record is owed (#352)");
         verdict("PASS", "COMMIT", index, id->device_id, reason);
     } else {
-        strcat_s(reason, sizeof(reason), ": not a successful-operation control (#460: an unsupported, refused or incomplete operation never "
-                 "is); the lookups are not judged");
-        verdict("INCONCLUSIVE", "COMMIT", index, id->device_id, reason);
+        strcat_s(reason, sizeof(reason), ": not a successful-operation control; the lookups are not judged");
+        verdict(tas_one_commit_verdict(k) == 1 ? "FAIL" : "INCONCLUSIVE", "COMMIT", index, id->device_id, reason);
     }
 
     /* #352 decision 2026-11-26, successful accepted-unverified commit: COMMITTED at READBACK, PROGRAMMED, the actual generation + 1, a
-     * valid operation-owned bracket; record flags write, mode, commit and both validity bits, plus bit 0 exactly when acceptance acted
-     * (the public out_flags bit 0 of this COMMITTED reply) */
+     * valid operation-owned bracket; record flags write, mode, commit and both validity bits, plus bit 0 exactly when acceptance acted:
+     * the independently established expectation (out), never the reply's own bit (PR #537 review) */
     ZeroMemory(&x, sizeof(x));
     x.client_op_id = sent.client_op_id;
     x.net_luid = id->net_luid;
@@ -5799,7 +5814,7 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
     x.hw_effect = TAS_LK_X_EFFECT_PROGRAMMED;
     x.op_flags = TAS_LK_X_FLAG_WRITE_ATTEMPTED | TAS_LK_X_FLAG_MODE_WRITTEN | TAS_LK_X_FLAG_COMMIT_ATTEMPTED |
                  TAS_LK_X_FLAG_PHC_BEFORE_VALID | TAS_LK_X_FLAG_PHC_AFTER_VALID |
-                 ((executed && (op.out_flags & AVB_TAS_OUT_UNVERIFIED_CONFIG_ACTIVE) != 0) ? TAS_LK_X_FLAG_UNVERIFIED_ACTIVE : 0u);
+                 (out == TAS_HOLD_OUT_BIT0 ? TAS_LK_X_FLAG_UNVERIFIED_ACTIVE : 0u);
     x.ntstatus_known = captured;
     x.ntstatus = st;
     found = executed && tas_lk_reply(TRUE, qa.status, qa.got, &qa.q, id->net_luid, TRUE, TRUE) == TAS_LK_PASS;
