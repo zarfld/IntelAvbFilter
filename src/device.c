@@ -545,6 +545,7 @@ IntelAvbFilterDispatch(
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 break;
             }
+            KeInitializeSpinLock(&inst->tas_store_lock);   /* #352: the record store, empty (zeroed) */
             IrpStack->FileObject->FsContext2 = inst;   /* ExAllocatePool2 zeroes it: init_succeeded = 0 */
             DEBUGP(DL_ERROR, "!!! IRP_MJ_CREATE - Device opened by user-mode application, FileObject=%p instance=%p\n",
                    IrpStack->FileObject, inst);

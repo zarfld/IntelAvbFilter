@@ -24,9 +24,16 @@ typedef struct AVB_TAS_OP_OUTCOME {
     int mode_written;           /* the transmit-mode write reached the adapter (#362 decision 4, R8) */
     int acceptance_acted;       /* the commit executed under explicit unverified acceptance (#365 R4: out_flags bit 0) */
     avb_u64 phc_before_ns;      /* step 7 PHC read, 0 if none */
-    avb_u64 phc_recheck_ns;     /* the R8 PHC read right before the BaseT writes, 0 if none: the start of the commit bracket (#350) */
-    avb_u64 phc_at_commit_ns;   /* PHC read after the commit write, 0 if none */
+    avb_u64 phc_recheck_ns;     /* the R8 PHC sample right before the BaseT writes, valid iff phc_recheck_valid, else 0. The start of
+                                   the commit bracket (#350) once committed; also kept when its margin check then failed (#352 record) */
+    avb_u64 phc_at_commit_ns;   /* PHC read after the commit write, valid iff phc_after_valid, else 0 */
     avb_u32 failed_write;       /* number of the schedule write that failed, 0 if none */
+    /* #352 operation record (store decision 2026-11-26): what the device operation observed, for the record only */
+    avb_u32 stage;              /* AVB_TAS_REC_STAGE_*: the point whose finding decided the result; 0 = not reached the device steps */
+    int read_attempted;         /* a TAS-register or PHC read was attempted */
+    int commit_attempted;       /* a BaseT commit-sequence write (BASET_H, BASET_L) was attempted, not proof of a commit */
+    int phc_recheck_valid;      /* phc_recheck_ns holds a sample actually read */
+    int phc_after_valid;        /* phc_at_commit_ns holds a sample actually read */
 } AVB_TAS_OP_OUTCOME;
 
 /*
@@ -145,6 +152,76 @@ static __inline LONG avb_tas_op_completion(avb_u32 result)
     case AVB_TAS_ACT_ADAPTER_MISMATCH:      return STATUS_INVALID_DEVICE_STATE;
     default:                                return STATUS_UNSUCCESSFUL;
     }
+}
+
+/*
+ * The #352 record's hw_effect for a completed ACTIVATE (store decision 2026-11-26): from the result, the deciding stage and what the
+ * operation observed. A failed restore before the commit is NOT_RESTORED; the same result decided by the post-commit read-back is
+ * PROGRAMMED_UNVERIFIED (R8). A refusal is READ_ONLY once a TAS-register or PHC read was attempted, otherwise NONE
+ */
+static __inline avb_u32 avb_tas_rec_effect(avb_u32 result, avb_u32 stage, int mode_written, int read_attempted)
+{
+    switch (result) {
+    case AVB_TAS_ACT_FAILED_RESTORED:
+        return mode_written ? AVB_TAS_REC_EFFECT_RESTORED_MODE_UNKNOWN : AVB_TAS_REC_EFFECT_RESTORED;
+    case AVB_TAS_ACT_FAILED_NOT_RESTORED:
+        return stage == AVB_TAS_REC_STAGE_READBACK ? AVB_TAS_REC_EFFECT_PROGRAMMED_UNVERIFIED : AVB_TAS_REC_EFFECT_NOT_RESTORED;
+    case AVB_TAS_ACT_COMMITTED:
+    case AVB_TAS_ACT_BASE_PASSED:
+    case AVB_TAS_ACT_COMMITTED_UNTIMED:
+        return AVB_TAS_REC_EFFECT_PROGRAMMED;
+    default:
+        return read_attempted ? AVB_TAS_REC_EFFECT_READ_ONLY : AVB_TAS_REC_EFFECT_NONE;
+    }
+}
+
+/* The record's op_flags (AVB_TAS_REC_FLAG_*): bit 0 only for COMMITTED with explicit acceptance acted (R4), the others as observed */
+static __inline avb_u32 avb_tas_rec_flags(avb_u32 result, const AVB_TAS_OP_OUTCOME *oc)
+{
+    avb_u32 f = 0u;
+
+    if (result == AVB_TAS_ACT_COMMITTED && oc->acceptance_acted) {
+        f |= AVB_TAS_REC_FLAG_UNVERIFIED_CONFIG_ACTIVE;
+    }
+    if (oc->write_attempted) {
+        f |= AVB_TAS_REC_FLAG_WRITE_ATTEMPTED;
+    }
+    if (oc->mode_written) {
+        f |= AVB_TAS_REC_FLAG_MODE_WRITTEN;
+    }
+    if (oc->commit_attempted) {
+        f |= AVB_TAS_REC_FLAG_COMMIT_ATTEMPTED;
+    }
+    if (oc->phc_recheck_valid) {
+        f |= AVB_TAS_REC_FLAG_PHC_BEFORE_COMMIT_VALID;
+    }
+    if (oc->phc_after_valid) {
+        f |= AVB_TAS_REC_FLAG_PHC_AFTER_COMMIT_VALID;
+    }
+    return f;
+}
+
+/*
+ * The complete record of one admitted ACTIVATE (#352). stage: the handler's own stage for a result decided before the device
+ * operation, else oc->stage. epoch/generation: the actual pair read under the operation's adapter synchronization after its own
+ * transition, 0 when the outcome ended before that observation. Each bracket value only with its validity bit, otherwise 0
+ */
+static __inline void avb_tas_rec_build(AVB_TAS_OP_RECORD *rec, avb_u64 client_op_id, avb_u64 net_luid, avb_u64 epoch, avb_u64 generation,
+                                       avb_u32 result, LONG ntstatus, avb_u32 stage, const AVB_TAS_OP_OUTCOME *oc)
+{
+    memset(rec, 0, sizeof(*rec));
+    rec->client_op_id = client_op_id;
+    rec->net_luid = net_luid;
+    rec->context_epoch = epoch;
+    rec->generation_after = generation;
+    rec->phc_before_commit_ns = oc->phc_recheck_valid ? oc->phc_recheck_ns : 0u;
+    rec->phc_after_commit_ns = oc->phc_after_valid ? oc->phc_at_commit_ns : 0u;
+    rec->operation = AVB_TAS_REC_OP_ACTIVATE;
+    rec->result = result;
+    rec->ntstatus = (avb_u32)ntstatus;
+    rec->stage = stage;
+    rec->hw_effect = avb_tas_rec_effect(result, stage, oc->mode_written, oc->read_attempted);
+    rec->op_flags = avb_tas_rec_flags(result, oc);
 }
 
 /*

@@ -382,6 +382,10 @@ static void AvbDbgActivateDone(PAVB_DEVICE_CONTEXT ctx, avb_u64 op_id, avb_u32 r
 }
 #endif
 
+/* #352: an admitted ACTIVATE's id reservation is kept in its IRP's DriverContext (non-paged; the IOCTL is completed synchronously
+ * by this driver, so nothing else uses it) */
+C_ASSERT(sizeof(AVB_TAS_OP_ACTIVE) <= sizeof(((IRP *)0)->Tail.Overlay.DriverContext));
+
 /* #365 13.3 header checks after the lengths, in the published order down to net_luid; STATUS_SUCCESS when they pass. Reads
  * only the request. bound_luid: the open instance's bound adapter. Release drivers refuse any non-zero debug_fault */
 static NTSTATUS avb_tas_op_header(const AVB_TAS_OP_REQUEST *r, avb_u64 bound_luid)
@@ -4925,8 +4929,9 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
          * OP_IN_PROGRESS. link_speed_mbps is the driver's own NDIS link speed (K8, #351). context_epoch and generation are
          * the adapter context's pair (#352 R1), tier_hold the device-owned HOLD tier (D-A), and UNVERIFIED_CONFIG_ACTIVE the
          * retained accepted-unverified state (#365 R4). Not reported in v1 (0 or their "not reported" value): origin,
-         * gate_policy, revision (K9), tiers other than PASS and HOLD (#351), legacy conflicts (#355); the #352
-         * operation store does not exist, so a lookup is NOT_IMPLEMENTED, never NOT_FOUND. */
+         * gate_policy, revision (K9), tiers other than PASS and HOLD (#351), legacy conflicts (#355). A non-zero lookup id
+         * searches this open instance's #352 store (store decision 2026-11-26, #365 supplement): FOUND only for a retained record
+         * made on the binding this reply reports, otherwise NOT_FOUND (an active or unretained id: outcome unknown). */
         if (buf == NULL || inLen < sizeof(AVB_TAS_QUERY_HW_REQUEST) || outLen < sizeof(AVB_TAS_QUERY_HW_REQUEST)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
@@ -4943,6 +4948,11 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                 status = STATUS_NOT_IMPLEMENTED;    /* TAS-capable, but the family has no query register map */
             } else {
                 avb_u64 lookup = q->lookup_client_op_id;
+                /* #352 lookup: one complete record copied under the instance's store lock, never a partial publication */
+                PAVB_OPEN_INSTANCE inst = (PAVB_OPEN_INSTANCE)sp->FileObject->FsContext2;
+                const avb_u64 binding = (currentContext->filter_instance != NULL) ? currentContext->filter_instance->MiniportNetLuid.Value : 0u;
+                AVB_TAS_OP_RECORD found;
+                avb_u32 lookup_result = (lookup == 0) ? AVB_TAS_LOOKUP_NOT_REQUESTED : AVB_TAS_LOOKUP_NOT_IMPLEMENTED;
                 BOOLEAN held, locked = FALSE;
                 int running, mmio, busy, contended = 0;
                 LONG seq0, seq1;
@@ -4956,6 +4966,12 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                  * the whole holder interval runs without APC delivery or preemption, and FilterPause's wait for the holders
                  * cannot be held up by a suspended query thread. The interval has no exit: both are released on every path
                  * below, before the IRQL is lowered and before any logging */
+                RtlZeroMemory(&found, sizeof(found));
+                if (lookup != 0 && inst != NULL) {
+                    KeAcquireSpinLock(&inst->tas_store_lock, &irql);
+                    lookup_result = avb_tas_store_lookup(&inst->tas_store, lookup, binding, &found);
+                    KeReleaseSpinLock(&inst->tas_store_lock, irql);
+                }
                 lock_t0.QuadPart = 0;
                 lock_t1.QuadPart = 0;
                 lock_freq.QuadPart = 0;
@@ -5004,7 +5020,8 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                 /* #352 R1 L13: the context's actual non-zero pair, or both 0 when unavailable; read without waiting, between
                  * the two operation-sequence samples like the record and the registers (an overlap is OP_IN_PROGRESS) */
                 avb_tas_meta_read(currentContext, &q->context_epoch, &q->generation);
-                q->lookup_result = (lookup == 0) ? AVB_TAS_LOOKUP_NOT_REQUESTED : AVB_TAS_LOOKUP_NOT_IMPLEMENTED;
+                q->lookup_result = lookup_result;
+                q->lookup = found;   /* all 0 unless FOUND (12.2 U1) */
                 q->legacy_conflicts = AVB_TAS_NOT_REPORTED_U32;
                 (void)ops->query_tas(&currentContext->intel_device, q, running, mmio, record, busy, contended,
                                      locked ? &currentContext->tas_retained : NULL, &currentContext->tas_event_seq);
@@ -5387,7 +5404,12 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
          * or PHC access, #363); capability and device operation; 3 the non-waiting claim (BUSY); 4 metadata (STATE_CONFLICT);
          * 5 driver-owned link speed (NOT_READY); 6-9 in the device operation (schedule, PHC margin, tier and acceptance, clean
          * state), then the writes. Only COMMITTED returns the structure (Information 144, out_flags); every other result
-         * completes with its status and no output (13.4, R5). Function 71 is withdrawn (never served alongside this code) */
+         * completes with its status and no output (13.4, R5). Function 71 is withdrawn (never served alongside this code).
+         * #352 store decision 2026-11-26: step 1b, after the header checks through net_luid, reserves client_op_id on this open
+         * instance against its active reservations and retained records (a duplicate completes STATUS_DUPLICATE_OBJECTID,
+         * Information 0, with no record and nothing else touched; no instance-wide BUSY). Every admitted request then publishes its
+         * complete record and releases its reservation in one step under the instance's store lock, after every adapter release
+         * and before completion */
         if (buf == NULL || inLen < sizeof(AVB_TAS_OP_REQUEST) || outLen < sizeof(AVB_TAS_OP_REQUEST)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
@@ -5396,31 +5418,58 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
             const intel_device_ops_t *ops = intel_get_device_ops(activeContext->intel_device.device_type);
             const avb_u64 bound_luid = (activeContext->filter_instance != NULL) ? activeContext->filter_instance->MiniportNetLuid.Value : 0u;
             AVB_TAS_OP_OUTCOME oc;
-            avb_u32 result = AVB_TAS_ACT_INVALID, before = 0, after = 0, link_mbps = 0;
+            avb_u32 result = AVB_TAS_ACT_INVALID, before = 0, after = 0, link_mbps = 0, stage = 0;
             avb_u64 gen_before = 0, gen_after = 0, epoch = 0, event_seq = AVB_TAS_EVSEQ_LOST;
             BOOLEAN ran = FALSE;
+            /* #352: this open instance's store; the request's reservation lives in its IRP (non-paged, owned here until completion) */
+            PAVB_OPEN_INSTANCE inst = (PAVB_OPEN_INSTANCE)sp->FileObject->FsContext2;
+            AVB_TAS_OP_ACTIVE *reservation = (AVB_TAS_OP_ACTIVE *)&Irp->Tail.Overlay.DriverContext[0];
+            AVB_TAS_OP_RECORD rec;
+            KIRQL store_irql;
+            int admitted = 0;
 #ifndef NDEBUG
             avb_u64 dbg_commit_seq = 0;   /* #505: marker taken where the record is published after writes */
 #endif
 
             RtlZeroMemory(&oc, sizeof(oc));
+            RtlZeroMemory(&rec, sizeof(rec));
             status = avb_tas_op_header(r, bound_luid);                                     /* step 1 */
             if (NT_SUCCESS(status)) {
+                /* step 1b (#352): no instance means no store, so nothing may run that could not be recorded. Unreachable while
+                 * IRP_MJ_CREATE fails without an instance; refused like an unbound handle */
+                if (inst == NULL) {
+                    status = STATUS_INVALID_DEVICE_STATE;
+                } else {
+                    KeAcquireSpinLock(&inst->tas_store_lock, &store_irql);
+                    admitted = avb_tas_store_reserve(&inst->tas_store, reservation, r->client_op_id);
+                    KeReleaseSpinLock(&inst->tas_store_lock, store_irql);
+                    if (!admitted) {
+                        status = STATUS_DUPLICATE_OBJECTID;                                /* no record, the first untouched */
+                    }
+                }
+            }
+            if (admitted) {
 #ifndef NDEBUG
                 AvbDbgActivateArrival(activeContext, r->client_op_id);   /* #505: header-valid arrival, before the claim */
 #endif
                 if (r->pre_activation != AVB_TAS_PRE_HOLD && r->pre_activation != AVB_TAS_PRE_PASS) {
                     result = AVB_TAS_ACT_INVALID;                                          /* step 2 */
+                    stage = AVB_TAS_REC_STAGE_PRE_ACTIVATION;
                 } else if (r->pre_activation == AVB_TAS_PRE_PASS) {
                     result = AVB_TAS_ACT_NOT_IMPLEMENTED;                                  /* step 2: PASS, #363 */
+                    stage = AVB_TAS_REC_STAGE_PRE_ACTIVATION;
                 } else if (!(activeContext->intel_device.capabilities & INTEL_CAP_TSN_TAS)) {
                     result = AVB_TAS_ACT_NOT_SUPPORTED;                                    /* capability evidenced absent */
+                    stage = AVB_TAS_REC_STAGE_DEVICE;
                 } else if (ops == NULL || ops->activate_tas_hold == NULL) {
                     result = AVB_TAS_ACT_NOT_IMPLEMENTED;                                  /* no device operation */
+                    stage = AVB_TAS_REC_STAGE_DEVICE;
                 } else if (activeContext->hw_state < AVB_HW_PTP_READY) {
                     result = AVB_TAS_ACT_NOT_READY;                                        /* TAS-DR-13 */
+                    stage = AVB_TAS_REC_STAGE_DEVICE;
                 } else if (!avb_tas_op_claim(activeContext)) {
                     result = AVB_TAS_ACT_BUSY;                                             /* step 3: nothing read */
+                    stage = AVB_TAS_REC_STAGE_CLAIM;
                 } else {
                     /* The claim (L8) and the metadata order (#357 F1/F2) are held from here through validation, writes, rollback,
                      * generation and state publication: no PHC reseed falls between the PHC checks and the published record */
@@ -5428,6 +5477,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                     avb_tas_meta_read(activeContext, &epoch, &gen_before);
                     if (!avb_tas_meta_current(activeContext, r->expected_generation, r->context_epoch)) {
                         result = AVB_TAS_ACT_STATE_CONFLICT;                               /* step 4 */
+                        stage = AVB_TAS_REC_STAGE_METADATA;
                     } else {
                         /* step 5: the K8 transmit speed (#351 R2), sampled once under the claim; 0 = unknown */
                         link_mbps = (activeContext->filter_instance != NULL)
@@ -5435,6 +5485,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                                         : 0u;
                         if (link_mbps == 0) {
                             result = AVB_TAS_ACT_NOT_READY;
+                            stage = AVB_TAS_REC_STAGE_LINK;
                         } else {
                             /* TAS register lock (#45, #52) from the record read to the record update: a query sees the
                              * registers and the record either both before or both after, or reads nothing. No logging */
@@ -5448,6 +5499,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                                                    AVB_TAS_MIN_LEAD_NS, before != AVB_TAS_STATE_CLEAN, &oc);   /* steps 6-9 */
                             ran = TRUE;
                             result = oc.result;
+                            stage = oc.stage;
                             if (oc.write_attempted) {
                                 avb_tas_meta_advance(activeContext);                       /* L7: once per mutation */
                             }
@@ -5475,11 +5527,18 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                             (void)avb_tas_reg_unlock(activeContext, lock_irql, lock_t0, "activate");
                         }
                     }
+                    /* The operation's actual pair, after its own transition, under its adapter synchronization (#352 record) */
                     avb_tas_meta_read(activeContext, &epoch, &gen_after);
                     avb_tas_order_release(activeContext);
                     avb_tas_op_release(activeContext);
                 }
                 status = (NTSTATUS)avb_tas_op_completion(result);
+                /* #352: publish the complete immutable record and release this request's reservation in one step, after every
+                 * adapter release and before completion. A result decided before the claim has no observed pair (0) */
+                avb_tas_rec_build(&rec, r->client_op_id, bound_luid, epoch, gen_after, result, (LONG)status, stage, &oc);
+                KeAcquireSpinLock(&inst->tas_store_lock, &store_irql);
+                avb_tas_store_publish(&inst->tas_store, reservation, &rec);
+                KeReleaseSpinLock(&inst->tas_store_lock, store_irql);
 #ifndef NDEBUG
                 AvbDbgActivateDone(activeContext, r->client_op_id, result, dbg_commit_seq);   /* #505, outside every lock */
 #endif
@@ -5493,11 +5552,13 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
             /* After every release: the outcome, never under the lock */
             DEBUGP(DL_ERROR, "!!! [#357] TAS activate 0x80C: op=0x%llX pre=%u flags=0x%X fault=0x%X result=%u ran=%d "
                    "status=0x%08X write=%d mode=%d acted=%d failedWrite=%u before=%u after=%u speed=%u gen=%llu->%llu "
-                   "base=%llu phc=%llu phcRecheck=%llu phcAtCommit=%llu\n", (unsigned long long)r->client_op_id, r->pre_activation, r->flags,
+                   "base=%llu phc=%llu phcRecheck=%llu phcAtCommit=%llu admitted=%d record stage=%u effect=%u flags=0x%X\n",
+                   (unsigned long long)r->client_op_id, r->pre_activation, r->flags,
                    r->debug_fault, result, ran, (unsigned)status, oc.write_attempted, oc.mode_written,
                    oc.acceptance_acted, oc.failed_write, before, after, link_mbps, (unsigned long long)gen_before,
                    (unsigned long long)gen_after, (unsigned long long)r->schedule.base_time_ns,
-                   (unsigned long long)oc.phc_before_ns, (unsigned long long)oc.phc_recheck_ns, (unsigned long long)oc.phc_at_commit_ns);
+                   (unsigned long long)oc.phc_before_ns, (unsigned long long)oc.phc_recheck_ns, (unsigned long long)oc.phc_at_commit_ns,
+                   admitted, rec.stage, rec.hw_effect, rec.op_flags);
         }
         break;
 

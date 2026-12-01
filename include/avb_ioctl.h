@@ -329,7 +329,7 @@ typedef struct AVB_TAS_ACTIVATE_REQUEST {
 #define AVB_TAS_LOOKUP_NOT_REQUESTED   1u
 #define AVB_TAS_LOOKUP_FOUND           2u
 #define AVB_TAS_LOOKUP_NOT_FOUND       3u  /* a #352 store exists and holds no such record */
-#define AVB_TAS_LOOKUP_NOT_IMPLEMENTED 4u  /* no #352 store: nothing searched. v1 answer to a non-zero id */
+#define AVB_TAS_LOOKUP_NOT_IMPLEMENTED 4u  /* no #352 store: nothing searched (a driver without the store; #365 supplement 2026-11-26) */
 
 #define AVB_TAS_DTX_DECODED       1u  /* DTXMXPKTSZ decoded with the SSOT mask and _SCALE; raw value stays in regs */
 #define AVB_TAS_DTX_READ_FAILED   2u
@@ -408,6 +408,48 @@ typedef struct AVB_TAS_OP_RECORD {          /* #352 record wire format; producti
     avb_u32 operation, result, ntstatus, stage, hw_effect, op_flags;
 } AVB_TAS_OP_RECORD;                                                          /* 72 */
 
+/* AVB_TAS_OP_RECORD encodings: #352 store decision 2026-11-26 (issue comment 7197749021) and the #365 supplement (7197761605). 0 is
+ * never a known outcome. The 72-byte layout, the query and the request are unchanged */
+#define AVB_TAS_REC_OP_ACTIVATE 1u
+#define AVB_TAS_REC_OP_REPLACE  2u   /* reserved for #358; not produced */
+
+/* stage: the point whose finding decided the result. A rollback keeps the stage of the failure that started it; a clean COMMITTED
+ * ends at READBACK, and a read-back failure after the commit is decided there (R8) */
+#define AVB_TAS_REC_STAGE_ADMISSION        1u   /* reserved for identity-admission diagnostics; no instance-wide BUSY */
+#define AVB_TAS_REC_STAGE_PRE_ACTIVATION   2u
+#define AVB_TAS_REC_STAGE_DEVICE           3u   /* capability, device operation, readiness */
+#define AVB_TAS_REC_STAGE_CLAIM            4u
+#define AVB_TAS_REC_STAGE_METADATA         5u
+#define AVB_TAS_REC_STAGE_LINK             6u
+#define AVB_TAS_REC_STAGE_SCHEDULE         7u
+#define AVB_TAS_REC_STAGE_MARGIN           8u
+#define AVB_TAS_REC_STAGE_POLICY           9u
+#define AVB_TAS_REC_STAGE_PRESTATE        10u
+#define AVB_TAS_REC_STAGE_SCHEDULE_WRITE  11u   /* pre-commit programming */
+#define AVB_TAS_REC_STAGE_PHC_RECHECK     12u
+#define AVB_TAS_REC_STAGE_COMMIT_WRITE    13u   /* the BaseT write sequence */
+#define AVB_TAS_REC_STAGE_POST_COMMIT_PHC 14u
+#define AVB_TAS_REC_STAGE_READBACK        15u
+
+/* hw_effect: the operation's effect. Never HARDWARE_VERIFIED, gate timing or successful cleanup; RESTORED is no proof of clean
+ * hardware (the R8 mode-write rule stands) */
+#define AVB_TAS_REC_EFFECT_NONE                  1u   /* no TAS-register or PHC access */
+#define AVB_TAS_REC_EFFECT_READ_ONLY             2u   /* read access attempted, no register write */
+#define AVB_TAS_REC_EFFECT_RESTORED              3u   /* rollback verified, the activation mode write did not reach the hardware */
+#define AVB_TAS_REC_EFFECT_RESTORED_MODE_UNKNOWN 4u   /* rollback verified after the mode write reached the hardware: interim DIRTY */
+#define AVB_TAS_REC_EFFECT_NOT_RESTORED          5u   /* rollback failed or incomplete */
+#define AVB_TAS_REC_EFFECT_PROGRAMMED            6u   /* commit sequence completed and the read-back passed */
+#define AVB_TAS_REC_EFFECT_PROGRAMMED_UNVERIFIED 7u   /* the post-commit read-back failed or mismatched */
+
+/* op_flags, the record's own namespace; other bits 0. Bit 0 has exactly the R4 meaning of the public out_flags bit 0: COMMITTED
+ * with explicit unverified acceptance acted, never BASE_PASSED, COMMITTED_UNTIMED or a failure. The public out_flags are unchanged */
+#define AVB_TAS_REC_FLAG_UNVERIFIED_CONFIG_ACTIVE 0x00000001u
+#define AVB_TAS_REC_FLAG_WRITE_ATTEMPTED          0x00000002u
+#define AVB_TAS_REC_FLAG_MODE_WRITTEN             0x00000004u
+#define AVB_TAS_REC_FLAG_COMMIT_ATTEMPTED         0x00000008u   /* a BaseT commit-sequence write was attempted: no proof of a commit */
+#define AVB_TAS_REC_FLAG_PHC_BEFORE_COMMIT_VALID  0x00000010u   /* phc_before_commit_ns: the R8 recheck sample, else 0 */
+#define AVB_TAS_REC_FLAG_PHC_AFTER_COMMIT_VALID   0x00000020u   /* phc_after_commit_ns: the post-commit sample, else 0 */
+
 typedef struct AVB_TAS_COMMIT_INFO {        /* per-adapter commit timing, independent of the #352 store */
     avb_u64 phc_before_commit_ns, phc_after_commit_ns;
     avb_u32 state;                          /* AVB_TAS_COMMIT_* */
@@ -468,7 +510,8 @@ static_assert(sizeof(AVB_TAS_QUERY_HW_REQUEST) == 536, "TAS query v1 size change
  * Served since the #357 atomic cutover (ABI 2.2). The comments below cite the published contract; hardware evidence is the
  * tests' own. A later semantic change raises AVB_TAS_OP_VERSION, never a silent re-layout. One 144-byte METHOD_BUFFERED
  * structure (#365 13.1): bytes 0-135 are input, bytes 136-143 output, written only on STATUS_SUCCESS. There is no separate
- * response layout; an operation's outcome detail is its AVB_TAS_OP_RECORD (#352), whose store does not exist yet (P2).
+ * response layout; an operation's outcome detail is its AVB_TAS_OP_RECORD (#352), retained per open instance (#352 store decision
+ * 2026-11-26) and read through the query's lookup.
  * Behaviour: #365's coordinated 2026-11-19 resolution (R1/R2/R4/R5/R7/R8) with #352 (metadata lifecycle), #351 (admission,
  * link speed) and #362 (scoped acceptance); the HOLD tier reported as IMPLEMENTED_UNVERIFIED (D-A, 2026-11-21) and Strict
  * NOT_IMPLEMENTED at R7 step 8 (D-D, 2026-11-20). AVB_TAS_OP_VERSION, the 144-byte layout and the query layout are unchanged. */
