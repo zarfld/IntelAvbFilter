@@ -197,7 +197,13 @@ typedef struct _IOCTL_VERSION {
 /* First gate schedule on a clean adapter at a future PHC time (#357): the versioned activation code of #362 decision 1, request
  * AVB_TAS_OP_REQUEST below, contract #365 13.1-13.5 with its 2026-11-19 resolution (R1/R2/R4/R5/R7/R8). One 144-byte
  * METHOD_BUFFERED structure: only COMMITTED completes STATUS_SUCCESS with the structure (Information 144, out_flags written);
- * every other result completes with its error status and no output (#365 13.4, R5). pre_activation has no default; PASS is
+ * every other result completes with its error status and no output (#365 13.4, R5). COMMITTED, BASE_PASSED (STATUS_IO_TIMEOUT)
+ * and COMMITTED_UNTIMED (STATUS_IO_DEVICE_ERROR) leave the schedule programmed and the adapter not clean (GET_TAS_STATE ARMED).
+ * FAILED_NOT_RESTORED (STATUS_UNSUCCESSFUL), and FAILED_RESTORED once the transmit-mode write had reached the adapter, leave the
+ * hardware state unknown (GET_TAS_STATE DIRTY, #362 decision 4). A shared error status alone does not establish which outcome
+ * occurred (#365 R5): the operation's #352 record reports it (lookup through IOCTL_AVB_TAS_QUERY_HW), GET_TAS_STATE the
+ * resulting state. Return to legacy mode is not part of this operation; cleanup after TAS is the caller's NIC cycle, and the
+ * driver never cycles the NIC (#362 decision 2). pre_activation has no default; PASS is
  * NOT_IMPLEMENTED until #363 is accepted. A mutating operation, so FILE_WRITE_ACCESS: the I/O manager delivers it only on a
  * handle opened with write access (CTL_CODE RequiredAccess, Microsoft "Defining I/O Control Codes").
  * Canonical since the #357 atomic cutover; IOCTL_AVB_TAS_ACTIVATE_80C is the transitional name of the same code, kept for
