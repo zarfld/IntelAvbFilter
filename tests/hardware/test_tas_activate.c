@@ -358,6 +358,29 @@
  *                          A missing prerequisite is BLOCKED, a failed measurement
  *                          INCONCLUSIVE, never PASS. Active reservations, concurrency, eviction/reuse, rebinding, outstanding-request
  *                          lifetime and other adapters are not covered.
+ *              FIFO_FILL, FIFO_EIGHT, FIFO_DUP, FIFO_NINTH, FIFO_REUSE, FIFO_MEMBERS, FIFO_PAIR  the eight-record FIFO and id reuse
+ *                          (#352 store decision 2026-11-26, capacity and lifetime: eight completed records per open instance, the
+ *                          oldest by publication order evicted when the ninth is published, an evicted id reusable). After the DUPID
+ *                          lines, on the same originating instance h (opened fresh by run_adapter; no other ACTIVATE on it in this
+ *                          mode), binding and context. Prerequisite: the committed record A re-read unchanged and a reported non-zero
+ *                          pair (epoch, generation); otherwise all seven BLOCKED. Every further record comes from an observed
+ *                          completion of the request exactly as first sent with a new distinct id: its stale expected_generation makes
+ *                          it the qualified stale-generation refusal (TC-TASAPI-014-STALE), so nothing is programmed. Its record must
+ *                          be STATE_CONFLICT 12, stage METADATA 5, hw_effect NONE 1, op_flags 0, the measured pair, its completion's
+ *                          NTSTATUS.
+ *                FIFO_FILL     B..H: each exactly 0xC0000184 with Information 0.
+ *                FIFO_EIGHT    A..H all FOUND: A byte-identical to its first retrieval, B..H with the expected contents.
+ *                FIFO_DUP      B repeated: exactly STATUS_DUPLICATE_OBJECTID, Information 0, and A..H still byte-identical.
+ *                FIFO_NINTH    I published (0xC0000184, 0): A NOT_FOUND (all 0), B..H byte-identical, I with the expected contents.
+ *                FIFO_REUSE    A's id sent again: admitted (exactly 0xC0000184, 0; a duplicate refusal is FAIL) and its new record
+ *                              FOUND with the expected STATE_CONFLICT contents.
+ *                FIFO_MEMBERS  then B NOT_FOUND (the oldest), C..I byte-identical, A the reused record.
+ *                FIFO_PAIR     the reported non-zero pair before B and after the last lookup: equal (no write-attempted transition;
+ *                              not the absence of register reads). Unreported or invalid: INCONCLUSIVE.
+ *                          A step that does not pass BLOCKs the dependent lines (FIFO_PAIR is always measured); a failed query is
+ *                          INCONCLUSIVE, never PASS. Record retention is not schedule state: the committed schedule stays until the
+ *                          owned cleanup; an evicted record is no evidence about the adapter. Not covered: active reservations,
+ *                          concurrent publication order, rebinding, outstanding-request lifetime, other adapters.
  *              CLEANUP, RESTORE  the owned NIC cycle removes the committed schedule; restoration set against the pre-state query.
  *            Expected RED against a driver without the #352 store: COMMIT PASS, ORIGIN, DUPLICATE and INSTANCE SKIP_NOT_IMPLEMENTED,
  *            CONTENT, STAGE, BRACKET and ATTRIBUTED BLOCKED, OTHER_ADAPTER SKIP_UNSUPPORTED for adapters without TSN_TAS. The
@@ -5846,6 +5869,291 @@ static void succret_dupid(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQ
     }
 }
 
+/* #352 eight-record FIFO and id reuse (TC-TASAPI-020 FIFO_*): A is the committed operation, B..I the further records */
+static const char *const g_fifo_lines[] = { "FIFO_FILL", "FIFO_EIGHT", "FIFO_DUP", "FIFO_NINTH", "FIFO_REUSE", "FIFO_MEMBERS", "FIFO_PAIR" };
+#define FIFO_IDS 9u
+
+static void fifo_blocked(unsigned first, unsigned last, UINT32 index, avb_u16 did, const char *why)
+{
+    unsigned k;
+    for (k = first; k <= last && k < ARRAYSIZE(g_fifo_lines); k++) {
+        verdict("BLOCKED", g_fifo_lines[k], index, did, why);
+    }
+}
+
+/** The request exactly as first sent, with another id */
+static LONG fifo_send(HANDLE h, const AVB_TAS_OP_REQUEST *sent, avb_u64 op, DWORD *info)
+{
+    AVB_TAS_OP_REQUEST r = *sent;
+    r.client_op_id = op;
+    *info = 0;
+    return avb_ioctl_ntstatus(h, IOCTL_AVB_TAS_ACTIVATE_80C, &r, sizeof(r), &r, sizeof(r), info);
+}
+
+/** One lookup: 1 FOUND (*rec filled), 0 NOT_FOUND with the record all 0, -1 not measured, -2 any other answer */
+static int fifo_fetch(HANDLE h, avb_u64 op, avb_u64 luid, AVB_TAS_OP_RECORD *rec)
+{
+    QUERY_READ q;
+    query_lookup(h, op, &q);
+    ZeroMemory(rec, sizeof(*rec));
+    if (!query_valid(&q) || q.q.net_luid != luid) {
+        return -1;
+    }
+    if (q.q.lookup_result == AVB_TAS_LOOKUP_FOUND) {
+        *rec = q.q.lookup;
+        return 1;
+    }
+    return (q.q.lookup_result == AVB_TAS_LOOKUP_NOT_FOUND && tas_lk_record_zero(&q.q.lookup)) ? 0 : -2;
+}
+
+/** The record of a stale-generation request (#352 decision 2026-11-26): STATE_CONFLICT at METADATA, NONE, flags 0, the measured pair
+ *  and the completion's own NTSTATUS */
+static BOOL fifo_stale_ok(const AVB_TAS_OP_RECORD *r, avb_u64 op, avb_u64 luid, avb_u64 epoch, avb_u64 gen, LONG st)
+{
+    TAS_LK_EXPECT x;
+    TAS_LK_CONTENT c;
+
+    ZeroMemory(&x, sizeof(x));
+    x.client_op_id = op;
+    x.net_luid = luid;
+    x.context_epoch = epoch;
+    x.generation_after = gen;
+    x.outcome_known = TRUE;
+    x.result = AVB_TAS_ACT_STATE_CONFLICT;
+    x.operation = TAS_LK_X_OP_ACTIVATE;
+    x.stage = TAS_LK_X_STAGE_METADATA;
+    x.hw_effect = TAS_LK_X_EFFECT_NONE;
+    x.op_flags = 0u;
+    x.ntstatus_known = TRUE;
+    x.ntstatus = st;
+    c = tas_lk_content(r, &x);
+    return c.mismatch == 0 && c.unmeasured == 0;
+}
+
+/** Membership: want[k] 1 = FOUND and byte-identical to ref[k], 0 = NOT_FOUND (all 0), -1 not checked here. Returns 1 as wanted,
+ *  0 a measured difference, -1 a lookup not measured (and no difference). ev: the observation per id */
+static int fifo_members(HANDLE h, const avb_u64 *ids, const int *want, const AVB_TAS_OP_RECORD *ref, avb_u64 luid, char *ev, size_t evn)
+{
+    AVB_TAS_OP_RECORD got;
+    unsigned k;
+    int bad = 0, unk = 0, r;
+    char one[48];
+
+    ev[0] = 0;
+    for (k = 0; k < FIFO_IDS; k++) {
+        if (want[k] < 0) {
+            continue;
+        }
+        r = fifo_fetch(h, ids[k], luid, &got);
+        if (r == -1) {
+            unk++;
+            sprintf_s(one, sizeof(one), " %c=?", 'A' + k);
+        } else if (r == 1) {
+            const BOOL same = want[k] == 1 && memcmp(&got, &ref[k], sizeof(got)) == 0;
+            if (!same) { bad++; }
+            sprintf_s(one, sizeof(one), " %c=FOUND%s", 'A' + k, want[k] != 1 ? "(UNEXPECTED)" : same ? "(=)" : "(DIFFERS)");
+        } else if (r == 0) {
+            if (want[k] != 0) { bad++; }
+            sprintf_s(one, sizeof(one), " %c=NOT_FOUND%s", 'A' + k, want[k] != 0 ? "(UNEXPECTED)" : "");
+        } else {
+            bad++;
+            sprintf_s(one, sizeof(one), " %c=INVALID_ANSWER", 'A' + k);
+        }
+        strcat_s(ev, evn, one);
+    }
+    return bad != 0 ? 0 : unk != 0 ? -1 : 1;
+}
+
+static const char *fifo_tag(int r)
+{
+    return r == 1 ? "PASS" : r == 0 ? "FAIL" : "INCONCLUSIVE";
+}
+
+/** FIFO_*: after the DUPID lines, on the originating instance h; sent is the committed request as first sent, qa its first lookup */
+static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_TAS_OP_REQUEST *sent, const QUERY_READ *qa)
+{
+    const avb_u16 did = id->device_id;
+    const avb_u64 luid = id->net_luid;
+    avb_u64 ids[FIFO_IDS];
+    AVB_TAS_OP_RECORD ref[FIFO_IDS], got;
+    LONG st[FIFO_IDS];
+    DWORD info[FIFO_IDS];
+    int want[FIFO_IDS];
+    QUERY_READ q0, q1;
+    avb_u64 epoch, gen;
+    unsigned k, bad, unk, stop = 0;
+    int r;
+    char ev[400], reason[1100], one[64];
+
+    ZeroMemory(ref, sizeof(ref));
+    ZeroMemory(st, sizeof(st));
+    ZeroMemory(info, sizeof(info));
+    query_lookup(h, sent->client_op_id, &q0);
+    if (!query_valid(&q0) || q0.q.lookup_result != AVB_TAS_LOOKUP_FOUND || memcmp(&q0.q.lookup, &qa->q.lookup, sizeof(q0.q.lookup)) != 0 ||
+        q0.q.context_epoch == 0 || q0.q.generation == 0) {
+        sprintf_s(reason, sizeof(reason), "prerequisite: the committed record A re-read unchanged with a reported pair (query ntstatus 0x%08lX, "
+                  "lookup_result %u, epoch %llu, generation %llu; 0 = not reported): not established, nothing sent",
+                  (unsigned long)q0.status, query_valid(&q0) ? q0.q.lookup_result : 0u, query_valid(&q0) ? q0.q.context_epoch : 0ull,
+                  query_valid(&q0) ? q0.q.generation : 0ull);
+        fifo_blocked(0, ARRAYSIZE(g_fifo_lines) - 1, index, did, reason);
+        return;
+    }
+    epoch = q0.q.context_epoch;
+    gen = q0.q.generation;
+    ids[0] = sent->client_op_id;
+    ref[0] = qa->q.lookup;
+    for (k = 1; k < FIFO_IDS; k++) {
+        ids[k] = next_op_id();   /* distinct, non-zero */
+    }
+    printf("\n  --- #352: eight-record FIFO and id reuse on the originating instance (pair epoch %llu generation %llu; requests carry "
+           "the stale expected_generation %llu) ---\n", epoch, gen, sent->expected_generation);
+    for (k = 0; k < FIFO_IDS; k++) {
+        printf("    id %c = 0x%016llX\n", 'A' + k, ids[k]);
+    }
+
+    /* FIFO_FILL: B..H */
+    bad = unk = 0;
+    ev[0] = 0;
+    for (k = 1; k <= 7; k++) {
+        st[k] = fifo_send(h, sent, ids[k], &info[k]);
+        if (st[k] == AVB_NTSTATUS_UNAVAILABLE) { unk++; }
+        else if (st[k] != (LONG)STATUS_INVALID_DEVICE_STATE || info[k] != 0) { bad++; }
+        sprintf_s(one, sizeof(one), " %c=0x%08lX/%lu", 'A' + k, (unsigned long)st[k], info[k]);
+        strcat_s(ev, sizeof(ev), one);
+    }
+    sprintf_s(reason, sizeof(reason), "completions (ntstatus/information):%s; each must be exactly 0xC0000184 (STATE_CONFLICT) with information 0",
+              ev);
+    r = bad != 0 ? 0 : unk != 0 ? -1 : 1;
+    verdict(fifo_tag(r), "FIFO_FILL", index, did, reason);
+    if (r != 1) {
+        fifo_blocked(1, 5, index, did, "the further records were not all observed as completed (see FIFO_FILL)");
+        goto pair;
+    }
+
+    /* FIFO_EIGHT: A..H, the further records' contents judged once and kept as the reference */
+    bad = unk = 0;
+    ev[0] = 0;
+    for (k = 0; k <= 7; k++) {
+        r = fifo_fetch(h, ids[k], luid, &got);
+        if (r == -1) {
+            unk++;
+            sprintf_s(one, sizeof(one), " %c=?", 'A' + k);
+        } else if (r != 1) {
+            bad++;
+            sprintf_s(one, sizeof(one), " %c=%s", 'A' + k, r == 0 ? "NOT_FOUND" : "INVALID_ANSWER");
+        } else if (k == 0) {
+            const BOOL same = memcmp(&got, &ref[0], sizeof(got)) == 0;
+            if (!same) { bad++; }
+            sprintf_s(one, sizeof(one), " A=FOUND%s", same ? "(=)" : "(DIFFERS)");
+        } else {
+            const BOOL ok = fifo_stale_ok(&got, ids[k], luid, epoch, gen, st[k]);
+            if (!ok) { bad++; }
+            ref[k] = got;
+            sprintf_s(one, sizeof(one), " %c=FOUND(%s r%u s%u e%u f0x%X g%llu)", 'A' + k, ok ? "ok" : "WRONG", got.result, got.stage,
+                      got.hw_effect, got.op_flags, got.generation_after);
+        }
+        strcat_s(ev, sizeof(ev), one);
+    }
+    sprintf_s(reason, sizeof(reason), "%s; A byte-identical to its first retrieval, B..H STATE_CONFLICT 12, stage 5, effect 1, flags 0, "
+              "epoch %llu, generation %llu, ntstatus 0xC0000184", ev, epoch, gen);
+    r = bad != 0 ? 0 : unk != 0 ? -1 : 1;
+    verdict(fifo_tag(r), "FIFO_EIGHT", index, did, reason);
+    if (r != 1) {
+        fifo_blocked(2, 5, index, did, "eight retained records were not established (see FIFO_EIGHT)");
+        goto pair;
+    }
+
+    /* FIFO_DUP: B repeated; no displacement */
+    {
+        DWORD di = 0;
+        LONG ds = fifo_send(h, sent, ids[1], &di);
+        for (k = 0; k < FIFO_IDS; k++) { want[k] = k <= 7 ? 1 : -1; }
+        r = fifo_members(h, ids, want, ref, luid, ev, sizeof(ev));
+        sprintf_s(reason, sizeof(reason), "B repeated: ntstatus 0x%08lX information %lu (exactly 0xC000022A, 0 required); afterwards:%s",
+                  (unsigned long)ds, di, ev);
+        if ((ds != AVB_NTSTATUS_UNAVAILABLE && (ds != (LONG)STATUS_DUPLICATE_OBJECTID || di != 0)) || r == 0) {
+            r = 0;
+        } else if (ds == AVB_NTSTATUS_UNAVAILABLE || r == -1) {
+            r = -1;
+        }
+        verdict(fifo_tag(r), "FIFO_DUP", index, did, reason);
+        if (r != 1) {
+            fifo_blocked(3, 5, index, did, "the duplicate refusal without displacement was not shown (see FIFO_DUP)");
+            goto pair;
+        }
+    }
+
+    /* FIFO_NINTH: I published, A evicted */
+    st[8] = fifo_send(h, sent, ids[8], &info[8]);
+    {
+        int ri = fifo_fetch(h, ids[8], luid, &got);
+        const BOOL iok = ri == 1 && fifo_stale_ok(&got, ids[8], luid, epoch, gen, st[8]);
+        if (ri == 1) { ref[8] = got; }
+        for (k = 0; k < FIFO_IDS; k++) { want[k] = k == 0 ? 0 : k <= 7 ? 1 : -1; }
+        r = fifo_members(h, ids, want, ref, luid, ev, sizeof(ev));
+        sprintf_s(reason, sizeof(reason), "I: ntstatus 0x%08lX information %lu (exactly 0xC0000184, 0), its record %s; then%s",
+                  (unsigned long)st[8], info[8], ri == 1 ? (iok ? "FOUND with the expected contents" : "FOUND, WRONG contents") :
+                  ri == 0 ? "NOT_FOUND" : ri == -1 ? "not measured" : "an invalid answer", ev);
+        if ((st[8] != AVB_NTSTATUS_UNAVAILABLE && (st[8] != (LONG)STATUS_INVALID_DEVICE_STATE || info[8] != 0)) || (ri == 1 && !iok) ||
+            ri == 0 || ri == -2 || r == 0) {
+            r = 0;
+        } else if (st[8] == AVB_NTSTATUS_UNAVAILABLE || ri == -1 || r == -1) {
+            r = -1;
+        }
+        verdict(fifo_tag(r), "FIFO_NINTH", index, did, reason);
+        if (r != 1) {
+            fifo_blocked(4, 5, index, did, "the eviction of the oldest record was not shown (see FIFO_NINTH)");
+            goto pair;
+        }
+    }
+
+    /* FIFO_REUSE: A's evicted id is admitted again */
+    st[0] = fifo_send(h, sent, ids[0], &info[0]);
+    {
+        int ra = fifo_fetch(h, ids[0], luid, &got);
+        const BOOL aok = ra == 1 && fifo_stale_ok(&got, ids[0], luid, epoch, gen, st[0]);
+        sprintf_s(reason, sizeof(reason), "A's id sent again: ntstatus 0x%08lX information %lu (exactly 0xC0000184, 0: admitted; "
+                  "0xC000022A would be a refused reuse); its record %s (result %u stage %u effect %u flags 0x%X epoch %llu generation %llu; "
+                  "the evicted record was COMMITTED 0)", (unsigned long)st[0], info[0],
+                  ra == 1 ? (aok ? "FOUND with the expected STATE_CONFLICT contents" : "FOUND, WRONG contents") : ra == 0 ? "NOT_FOUND" :
+                  ra == -1 ? "not measured" : "an invalid answer", got.result, got.stage, got.hw_effect, got.op_flags, got.context_epoch,
+                  got.generation_after);
+        if ((st[0] != AVB_NTSTATUS_UNAVAILABLE && (st[0] != (LONG)STATUS_INVALID_DEVICE_STATE || info[0] != 0)) || (ra == 1 && !aok) ||
+            ra == 0 || ra == -2) {
+            r = 0;
+        } else if (st[0] == AVB_NTSTATUS_UNAVAILABLE || ra == -1) {
+            r = -1;
+        } else {
+            r = 1;
+        }
+        if (ra == 1) { ref[0] = got; }
+        verdict(fifo_tag(r), "FIFO_REUSE", index, did, reason);
+        if (r != 1) {
+            fifo_blocked(5, 5, index, did, "the reused record was not established (see FIFO_REUSE)");
+            goto pair;
+        }
+    }
+
+    /* FIFO_MEMBERS: B displaced by the reuse; C..I and the reused A retained */
+    for (k = 0; k < FIFO_IDS; k++) { want[k] = k == 1 ? 0 : 1; }
+    r = fifo_members(h, ids, want, ref, luid, ev, sizeof(ev));
+    sprintf_s(reason, sizeof(reason), "after the reuse:%s (B NOT_FOUND as the oldest, C..I byte-identical, A the reused record)", ev);
+    verdict(fifo_tag(r), "FIFO_MEMBERS", index, did, reason);
+
+pair:
+    query_lookup(h, 0, &q1);
+    {
+        const BOOL after_ok = query_valid(&q1) && q1.q.context_epoch != 0 && q1.q.generation != 0;
+        sprintf_s(reason, sizeof(reason), "pair before B (epoch %llu, generation %llu), after the last lookup (epoch %llu, generation %llu)%s",
+                  epoch, gen, query_valid(&q1) ? q1.q.context_epoch : 0ull, query_valid(&q1) ? q1.q.generation : 0ull,
+                  after_ok ? "; an unchanged pair shows no write-attempted transition (#352 R1 L7), not the absence of register reads" :
+                  ": after not measured (reply not valid or 0 = not reported)");
+        verdict(!after_ok ? "INCONCLUSIVE" : (q1.q.context_epoch == epoch && q1.q.generation == gen) ? "PASS" : "FAIL", "FIFO_PAIR",
+                index, did, reason);
+    }
+    (void)stop;
+}
+
 /* #460 TC-TASAPI-020 (--success-retrieval): a real successful ACTIVATE on the originating open instance h and the lookup of its record.
  * The lookups are fr_judge_lookups' (#379), the expectation is the success record of the #352 decision of 2026-11-26; BRACKET and
  * ATTRIBUTED are this case's own. h2 is closed there, h by the caller's owned cleanup */
@@ -5939,6 +6247,8 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
         verdict("BLOCKED", "ATTRIBUTED", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
         dupid_blocked(index, id->device_id, "prerequisite: no successful operation with its record retrieved on the originating open "
                       "instance (see COMMIT, ORIGIN): nothing repeated");
+        fifo_blocked(0, ARRAYSIZE(g_fifo_lines) - 1, index, id->device_id, "prerequisite: no successful operation with its record "
+                     "retrieved on the originating open instance (see COMMIT, ORIGIN): nothing sent");
         return;
     }
     o = tas_lk_bracket_window(&qa.q.lookup, t0_ok && t1_ok, (avb_u64)t0, (avb_u64)t1);
@@ -5958,6 +6268,9 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
 
     /* DUPID_*: the retained id repeated (#352 store decision item 3), after the success lines and before the owned cleanup */
     succret_dupid(h, index, id, &sent, &qa);
+
+    /* FIFO_*: the eight-record FIFO and the reuse of an evicted id (#352 store decision, capacity and lifetime) */
+    succret_fifo(h, index, id, &sent, &qa);
 }
 
 static void reset_case_state(const TAS_ACT_CASE *c)
