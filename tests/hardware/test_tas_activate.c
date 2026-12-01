@@ -342,6 +342,20 @@
  *              ATTRIBUTED  with FOUND: the first query's current_commit is compared with the record only when attributed to this
  *                          exact operation (same epoch, exactly the generation after it, RETAINED): then the brackets must be equal.
  *                          Not attributed: INCONCLUSIVE, nothing compared (#352: a later adapter state needs attribution).
+ *              DUPID_ORIGIN, DUPID_SHARED, DUPID_RECORD, DUPID_PAIR  duplicate refusal of the retained id (#352 store decision
+ *                          2026-11-26 item 3: the key is (originating file object, client_op_id); a duplicate completes
+ *                          STATUS_DUPLICATE_OBJECTID, Information 0, with no new record and no alteration of the first operation;
+ *                          duplicated handles share the instance). With FOUND and the record re-read unchanged immediately before:
+ *                          the request exactly as first sent (a copy taken before the call, so the output buffer never feeds it:
+ *                          the same client_op_id, the now stale pre-operation generation) is sent again on the originating handle
+ *                          (DUPID_ORIGIN) and on a handle duplicated from it (DUPID_SHARED). Each: exactly STATUS_DUPLICATE_OBJECTID
+ *                          with Information 0; any other status is FAIL (STATE_CONFLICT would show the metadata check ran before the
+ *                          step 1b admission). DUPID_RECORD: the query on the originating handle afterwards still FOUND and the record
+ *                          byte-identical. DUPID_PAIR: that query's epoch and generation equal the ones read immediately before the
+ *                          repeats (a write-attempted operation would have advanced the generation, #352 R1 L7); an unchanged pair
+ *                          does not show that no register was read. A missing prerequisite is BLOCKED, a failed measurement
+ *                          INCONCLUSIVE, never PASS. Active reservations, concurrency, eviction/reuse, rebinding, outstanding-request
+ *                          lifetime and other adapters are not covered.
  *              CLEANUP, RESTORE  the owned NIC cycle removes the committed schedule; restoration set against the pre-state query.
  *            Expected RED against a driver without the #352 store: COMMIT PASS, ORIGIN, DUPLICATE and INSTANCE SKIP_NOT_IMPLEMENTED,
  *            CONTENT, STAGE, BRACKET and ATTRIBUTED BLOCKED, OTHER_ADAPTER SKIP_UNSUPPORTED for adapters without TSN_TAS. The
@@ -5733,6 +5747,82 @@ static void run_failret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
     }
 }
 
+/* #352 duplicate refusal of the retained id (TC-TASAPI-020 DUPID_*): the lines, reported BLOCKED together when a prerequisite is missing */
+static const char *const g_dupid_lines[] = { "DUPID_ORIGIN", "DUPID_SHARED", "DUPID_RECORD", "DUPID_PAIR" };
+
+static void dupid_blocked(UINT32 index, avb_u16 did, const char *why)
+{
+    unsigned k;
+    for (k = 0; k < ARRAYSIZE(g_dupid_lines); k++) {
+        verdict("BLOCKED", g_dupid_lines[k], index, did, why);
+    }
+}
+
+/** One repeat of the request exactly as first sent (*sent, never the output buffer) on hx: exactly STATUS_DUPLICATE_OBJECTID with
+ *  Information 0 */
+static void dupid_submit(const char *check, HANDLE hx, const char *via, const AVB_TAS_OP_REQUEST *sent, UINT32 index, avb_u16 did)
+{
+    AVB_TAS_OP_REQUEST d = *sent;
+    DWORD information = 0;
+    LONG st = avb_ioctl_ntstatus(hx, IOCTL_AVB_TAS_ACTIVATE_80C, &d, sizeof(d), &d, sizeof(d), &information);
+    char status_text[96], reason[600];
+
+    tas_fv_status_text(st != AVB_NTSTATUS_UNAVAILABLE, st, status_text, sizeof(status_text));
+    sprintf_s(reason, sizeof(reason), "%s: repeat of op 0x%016llX (expected_generation %llu, now stale; epoch %llu): %s information %lu, "
+              "expected exactly STATUS_DUPLICATE_OBJECTID (0x%08lX) with information 0%s", via, sent->client_op_id,
+              sent->expected_generation, sent->context_epoch, status_text, information, (unsigned long)STATUS_DUPLICATE_OBJECTID,
+              st == (LONG)STATUS_INVALID_DEVICE_STATE ? " (STATE_CONFLICT/NOT_CLEAN: admitted past step 1b)" : "");
+    if (st == AVB_NTSTATUS_UNAVAILABLE) {
+        verdict("INCONCLUSIVE", check, index, did, reason);
+    } else {
+        verdict(st == (LONG)STATUS_DUPLICATE_OBJECTID && information == 0 ? "PASS" : "FAIL", check, index, did, reason);
+    }
+}
+
+/** DUPID_*: after a FOUND success record (qa), the retained id is repeated on the originating handle h and on a duplicate of it */
+static void succret_dupid(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_TAS_OP_REQUEST *sent,
+                          const QUERY_READ *qa)
+{
+    QUERY_READ qp, qq;
+    HANDLE hd = NULL;
+    BOOL rec_same;
+    char reason[600];
+
+    query_lookup(h, sent->client_op_id, &qp);   /* immediately before the repeats */
+    if (!query_valid(&qp) || qp.q.lookup_result != AVB_TAS_LOOKUP_FOUND ||
+        memcmp(&qp.q.lookup, &qa->q.lookup, sizeof(qa->q.lookup)) != 0) {
+        sprintf_s(reason, sizeof(reason), "prerequisite: the retained record re-read unchanged immediately before the repeats (query ntstatus "
+                  "0x%08lX, lookup_result %u, record %s): not established, nothing repeated", (unsigned long)qp.status,
+                  query_valid(&qp) ? qp.q.lookup_result : 0u, query_valid(&qp) ? "differs or absent" : "not read");
+        dupid_blocked(index, id->device_id, reason);
+        return;
+    }
+    printf("\n  --- #352: the retained id repeated on the originating instance and on a duplicated handle (pair before: epoch %llu "
+           "generation %llu) ---\n", qp.q.context_epoch, qp.q.generation);
+    dupid_submit("DUPID_ORIGIN", h, "originating handle", sent, index, id->device_id);
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &hd, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        sprintf_s(reason, sizeof(reason), "DuplicateHandle failed (error %lu): the repeat through a shared handle was not sent", GetLastError());
+        verdict("INCONCLUSIVE", "DUPID_SHARED", index, id->device_id, reason);
+    } else {
+        dupid_submit("DUPID_SHARED", hd, "handle duplicated from the originating instance", sent, index, id->device_id);
+        CloseHandle(hd);   /* before the cleanup: the duplicate references the same file object */
+    }
+    query_lookup(h, sent->client_op_id, &qq);
+    print_lookup("on the originating instance after the repeats", &qq);
+    rec_same = query_valid(&qq) && qq.q.lookup_result == AVB_TAS_LOOKUP_FOUND && memcmp(&qq.q.lookup, &qa->q.lookup, sizeof(qa->q.lookup)) == 0;
+    sprintf_s(reason, sizeof(reason), "query after the repeats: ntstatus 0x%08lX lookup_result %u, record %s the one first retrieved",
+              (unsigned long)qq.status, query_valid(&qq) ? qq.q.lookup_result : 0u,
+              !query_valid(&qq) ? "not read:" : rec_same ? "byte-identical to" : "NOT identical to");
+    verdict(!query_valid(&qq) ? "INCONCLUSIVE" : rec_same ? "PASS" : "FAIL", "DUPID_RECORD", index, id->device_id, reason);
+    sprintf_s(reason, sizeof(reason), "pair before the repeats (epoch %llu, generation %llu), after (epoch %llu, generation %llu)%s; an unchanged "
+              "pair shows no write-attempted transition (#352 R1 L7), not the absence of register reads", qp.q.context_epoch,
+              qp.q.generation, query_valid(&qq) ? qq.q.context_epoch : 0ull, query_valid(&qq) ? qq.q.generation : 0ull,
+              query_valid(&qq) ? "" : " (after: not read)");
+    verdict(!query_valid(&qq) ? "INCONCLUSIVE" :
+            (qq.q.context_epoch == qp.q.context_epoch && qq.q.generation == qp.q.generation) ? "PASS" : "FAIL",
+            "DUPID_PAIR", index, id->device_id, reason);
+}
+
 /* #460 TC-TASAPI-020 (--success-retrieval): a real successful ACTIVATE on the originating open instance h and the lookup of its record.
  * The lookups are fr_judge_lookups' (#379), the expectation is the success record of the #352 decision of 2026-11-26; BRACKET and
  * ATTRIBUTED are this case's own. h2 is closed there, h by the caller's owned cleanup */
@@ -5824,6 +5914,8 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
     if (!found) {
         verdict("BLOCKED", "BRACKET", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
         verdict("BLOCKED", "ATTRIBUTED", index, id->device_id, "no record retrieved on the originating open instance (see ORIGIN)");
+        dupid_blocked(index, id->device_id, "prerequisite: no successful operation with its record retrieved on the originating open "
+                      "instance (see COMMIT, ORIGIN): nothing repeated");
         return;
     }
     o = tas_lk_bracket_window(&qa.q.lookup, t0_ok && t1_ok, (avb_u64)t0, (avb_u64)t1);
@@ -5840,6 +5932,9 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
               qa.q.current_commit.phc_after_commit_ns, qa.q.lookup.phc_before_commit_ns, qa.q.lookup.phc_after_commit_ns,
               o == TAS_LK_INCONCLUSIVE ? ": attribution to this operation not established, nothing compared" : "");
     verdict(o == TAS_LK_PASS ? "PASS" : o == TAS_LK_FAIL ? "FAIL" : "INCONCLUSIVE", "ATTRIBUTED", index, id->device_id, reason);
+
+    /* DUPID_*: the retained id repeated (#352 store decision item 3), after the success lines and before the owned cleanup */
+    succret_dupid(h, index, id, &sent, &qa);
 }
 
 static void reset_case_state(const TAS_ACT_CASE *c)
