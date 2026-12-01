@@ -2574,7 +2574,10 @@ NTSTATUS AvbHandleDeviceIoControl(_In_ PAVB_DEVICE_CONTEXT AvbContext, _In_ PIRP
      * ran before the per-instance check and was followed by a second bring-up in the handler; it is removed */
     /* IOCTL_AVB_TAS_QUERY_HW is an observation like GET_HW_STATE: never initializes, never STATUS_DEVICE_NOT_READY; an
      * adapter it cannot read is reported in the reply (hw_read NOT_RUNNING / NO_MMIO, #365 12.1, 12.3) */
-    if (!currentContext->initialized && code != IOCTL_AVB_ENUM_ADAPTERS && code != IOCTL_AVB_INIT_DEVICE && code != IOCTL_AVB_GET_HW_STATE && code != IOCTL_AVB_GET_VERSION && code != IOCTL_AVB_GET_STATISTICS && code != IOCTL_AVB_RESET_STATISTICS && code != IOCTL_AVB_ADJUST_FREQUENCY && code != IOCTL_AVB_OPEN_ADAPTER && code != IOCTL_AVB_TAS_QUERY_HW)
+    /* IOCTL_AVB_TAS_ACTIVATE decides readiness itself, after its header checks and the #352 step 1b reservation, so an admitted
+     * request refused NOT_READY is recorded (#352 store decision 2026-11-26, recording boundary; PR #538 review). Its handler
+     * refuses an uninitialized or not PTP-ready adapter before any register or PHC access */
+    if (!currentContext->initialized && code != IOCTL_AVB_ENUM_ADAPTERS && code != IOCTL_AVB_INIT_DEVICE && code != IOCTL_AVB_GET_HW_STATE && code != IOCTL_AVB_GET_VERSION && code != IOCTL_AVB_GET_STATISTICS && code != IOCTL_AVB_RESET_STATISTICS && code != IOCTL_AVB_ADJUST_FREQUENCY && code != IOCTL_AVB_OPEN_ADAPTER && code != IOCTL_AVB_TAS_QUERY_HW && code != IOCTL_AVB_TAS_ACTIVATE)
         return STATUS_DEVICE_NOT_READY;
 
     // Implements #270 (TEST-STATISTICS-001): count every IOCTL dispatch before
@@ -5464,8 +5467,10 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                 } else if (ops == NULL || ops->activate_tas_hold == NULL) {
                     result = AVB_TAS_ACT_NOT_IMPLEMENTED;                                  /* no device operation */
                     stage = AVB_TAS_REC_STAGE_DEVICE;
-                } else if (activeContext->hw_state < AVB_HW_PTP_READY) {
-                    result = AVB_TAS_ACT_NOT_READY;                                        /* TAS-DR-13 */
+                } else if (!activeContext->initialized || activeContext->hw_state < AVB_HW_PTP_READY) {
+                    /* TAS-DR-13: an adapter whose initialization did not complete, or that is not PTP-ready, is refused here,
+                     * before the claim and any register or PHC access; the pre-dispatch guard no longer covers ACTIVATE */
+                    result = AVB_TAS_ACT_NOT_READY;
                     stage = AVB_TAS_REC_STAGE_DEVICE;
                 } else if (!avb_tas_op_claim(activeContext)) {
                     result = AVB_TAS_ACT_BUSY;                                             /* step 3: nothing read */

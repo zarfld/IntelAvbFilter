@@ -370,6 +370,36 @@ $nicExceptions = @{ 'test_dev_lifecycle' = 'devcon appears only in a SKIP messag
                     'test_ptp_phc_stability' = 'ControlService/system only in UT-CORR-009 (--case UT-CORR-009 / --allow-lifecycle)'
                     'test_ptp_phc_stability --case UT-CORR-005' = 'UT-CORR-009 not selected'; 'test_ptp_phc_stability --case UT-CORR-006' = 'UT-CORR-009 not selected' }
 
+# 007, PR #538 review (Q 2026-12-01, option A): the class is checked against the whole executable's source, so an IOCTL that only
+# another registered mode executes is a false positive. test_dev_lifecycle's TC-TASAPI-014-NOT-READY (#379) sends
+# IOCTL_AVB_TAS_ACTIVATE only on this call path:  main --init-retry-fault -> run_init_retry_fault -> irf_run_adapter ->
+# irf_tas_not_ready -> IOCTL_AVB_TAS_ACTIVATE.  The registered Init entries below (the default run and --init-contract) never
+# execute it. Only that one token is excluded for exactly these two entries, and only while Test-ActivateOnlyInRetryFault proves
+# the call path from the source: every IOCTL_AVB_TAS_ACTIVATE inside irf_tas_not_ready, its single caller inside irf_run_adapter,
+# every irf_run_adapter call inside run_init_retry_fault. Every other mutating IOCTL and the INIT requirement stay enforced.
+$initActivateExceptions = @{ 'test_dev_lifecycle' = 'IOCTL_AVB_TAS_ACTIVATE only via --init-retry-fault (irf_tas_not_ready); the default run does not execute it'
+                             'test_dev_lifecycle --init-contract' = 'IOCTL_AVB_TAS_ACTIVATE only via --init-retry-fault (irf_tas_not_ready); --init-contract does not execute it' }
+function Get-FunctionSpan([string]$code, [string]$name) {
+    $d = [regex]::Match($code, '(?m)^static\s+[A-Za-z_][A-Za-z0-9_ \*]*\b' + $name + '\s*\([^;{]*\)\s*\{')
+    if (-not $d.Success) { return $null }
+    $n = [regex]::Match($code.Substring($d.Index + $d.Length), '(?m)^(static\s|int\s+main\b)')
+    $end = if ($n.Success) { $d.Index + $d.Length + $n.Index } else { $code.Length }
+    return @($d.Index, $end)
+}
+function Test-ActivateOnlyInRetryFault([string]$code) {
+    $nr = Get-FunctionSpan $code 'irf_tas_not_ready'; $ra = Get-FunctionSpan $code 'irf_run_adapter'; $rf = Get-FunctionSpan $code 'run_init_retry_fault'
+    if ($null -eq $nr -or $null -eq $ra -or $null -eq $rf) { return $false }
+    $acts = @([regex]::Matches($code, '\bIOCTL_AVB_TAS_ACTIVATE\b'))
+    if ($acts.Count -eq 0) { return $false }
+    foreach ($m in $acts) { if ($m.Index -lt $nr[0] -or $m.Index -ge $nr[1]) { return $false } }
+    $calls = @([regex]::Matches($code, '\birf_tas_not_ready\s*\(') | Where-Object { $_.Index -lt $nr[0] -or $_.Index -ge $nr[1] })
+    if ($calls.Count -ne 1 -or $calls[0].Index -lt $ra[0] -or $calls[0].Index -ge $ra[1]) { return $false }
+    $runs = @([regex]::Matches($code, '\birf_run_adapter\s*\(') | Where-Object { $_.Index -lt $ra[0] -or $_.Index -ge $ra[1] })
+    if ($runs.Count -eq 0) { return $false }
+    foreach ($m in $runs) { if ($m.Index -lt $rf[0] -or $m.Index -ge $rf[1]) { return $false } }
+    return $true
+}
+
 $bad005 = @(); $bad006 = @(); $bad007 = @(); $bad008 = @(); $bad009 = @()
 foreach ($k in @($registry.Keys)) {
     $cls = $registry[$k]
@@ -388,7 +418,11 @@ foreach ($k in @($registry.Keys)) {
         if (-not ($sel -or ($shared -and -not $own))) { $bad005 += $k }
     }
     if ($cls -eq 'ReadOnly' -and ($mut -or $init) -and -not $roExceptions.ContainsKey($k)) { $bad006 += $k }
-    if ($cls -eq 'Init' -and ($mut -or -not $init)) { $bad007 += $k }
+    $mut007 = $mut
+    if ($cls -eq 'Init' -and $mut -and $initActivateExceptions.ContainsKey($k) -and (Test-ActivateOnlyInRetryFault $code)) {
+        $mut007 = [regex]::IsMatch([regex]::Replace($code, '\bIOCTL_AVB_TAS_ACTIVATE\b', ' '), $mutRx)   # that one token only
+    }
+    if ($cls -eq 'Init' -and ($mut007 -or -not $init)) { $bad007 += $k }
     if (($cls -eq 'Mutating' -or $cls -eq 'Mutating:Target') -and -not $mut) { $bad008 += $k }
     if ($cls -ne 'Unsafe' -and [regex]::IsMatch($codeS, $nicRx) -and -not $nicExceptions.ContainsKey($k)) { $bad009 += $k }
 }
