@@ -352,8 +352,10 @@
  *                          with Information 0; any other status is FAIL (STATE_CONFLICT would show the metadata check ran before the
  *                          step 1b admission). DUPID_RECORD: the query on the originating handle afterwards still FOUND and the record
  *                          byte-identical. DUPID_PAIR: that query's epoch and generation equal the ones read immediately before the
- *                          repeats (a write-attempted operation would have advanced the generation, #352 R1 L7); an unchanged pair
- *                          does not show that no register was read. A missing prerequisite is BLOCKED, a failed measurement
+ *                          repeats (a write-attempted operation would have advanced the generation, #352 R1 L7); compared only when
+ *                          both replies are valid and report a non-zero epoch and generation (0 = not reported), otherwise
+ *                          INCONCLUSIVE naming the missing measurement; an unchanged pair does not show that no register was read.
+ *                          A missing prerequisite is BLOCKED, a failed measurement
  *                          INCONCLUSIVE, never PASS. Active reservations, concurrency, eviction/reuse, rebinding, outstanding-request
  *                          lifetime and other adapters are not covered.
  *              CLEANUP, RESTORE  the owned NIC cycle removes the committed schedule; restoration set against the pre-state query.
@@ -5814,13 +5816,34 @@ static void succret_dupid(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQ
               (unsigned long)qq.status, query_valid(&qq) ? qq.q.lookup_result : 0u,
               !query_valid(&qq) ? "not read:" : rec_same ? "byte-identical to" : "NOT identical to");
     verdict(!query_valid(&qq) ? "INCONCLUSIVE" : rec_same ? "PASS" : "FAIL", "DUPID_RECORD", index, id->device_id, reason);
-    sprintf_s(reason, sizeof(reason), "pair before the repeats (epoch %llu, generation %llu), after (epoch %llu, generation %llu)%s; an unchanged "
-              "pair shows no write-attempted transition (#352 R1 L7), not the absence of register reads", qp.q.context_epoch,
-              qp.q.generation, query_valid(&qq) ? qq.q.context_epoch : 0ull, query_valid(&qq) ? qq.q.generation : 0ull,
-              query_valid(&qq) ? "" : " (after: not read)");
-    verdict(!query_valid(&qq) ? "INCONCLUSIVE" :
-            (qq.q.context_epoch == qp.q.context_epoch && qq.q.generation == qp.q.generation) ? "PASS" : "FAIL",
-            "DUPID_PAIR", index, id->device_id, reason);
+    /* DUPID_PAIR (PR #539 review r4754602377): query_valid() checks only the reply envelope, and epoch or generation 0 means "not
+     * reported" (avb_ioctl.h), never a value. The pair is compared only when both replies are valid and both report a non-zero epoch
+     * and generation; otherwise INCONCLUSIVE, naming what is missing: two unreported pairs never PASS, reported -> unreported never FAIL */
+    {
+        const BOOL bv = query_valid(&qp), av = query_valid(&qq);
+        char miss[200] = "";
+
+        if (!bv) { strcat_s(miss, sizeof(miss), " before: reply not valid;"); }
+        else {
+            if (qp.q.context_epoch == 0) { strcat_s(miss, sizeof(miss), " before: epoch not reported;"); }
+            if (qp.q.generation == 0) { strcat_s(miss, sizeof(miss), " before: generation not reported;"); }
+        }
+        if (!av) { strcat_s(miss, sizeof(miss), " after: reply not valid;"); }
+        else {
+            if (qq.q.context_epoch == 0) { strcat_s(miss, sizeof(miss), " after: epoch not reported;"); }
+            if (qq.q.generation == 0) { strcat_s(miss, sizeof(miss), " after: generation not reported;"); }
+        }
+        sprintf_s(reason, sizeof(reason), "pair before the repeats (epoch %llu, generation %llu), after (epoch %llu, generation %llu)%s%s",
+                  bv ? qp.q.context_epoch : 0ull, bv ? qp.q.generation : 0ull, av ? qq.q.context_epoch : 0ull, av ? qq.q.generation : 0ull,
+                  miss[0] != 0 ? ": not measured (0 = not reported, never a value):" : "; an unchanged pair shows no write-attempted "
+                  "transition (#352 R1 L7), not the absence of register reads", miss);
+        if (miss[0] != 0) {
+            verdict("INCONCLUSIVE", "DUPID_PAIR", index, id->device_id, reason);
+        } else {
+            verdict(qq.q.context_epoch == qp.q.context_epoch && qq.q.generation == qp.q.generation ? "PASS" : "FAIL", "DUPID_PAIR", index,
+                    id->device_id, reason);
+        }
+    }
 }
 
 /* #460 TC-TASAPI-020 (--success-retrieval): a real successful ACTIVATE on the originating open instance h and the lookup of its record.
