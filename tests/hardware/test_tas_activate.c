@@ -5937,7 +5937,7 @@ static int fifo_members(HANDLE h, const avb_u64 *ids, const int *want, const AVB
     AVB_TAS_OP_RECORD got;
     unsigned k;
     int bad = 0, unk = 0, r;
-    char one[48];
+    char one[128];   /* longest token " X=NOT_FOUND(UNEXPECTED)" 24 characters; truncated, never aborting, if exceeded */
 
     ev[0] = 0;
     for (k = 0; k < FIFO_IDS; k++) {
@@ -5947,19 +5947,19 @@ static int fifo_members(HANDLE h, const avb_u64 *ids, const int *want, const AVB
         r = fifo_fetch(h, ids[k], luid, &got);
         if (r == -1) {
             unk++;
-            sprintf_s(one, sizeof(one), " %c=?", 'A' + k);
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=?", 'A' + k);
         } else if (r == 1) {
             const BOOL same = want[k] == 1 && memcmp(&got, &ref[k], sizeof(got)) == 0;
             if (!same) { bad++; }
-            sprintf_s(one, sizeof(one), " %c=FOUND%s", 'A' + k, want[k] != 1 ? "(UNEXPECTED)" : same ? "(=)" : "(DIFFERS)");
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=FOUND%s", 'A' + k, want[k] != 1 ? "(UNEXPECTED)" : same ? "(=)" : "(DIFFERS)");
         } else if (r == 0) {
             if (want[k] != 0) { bad++; }
-            sprintf_s(one, sizeof(one), " %c=NOT_FOUND%s", 'A' + k, want[k] != 0 ? "(UNEXPECTED)" : "");
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=NOT_FOUND%s", 'A' + k, want[k] != 0 ? "(UNEXPECTED)" : "");
         } else {
             bad++;
-            sprintf_s(one, sizeof(one), " %c=INVALID_ANSWER", 'A' + k);
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=INVALID_ANSWER", 'A' + k);
         }
-        strcat_s(ev, evn, one);
+        strncat_s(ev, evn, one, _TRUNCATE);
     }
     return bad != 0 ? 0 : unk != 0 ? -1 : 1;
 }
@@ -5983,7 +5983,12 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
     avb_u64 epoch, gen;
     unsigned k, bad, unk, stop = 0;
     int r;
-    char ev[400], reason[1100], one[64];
+    /* PR #540 review r4755715801: diagnostics of unexpected records must reach the verdict and the owned cleanup. Sized from the full
+     * representable ranges: the longest FIFO_EIGHT token " X=FOUND(WRONG r%u s%u e%u f0x%X g%llu)" is 85 characters (10-digit u32,
+     * 8-digit hex, 20-digit u64), the FIFO_EIGHT aggregate at most 17 + 7 * 85 = 612, a membership aggregate at most 9 * 24 = 216, the
+     * longest reason (FIFO_EIGHT, 612 + 175) 787. Every write here truncates (_TRUNCATE) instead of invoking the secure-CRT
+     * invalid-parameter handler, so even an unforeseen length only shortens the text */
+    char ev[1024], reason[1600], one[128];
 
     ZeroMemory(ref, sizeof(ref));
     ZeroMemory(st, sizeof(st));
@@ -5991,7 +5996,7 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
     query_lookup(h, sent->client_op_id, &q0);
     if (!query_valid(&q0) || q0.q.lookup_result != AVB_TAS_LOOKUP_FOUND || memcmp(&q0.q.lookup, &qa->q.lookup, sizeof(q0.q.lookup)) != 0 ||
         q0.q.context_epoch == 0 || q0.q.generation == 0) {
-        sprintf_s(reason, sizeof(reason), "prerequisite: the committed record A re-read unchanged with a reported pair (query ntstatus 0x%08lX, "
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "prerequisite: the committed record A re-read unchanged with a reported pair (query ntstatus 0x%08lX, "
                   "lookup_result %u, epoch %llu, generation %llu; 0 = not reported): not established, nothing sent",
                   (unsigned long)q0.status, query_valid(&q0) ? q0.q.lookup_result : 0u, query_valid(&q0) ? q0.q.context_epoch : 0ull,
                   query_valid(&q0) ? q0.q.generation : 0ull);
@@ -6018,10 +6023,10 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
         st[k] = fifo_send(h, sent, ids[k], &info[k]);
         if (st[k] == AVB_NTSTATUS_UNAVAILABLE) { unk++; }
         else if (st[k] != (LONG)STATUS_INVALID_DEVICE_STATE || info[k] != 0) { bad++; }
-        sprintf_s(one, sizeof(one), " %c=0x%08lX/%lu", 'A' + k, (unsigned long)st[k], info[k]);
-        strcat_s(ev, sizeof(ev), one);
+        _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=0x%08lX/%lu", 'A' + k, (unsigned long)st[k], info[k]);
+        strncat_s(ev, sizeof(ev), one, _TRUNCATE);
     }
-    sprintf_s(reason, sizeof(reason), "completions (ntstatus/information):%s; each must be exactly 0xC0000184 (STATE_CONFLICT) with information 0",
+    _snprintf_s(reason, sizeof(reason), _TRUNCATE, "completions (ntstatus/information):%s; each must be exactly 0xC0000184 (STATE_CONFLICT) with information 0",
               ev);
     r = bad != 0 ? 0 : unk != 0 ? -1 : 1;
     verdict(fifo_tag(r), "FIFO_FILL", index, did, reason);
@@ -6037,24 +6042,24 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
         r = fifo_fetch(h, ids[k], luid, &got);
         if (r == -1) {
             unk++;
-            sprintf_s(one, sizeof(one), " %c=?", 'A' + k);
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=?", 'A' + k);
         } else if (r != 1) {
             bad++;
-            sprintf_s(one, sizeof(one), " %c=%s", 'A' + k, r == 0 ? "NOT_FOUND" : "INVALID_ANSWER");
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=%s", 'A' + k, r == 0 ? "NOT_FOUND" : "INVALID_ANSWER");
         } else if (k == 0) {
             const BOOL same = memcmp(&got, &ref[0], sizeof(got)) == 0;
             if (!same) { bad++; }
-            sprintf_s(one, sizeof(one), " A=FOUND%s", same ? "(=)" : "(DIFFERS)");
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " A=FOUND%s", same ? "(=)" : "(DIFFERS)");
         } else {
             const BOOL ok = fifo_stale_ok(&got, ids[k], luid, epoch, gen, st[k]);
             if (!ok) { bad++; }
             ref[k] = got;
-            sprintf_s(one, sizeof(one), " %c=FOUND(%s r%u s%u e%u f0x%X g%llu)", 'A' + k, ok ? "ok" : "WRONG", got.result, got.stage,
+            _snprintf_s(one, sizeof(one), _TRUNCATE, " %c=FOUND(%s r%u s%u e%u f0x%X g%llu)", 'A' + k, ok ? "ok" : "WRONG", got.result, got.stage,
                       got.hw_effect, got.op_flags, got.generation_after);
         }
-        strcat_s(ev, sizeof(ev), one);
+        strncat_s(ev, sizeof(ev), one, _TRUNCATE);
     }
-    sprintf_s(reason, sizeof(reason), "%s; A byte-identical to its first retrieval, B..H STATE_CONFLICT 12, stage 5, effect 1, flags 0, "
+    _snprintf_s(reason, sizeof(reason), _TRUNCATE, "%s; A byte-identical to its first retrieval, B..H STATE_CONFLICT 12, stage 5, effect 1, flags 0, "
               "epoch %llu, generation %llu, ntstatus 0xC0000184", ev, epoch, gen);
     r = bad != 0 ? 0 : unk != 0 ? -1 : 1;
     verdict(fifo_tag(r), "FIFO_EIGHT", index, did, reason);
@@ -6069,7 +6074,7 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
         LONG ds = fifo_send(h, sent, ids[1], &di);
         for (k = 0; k < FIFO_IDS; k++) { want[k] = k <= 7 ? 1 : -1; }
         r = fifo_members(h, ids, want, ref, luid, ev, sizeof(ev));
-        sprintf_s(reason, sizeof(reason), "B repeated: ntstatus 0x%08lX information %lu (exactly 0xC000022A, 0 required); afterwards:%s",
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "B repeated: ntstatus 0x%08lX information %lu (exactly 0xC000022A, 0 required); afterwards:%s",
                   (unsigned long)ds, di, ev);
         if ((ds != AVB_NTSTATUS_UNAVAILABLE && (ds != (LONG)STATUS_DUPLICATE_OBJECTID || di != 0)) || r == 0) {
             r = 0;
@@ -6091,7 +6096,7 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
         if (ri == 1) { ref[8] = got; }
         for (k = 0; k < FIFO_IDS; k++) { want[k] = k == 0 ? 0 : k <= 7 ? 1 : -1; }
         r = fifo_members(h, ids, want, ref, luid, ev, sizeof(ev));
-        sprintf_s(reason, sizeof(reason), "I: ntstatus 0x%08lX information %lu (exactly 0xC0000184, 0), its record %s; then%s",
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "I: ntstatus 0x%08lX information %lu (exactly 0xC0000184, 0), its record %s; then%s",
                   (unsigned long)st[8], info[8], ri == 1 ? (iok ? "FOUND with the expected contents" : "FOUND, WRONG contents") :
                   ri == 0 ? "NOT_FOUND" : ri == -1 ? "not measured" : "an invalid answer", ev);
         if ((st[8] != AVB_NTSTATUS_UNAVAILABLE && (st[8] != (LONG)STATUS_INVALID_DEVICE_STATE || info[8] != 0)) || (ri == 1 && !iok) ||
@@ -6112,7 +6117,7 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
     {
         int ra = fifo_fetch(h, ids[0], luid, &got);
         const BOOL aok = ra == 1 && fifo_stale_ok(&got, ids[0], luid, epoch, gen, st[0]);
-        sprintf_s(reason, sizeof(reason), "A's id sent again: ntstatus 0x%08lX information %lu (exactly 0xC0000184, 0: admitted; "
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "A's id sent again: ntstatus 0x%08lX information %lu (exactly 0xC0000184, 0: admitted; "
                   "0xC000022A would be a refused reuse); its record %s (result %u stage %u effect %u flags 0x%X epoch %llu generation %llu; "
                   "the evicted record was COMMITTED 0)", (unsigned long)st[0], info[0],
                   ra == 1 ? (aok ? "FOUND with the expected STATE_CONFLICT contents" : "FOUND, WRONG contents") : ra == 0 ? "NOT_FOUND" :
@@ -6137,14 +6142,14 @@ static void succret_fifo(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
     /* FIFO_MEMBERS: B displaced by the reuse; C..I and the reused A retained */
     for (k = 0; k < FIFO_IDS; k++) { want[k] = k == 1 ? 0 : 1; }
     r = fifo_members(h, ids, want, ref, luid, ev, sizeof(ev));
-    sprintf_s(reason, sizeof(reason), "after the reuse:%s (B NOT_FOUND as the oldest, C..I byte-identical, A the reused record)", ev);
+    _snprintf_s(reason, sizeof(reason), _TRUNCATE, "after the reuse:%s (B NOT_FOUND as the oldest, C..I byte-identical, A the reused record)", ev);
     verdict(fifo_tag(r), "FIFO_MEMBERS", index, did, reason);
 
 pair:
     query_lookup(h, 0, &q1);
     {
         const BOOL after_ok = query_valid(&q1) && q1.q.context_epoch != 0 && q1.q.generation != 0;
-        sprintf_s(reason, sizeof(reason), "pair before B (epoch %llu, generation %llu), after the last lookup (epoch %llu, generation %llu)%s",
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "pair before B (epoch %llu, generation %llu), after the last lookup (epoch %llu, generation %llu)%s",
                   epoch, gen, query_valid(&q1) ? q1.q.context_epoch : 0ull, query_valid(&q1) ? q1.q.generation : 0ull,
                   after_ok ? "; an unchanged pair shows no write-attempted transition (#352 R1 L7), not the absence of register reads" :
                   ": after not measured (reply not valid or 0 = not reported)");
