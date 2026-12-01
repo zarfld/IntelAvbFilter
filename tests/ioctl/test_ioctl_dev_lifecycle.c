@@ -66,6 +66,28 @@
  *   UT-DEV-LIFECYCLE-002-ATTACH-FAILED  phase B setup: FAIL armed for ATTACH, RESTART, INIT_PRE and INIT_HANDLER (every bring-up
  *                  a fresh attach and one INIT_DEVICE make), owned NIC cycle; PASS needs ATTACH and RESTART consumption attributed
  *                  and the adapter enumerable below PTP_READY.
+ *   TC-TASAPI-014-NOT-READY  (#379 TEST-TAS-API-014, Verifies #352; PR #538 readiness admission) only on an adapter advertising
+ *                  INTEL_CAP_TSN_TAS (others: one SKIP_UNSUPPORTED line, not counted), in the phase B state and before instance A's
+ *                  first INIT_DEVICE: this fresh attach's context never completed its basic initialization (the fault point
+ *                  precedes the step that marks it initialized and publishes BAR_MAPPED). Instance A sends one header-valid
+ *                  IOCTL_AVB_TAS_ACTIVATE (HOLD, ACCEPT_UNVERIFIED, the pair of its own query; no PHC exists to place a BaseT, and
+ *                  the schedule is not consulted before readiness, R7 order), then looks its id up. Expected (#352 store decision
+ *                  2026-11-26, recording boundary: an admitted NOT_READY is recorded):
+ *     -PREREQ     instance A's query succeeds for the target and GET_HW_STATE is below BAR_MAPPED. Otherwise FAILED_SETUP and
+ *                 the lines below BLOCKED (nothing sent).
+ *     -STATUS     exactly STATUS_DEVICE_NOT_READY with no output (#365 13.4).
+ *     -ORIGIN     instance A: FOUND.  -DUPLICATE: a handle duplicated from A: FOUND, byte-identical.  -INSTANCE: the
+ *                 independent observer instance on the same adapter: NOT_FOUND, record all 0 (tas_lookup_eval.h).
+ *     -CONTENT    id, luid, result NOT_READY 13, the completion's ntstatus; epoch and generation_after 0 (the refusal ends
+ *                 before the operation observes the metadata: "0 as unobserved").
+ *     -STAGE      operation ACTIVATE 1, stage DEVICE 3, hw_effect NONE 1, op_flags 0, bracket [0, 0].
+ *     -UNCHANGED  across the request and its lookups: no initialization attempt started (the session's next sequence), the
+ *                 hw_state and the query's pair unchanged. The registers are not readable in this state (no MMIO through the
+ *                 query), so an absent register write is shown by these and the record only, not by a register read.
+ *                 Every early setup exit before the request (PRESTATE, REACH, ATTACH-FAILED, instance A) reports all eight lines
+ *                 BLOCKED with the prerequisite that failed; the case is never silently omitted.
+ *   The run starts with a read-only GET_VERSION evidence line: completion status and build flags of the driver that answers
+ *   (Debug flag set, clear, or build unknown when the reply is not complete).
  *   UT-DEV-LIFECYCLE-002-FIRST-STATUS   instance A's first INIT_DEVICE against the published STATUS_DEVICE_HARDWARE_ERROR; the
  *                  actual NTSTATUS and which INIT origins consumed FAIL are recorded (a different status is FAIL, not normalized).
  *   UT-DEV-LIFECYCLE-002-FIRST-NOT-READY  READY is not published after that failure.
@@ -150,6 +172,7 @@
 #include "../../include/avb_ioctl.h"
 #include "../common/avb_ntstatus.h"   /* --init-contract: exact NTSTATUS (Win32 errors are lossy) */
 #include "../../include/avb_init_fault_dbg.h"   /* --init-retry-fault: the Debug-only fault arm and records (#412) */
+#include "tas_lookup_eval.h"                     /* --init-retry-fault TC-TASAPI-014-NOT-READY: the #352 lookup oracle (#379) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -1769,6 +1792,214 @@ static int irf_regs_equal(avb_u32 caps, BOOL ref_valid, const IC_OBS *ref, const
     return now->clk.timinca == ref->clk.timinca && now->clk.tsauxc == ref->clk.tsauxc ? 1 : 0;
 }
 
+/* ---- TC-TASAPI-014-NOT-READY (#379, Verifies #352; PR #538): the readiness refusal of an admitted ACTIVATE is recorded ---- */
+static const char *const g_irf_tas_lines[] = { "TC-TASAPI-014-NOT-READY-PREREQ", "TC-TASAPI-014-NOT-READY-STATUS",
+                                               "TC-TASAPI-014-NOT-READY-ORIGIN", "TC-TASAPI-014-NOT-READY-CONTENT",
+                                               "TC-TASAPI-014-NOT-READY-STAGE", "TC-TASAPI-014-NOT-READY-DUPLICATE",
+                                               "TC-TASAPI-014-NOT-READY-INSTANCE", "TC-TASAPI-014-NOT-READY-UNCHANGED" };
+
+/** An early setup exit before the request: on a TSN_TAS adapter every planned line is BLOCKED with the prerequisite that failed */
+static void irf_tas_not_run(avb_u32 caps, UINT32 index, avb_u16 did, const char *prereq, const char *why)
+{
+    char reason[600];
+
+    if ((caps & INTEL_CAP_TSN_TAS) == 0) {
+        return;
+    }
+    sprintf_s(reason, sizeof(reason), "not executed, no ACTIVATE sent: prerequisite %s FAILED_SETUP: %s", prereq, why);
+    ic_blocked_cases(index, did, reason, g_irf_tas_lines, (int)ARRAYSIZE(g_irf_tas_lines));
+}
+
+/** IOCTL_AVB_TAS_QUERY_HW (version 2) on h with lookup id (0 = none), raw NTSTATUS */
+static LONG irf_tas_query(HANDLE h, avb_u64 lookup, AVB_TAS_QUERY_HW_REQUEST *q, DWORD *got)
+{
+    ZeroMemory(q, sizeof(*q));
+    q->version = AVB_TAS_QUERY_VERSION;
+    q->size = (avb_u32)sizeof(*q);
+    q->lookup_client_op_id = lookup;
+    *got = 0;
+    return avb_ioctl_ntstatus(h, IOCTL_AVB_TAS_QUERY_HW, q, sizeof(*q), q, sizeof(*q), got);
+}
+
+static const char *irf_lk_tag(TAS_LK_OUT o)
+{
+    switch (o) {
+    case TAS_LK_PASS:            return "PASS";
+    case TAS_LK_FAIL:            return "FAIL";
+    case TAS_LK_NOT_IMPLEMENTED: return "SKIP_NOT_IMPLEMENTED";
+    case TAS_LK_UNSUPPORTED:     return "SKIP_UNSUPPORTED";
+    default:                     return "INCONCLUSIVE";
+    }
+}
+
+/** One lookup line: the instance's reply judged by tas_lookup_eval.h, with what it returned */
+static TAS_LK_OUT irf_tas_lookup_line(const char *check, HANDLE h, avb_u64 op, avb_u64 luid, BOOL originating, UINT32 index,
+                                      avb_u16 did, AVB_TAS_QUERY_HW_REQUEST *q)
+{
+    DWORD got = 0;
+    LONG st = irf_tas_query(h, op, q, &got);
+    TAS_LK_OUT o = tas_lk_reply(st != AVB_NTSTATUS_UNAVAILABLE, st, got, q, luid, TRUE, originating);
+    char reason[320];
+
+    sprintf_s(reason, sizeof(reason), "%s: ntstatus=0x%08lX information=%lu net_luid=0x%016llX lookup_result %u (FOUND 2, NOT_FOUND 3), "
+              "record %s", originating ? "originating open instance A (or a handle duplicated from it)" :
+              "independent open instance, same adapter", (unsigned long)st, got, st == 0 ? q->net_luid : 0ull,
+              st == 0 ? q->lookup_result : 0u, st == 0 && tas_lk_record_zero(&q->lookup) ? "all 0" : "non-zero");
+    ic_verdict(irf_lk_tag(o), check, index, did, reason);
+    return o;
+}
+
+/** The pieces of state that must not change: the fault session's next sequence (an initialization attempt would take one),
+ *  hw_state and the query's pair, each with its own validity */
+typedef struct {
+    BOOL arm_ok, hs_ok, q_ok;
+    avb_u32 next_seq, hs, hw_read;
+    avb_u64 epoch, generation;
+} IRF_TAS_STILL;
+
+static void irf_tas_still(HKEY k, HANDLE hO, avb_u64 luid, IRF_TAS_STILL *s)
+{
+    AVB_INITFAULT_ARM a;
+    AVB_TAS_QUERY_HW_REQUEST q;
+    DWORD got = 0;
+    LONG st;
+
+    ZeroMemory(s, sizeof(*s));
+    s->arm_ok = irf_read_arm(k, &a);
+    s->next_seq = s->arm_ok ? a.next_seq : 0u;
+    s->hs_ok = irf_hw_state(hO, &s->hs);
+    st = irf_tas_query(hO, 0, &q, &got);
+    s->q_ok = st == 0 && got == (DWORD)sizeof(q) && q.net_luid == luid;
+    if (s->q_ok) {
+        s->hw_read = q.hw_read;
+        s->epoch = q.context_epoch;
+        s->generation = q.generation;
+    }
+}
+
+/** TC-TASAPI-014-NOT-READY on instance hA (the request's originating instance) and the independent observer hO, both bound to
+ *  the target in the phase B state, before hA's first INIT_DEVICE */
+static void irf_tas_not_ready(HANDLE hA, HANDLE hO, HKEY k, const AVB_ADAPTER_IDENTITY_REQUEST *id)
+{
+    const UINT32 index = id->index;
+    const avb_u16 did = id->device_id;
+    AVB_TAS_QUERY_HW_REQUEST q0, qa, qd, qi;
+    AVB_TAS_OP_REQUEST op;
+    IRF_TAS_STILL s0, s1;
+    TAS_LK_EXPECT x;
+    TAS_LK_CONTENT c;
+    TAS_LK_OUT oa;
+    LARGE_INTEGER t;
+    HANDLE hD = NULL;
+    DWORD got = 0;
+    LONG st, sq;
+    avb_u32 hs = 0;
+    BOOL hs_ok;
+    unsigned i;
+    char reason[600];
+
+    /* PREREQ: the state is measured on the instances themselves; nothing is sent unless it holds */
+    sq = irf_tas_query(hA, 0, &q0, &got);
+    hs_ok = irf_hw_state(hA, &hs);
+    sprintf_s(reason, sizeof(reason), "instance A query ntstatus=0x%08lX information=%lu net_luid=0x%016llX (target 0x%016llX) hw_read %u "
+              "epoch %llu generation %llu tier_hold %u; GET_HW_STATE %s %u (must be below BAR_MAPPED %u: the basic initialization of "
+              "this fresh attach did not complete, so the context is not initialized)", (unsigned long)sq, got,
+              sq == 0 ? q0.net_luid : 0ull, id->net_luid, sq == 0 ? q0.hw_read : 0u, sq == 0 ? q0.context_epoch : 0ull,
+              sq == 0 ? q0.generation : 0ull, sq == 0 ? q0.limits.tier_hold : 0u, hs_ok ? "ok" : "FAILED", hs, (unsigned)AVB_HW_BAR_MAPPED);
+    if (sq != 0 || got != (DWORD)sizeof(q0) || q0.net_luid != id->net_luid || !hs_ok || hs >= AVB_HW_BAR_MAPPED) {
+        ic_verdict("FAILED_SETUP", g_irf_tas_lines[0], index, did, reason);
+        ic_blocked_cases(index, did, "the uninitialized bound TAS-capable state was not shown: nothing was sent", g_irf_tas_lines + 1,
+                         (int)ARRAYSIZE(g_irf_tas_lines) - 1);
+        return;
+    }
+    ic_verdict("PASS", g_irf_tas_lines[0], index, did, reason);
+
+    irf_tas_still(k, hO, id->net_luid, &s0);
+    ZeroMemory(&op, sizeof(op));
+    QueryPerformanceCounter(&t);
+    op.version = AVB_TAS_OP_VERSION;
+    op.size = (avb_u32)sizeof(op);
+    op.net_luid = id->net_luid;
+    op.client_op_id = ((avb_u64)GetCurrentProcessId() << 40) ^ (avb_u64)t.QuadPart ^ 0x4E52ull;   /* non-zero, unique per run */
+    if (op.client_op_id == 0) { op.client_op_id = 1; }
+    op.expected_generation = q0.generation;
+    op.context_epoch = q0.context_epoch;
+    op.flags = AVB_TAS_F_ACCEPT_UNVERIFIED;
+    op.pre_activation = AVB_TAS_PRE_HOLD;
+    op.schedule.base_time_ns = 0;            /* no running PHC: no future BaseT can be placed; not consulted before readiness */
+    op.schedule.cycle_ns = 1000000000u;      /* the --hold schedule of test_tas_activate: 1 s cycle, windows 200..400 ms */
+    for (i = 0; i < AVB_TAS_QUEUES; i++) {
+        op.schedule.queue[i].start_ns = 200000000u;
+        op.schedule.queue[i].end_ns = 400000000u;
+        op.schedule.queue[i].max_frame_bytes = 1538u;
+    }
+    printf("    [EVIDENCE] TC-TASAPI-014-NOT-READY request on instance A: op=0x%016llX luid=0x%016llX pre=HOLD flags=0x%X "
+           "debug_fault=0 gen=%llu epoch=%llu\n", op.client_op_id, op.net_luid, op.flags, op.expected_generation, op.context_epoch);
+    st = avb_ioctl_ntstatus(hA, IOCTL_AVB_TAS_ACTIVATE, &op, sizeof(op), &op, sizeof(op), &got);
+    ic_status_line("TC-TASAPI-014-NOT-READY", index, did, st, got, (LONG)STATUS_DEVICE_NOT_READY, TRUE);
+
+    oa = irf_tas_lookup_line(g_irf_tas_lines[2], hA, op.client_op_id, id->net_luid, TRUE, index, did, &qa);
+    if (oa == TAS_LK_PASS && qa.lookup_result == AVB_TAS_LOOKUP_FOUND) {
+        const AVB_TAS_OP_RECORD *r = &qa.lookup;
+        ZeroMemory(&x, sizeof(x));
+        x.client_op_id = op.client_op_id;
+        x.net_luid = op.net_luid;
+        x.outcome_known = TRUE;
+        x.result = AVB_TAS_ACT_NOT_READY;
+        x.operation = TAS_LK_X_OP_ACTIVATE;
+        x.stage = TAS_LK_X_STAGE_DEVICE;
+        x.hw_effect = TAS_LK_X_EFFECT_NONE;
+        x.op_flags = 0u;
+        x.ntstatus_known = st != AVB_NTSTATUS_UNAVAILABLE;
+        x.ntstatus = st;
+        c = tas_lk_content(r, &x);   /* epoch/generation expected 0: compared below, the evaluator treats 0 as not established */
+        {
+            TAS_LK_OUT o = tas_lk_content_out(c, TAS_LK_IDENTITY & ~(TAS_LK_F_EPOCH | TAS_LK_F_GEN));
+            if (r->context_epoch != 0 || r->generation_after != 0) { o = TAS_LK_FAIL; }
+            sprintf_s(reason, sizeof(reason), "differing 0x%X, not established 0x%X (0x1 id, 0x2 luid, 0x10 result, 0x20 ntstatus); expected "
+                      "op 0x%016llX luid 0x%016llX epoch 0 generation_after 0 (unobserved) result %u ntstatus 0x%08lX; record op 0x%016llX "
+                      "luid 0x%016llX epoch %llu generation_after %llu result %u ntstatus 0x%08lX", c.mismatch & TAS_LK_IDENTITY,
+                      c.unmeasured & TAS_LK_IDENTITY & ~(TAS_LK_F_EPOCH | TAS_LK_F_GEN), x.client_op_id, x.net_luid, x.result,
+                      (unsigned long)x.ntstatus, r->client_op_id, r->net_luid, r->context_epoch, r->generation_after, r->result,
+                      (unsigned long)r->ntstatus);
+            ic_verdict(irf_lk_tag(o), g_irf_tas_lines[3], index, did, reason);
+        }
+        sprintf_s(reason, sizeof(reason), "differing 0x%X, not established 0x%X (0x40 operation, 0x80 stage, 0x100 hw_effect, 0x200 op_flags, "
+                  "0x400 bracket without its validity bit or reversed); expected operation 1 stage 3 hw_effect 1 op_flags 0x0 (#352 decision "
+                  "2026-11-26); record operation %u stage %u hw_effect %u op_flags 0x%X bracket [%llu, %llu]", c.mismatch & TAS_LK_FIELDS,
+                  c.unmeasured & TAS_LK_FIELDS, r->operation, r->stage, r->hw_effect, r->op_flags, r->phc_before_commit_ns,
+                  r->phc_after_commit_ns);
+        ic_verdict(irf_lk_tag(tas_lk_content_out(c, TAS_LK_FIELDS)), g_irf_tas_lines[4], index, did, reason);
+    } else {
+        ic_verdict("BLOCKED", g_irf_tas_lines[3], index, did, "no record retrieved on the originating open instance (see ORIGIN)");
+        ic_verdict("BLOCKED", g_irf_tas_lines[4], index, did, "no record retrieved on the originating open instance (see ORIGIN)");
+    }
+
+    if (!DuplicateHandle(GetCurrentProcess(), hA, GetCurrentProcess(), &hD, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        sprintf_s(reason, sizeof(reason), "DuplicateHandle failed (error %lu): not measured", GetLastError());
+        ic_verdict("INCONCLUSIVE", g_irf_tas_lines[5], index, did, reason);
+    } else {
+        TAS_LK_OUT od = irf_tas_lookup_line(g_irf_tas_lines[5], hD, op.client_op_id, id->net_luid, TRUE, index, did, &qd);
+        if (od == TAS_LK_PASS && oa == TAS_LK_PASS && memcmp(&qd.lookup, &qa.lookup, sizeof(qa.lookup)) != 0) {
+            ic_verdict("FAIL", g_irf_tas_lines[5], index, did, "FOUND, but the record differs from the one instance A retrieved");
+        }
+        CloseHandle(hD);
+    }
+    (void)irf_tas_lookup_line(g_irf_tas_lines[6], hO, op.client_op_id, id->net_luid, FALSE, index, did, &qi);
+
+    irf_tas_still(k, hO, id->net_luid, &s1);
+    {
+        const BOOL measured = s0.arm_ok && s1.arm_ok && s0.hs_ok && s1.hs_ok && s0.q_ok && s1.q_ok;
+        const BOOL changed = (s0.arm_ok && s1.arm_ok && s0.next_seq != s1.next_seq) || (s0.hs_ok && s1.hs_ok && s0.hs != s1.hs) ||
+                             (s0.q_ok && s1.q_ok && (s0.epoch != s1.epoch || s0.generation != s1.generation));
+        sprintf_s(reason, sizeof(reason), "initialization attempts: next sequence %u -> %u (%s); hw_state %u -> %u (%s); query pair (%llu, %llu) "
+                  "-> (%llu, %llu) (%s), hw_read %u -> %u (registers not readable in this state: no register-level observation)",
+                  s0.next_seq, s1.next_seq, s0.arm_ok && s1.arm_ok ? "read" : "NOT READ", s0.hs, s1.hs, s0.hs_ok && s1.hs_ok ? "read" : "NOT READ",
+                  s0.epoch, s0.generation, s1.epoch, s1.generation, s0.q_ok && s1.q_ok ? "read" : "NOT READ", s0.hw_read, s1.hw_read);
+        ic_verdict(changed ? "FAIL" : measured ? "PASS" : "INCONCLUSIVE", g_irf_tas_lines[7], index, did, reason);
+    }
+}
+
 static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_ADAPTER_IDENTITY_REQUEST *all, UINT32 nall)
 {
     static const char *const deps[] = { "UT-DEV-LIFECYCLE-002-REACH", "UT-DEV-LIFECYCLE-002-ATTACH-FAILED",
@@ -1793,7 +2024,7 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     unsigned __int64 session = 0;
     DEVINST inst = 0;
     HKEY k = NULL;
-    BOOL created = FALSE, have_ref = FALSE, ref_valid = FALSE, mutated = FALSE, clear_ok = TRUE;
+    BOOL created = FALSE, have_ref = FALSE, ref_valid = FALSE, mutated = FALSE, clear_ok = TRUE, tas_done = FALSE;
     HANDLE hO = INVALID_HANDLE_VALUE, hA = INVALID_HANDLE_VALUE, hB = INVALID_HANDLE_VALUE;
     avb_u32 hs = 0;
     DWORD got = 0;
@@ -1815,6 +2046,7 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     if (!irf_devinst(id->net_luid, &inst)) {
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-PRESTATE", index, did, "setup failed: cannot resolve the device node the owned NIC cycle needs; no initialization was attempted");
         ic_blocked_cases(index, did, not_run, deps, (int)ARRAYSIZE(deps));
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-PRESTATE", "cannot resolve the device node the owned NIC cycle needs");
         printf("    [COVERAGE] UT-DEV-LIFECYCLE-002 not covered on adapter:%u did=0x%04X (setup failed)\n", index, did);
         return;
     }
@@ -1824,6 +2056,7 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     if (k == NULL) {
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-PRESTATE", index, did, "setup failed: cannot open the driver Parameters key for the fault arm; no initialization was attempted");
         ic_blocked_cases(index, did, not_run, deps, (int)ARRAYSIZE(deps));
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-PRESTATE", "cannot open the driver Parameters key for the fault arm");
         printf("    [COVERAGE] UT-DEV-LIFECYCLE-002 not covered on adapter:%u did=0x%04X (setup failed)\n", index, did);
         return;
     }
@@ -1840,6 +2073,7 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
                   !clear_ok ? "stale fault values could not be removed and verified absent" : "the target is not READY before the scenario");
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-PRESTATE", index, did, reason);
         ic_blocked_cases(index, did, not_run, deps, (int)ARRAYSIZE(deps));
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-PRESTATE", reason);
         printf("    [COVERAGE] UT-DEV-LIFECYCLE-002 not covered on adapter:%u did=0x%04X (setup failed)\n", index, did);
         if (hO != INVALID_HANDLE_VALUE) { CloseHandle(hO); }
         RegCloseKey(k);
@@ -1858,6 +2092,7 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     if (oth0 == NULL || oth1 == NULL || oth_ready == NULL) {
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-PRESTATE", index, did, "setup failed: cannot allocate the other adapters' baseline storage; no initialization was attempted");
         ic_blocked_cases(index, did, not_run, deps, (int)ARRAYSIZE(deps));
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-PRESTATE", "cannot allocate the other adapters' baseline storage");
         printf("    [COVERAGE] UT-DEV-LIFECYCLE-002 not covered on adapter:%u did=0x%04X (setup failed)\n", index, did);
         free(oth0); free(oth1); free(oth_ready);
         RegCloseKey(k);
@@ -1886,6 +2121,8 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
         (void)irf_print_records(k, session, "phase A", rec, present);
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-REACH", index, did, "arm, owned NIC cycle or the return with OBSERVE consumed and FilterRestart's attempt recorded did not complete");
         ic_blocked_cases(index, did, "the mechanism was not shown to reach the fault point", deps + 1, (int)ARRAYSIZE(deps) - 1);
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-REACH", "arm, owned NIC cycle or the return with OBSERVE consumed did not complete");
+        tas_done = TRUE;
         goto cleanup;
     }
     (void)irf_print_records(k, session, "phase A", rec, present);
@@ -1895,6 +2132,8 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
                   session, irf_attributed(&arm, 0, id->net_luid, rec, present), hO != INVALID_HANDLE_VALUE && irf_hw_ready(&r0, &r1));
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-REACH", index, did, reason);
         ic_blocked_cases(index, did, "the mechanism was not shown to reach the fault point", deps + 1, (int)ARRAYSIZE(deps) - 1);
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-REACH", reason);
+        tas_done = TRUE;
         goto cleanup;
     }
     have_ref = TRUE;   /* r1: a normally attached adapter, the reference for the final state */
@@ -1910,6 +2149,8 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     if (!irf_drain_clear(k, "end of phase A")) {
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-ATTACH-FAILED", index, did, "phase A's session could not be drained and cleared");
         ic_blocked_cases(index, did, "phase B was not started", deps + 2, (int)ARRAYSIZE(deps) - 2);
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-ATTACH-FAILED", "phase A's session could not be drained and cleared");
+        tas_done = TRUE;
         goto cleanup;
     }
     if (!irf_arm(id->net_luid, fail_act, ARRAYSIZE(fail_act), &session) || !irf_cycle(inst) ||
@@ -1917,6 +2158,8 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
         (void)irf_print_records(k, session, "phase B attach", rec, present);
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-ATTACH-FAILED", index, did, "arm, owned NIC cycle or the return with ATTACH and RESTART consumed did not complete");
         ic_blocked_cases(index, did, "no failed adapter initialization was established", deps + 2, (int)ARRAYSIZE(deps) - 2);
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-ATTACH-FAILED", "arm, owned NIC cycle or the return with ATTACH and RESTART consumed did not complete");
+        tas_done = TRUE;
         goto cleanup;
     }
     (void)irf_print_records(k, session, "phase B attach", rec, present);
@@ -1928,6 +2171,8 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
                   (unsigned)AVB_HW_PTP_READY);
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-ATTACH-FAILED", index, did, reason);
         ic_blocked_cases(index, did, "no failed adapter initialization was established", deps + 2, (int)ARRAYSIZE(deps) - 2);
+        irf_tas_not_run(caps, index, did, "UT-DEV-LIFECYCLE-002-ATTACH-FAILED", reason);
+        tas_done = TRUE;
         goto cleanup;
     }
     sprintf_s(reason, sizeof(reason), "ATTACH and RESTART initialization failed by the armed fault (records seq=%u, seq=%u); adapter "
@@ -1939,7 +2184,17 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     if (hA == INVALID_HANDLE_VALUE) {
         ic_verdict("FAILED_SETUP", "UT-DEV-LIFECYCLE-002-FIRST-STATUS", index, did, "cannot open instance A bound to the target");
         ic_blocked_cases(index, did, "instance A was not opened", deps + 3, (int)ARRAYSIZE(deps) - 3);
+        irf_tas_not_run(caps, index, did, "instance A (UT-DEV-LIFECYCLE-002-FIRST-STATUS)", "cannot open instance A bound to the target");
+        tas_done = TRUE;
         goto cleanup;
+    }
+    /* TC-TASAPI-014-NOT-READY (#379, PR #538): instance A's ACTIVATE and its lookup, before its first INIT_DEVICE */
+    if ((caps & INTEL_CAP_TSN_TAS) != 0) {
+        irf_tas_not_ready(hA, hO, k, id);
+        tas_done = TRUE;
+    } else {
+        printf("[SKIP_UNSUPPORTED] TC-TASAPI-014-NOT-READY/adapter:%u did=0x%04X: adapter does not advertise INTEL_CAP_TSN_TAS: no "
+               "ACTIVATE sent (not counted)\n", index, did);
     }
     st1 = ic_init(hA, &got);
     nrec = irf_print_records(k, session, "after instance A's first INIT_DEVICE", rec, present);
@@ -2039,6 +2294,10 @@ static void irf_run_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_AD
     }
 
 cleanup:
+    if ((caps & INTEL_CAP_TSN_TAS) != 0 && !tas_done) {
+        ic_blocked_cases(index, did, "the phase B state (attach initialization failed, instance A bound) was not established: no ACTIVATE "
+                         "was sent", g_irf_tas_lines, (int)ARRAYSIZE(g_irf_tas_lines));
+    }
     /* ---- Cleanup (test-owned) and UT-DEV-LIFECYCLE-002-FINAL ---- */
     if (hA != INVALID_HANDLE_VALUE) { CloseHandle(hA); }
     if (hB != INVALID_HANDLE_VALUE) { CloseHandle(hB); }
@@ -2127,6 +2386,19 @@ static int run_init_retry_fault(void)
         printf("[FAILED_SETUP] UT-DEV-LIFECYCLE-002-DISCOVERY: cannot open %s (error %lu); no adapter tested\n", DEVICE_PATH_PRIMARY,
                GetLastError());
         return 1;
+    }
+    {   /* read-only: which build answers (the file on disk is not the image that runs); a missing reply leaves it unknown */
+        IOCTL_VERSION v;
+        DWORD vgot = 0;
+        LONG vst;
+        BOOL complete_reply;
+        ZeroMemory(&v, sizeof(v));
+        vst = avb_ioctl_ntstatus(h, IOCTL_AVB_GET_VERSION, &v, sizeof(v), &v, sizeof(v), &vgot);
+        complete_reply = vst == 0 && vgot == (DWORD)sizeof(v);
+        printf("    [EVIDENCE] live driver GET_VERSION: ntstatus=0x%08lX information=%lu version %u.%u build %u revision %u flags=0x%04X -> %s\n",
+               (unsigned long)vst, vgot, v.Major, v.Minor, v.Build, v.Revision, v.Flags,
+               !complete_reply ? "build unknown (no complete reply)" :
+               (v.Flags & AVB_VERSION_FLAG_DEBUG_BUILD) ? "Debug build" : "Release build (Debug flag clear)");
     }
     if (ic_identity(h, 0, &first)) {
         count = first.count;

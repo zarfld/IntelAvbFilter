@@ -18,6 +18,7 @@ Abstract:
 /* Share IOCTL ABI (codes and request structs) with user-mode */
 #include "include/avb_ioctl.h"
 #include "src/avb_tas_retained.h"         /* AVB_TAS_RETAINED: the retained commit of an adapter context (#350) */
+#include "src/avb_tas_op_store.h"         /* AVB_TAS_OP_STORE: the completed ACTIVATE records of an open instance (#352) */
 #include "include/avb_init_fault_dbg.h"   /* #412: shared layout of the Debug-only initialization fault mechanism */
 
 // Intel constants
@@ -423,8 +424,8 @@ typedef struct _AVB_DEVICE_CONTEXT {
  * one per open instance of the control device, i.e. per file object (duplicated or inherited handles share it). Allocated at
  * IRP_MJ_CREATE (CREATE fails with STATUS_INSUFFICIENT_RESOURCES without it), held in FileObject->FsContext2, freed at
  * IRP_MJ_CLOSE only (never at IRP_MJ_CLEANUP: cleanup and cancellation stay with #401). FileObject->FsContext keeps the
- * adapter binding set by OPEN_ADAPTER. It holds this instance's INIT_DEVICE success marker (#404 part 2); #352's operation
- * records are placed here later.
+ * adapter binding set by OPEN_ADAPTER. It holds this instance's INIT_DEVICE success marker (#404 part 2) and #352's operation
+ * records (store decision 2026-11-26).
  */
 #define AVB_OPEN_INSTANCE_TAG 'AvbO'
 
@@ -432,6 +433,13 @@ typedef struct _AVB_OPEN_INSTANCE {
     /* 1 after this open instance's successful IOCTL_AVB_INIT_DEVICE, else 0; set only under the adapter's initialization
      * ownership (AVB_DEVICE_CONTEXT.init_owner) and before it is released. Interlocked access only */
     volatile LONG init_succeeded;
+
+    /* #352: the completed IOCTL_AVB_TAS_ACTIVATE records and the active id reservations of this instance. tas_store_lock (initialized
+     * at IRP_MJ_CREATE) guards tas_store; it is held only for one avb_tas_store_* call (step 1b reservation, publication, lookup copy),
+     * never across the adapter claim, the adapter locks, MMIO, a wait or logging. Freed with the instance at IRP_MJ_CLOSE, when no IRP
+     * of the instance is outstanding */
+    KSPIN_LOCK tas_store_lock;
+    AVB_TAS_OP_STORE tas_store;
 } AVB_OPEN_INSTANCE, *PAVB_OPEN_INSTANCE;
 
 /*========================================================================

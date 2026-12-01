@@ -489,12 +489,15 @@ static __inline void i226_tas_op_hold(const I226_TAS_IO *io, const AVB_TAS_SCHED
     f.restoring = 0;
     f.restore_writes = 0;
 
-    /* Step 6 */
+    /* Step 6. out->stage: the #352 record's deciding stage (AVB_TAS_REC_STAGE_*), set before each step can decide */
+    out->stage = AVB_TAS_REC_STAGE_SCHEDULE;
     out->result = i226_tas_op_validate(s, link_mbps);
     if (out->result != AVB_TAS_ACT_COMMITTED) {
         return;
     }
     /* Step 7: PHC read and the published minimum BaseT margin (TAS-DR-08; 100 ms enforced, NOT_ESTABLISHED, D.3) */
+    out->stage = AVB_TAS_REC_STAGE_MARGIN;
+    out->read_attempted = 1;
     if (io->phc(io->ctx, &phc) != 0) {
         out->result = AVB_TAS_ACT_READ_FAILED;
         return;
@@ -506,6 +509,7 @@ static __inline void i226_tas_op_hold(const I226_TAS_IO *io, const AVB_TAS_SCHED
     }
     /* Step 8: feature and tier policy. Strict (TAS-DR-09) is not implemented (D-D: NOT_IMPLEMENTED, acceptance does not
      * enable it); the HOLD tier is IMPLEMENTED_UNVERIFIED, so it executes only under explicit acceptance (#365 R4) */
+    out->stage = AVB_TAS_REC_STAGE_POLICY;
     for (q = 0; q < AVB_TAS_QUEUES; q++) {
         strict |= s->queue[q].flags & (AVB_TAS_Q_STRICT_END | AVB_TAS_Q_STRICT_CYCLE);
     }
@@ -518,6 +522,7 @@ static __inline void i226_tas_op_hold(const I226_TAS_IO *io, const AVB_TAS_SCHED
         return;
     }
     /* Step 9: the record and readable clean hardware */
+    out->stage = AVB_TAS_REC_STAGE_PRESTATE;
     if (armed) {
         out->result = AVB_TAS_ACT_NOT_CLEAN;
         return;
@@ -535,6 +540,7 @@ static __inline void i226_tas_op_hold(const I226_TAS_IO *io, const AVB_TAS_SCHED
     /* The D-8 writes (#365 13.5): TQAVCTRL (transmit mode, enhanced QAV, other bits preserved), STQTq then ENDQTq, QBVCYCLET_S,
      * QBVCYCLET; the R8 PHC recheck; BASET_H; BASET_L (commit). attempted counts the registers whose write was attempted, in
      * saved[] order, which is this write order */
+    out->stage = AVB_TAS_REC_STAGE_SCHEDULE_WRITE;
     out->write_attempted = 1;
     mode = saved[0].old_value | (avb_u32)I226_TQAVCTRL_TRANSMIT_MODE_MASK | (avb_u32)I226_TQAVCTRL_ENHANCED_QAV_MASK;
     attempted = 1;
@@ -560,12 +566,21 @@ static __inline void i226_tas_op_hold(const I226_TAS_IO *io, const AVB_TAS_SCHED
     if (i226_tas_op_write(&f, I226_QBVCYCLET, I226_TAS_FIELD(I226_QBVCYCLET, QBV_CYCLE_TIME, s->cycle_ns)) != 0) {
         goto rollback;
     }
-    /* R8: PHC re-read immediately before the BaseT commit writes; BaseT must still satisfy the margin, else no commit */
-    if (io->phc(io->ctx, &recheck) != 0 || s->base_time_ns < recheck || s->base_time_ns - recheck < min_margin_ns) {
+    /* R8: PHC re-read immediately before the BaseT commit writes; BaseT must still satisfy the margin, else no commit. A sample read
+     * is kept with its validity also when the margin then fails (#352 record) */
+    out->stage = AVB_TAS_REC_STAGE_PHC_RECHECK;
+    if (io->phc(io->ctx, &recheck) != 0) {
         out->result = i226_tas_op_rollback(&f, saved, attempted);   /* no write failed: failed_write stays 0 */
         return;
     }
     out->phc_recheck_ns = recheck;   /* t0 of the commit bracket (#350) */
+    out->phc_recheck_valid = 1;
+    if (s->base_time_ns < recheck || s->base_time_ns - recheck < min_margin_ns) {
+        out->result = i226_tas_op_rollback(&f, saved, attempted);   /* no write failed: failed_write stays 0 */
+        return;
+    }
+    out->stage = AVB_TAS_REC_STAGE_COMMIT_WRITE;
+    out->commit_attempted = 1;
     attempted++;
     if (i226_tas_op_write(&f, I226_BASET_H, (avb_u32)(s->base_time_ns / NSEC_PER_SEC)) != 0) {
         goto rollback;
@@ -577,15 +592,21 @@ static __inline void i226_tas_op_hold(const I226_TAS_IO *io, const AVB_TAS_SCHED
 
     /* Committed. R5: the post-commit PHC classifies the commit; a missing or late reading never rolls a schedule back */
     out->acceptance_acted = (flags & AVB_TAS_F_ACCEPT_UNVERIFIED) != 0 && i226_tas_tier_hold() == AVB_TAS_TIER_IMPLEMENTED_UNVERIFIED;
+    out->stage = AVB_TAS_REC_STAGE_POST_COMMIT_PHC;
     if (io->phc(io->ctx, &after) != 0) {
         out->result = AVB_TAS_ACT_COMMITTED_UNTIMED;
     } else {
         out->phc_at_commit_ns = after;
+        out->phc_after_valid = 1;
         out->result = after >= s->base_time_ns ? AVB_TAS_ACT_BASE_PASSED : AVB_TAS_ACT_COMMITTED;
     }
-    /* R8 read-back after the commit and its classification: a failed read or a mismatch overrides it, with no second commit */
+    /* R8 read-back after the commit and its classification: a failed read or a mismatch overrides it, with no second commit. A clean
+     * COMMITTED ends at READBACK; BASE_PASSED and COMMITTED_UNTIMED stay decided by the post-commit PHC (#352 record) */
     if (i226_tas_op_readback(io, s) != 0) {
+        out->stage = AVB_TAS_REC_STAGE_READBACK;
         out->result = AVB_TAS_ACT_FAILED_NOT_RESTORED;
+    } else if (out->result == AVB_TAS_ACT_COMMITTED) {
+        out->stage = AVB_TAS_REC_STAGE_READBACK;
     }
     return;
 

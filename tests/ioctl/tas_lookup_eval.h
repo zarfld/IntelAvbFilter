@@ -1,8 +1,9 @@
 /* tas_lookup_eval.h - one #352 operation-record lookup through IOCTL_AVB_TAS_QUERY_HW, and the record it returns (TC-TASAPI-014, #379).
  * Pure: no I/O.
  *
- * Used by tests/hardware/test_tas_activate.c (--failure-retrieval) and checked offline by tests/unit/test_tas_restore_contract.c
- * (TC-MOCK-081). The offline check is test logic only, never a lookup on hardware.
+ * Used by tests/hardware/test_tas_activate.c (--failure-retrieval) and tests/ioctl/test_ioctl_dev_lifecycle.c (--init-retry-fault,
+ * TC-TASAPI-014-NOT-READY), and checked offline by tests/unit/test_tas_restore_contract.c (TC-MOCK-081). The offline check is test
+ * logic only, never a lookup on hardware.
  *
  * Published rules:
  *   - #365 12.1: the query's inputs are version, size and lookup_client_op_id. A bound adapter without INTEL_CAP_TSN_TAS is refused
@@ -97,6 +98,7 @@ static __inline TAS_LK_OUT tas_lk_reply(BOOL captured, LONG status, DWORD got, c
 /* The record encodings accepted on #352 (comment 7197749021, 2026-11-26), transcribed here as the test's own oracle. The driver's SSOT
  * symbols in avb_ioctl.h are cross-checked below once they exist; until then nothing here depends on the implementation */
 #define TAS_LK_X_OP_ACTIVATE            1u
+#define TAS_LK_X_STAGE_DEVICE           3u   /* capability, operation or readiness */
 #define TAS_LK_X_STAGE_METADATA         5u
 #define TAS_LK_X_STAGE_SCHEDULE_WRITE  11u
 #define TAS_LK_X_STAGE_POST_COMMIT_PHC 14u
@@ -112,6 +114,7 @@ static __inline TAS_LK_OUT tas_lk_reply(BOOL captured, LONG status, DWORD got, c
 #define TAS_LK_X_FLAG_PHC_AFTER_VALID   0x20u
 #ifdef AVB_TAS_REC_STAGE_SCHEDULE_WRITE   /* the implementation's SSOT symbols, when declared, must carry the published values */
 C_ASSERT(AVB_TAS_REC_OP_ACTIVATE == TAS_LK_X_OP_ACTIVATE);
+C_ASSERT(AVB_TAS_REC_STAGE_DEVICE == TAS_LK_X_STAGE_DEVICE);
 C_ASSERT(AVB_TAS_REC_STAGE_METADATA == TAS_LK_X_STAGE_METADATA);
 C_ASSERT(AVB_TAS_REC_STAGE_SCHEDULE_WRITE == TAS_LK_X_STAGE_SCHEDULE_WRITE);
 C_ASSERT(AVB_TAS_REC_STAGE_POST_COMMIT_PHC == TAS_LK_X_STAGE_POST_COMMIT_PHC);
