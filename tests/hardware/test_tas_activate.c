@@ -381,6 +381,42 @@
  *                          INCONCLUSIVE, never PASS. Record retention is not schedule state: the committed schedule stays until the
  *                          owned cleanup; an evicted record is no evidence about the adapter. Not covered: active reservations,
  *                          concurrent publication order, rebinding, outstanding-request lifetime, other adapters.
+ *              INFLIGHT_HELD, INFLIGHT_DUP, INFLIGHT_ORIGINAL  duplicate refusal while the original is in flight (#352 store
+ *                          decision 2026-11-26 item 3: a duplicate of an active reservation is refused without touching it). After the
+ *                          FIFO lines, on a new open instance O of the same adapter and binding opened with FILE_FLAG_OVERLAPPED: the I/O
+ *                          manager serializes the requests of a synchronous file object, so only through handles sharing an
+ *                          asynchronous one can a second request reach the driver while the first is still in its handler. Debug only
+ *                          (#505 hold control, as META-002): a PHC_OFFSET_ADJUST of +1 us is held with the TAS metadata order lock; the
+ *                          original (the request as first sent with a new id: stale, so decided only under that lock, nothing
+ *                          programmed) is admitted on O and waits; the identical request is then sent through a handle duplicated from O.
+ *                INFLIGHT_HELD      the overlap, from the control's markers and the order of the test's own calls: the original's
+ *                                   arrival marker (set only for an admitted request, after its reservation) observed while the hold
+ *                                   is on; the first call after the duplicate returned still shows the hold on, no hold end and the
+ *                                   original unfinished; the hold began before the arrival; finally RELEASED with the original's result
+ *                                   STATE_CONFLICT (decided only under the lock, so published after the hold ended) in the same
+ *                                   context. Anything not observed: INCONCLUSIVE, never PASS.
+ *                INFLIGHT_DUP       the duplicate: exactly STATUS_DUPLICATE_OBJECTID, Information 0; any other completion is FAIL;
+ *                                   refused while the overlap is not established: INCONCLUSIVE (it may have met a retained record).
+ *                INFLIGHT_ORIGINAL  the original after the release: exactly 0xC0000184, Information 0; its id FOUND through the
+ *                                   duplicated handle (O's store) with the stale-generation contents and its own completion's NTSTATUS
+ *                                   (so the retrieved record carries the original's outcome, not the duplicate's). Epoch and generation
+ *                                   are compared with the pair measured after the completion only when that pair is reported (non-zero)
+ *                                   in the same context epoch as measured before the hold (the held reseed on the retained schedule
+ *                                   steps the generation, #352 R1 L10); otherwise they are not established: INCONCLUSIVE, never taken
+ *                                   from the request or from the record being judged. A compared field that differs is FAIL whatever
+ *                                   else is missing. The lookup shows the original's record retrievable; it does not enumerate the store.
+ *                          A NOT_FOUND lookup while the original is held is never used (outcome unknown). A missing prerequisite is
+ *                          BLOCKED. Release, or a driver without the Debug flag: the hold trigger does not exist, so all three are
+ *                          INCONCLUSIVE (an unexercised test path, no finding about Release). The original is a refusal decided
+ *                          under the lock: a programming (committing) original in flight is not covered, nor concurrent eviction,
+ *                          handle close while a request is in flight, rebinding, other adapters.
+ *              INFLIGHT_ARM_OWNER  ownership control of the case's hold setup (PR #541 review r4757422318), before the case's real run:
+ *                          a separate client (its own open instance of the same adapter) ARMs an unused hold control; the case's own
+ *                          setup and cleanup then run unchanged as a control (its three lines printed as evidence only, never as
+ *                          verdicts). The case's ARM must be refused STATUS_DEVICE_BUSY, nothing may be sent, and afterwards the separate
+ *                          client's arm must be unchanged (ARMED, the same arm_id and armed marker, no hold begun); the separate client
+ *                          then releases it itself. No PHC write. A changed arm is FAIL; an arm not set up BLOCKED; an unmeasured or
+ *                          expired arm INCONCLUSIVE. Release: INCONCLUSIVE (Debug-only control). Concurrent re-arming is not covered.
  *              CLEANUP, RESTORE  the owned NIC cycle removes the committed schedule; restoration set against the pre-state query.
  *            Expected RED against a driver without the #352 store: COMMIT PASS, ORIGIN, DUPLICATE and INSTANCE SKIP_NOT_IMPLEMENTED,
  *            CONTENT, STAGE, BRACKET and ATTRIBUTED BLOCKED, OTHER_ADAPTER SKIP_UNSUPPORTED for adapters without TSN_TAS. The
@@ -6159,6 +6195,435 @@ pair:
     (void)stop;
 }
 
+/* #352 duplicate refusal while the original is in flight (TC-TASAPI-020 INFLIGHT_*): the lines, reported together when a prerequisite
+ * is missing */
+static const char *const g_inflight_lines[] = { "INFLIGHT_HELD", "INFLIGHT_DUP", "INFLIGHT_ORIGINAL" };
+
+/* The case run as the ownership control (INFLIGHT_ARM_OWNER): what its own setup did. NULL: the case's real run */
+typedef struct {
+    BOOL arm_sent;        /* the case reached its ARM */
+    LONG arm_st;          /* that ARM's NTSTATUS */
+    DWORD arm_info;       /* and its Information */
+    BOOL anything_sent;   /* the held reseed, the original or the duplicate was started */
+} INFLIGHT_CTL;
+
+/** A line of the case: a verdict in its real run; in the control run evidence only, never a verdict */
+static void inflight_verdict(const INFLIGHT_CTL *ctl, const char *tag, const char *line, UINT32 index, avb_u16 did, const char *why)
+{
+    if (ctl == NULL) {
+        verdict(tag, line, index, did, why);
+    } else {
+        printf("    [EVIDENCE] ownership control, not a verdict: %s would be %s (adapter:%u did=0x%04X): %s\n", line, tag, index, did, why);
+    }
+}
+
+static void inflight_all(const INFLIGHT_CTL *ctl, const char *tag, UINT32 index, avb_u16 did, const char *why)
+{
+    unsigned k;
+    for (k = 0; k < ARRAYSIZE(g_inflight_lines); k++) {
+        inflight_verdict(ctl, tag, g_inflight_lines[k], index, did, why);
+    }
+}
+
+#ifndef NDEBUG
+#define INFLIGHT_RESULT_NONE 0xFFFFFFFFu   /* the hold control's activate_result: none or not completed */
+
+/** A new open instance bound to luid with an asynchronous file object (FILE_FLAG_OVERLAPPED). The I/O manager serializes the requests of a
+ *  synchronous file object, so through handles sharing one a second request cannot reach the driver while the first is still in its
+ *  handler; through handles sharing this one it can. Every request on it goes through avb_ioctl_ntstatus (an event of its own per call) */
+static HANDLE open_bound_async(avb_u64 luid, LONG *bind_st, DWORD *open_error)
+{
+    AVB_OPEN_BY_LUID_REQUEST bind = {0};
+    DWORD info = 0;
+    HANDLE h = CreateFileA(DEVICE_NAME, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+
+    *bind_st = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    *open_error = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        return h;
+    }
+    bind.version = AVB_OPEN_BY_LUID_VERSION;
+    bind.net_luid = luid;
+    *bind_st = avb_ioctl_ntstatus(h, IOCTL_AVB_OPEN_ADAPTER_BY_LUID, &bind, sizeof(bind), &bind, sizeof(bind), &info);
+    if (*bind_st != 0) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+#endif
+
+/** INFLIGHT_*: after the FIFO lines, on a new asynchronous open instance O of the same adapter and binding (the originating instance's
+ *  store is not touched). sent is the committed request as first sent: with a new id it is the qualified stale-generation refusal, decided
+ *  only under the TAS metadata order lock and programming nothing. A Debug PHC reseed hold (#505: PHC_OFFSET_ADJUST +META_OFFSET_NS in an
+ *  owned worker, as META-002) owns that lock; the original is admitted on O (step 1b reservation, then the control's arrival marker) and
+ *  waits for it, and the identical request is sent through a handle duplicated from O while the hold is still on */
+static void succret_inflight(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_TAS_OP_REQUEST *sent, INFLIGHT_CTL *ctl)
+{
+#ifdef NDEBUG
+    (void)h; (void)sent;
+    inflight_all(ctl, "INCONCLUSIVE", index, id->device_id, "Release build: the #505 hold control is Debug-only, so this test cannot hold an "
+                 "original in flight; the path is not exercised here (never PASS, no finding about Release)");
+#else
+    const avb_u16 did = id->device_id;
+    const avb_u64 luid = id->net_luid;
+    IOCTL_VERSION ver = {0};
+    AVB_DEBUG_PHC_HOLD_REQUEST armed, q2, q3, r, d;
+    HOLDCTL_PHC_JOB job, reseed;
+    META_RACE_ACT act, done;
+    OWNED_OP *wp, *wa;
+    QUERY_READ qp, qf;
+    AVB_TAS_OP_RECORD rec;
+    AVB_TAS_OP_REQUEST dup;
+    HANDLE ho, hd = NULL;
+    DWORD br = 0, info = 0, i2 = 0, i3 = 0, dinfo = 0, oerr = 0, derr = 0, t0;
+    LONG st, st2 = (LONG)AVB_NTSTATUS_UNAVAILABLE, st3 = (LONG)AVB_NTSTATUS_UNAVAILABLE, stq, bst, dst = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    BOOL holding = FALSE, started = FALSE, arrived = FALSE, dup_sent = FALSE, behind = FALSE, before = FALSE, decided, held, o_ok, attributed;
+    BOOL arm_owned;   /* this invocation acquired the hold control (PR #541 review r4757422318) */
+    TAS_LK_EXPECT x;
+    TAS_LK_CONTENT c = { 0u, 0u };
+    TAS_LK_OUT o = TAS_LK_INCONCLUSIVE;
+    int pre, fr = -1;
+    unsigned polls = 0;
+    char miss[600], reason[1600];
+
+    if (!DeviceIoControl(h, IOCTL_AVB_GET_VERSION, &ver, sizeof(ver), &ver, sizeof(ver), &br, NULL) || br < sizeof(ver) ||
+        !(ver.Flags & AVB_VERSION_FLAG_DEBUG_BUILD)) {
+        inflight_all(ctl, "INCONCLUSIVE", index, did, "no Debug driver (GET_VERSION): the #505 hold control is not served, so no original can be "
+                     "held in flight; not exercised (never PASS)");
+        return;
+    }
+    query_lookup(h, 0, &qp);
+    if (!query_valid(&qp) || qp.q.context_epoch == 0 || qp.q.generation == 0 || qp.q.generation == sent->expected_generation) {
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "prerequisite: a reported pair on which the request as first sent is stale (query "
+                    "ntstatus 0x%08lX, epoch %llu, generation %llu; the request's generation %llu; 0 = not reported): not established, "
+                    "nothing sent", (unsigned long)qp.status, query_valid(&qp) ? qp.q.context_epoch : 0ull,
+                    query_valid(&qp) ? qp.q.generation : 0ull, sent->expected_generation);
+        inflight_all(ctl, "BLOCKED", index, did, reason);
+        return;
+    }
+    ho = open_bound_async(luid, &bst, &oerr);
+    if (ho == INVALID_HANDLE_VALUE) {
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "prerequisite: the asynchronous open instance O was not opened and bound (open error "
+                    "%lu, bind ntstatus 0x%08lX): nothing sent", oerr, (unsigned long)bst);
+        inflight_all(ctl, "BLOCKED", index, did, reason);
+        return;
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), ho, GetCurrentProcess(), &hd, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        derr = GetLastError();
+        CloseHandle(ho);
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "prerequisite: DuplicateHandle of O failed (error %lu): no second handle shares O's "
+                    "file object, nothing sent", derr);
+        inflight_all(ctl, "BLOCKED", index, did, reason);
+        return;
+    }
+    ZeroMemory(&act, sizeof(act));
+    act.op = *sent;
+    act.op.client_op_id = next_op_id();
+    act.st = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    pre = fifo_fetch(hd, act.op.client_op_id, luid, &rec);   /* O is new: no record of the id before the original */
+    wp = owned_op_new(&g_ops, luid);
+    wa = owned_op_new(&g_ops, luid);
+    printf("\n  --- #352: duplicate refusal while the original is in flight, on a new asynchronous open instance O (pair epoch %llu "
+           "generation %llu; the requests carry the stale expected_generation %llu); id 0x%016llX ---\n", qp.q.context_epoch,
+           qp.q.generation, sent->expected_generation, act.op.client_op_id);
+    printf("    [EVIDENCE] O bound (ntstatus 0x%08lX) and duplicated; lookup of the id on O before the original: %s\n", (unsigned long)bst,
+           pre == 0 ? "NOT_FOUND, all 0 (no record)" : pre == 1 ? "FOUND" : pre == -1 ? "not measured" : "invalid answer");
+    if (pre != 0 || wp == NULL || wa == NULL) {
+        CloseHandle(ho);
+        CloseHandle(hd);
+        inflight_all(ctl, "BLOCKED", index, did, pre != 0 ? "prerequisite: O not shown to hold no record of the new id before the original (see "
+                     "the lookup above): nothing sent" : "no memory to own the operations: nothing sent");
+        return;
+    }
+
+    ZeroMemory(&q2, sizeof(q2));
+    ZeroMemory(&q3, sizeof(q3));
+    st = holdctl(h, AVB_DEBUG_PHC_HOLD_ARM, META_RACE_HOLD_MS, META_RACE_ARM_MS, &armed, &info);
+    holdctl_print("ARM", st, info, &armed);
+    if (ctl != NULL) {
+        ctl->arm_sent = TRUE;
+        ctl->arm_st = st;
+        ctl->arm_info = info;
+    }
+    /* Acquired only by a successful, complete reply naming a valid ARMED arm; a refused ARM's buffer still holds the request and is no
+     * evidence. Only an owned arm is used and only an owned arm is disarmed: DISARM acts on the adapter's current arm, whoever armed it */
+    arm_owned = st == 0 && info == sizeof(armed) && armed.state == AVB_DEBUG_PHC_HOLD_ARMED && armed.arm_id != 0;
+    if (arm_owned) {
+        ZeroMemory(&job, sizeof(job));
+        job.luid = luid;
+        job.offset_ns = META_OFFSET_NS;
+        t0 = GetTickCount();
+        if (owned_worker_start(&wp->worker, holdctl_phc_worker, &job, sizeof(job))) {
+            while (!holding && GetTickCount() - t0 < META_RACE_HOLDING_MS) {
+                stq = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
+                polls++;
+                holding = stq == 0 && r.arm_id == armed.arm_id && r.state == AVB_DEBUG_PHC_HOLD_HOLDING;
+                if (!holding) { Sleep(1); }
+            }
+        }
+    }
+    if (holding) {
+        act.h = ho;   /* from here the worker owns ho and closes it after its request */
+        started = owned_worker_start(&wa->worker, meta_race_activate, &act, sizeof(act));
+    }
+    if (!started) {
+        CloseHandle(ho);
+    }
+    /* The original's admission: its arrival marker (set only after its reservation) while the hold is still on */
+    t0 = GetTickCount();
+    while (started && !arrived && GetTickCount() - t0 < META_RACE_HOLDING_MS) {
+        st2 = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &q2, &i2);
+        if (st2 != 0 || q2.arm_id != armed.arm_id || q2.hold_end_seq != 0) {
+            break;   /* unreadable, or the hold already ended: no overlap to build on */
+        }
+        arrived = q2.activate_arrival_seq != 0 && q2.activate_op_id == act.op.client_op_id && q2.activate_result == INFLIGHT_RESULT_NONE;
+        if (!arrived) { Sleep(1); }
+    }
+    if (arrived) {
+        dup = act.op;   /* the identical request: the same id and the same stale pair */
+        dst = avb_ioctl_ntstatus(hd, IOCTL_AVB_TAS_ACTIVATE_80C, &dup, sizeof(dup), &dup, sizeof(dup), &dinfo);
+        dup_sent = TRUE;
+        st3 = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &q3, &i3);   /* the first call after the duplicate returned */
+        behind = st3 == 0 && q3.arm_id == armed.arm_id && q3.state == AVB_DEBUG_PHC_HOLD_HOLDING && q3.hold_end_seq == 0 &&
+                 q3.activate_arrival_seq == q2.activate_arrival_seq && q3.activate_op_id == act.op.client_op_id &&
+                 q3.activate_result == INFLIGHT_RESULT_NONE;
+        before = q2.hold_begin_seq != 0 && q2.hold_begin_seq < q2.activate_arrival_seq;
+    }
+    if (arm_owned) {
+        (void)holdctl(h, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &d, &info);   /* our arm if still unused; no-op while HOLDING or after it */
+    }
+    (void)owned_worker_wait(&wa->worker, META_RACE_WORKER_MS);
+    (void)owned_worker_wait(&wp->worker, META_RACE_WORKER_MS);
+    ZeroMemory(&done, sizeof(done));
+    done.st = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    ZeroMemory(&reseed, sizeof(reseed));
+    reseed.st = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    if (wa->worker.state == OWNED_WORKER_DONE) { done = *(const META_RACE_ACT *)owned_worker_result(&wa->worker); }
+    if (wp->worker.state == OWNED_WORKER_DONE) { reseed = *(const HOLDCTL_PHC_JOB *)owned_worker_result(&wp->worker); }
+    stq = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
+    query_lookup(hd, act.op.client_op_id, &qf);   /* O's store, through the duplicated handle */
+    CloseHandle(hd);
+    if (ctl != NULL) {
+        ctl->anything_sent = wp->worker.state != OWNED_WORKER_NONE || started || dup_sent;
+    }
+
+    holdctl_print("QUERY at the original's arrival", st2, i2, &q2);
+    holdctl_print("QUERY after the duplicate returned", st3, i3, &q3);
+    holdctl_print("QUERY after both operations", stq, info, &r);
+    printf("    [EVIDENCE] HOLDING observed=%d after %u polls; PHC_OFFSET_ADJUST %+lld ns: started=%d ended=%d ntstatus=0x%08lX status=0x%X "
+           "%lu ms; original on O: sent=%d ended=%d ntstatus=0x%08lX information=%lu; duplicate through the handle duplicated from O: "
+           "sent=%d ntstatus=0x%08lX information=%lu\n", holding, polls, (long long)META_OFFSET_NS, wp->worker.state != OWNED_WORKER_NONE,
+           wp->worker.state == OWNED_WORKER_DONE, (unsigned long)reseed.st, reseed.status, (unsigned long)reseed.ms, started,
+           wa->worker.state == OWNED_WORKER_DONE, (unsigned long)done.st, (unsigned long)done.information, dup_sent, (unsigned long)dst,
+           (unsigned long)dinfo);
+    print_query("lookup through the handle duplicated from O", &qf);
+    print_lookup("through the handle duplicated from O", &qf);
+
+    /* INFLIGHT_HELD: the original's reservation active and its publication still ahead across the duplicate's whole call */
+    decided = stq == 0 && r.arm_id == armed.arm_id && r.state == AVB_DEBUG_PHC_HOLD_RELEASED && r.hold_end_seq != 0 &&
+              r.activate_arrival_seq == q2.activate_arrival_seq && r.activate_op_id == act.op.client_op_id &&
+              r.activate_result == AVB_TAS_ACT_STATE_CONFLICT && r.activate_commit_seq == 0 && r.net_luid == luid &&
+              r.context_epoch == qp.q.context_epoch;
+    held = arrived && behind && before && decided;
+    miss[0] = 0;
+    if (!holding) {
+        strncat_s(miss, sizeof(miss), " no HOLDING observed (ARM or the held reseed);", _TRUNCATE);
+    } else if (!started) {
+        strncat_s(miss, sizeof(miss), " the original was not started;", _TRUNCATE);
+    } else if (!arrived) {
+        strncat_s(miss, sizeof(miss), " the original's arrival was not observed while the hold was on;", _TRUNCATE);
+    } else {
+        if (!behind) {
+            strncat_s(miss, sizeof(miss), " after the duplicate returned, the hold was not shown still on with the original unfinished;", _TRUNCATE);
+        }
+        if (!before) {
+            strncat_s(miss, sizeof(miss), " the hold was not shown to begin before the arrival;", _TRUNCATE);
+        }
+    }
+    if (started && !decided) {
+        strncat_s(miss, sizeof(miss), " the final markers do not show the original decided STATE_CONFLICT after the released hold in this "
+                  "context;", _TRUNCATE);
+    }
+    _snprintf_s(reason, sizeof(reason), _TRUNCATE, "markers: hold %llu..%llu, arrival %llu (op 0x%016llX); after the duplicate state %u, hold "
+                "end %llu, result 0x%X; final state %u, result 0x%X, commit %llu, epoch %llu%s%s", q2.hold_begin_seq, r.hold_end_seq,
+                q2.activate_arrival_seq, q2.activate_op_id, q3.state, q3.hold_end_seq, q3.activate_result, r.state, r.activate_result,
+                r.activate_commit_seq, r.context_epoch, held ? ": the original held its reservation, unpublished, across the duplicate's "
+                "whole call" : ": overlap not established:", held ? "" : miss);
+    inflight_verdict(ctl, held ? "PASS" : "INCONCLUSIVE", "INFLIGHT_HELD", index, did, reason);
+
+    /* INFLIGHT_DUP */
+    if (!dup_sent) {
+        inflight_verdict(ctl, "BLOCKED", "INFLIGHT_DUP", index, did, "prerequisite: the original was not observed admitted while the hold was on (see "
+                "INFLIGHT_HELD): no duplicate sent");
+    } else {
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "duplicate through the handle duplicated from O: ntstatus 0x%08lX information %lu; "
+                    "must be exactly 0xC000022A (STATUS_DUPLICATE_OBJECTID) with information 0", (unsigned long)dst, (unsigned long)dinfo);
+        if (dst == (LONG)AVB_NTSTATUS_UNAVAILABLE) {
+            strncat_s(reason, sizeof(reason), ": the completion was not captured", _TRUNCATE);
+            inflight_verdict(ctl, "INCONCLUSIVE", "INFLIGHT_DUP", index, did, reason);
+        } else if (dst != (LONG)STATUS_DUPLICATE_OBJECTID || dinfo != 0) {
+            strncat_s(reason, sizeof(reason), ": sent after the original's admission was observed, the id reserved or retained on O", _TRUNCATE);
+            inflight_verdict(ctl, "FAIL", "INFLIGHT_DUP", index, did, reason);
+        } else if (!held) {
+            strncat_s(reason, sizeof(reason), ": refused, but the overlap is not established (see INFLIGHT_HELD), so it may have met a "
+                      "retained record", _TRUNCATE);
+            inflight_verdict(ctl, "INCONCLUSIVE", "INFLIGHT_DUP", index, did, reason);
+        } else {
+            strncat_s(reason, sizeof(reason), ": refused while the original held the id", _TRUNCATE);
+            inflight_verdict(ctl, "PASS", "INFLIGHT_DUP", index, did, reason);
+        }
+    }
+
+    /* INFLIGHT_ORIGINAL */
+    if (!started) {
+        inflight_verdict(ctl, "BLOCKED", "INFLIGHT_ORIGINAL", index, did, "prerequisite: no HOLDING observed, the original was not sent (see INFLIGHT_HELD)");
+    } else if (wa->worker.state != OWNED_WORKER_DONE) {
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "the original did not end within %u ms: its completion and record are not established "
+                    "(the owned cleanup waits for it)", META_RACE_WORKER_MS);
+        inflight_verdict(ctl, "INCONCLUSIVE", "INFLIGHT_ORIGINAL", index, did, reason);
+    } else {
+        if (query_valid(&qf) && qf.q.net_luid == luid) {
+            fr = qf.q.lookup_result == AVB_TAS_LOOKUP_FOUND ? 1 :
+                 (qf.q.lookup_result == AVB_TAS_LOOKUP_NOT_FOUND && tas_lk_record_zero(&qf.q.lookup)) ? 0 : -2;
+        }
+        o_ok = done.st == (LONG)STATUS_INVALID_DEVICE_STATE && done.information == 0;
+        /* The expected pair is the one measured after the completion, attributed only when reported (non-zero) in the context measured
+         * before the hold; otherwise epoch and generation are not established (never taken from the request or the judged record) */
+        attributed = query_valid(&qf) && qf.q.context_epoch != 0 && qf.q.generation != 0 && qf.q.context_epoch == qp.q.context_epoch;
+        ZeroMemory(&x, sizeof(x));
+        x.client_op_id = act.op.client_op_id;
+        x.net_luid = luid;
+        x.context_epoch = attributed ? qf.q.context_epoch : 0u;
+        x.generation_after = attributed ? qf.q.generation : 0u;
+        x.outcome_known = TRUE;
+        x.result = AVB_TAS_ACT_STATE_CONFLICT;
+        x.operation = TAS_LK_X_OP_ACTIVATE;
+        x.stage = TAS_LK_X_STAGE_METADATA;
+        x.hw_effect = TAS_LK_X_EFFECT_NONE;
+        x.op_flags = 0u;
+        x.ntstatus_known = done.st != (LONG)AVB_NTSTATUS_UNAVAILABLE;
+        x.ntstatus = done.st;
+        if (fr == 1) {
+            c = tas_lk_content(&qf.q.lookup, &x);
+            o = tas_lk_content_out(c, 0xFFFFFFFFu);
+        }
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "original: ntstatus 0x%08lX information %lu (must be exactly 0xC0000184 with 0); its id "
+                    "through the handle duplicated from O: %s, result %u ntstatus 0x%08X stage %u effect %u flags 0x%X pair (epoch %llu, "
+                    "generation %llu); the query's pair (epoch %llu, generation %llu), before the hold (epoch %llu, generation %llu); "
+                    "fields differing 0x%X, not established 0x%X",
+                    (unsigned long)done.st, (unsigned long)done.information,
+                    fr == 1 ? "FOUND" : fr == 0 ? "NOT_FOUND" : fr == -1 ? "not measured" : "invalid answer", qf.q.lookup.result,
+                    qf.q.lookup.ntstatus, qf.q.lookup.stage, qf.q.lookup.hw_effect, qf.q.lookup.op_flags, qf.q.lookup.context_epoch,
+                    qf.q.lookup.generation_after, query_valid(&qf) ? qf.q.context_epoch : 0ull, query_valid(&qf) ? qf.q.generation : 0ull,
+                    qp.q.context_epoch, qp.q.generation, c.mismatch, c.unmeasured);
+        if ((done.st != (LONG)AVB_NTSTATUS_UNAVAILABLE && !o_ok) || fr == 0 || fr == -2 || (fr == 1 && o == TAS_LK_FAIL)) {
+            strncat_s(reason, sizeof(reason), ": not the original's own completion and record (STATE_CONFLICT 12, METADATA 5, NONE 1, flags "
+                      "0, its NTSTATUS, the attributed pair)", _TRUNCATE);
+            inflight_verdict(ctl, "FAIL", "INFLIGHT_ORIGINAL", index, did, reason);
+        } else if (done.st == (LONG)AVB_NTSTATUS_UNAVAILABLE || fr == -1 || o != TAS_LK_PASS) {
+            strncat_s(reason, sizeof(reason), attributed ? ": a measurement is missing (completion, lookup or a record field), not a pass" :
+                      ": the lookup reply or its pair after the completion is not reported, or that pair is not in the context measured "
+                      "before the hold, so epoch and generation are not established: not a pass", _TRUNCATE);
+            inflight_verdict(ctl, "INCONCLUSIVE", "INFLIGHT_ORIGINAL", index, did, reason);
+        } else if (!held) {
+            strncat_s(reason, sizeof(reason), ": completion and record as required, but the hold across the duplicate is not established "
+                      "(see INFLIGHT_HELD)", _TRUNCATE);
+            inflight_verdict(ctl, "INCONCLUSIVE", "INFLIGHT_ORIGINAL", index, did, reason);
+        } else {
+            strncat_s(reason, sizeof(reason), ": completed after the release; its record is retrievable through the duplicated handle and "
+                      "carries the original's own completion, not the duplicate's", _TRUNCATE);
+            inflight_verdict(ctl, "PASS", "INFLIGHT_ORIGINAL", index, did, reason);
+        }
+    }
+#endif
+}
+
+/** INFLIGHT_ARM_OWNER (PR #541 review r4757422318): the in-flight case's own setup and cleanup, run as a control while a separate client
+ *  (its own open instance of the same adapter) holds an unused ARMED hold control. The case's ARM must be refused (STATUS_DEVICE_BUSY),
+ *  nothing may be sent, and afterwards the separate client's arm must be unchanged (ARMED, the same arm_id and armed marker, no hold
+ *  begun); the separate client then releases it itself. No PHC write: no reseed runs while the arm is unused */
+static void succret_inflight_owner(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const AVB_TAS_OP_REQUEST *sent)
+{
+#ifdef NDEBUG
+    (void)h; (void)sent;
+    verdict("INCONCLUSIVE", "INFLIGHT_ARM_OWNER", index, id->device_id, "Release build: the #505 hold control is Debug-only; the ownership "
+            "control is not exercised here (never PASS, no finding about Release)");
+#else
+    const avb_u16 did = id->device_id;
+    IOCTL_VERSION ver = {0};
+    AVB_DEBUG_PHC_HOLD_REQUEST fa, q, rel;
+    INFLIGHT_CTL ctl;
+    HANDLE hf;
+    DWORD br = 0, info = 0, qinfo = 0, rinfo = 0;
+    LONG st, stq, str = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    BOOL kept, released = FALSE;
+    char reason[1200];
+
+    if (!DeviceIoControl(h, IOCTL_AVB_GET_VERSION, &ver, sizeof(ver), &ver, sizeof(ver), &br, NULL) || br < sizeof(ver) ||
+        !(ver.Flags & AVB_VERSION_FLAG_DEBUG_BUILD)) {
+        verdict("INCONCLUSIVE", "INFLIGHT_ARM_OWNER", index, did, "no Debug driver (GET_VERSION): the hold control is not served; not "
+                "exercised (never PASS)");
+        return;
+    }
+    hf = open_bound(GENERIC_READ | GENERIC_WRITE, id->net_luid);   /* the separate client: its own open instance */
+    if (hf == INVALID_HANDLE_VALUE) {
+        verdict("BLOCKED", "INFLIGHT_ARM_OWNER", index, did, "prerequisite: the separate client's open instance was not opened and bound: "
+                "no control");
+        return;
+    }
+    printf("\n  --- #352 in-flight case, ownership control (PR #541 review r4757422318): a separate client holds an unused arm while the "
+           "case's own setup and cleanup run ---\n");
+    st = holdctl(hf, AVB_DEBUG_PHC_HOLD_ARM, AVB_DEBUG_PHC_HOLD_MIN_HOLD_MS, META_RACE_ARM_MS, &fa, &info);
+    holdctl_print("separate client ARM", st, info, &fa);
+    if (st != 0 || info != sizeof(fa) || fa.state != AVB_DEBUG_PHC_HOLD_ARMED || fa.arm_id == 0) {
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "prerequisite: the separate client did not establish an unused arm (ntstatus 0x%08lX, "
+                    "information %lu): no control", (unsigned long)st, (unsigned long)info);
+        verdict("BLOCKED", "INFLIGHT_ARM_OWNER", index, did, reason);
+        CloseHandle(hf);
+        return;
+    }
+    ZeroMemory(&ctl, sizeof(ctl));
+    ctl.arm_st = (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    succret_inflight(h, index, id, sent, &ctl);   /* the case's actual setup and cleanup */
+    stq = holdctl(hf, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &q, &qinfo);
+    holdctl_print("separate client QUERY after the case's setup and cleanup", stq, qinfo, &q);
+    kept = stq == 0 && q.arm_id == fa.arm_id && q.state == AVB_DEBUG_PHC_HOLD_ARMED && q.armed_seq == fa.armed_seq && q.hold_begin_seq == 0;
+    ZeroMemory(&rel, sizeof(rel));
+    if (stq == 0 && q.arm_id == fa.arm_id && q.state == AVB_DEBUG_PHC_HOLD_ARMED) {
+        str = holdctl(hf, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &rel, &rinfo);   /* released by its owner */
+        holdctl_print("separate client DISARM (its owner)", str, rinfo, &rel);
+        released = str == 0 && rel.arm_id == fa.arm_id && rel.state == AVB_DEBUG_PHC_HOLD_IDLE;
+    }
+    CloseHandle(hf);
+    _snprintf_s(reason, sizeof(reason), _TRUNCATE, "separate client's arm %llu (armed marker %llu); the case's ARM %s: ntstatus 0x%08lX "
+                "information %lu, anything sent %d; afterwards: query ntstatus 0x%08lX, state %u, arm %llu, armed marker %llu, hold begin "
+                "%llu; released by its owner %d", fa.arm_id, fa.armed_seq, ctl.arm_sent ? "sent" : "not reached", (unsigned long)ctl.arm_st,
+                (unsigned long)ctl.arm_info, ctl.anything_sent, (unsigned long)stq, q.state, q.arm_id, q.armed_seq, q.hold_begin_seq, released);
+    if (!ctl.arm_sent) {
+        strncat_s(reason, sizeof(reason), ": the case's setup did not reach its ARM (see its evidence lines)", _TRUNCATE);
+        verdict("BLOCKED", "INFLIGHT_ARM_OWNER", index, did, reason);
+    } else if (ctl.anything_sent) {
+        strncat_s(reason, sizeof(reason), ": the case started operations without owning the hold control", _TRUNCATE);
+        verdict("FAIL", "INFLIGHT_ARM_OWNER", index, did, reason);
+    } else if (ctl.arm_st != (LONG)STATUS_DEVICE_BUSY) {
+        strncat_s(reason, sizeof(reason), ": the case's ARM was not refused STATUS_DEVICE_BUSY, so it did not meet the separate client's arm",
+                  _TRUNCATE);
+        verdict("INCONCLUSIVE", "INFLIGHT_ARM_OWNER", index, did, reason);
+    } else if (stq != 0 || q.state == AVB_DEBUG_PHC_HOLD_EXPIRED) {
+        strncat_s(reason, sizeof(reason), ": the separate client's arm is not measured unchanged (query failed or the arm expired)", _TRUNCATE);
+        verdict("INCONCLUSIVE", "INFLIGHT_ARM_OWNER", index, did, reason);
+    } else if (!kept) {
+        strncat_s(reason, sizeof(reason), ": the case's setup or cleanup changed another client's unused arm", _TRUNCATE);
+        verdict("FAIL", "INFLIGHT_ARM_OWNER", index, did, reason);
+    } else {
+        strncat_s(reason, sizeof(reason), ": refused, nothing sent, the separate client's arm unchanged", _TRUNCATE);
+        verdict("PASS", "INFLIGHT_ARM_OWNER", index, did, reason);
+    }
+#endif
+}
+
 /* #460 TC-TASAPI-020 (--success-retrieval): a real successful ACTIVATE on the originating open instance h and the lookup of its record.
  * The lookups are fr_judge_lookups' (#379), the expectation is the success record of the #352 decision of 2026-11-26; BRACKET and
  * ATTRIBUTED are this case's own. h2 is closed there, h by the caller's owned cleanup */
@@ -6254,6 +6719,10 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
                       "instance (see COMMIT, ORIGIN): nothing repeated");
         fifo_blocked(0, ARRAYSIZE(g_fifo_lines) - 1, index, id->device_id, "prerequisite: no successful operation with its record "
                      "retrieved on the originating open instance (see COMMIT, ORIGIN): nothing sent");
+        verdict("BLOCKED", "INFLIGHT_ARM_OWNER", index, id->device_id, "prerequisite: no successful operation with its record retrieved on the "
+                "originating open instance (see COMMIT, ORIGIN): the case is not run, nothing armed");
+        inflight_all(NULL, "BLOCKED", index, id->device_id, "prerequisite: no successful operation with its record retrieved on the originating "
+                     "open instance (see COMMIT, ORIGIN): the request is not known to be stale, nothing sent");
         return;
     }
     o = tas_lk_bracket_window(&qa.q.lookup, t0_ok && t1_ok, (avb_u64)t0, (avb_u64)t1);
@@ -6276,6 +6745,10 @@ static void run_succret(HANDLE h, HANDLE h2, UINT32 index, const AVB_ADAPTER_IDE
 
     /* FIFO_*: the eight-record FIFO and the reuse of an evicted id (#352 store decision, capacity and lifetime) */
     succret_fifo(h, index, id, &sent, &qa);
+
+    /* INFLIGHT_*: a duplicate of a request still in flight (#352 store decision item 3, active reservation), on a new instance */
+    succret_inflight_owner(h, index, id, &sent);   /* INFLIGHT_ARM_OWNER: the case's setup and cleanup against a separate client's arm */
+    succret_inflight(h, index, id, &sent, NULL);
 }
 
 static void reset_case_state(const TAS_ACT_CASE *c)
