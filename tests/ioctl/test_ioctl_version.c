@@ -16,7 +16,7 @@
 
 // Expected driver version (from #64 spec)
 #define EXPECTED_MAJOR_VERSION 1
-#define EXPECTED_MINOR_VERSION 1   /* 1.1: IOCTL_AVB_TAS_QUERY_HW served, a compatible addition (#350, DES-C-TAS-010 3.3) */
+#define EXPECTED_MINOR_VERSION 2   /* 1.2: versioned IOCTL_AVB_TAS_ACTIVATE on 0x80C (#357) */
 
 /**
  * Test Case 1: Query Driver Version (Basic Functionality)
