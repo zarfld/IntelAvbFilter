@@ -16,14 +16,14 @@
 
 // Expected driver version (from #64 spec)
 #define EXPECTED_MAJOR_VERSION 1
-#define EXPECTED_MINOR_VERSION 0
+#define EXPECTED_MINOR_VERSION 2   /* 1.2: versioned IOCTL_AVB_TAS_ACTIVATE on 0x80C (#357) */
 
 /**
  * Test Case 1: Query Driver Version (Basic Functionality)
  * 
  * Given: Driver is loaded
  * When: Application calls IOCTL_AVB_GET_VERSION
- * Then: Returns Major=1, Minor=0
+ * Then: Returns Major=1, Minor=2 (API 1.2)
  * 
  * Expected to FAIL initially (old driver doesn't have handler)
  */
@@ -57,7 +57,7 @@ static BOOL TestQueryDriverVersion(HANDLE hDevice)
     printf("    DEBUG: version.Major=%u, version.Minor=%u, version.Build=%u, version.Revision=%u\n", 
            version.Major, version.Minor, version.Build, version.Revision);
     
-    // Verify output buffer size (now 8 bytes: 4 x uint16)
+    // Verify output buffer size (12 bytes: 6 x uint16 - Major, Minor, Build, Revision, Flags, Reserved)
     if (bytesReturned != sizeof(IOCTL_VERSION)) {
         printf("  [FAIL] UT-VERSION-001: bytes_returned=%lu, expected=%zu\n", 
                bytesReturned, sizeof(IOCTL_VERSION));
@@ -88,7 +88,7 @@ static BOOL TestQueryDriverVersion(HANDLE hDevice)
  * 
  * Given: Driver supports IOCTL_GET_VERSION
  * When: Buffer size checked
- * Then: Returns exactly sizeof(IOCTL_VERSION) = 8 bytes (4 x uint16)
+ * Then: Returns exactly sizeof(IOCTL_VERSION) = 12 bytes (6 x uint16)
  */
 static BOOL TestVersionBufferSize(HANDLE hDevice)
 {
