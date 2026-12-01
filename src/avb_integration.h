@@ -21,6 +21,16 @@ Abstract:
 #include "src/avb_tas_op_store.h"         /* AVB_TAS_OP_STORE: the completed ACTIVATE records of an open instance (#352) */
 #include "include/avb_init_fault_dbg.h"   /* #412: shared layout of the Debug-only initialization fault mechanism */
 
+/* #505: the Debug-only PHC reseed hold control (IOCTL_AVB_DEBUG_PHC_RESEED_HOLD), its context storage and its hooks are
+ * compiled only into a Debug driver: inside the canonical NDEBUG boundary (#122) and only with the Debug build identity
+ * DBG=1, which IOCTL_AVB_GET_VERSION reports. A driver built without NDEBUG but without DBG therefore neither serves the
+ * control (STATUS_INVALID_DEVICE_REQUEST, like any unknown code) nor runs its hooks. */
+#if !defined(NDEBUG) && defined(DBG) && DBG
+#define AVB_DBG_PHC_HOLD 1
+#else
+#define AVB_DBG_PHC_HOLD 0
+#endif
+
 // Intel constants
 #define INTEL_VENDOR_ID         0x8086
 #define BAR0LENGTH_128KB         0x20000 
@@ -405,7 +415,7 @@ typedef struct _AVB_DEVICE_CONTEXT {
      * actually removed (a successful disarm), not because another request failed. A new context starts with 0. Interlocked. */
     volatile LONG tas_unverified_active;
 
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
     /* #505 Debug-only PHC reseed hold control (IOCTL_AVB_DEBUG_PHC_RESEED_HOLD). dbg_phc_lock guards dbg_phc and
      * dbg_phc_deadline; it is held only for short field updates, never while waiting and never with logging. dbg_phc holds
      * the current or last arm's evidence in its wire layout. dbg_seq is the per-context marker counter (Interlocked). A held

@@ -172,7 +172,7 @@ static __inline BOOLEAN avb_tas_order_enter_mutation(PAVB_DEVICE_CONTEXT ctx)
     return FALSE;
 }
 
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
 /* #505 Debug-only PHC reseed hold control (IOCTL_AVB_DEBUG_PHC_RESEED_HOLD). All state lives in ctx->dbg_phc under
  * ctx->dbg_phc_lock, a spin lock held only for field updates: no wait and no logging under it. QUERY takes nothing else, so it
  * never waits for a TAS claim, an order lock or a held reseed. Markers come from ctx->dbg_seq, so their order is the
@@ -802,7 +802,7 @@ NTSTATUS AvbCreateMinimalContext(
     ExInitializeRundownProtection(&ctx->tas_query_rundown);
     ExWaitForRundownProtectionRelease(&ctx->tas_query_rundown);
     ExInitializeFastMutex(&ctx->tas_meta_order);   /* #357 F1/F2 */
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
     /* #505: the Debug PHC reseed hold control starts IDLE with no ACTIVATE result (the rest is zeroed above) */
     KeInitializeSpinLock(&ctx->dbg_phc_lock);
     ctx->dbg_phc.state = AVB_DEBUG_PHC_HOLD_IDLE;
@@ -4394,18 +4394,18 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                          * represent another transition: refused before the write, Information 0 (below) */
                         status = STATUS_INVALID_DEVICE_STATE;
                     } else {
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
                         /* #505: a Debug PHC reseed hold, immediately before the physical write */
                         /* The target is absolute: written after the hold it is still the requested operation (PHC := T) */
                         avb_u64 dbg_arm = AvbDbgPhcBeforeWrite(activeContext, AVB_DEBUG_PHC_HOLD_SRC_SET_TIMESTAMP);
                         int rc;
                         AvbDbgPhcWriteEnter(activeContext, dbg_arm);
 #endif
-#ifdef NDEBUG
+#if !AVB_DBG_PHC_HOLD
                         int rc;
 #endif
                         rc = AvbPhcSetOrdered(activeContext, retained, r->timestamp);   /* #352 R1 L10: its transition included */
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
                         AvbDbgPhcAfterWrite(activeContext, dbg_arm, TRUE, rc);
 #endif
                         r->status = (rc == 0) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE; 
@@ -4468,7 +4468,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                     } else {
                         /* The device set directly (AvbPhcSetOrdered, #352 R1 L10: its transition included) - bypasses the 30s
                          * monotonicity guard in SET_TIMESTAMP, so small backward corrections succeed. */
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
                         BOOLEAN dbg_invalid = FALSE;
                         {   /* #505: a Debug PHC reseed hold after the validation, immediately before the physical write */
                             avb_u64 dbg_arm = AvbDbgPhcBeforeWrite(phcCtx, AVB_DEBUG_PHC_HOLD_SRC_PHC_OFFSET_ADJUST);
@@ -5064,7 +5064,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
         }
         break;
 
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
     case IOCTL_AVB_DEBUG_PHC_RESEED_HOLD:
         /* #505 Debug-only test control; device.c routes bound handles only (unbound: STATUS_INVALID_DEVICE_STATE) */
         status = AvbDbgPhcHoldControl(currentContext, buf, inLen, outLen, &info);
@@ -5430,7 +5430,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
             AVB_TAS_OP_RECORD rec;
             KIRQL store_irql;
             int admitted = 0;
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
             avb_u64 dbg_commit_seq = 0;   /* #505: marker taken where the record is published after writes */
 #endif
 
@@ -5452,7 +5452,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                 }
             }
             if (admitted) {
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
                 AvbDbgActivateArrival(activeContext, r->client_op_id);   /* #505: header-valid arrival, before the claim */
 #endif
                 if (r->pre_activation != AVB_TAS_PRE_HOLD && r->pre_activation != AVB_TAS_PRE_PASS) {
@@ -5524,7 +5524,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                             /* #350 (C6): the schedule as handed over and the operation's own readings around the commit write */
                             avb_tas_retained_activate(&activeContext->tas_retained, result, oc.write_attempted, after, &r->schedule,
                                                       oc.phc_recheck_ns, oc.phc_at_commit_ns, event_seq);
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
                             if (oc.write_attempted) {
                                 dbg_commit_seq = (avb_u64)InterlockedIncrement64(&activeContext->dbg_seq);   /* #505, no logging */
                             }
@@ -5544,7 +5544,7 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                 KeAcquireSpinLock(&inst->tas_store_lock, &store_irql);
                 avb_tas_store_publish(&inst->tas_store, reservation, &rec);
                 KeReleaseSpinLock(&inst->tas_store_lock, store_irql);
-#ifndef NDEBUG
+#if AVB_DBG_PHC_HOLD
                 AvbDbgActivateDone(activeContext, r->client_op_id, result, dbg_commit_seq);   /* #505, outside every lock */
 #endif
                 if (result == AVB_TAS_ACT_COMMITTED) {
