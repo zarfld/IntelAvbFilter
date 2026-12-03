@@ -1341,7 +1341,7 @@ static __inline TAS_STATUS_CLASS tas_status_reseed(BOOL before_valid, const AVB_
     return TAS_STATUS_PASS;
 }
 
-/* ---- #368 UNBOUND-COMPLETION (TEST-TAS-API-003): attribution of the unbound refusal (TC-MOCK-084) ----
+/* ---- #368 UNBOUND-COMPLETION (TEST-TAS-API-003): attribution of the unbound refusal ----
  * #365 13.3 gives NOT_BOUND (15) and ADAPTER_MISMATCH (16) the same STATUS_INVALID_DEVICE_STATE, and an error completion carries no
  * retrievable result (13.4). 13.5 orders the header checks as listed in 13.3: NOT_BOUND, the lengths, version
  * (STATUS_REVISION_MISMATCH), ..., net_luid (ADAPTER_MISMATCH). The companion is the same request with version + 1, sent first on

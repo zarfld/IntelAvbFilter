@@ -74,7 +74,7 @@
  *                      dispatcher fallback could produce the latter, so the status alone attributes nothing. Before the valid
  *                      request, the same request with version + 1 goes on the same never-bound handle (UNBOUND-ATTRIBUTION
  *                      evidence); the bound VERSION case is its separately labelled control. UNBOUND-COMPLETION is judged after
- *                      the field cases (tas_unbound_attribution, TC-MOCK-084, #365 13.5 header order): PASS only for both
+ *                      the field cases (tas_unbound_attribution, #365 13.5 header order): PASS only for both
  *                      requests STATUS_INVALID_DEVICE_STATE with Information 0 and the control STATUS_REVISION_MISMATCH with
  *                      Information 0; another measured completion of either request is FAIL; anything not measured, or a
  *                      control that did not pass (its own lines keep its FAIL), is INCONCLUSIVE. Passing COMPLETION does not
@@ -2107,7 +2107,7 @@ static void inv_ua_reply(char *buf, size_t n, BOOL sent, BOOL captured, LONG st,
     }
 }
 
-/** UNBOUND-COMPLETION, once per adapter run after the field cases (#368; tas_unbound_attribution, TC-MOCK-084): the valid request
+/** UNBOUND-COMPLETION, once per adapter run after the field cases (#368; tas_unbound_attribution): the valid request
  *  and its companion on the same never-bound instance, attributed by the bound VERSION control under #365 13.5. stop: the case
  *  after which the sequence stopped, NULL when every field case was submitted */
 static void inv_unbound_completion(UINT32 index, avb_u16 did, const char *stop)
