@@ -192,6 +192,103 @@ static __inline void avb_dbg_phc_expire_locked(PAVB_DEVICE_CONTEXT ctx)
     }
 }
 
+/* #505 r4 teardown records (AVB_DEBUG_PHC_HOLD_TEARDOWN): the last detach of a context per NET_LUID, kept across the adapter's
+ * re-attach for this driver load. Guarded by g_AvbContextListLock (short copies only, never with dbg_phc_lock held); net_luid 0 =
+ * free slot. More adapters than slots: the oldest slot is reused */
+#define AVB_DBG_PHC_TD_SLOTS 8u
+static AVB_DEBUG_PHC_HOLD_REQUEST g_AvbDbgPhcTd[AVB_DBG_PHC_TD_SLOTS];
+static ULONG g_AvbDbgPhcTdNext;
+
+/* FilterDetach, after the context is marked TEARDOWN (no new request is admitted) and immediately before its remove-lock drain */
+VOID AvbDbgPhcTeardownEnter(_In_ PAVB_DEVICE_CONTEXT ctx)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
+    avb_dbg_phc_expire_locked(ctx);
+    ctx->dbg_phc_td_state = ctx->dbg_phc.state;
+    ctx->dbg_phc_td_seq = avb_dbg_seq(ctx);
+    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
+}
+
+/* FilterDetach, after IoReleaseRemoveLockAndWait returned (every request of the context has completed) and before AvbCleanupDevice:
+ * the arm's evidence now, with the state and marker of Enter, stored for the adapter's NET_LUID */
+VOID AvbDbgPhcTeardownDrained(_In_ PAVB_DEVICE_CONTEXT ctx)
+{
+    AVB_DEBUG_PHC_HOLD_REQUEST rec;
+    avb_u64 write_arm;
+    avb_u64 luid = (ctx->filter_instance != NULL) ? ctx->filter_instance->MiniportNetLuid.Value : 0u;
+    ULONG i, slot = AVB_DBG_PHC_TD_SLOTS;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
+    avb_dbg_phc_expire_locked(ctx);
+    rec = ctx->dbg_phc;   /* the state after the drain, every field as now */
+    write_arm = ctx->dbg_phc_write_arm;
+    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
+    if (luid == 0) {
+        return;   /* no adapter identity: nothing the next context could be matched with */
+    }
+    rec.reserved_out = rec.state | ((write_arm != 0) ? AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING : 0u);
+    rec.state = ctx->dbg_phc_td_state;    /* written only by Enter, on this same detach thread */
+    rec.reserved_in = ctx->dbg_phc_td_seq;
+    rec.version = AVB_DEBUG_PHC_HOLD_VERSION;
+    rec.action = AVB_DEBUG_PHC_HOLD_TEARDOWN;
+    rec.context_epoch = ctx->tas_context_epoch;
+    rec.net_luid = luid;
+    rec.status = (avb_u32)NDIS_STATUS_SUCCESS;
+    NdisAcquireSpinLock(&g_AvbContextListLock);
+    for (i = 0; i < AVB_DBG_PHC_TD_SLOTS; i++) {
+        if (g_AvbDbgPhcTd[i].net_luid == luid) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == AVB_DBG_PHC_TD_SLOTS) {
+        for (i = 0; i < AVB_DBG_PHC_TD_SLOTS; i++) {
+            if (g_AvbDbgPhcTd[i].net_luid == 0) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == AVB_DBG_PHC_TD_SLOTS) {
+        slot = g_AvbDbgPhcTdNext % AVB_DBG_PHC_TD_SLOTS;
+        g_AvbDbgPhcTdNext++;
+    }
+    g_AvbDbgPhcTd[slot] = rec;
+    NdisReleaseSpinLock(&g_AvbContextListLock);
+}
+
+/* AVB_DEBUG_PHC_HOLD_TEARDOWN: the record of the last detached context with the bound adapter's NET_LUID; STATUS_NOT_FOUND if none */
+static NTSTATUS AvbDbgPhcTeardownQuery(PAVB_DEVICE_CONTEXT ctx, PAVB_DEBUG_PHC_HOLD_REQUEST r, ULONG_PTR *info)
+{
+    AVB_DEBUG_PHC_HOLD_REQUEST rec;
+    avb_u64 luid = (ctx->filter_instance != NULL) ? ctx->filter_instance->MiniportNetLuid.Value : 0u;
+    BOOLEAN found = FALSE;
+    ULONG i;
+
+    RtlZeroMemory(&rec, sizeof(rec));
+    if (luid == 0) {
+        return STATUS_NOT_FOUND;
+    }
+    NdisAcquireSpinLock(&g_AvbContextListLock);
+    for (i = 0; i < AVB_DBG_PHC_TD_SLOTS; i++) {
+        if (g_AvbDbgPhcTd[i].net_luid == luid) {
+            rec = g_AvbDbgPhcTd[i];
+            found = TRUE;
+            break;
+        }
+    }
+    NdisReleaseSpinLock(&g_AvbContextListLock);
+    if (!found) {
+        return STATUS_NOT_FOUND;
+    }
+    RtlCopyMemory(r, &rec, sizeof(rec));
+    *info = sizeof(rec);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG inLen, ULONG outLen, ULONG_PTR *info)
 {
     PAVB_DEBUG_PHC_HOLD_REQUEST r;
@@ -222,12 +319,15 @@ static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG 
             timeout_ms < AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS || timeout_ms > AVB_DEBUG_PHC_HOLD_MAX_ARM_TIMEOUT_MS) {
             return STATUS_INVALID_PARAMETER;
         }
-    } else if (action == AVB_DEBUG_PHC_HOLD_QUERY || action == AVB_DEBUG_PHC_HOLD_DISARM) {
+    } else if (action == AVB_DEBUG_PHC_HOLD_QUERY || action == AVB_DEBUG_PHC_HOLD_DISARM || action == AVB_DEBUG_PHC_HOLD_TEARDOWN) {
         if (hold_ms != 0 || timeout_ms != 0) {
             return STATUS_INVALID_PARAMETER;
         }
     } else {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (action == AVB_DEBUG_PHC_HOLD_TEARDOWN) {
+        return AvbDbgPhcTeardownQuery(ctx, r, info);   /* the previous context's record; this context's control is untouched */
     }
 
     KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);

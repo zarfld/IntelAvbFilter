@@ -218,20 +218,23 @@
  *            unchanged), ARM (new arm id and identity; a second ARM STATUS_DEVICE_BUSY), HOLD (a PHC_OFFSET_ADJUST on its own handle
  *            is observed HOLDING, then performs its real write and returns STATUS_SUCCESS; driver markers strictly ordered),
  *            ONESHOT, DISARM, EXPIRY, ACTIVATE_ARRIVAL (TSN_TAS adapters: an ACTIVATE with a zero metadata pair arriving while
- *            armed is recorded with its op id and STATE_CONFLICT, no commit) and CLEANUP (PHC steps compensated, then verified
+ *            armed is recorded with its op id and STATE_CONFLICT, no commit) and CLEANUP (PHC steps compensated; TRGTTIML0/H0 that
+ *            differ from the pre-state - the I226 changes them at every PHC_OFFSET_ADJUST, observed 2026-12-03 - written back to
+ *            their pre-state values through the Debug-only WRITE_REGISTER at the offsets the snapshot reports; then verified
  *            independently: snapshot registers read VALID before and after unchanged, the PHC continuous against wall time within
  *            1 ms, a readable control state neither ARMED nor HOLDING; a measured deviation is CLEANUP_FAILED, anything unmeasured
  *            INCONCLUSIVE). After CLEANUP, independent of its result and each with its own prerequisites (#505 2026-12-03):
  *            ACCESS_HOLDCTL (ARM and QUERY on a read-only bound handle STATUS_ACCESS_DENIED with no output, the control state
- *            unchanged); CMP_UNHELD and CMP_HELD (the same PHC_OFFSET_ADJUST +1000 ns without and with a hold of the case's own
+ *            unchanged); CMP_UNHELD and CMP_HELD (the same PHC_OFFSET_ADJUST +10 ms without and with a hold of the case's own
  *            arm, each from its own proven starting state - control neither ARMED nor HOLDING, hardware PHC running at a measured
  *            rate - reached by at most one own NIC cycle; status, control markers, worker completion and the physical PHC effect and
  *            rate on separate lines, judged only from REGISTER_DERIVED V2 cross-timestamps (#340; another time source is reported,
  *            never judged as the PHC) against measured QPC brackets and rate uncertainties; its own compensation and
  *            verification in _CLEANUP); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
- *            torn down by the bounded NIC cycle of this adapter). The teardown lines themselves stay INCONCLUSIVE: whether the arm
- *            or hold was still active when the detach began is not observed, and user-mode times and configured timeouts are no
- *            evidence of it; the observed parts are separate lines (_OBSERVED, _CYCLE, _WORKER, _RESOURCES, _NEW_CONTEXT) and each
+ *            torn down by the bounded NIC cycle of this adapter). The teardown lines themselves are judged only from the driver's
+ *            teardown record (Debug-only action TEARDOWN, #505 r4): the control state and a marker taken where the detach of the
+ *            context starts its remove-lock drain, and the arm's evidence after that drain returned, for the case's own (epoch, arm
+ *            id); user-mode times and configured timeouts are no evidence of it; the observed parts are separate lines (_OBSERVED, _CYCLE, _WORKER, _RESOURCES, _NEW_CONTEXT) and each
  *            case has its own final verification (_CLEANUP: adapter back and bound, hardware PHC running, control neither ARMED nor
  *            HOLDING). A new context after the cycle is told apart by its epoch (arm ids restart per context) and must start IDLE
  *            with no hold. These cycles detach the filter and reset the PHC. Diagnostic anchors also read TRGTTIML0/H0 and TSAUXC
@@ -3507,6 +3510,50 @@ static int holdctl_regs_differing(const HOLDCTL_STATE *a, const HOLDCTL_STATE *b
     return differing;
 }
 
+/* #505 r4: test-owned restoration of TRGTTIML0/H0 before CLEANUP's verification. The I226 changes both at every PHC_OFFSET_ADJUST
+ * and in no step-free interval (2026-12-03, runs 170450, 174916, 191927): the test's own steps changed them, so the test writes back
+ * the pre-state values, low word first, through the Debug-only WRITE_REGISTER at the offsets the driver's snapshot reports (no device
+ * offset in the test). Only these two ids, and only when both snapshots read them VALID and they differ; every other register is
+ * left to the unchanged compare. Nothing here is a verdict: CLEANUP's own snapshot compare verifies the result independently */
+static void holdctl_restore_trgttim(HANDLE h, const HOLDCTL_STATE *pre)
+{
+    static const avb_u32 ids[] = { AVB_HWREG_TRGTTIML0, AVB_HWREG_TRGTTIMH0 };
+    HOLDCTL_STATE now;
+    unsigned i, k;
+
+    holdctl_capture(h, &now, FALSE);
+    if (!pre->snap_ok || !now.snap_ok) {
+        printf("    [EVIDENCE] TRGTTIML0/H0 restoration not attempted: snapshot %s before, %s now\n", pre->snap_ok ? "read" : "NOT read",
+               now.snap_ok ? "read" : "NOT read");
+        return;
+    }
+    for (k = 0; k < sizeof(ids) / sizeof(ids[0]); k++) {
+        for (i = 0; i < AVB_HWREG_COUNT; i++) {
+            const AVB_HWREG_ENTRY *x = &pre->snap.entries[i], *y = &now.snap.entries[i];
+            AVB_REGISTER_REQUEST wr;
+            DWORD info = 0;
+            LONG st;
+
+            if (x->id != ids[k]) {
+                continue;
+            }
+            if (x->state != AVB_HWREG_STATE_VALID || y->state != AVB_HWREG_STATE_VALID || y->id != x->id) {
+                printf("    [EVIDENCE] register id %u: not restored (state before %u, now %u)\n", x->id, x->state, y->state);
+            } else if (x->value == y->value) {
+                printf("    [EVIDENCE] register id %u (offset 0x%05X): unchanged 0x%08X, nothing written\n", x->id, x->offset, x->value);
+            } else {
+                ZeroMemory(&wr, sizeof(wr));
+                wr.offset = x->offset;
+                wr.value = x->value;
+                st = avb_ioctl_ntstatus(h, IOCTL_AVB_WRITE_REGISTER, &wr, sizeof(wr), &wr, sizeof(wr), &info);
+                printf("    [EVIDENCE] register id %u (offset 0x%05X): 0x%08X written back to its pre-state 0x%08X through WRITE_REGISTER: "
+                       "ntstatus=0x%08lX information=%lu status=0x%X\n", x->id, x->offset, y->value, x->value, (unsigned long)st,
+                       (unsigned long)info, wr.status);
+            }
+        }
+    }
+}
+
 /* Diagnostic anchors (#505 I226 drift plan, Q 2026-11-22): evidence only, never a verdict. Each anchor reads the PHC three times
  * through GET_CLOCK_CONFIG and three times through GET_TIMESTAMP (both read-only, routed to the handle's bound adapter), each
  * read bracketed by QPC. A failed read, a wrong length or a non-success status is never the anchor's measurement. Neither
@@ -4472,7 +4519,10 @@ static void meta_new_context(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *i
  * wait_for_adapter, the same bounds); it detaches the filter, which resets the PHC, so their own final verification does not compare
  * the PHC with before. User-mode return times and configured hold or arm timeouts are never evidence of the driver's internal order
  * (#505): what is not observed is reported as not established, each observed part on its own line. */
-#define HOLDCTL_CMP_OFFSET_NS 1000LL   /* the compared PHC_OFFSET_ADJUST: the same request as HOLD's, sent unheld and held */
+/* The compared PHC_OFFSET_ADJUST, sent unheld and held (#505 r4): 10 ms, above every measured uncertainty of the effect - at most
+ * 1.89 ms in the V2 spans of run 191927 (2.73 ms with GET_CLOCK_CONFIG in 174916) - so a correct step is resolved (PASS needs the
+ * uncertainty below the request). 1000 ns (r2, r3) was not resolvable; its I210 CMP_HELD_EFFECT FAIL (191927) stays recorded */
+#define HOLDCTL_CMP_OFFSET_NS 10000000LL
 #define HOLDCTL_CMP_HOLD_MS   400u     /* the held comparison case's hold, the same as HOLD's */
 #define HOLDCTL_CMP_FREE_MS   500u     /* the step-free interval before and after a compared step: the rate on each side */
 
@@ -4714,6 +4764,81 @@ static const char *holdctl_new_context(const HOLDCTL_CYCLE *c, const AVB_DEBUG_P
     return "PASS";
 }
 
+/* #505 r4: TEARDOWN_ARMED / TEARDOWN_HOLDING from the driver's teardown record (Debug-only action TEARDOWN), read on the bound handle of
+ * the context the adapter has after the cycle. The record is the last detach of a context of this NET_LUID: the control state (state)
+ * and a marker (reserved_in) taken where that detach starts the remove-lock drain - new requests are refused from there - and the arm's
+ * evidence after the drain returned (reserved_out: the state then, plus AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING when a held reseed's write
+ * was still marked in flight). Only a record of the case's own (luid, epoch, arm id) is judged; a condition the case did not reach at
+ * the drain entry is INCONCLUSIVE, a record against the contract FAIL.
+ *   ARMED:   ARMED at the drain entry, and after the drain still not consumed (no hold, no write marker, no hold counted, nothing in
+ *            flight): the unused arm was never used, and its context ends with the detach.
+ *   HOLDING: HOLDING at the drain entry (its hold began before the entry marker), and after the drain RELEASED with its end after the
+ *            entry marker, one more hold counted, the reseed's end recorded (its write done after the hold, or its real error without a
+ *            write) and nothing in flight: the active hold was drained before the context went. The reseed's result is printed only */
+static const char *holdctl_teardown_judge(const HOLDCTL_CYCLE *c, const AVB_DEBUG_PHC_HOLD_REQUEST *own, BOOL holding, avb_u64 luid, char *why,
+                                          size_t bytes)
+{
+    AVB_DEBUG_PHC_HOLD_REQUEST t;
+    DWORD info = 0;
+    LONG st;
+    avb_u32 after;
+    BOOL pending, ok;
+
+    if (c->h == INVALID_HANDLE_VALUE) {
+        sprintf_s(why, bytes, "no bound handle on the context after the cycle: the teardown record is not read, so the state at the detach is NOT "
+                  "ESTABLISHED (never PASS)");
+        return "INCONCLUSIVE";
+    }
+    st = holdctl(c->h, AVB_DEBUG_PHC_HOLD_TEARDOWN, 0, 0, &t, &info);
+    holdctl_print("TEARDOWN record on the context after the cycle", st, info, &t);
+    if (st != 0 || info != sizeof(t)) {
+        sprintf_s(why, bytes, "the driver's teardown record is not served (TEARDOWN 0x%08lX, %lu bytes): the state of the own arm at the detach is "
+                  "NOT ESTABLISHED; user-mode times and configured timeouts are no evidence (never PASS)", (unsigned long)st, (unsigned long)info);
+        return "INCONCLUSIVE";
+    }
+    after = t.reserved_out & 0xFFu;
+    pending = (t.reserved_out & AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING) != 0;
+    printf("    [EVIDENCE] TEARDOWN record: luid 0x%016llX (epoch, arm) (%llu, %llu) state at the drain entry %u, entry marker %llu, state after the "
+           "drain %u, write in flight after the drain %d, holds %u (at the case's ARM %u)\n", t.net_luid, t.context_epoch, t.arm_id, t.state,
+           t.reserved_in, after, pending, t.holds_completed, own->holds_completed);
+    if (t.net_luid != luid || t.context_epoch != own->context_epoch || t.arm_id != own->arm_id) {
+        sprintf_s(why, bytes, "the record is not of the case's own arm: (luid, epoch, arm) record (0x%016llX, %llu, %llu), own (0x%016llX, %llu, %llu); "
+                  "NOT ESTABLISHED (never PASS)", t.net_luid, t.context_epoch, t.arm_id, luid, own->context_epoch, own->arm_id);
+        return "INCONCLUSIVE";
+    }
+    if (t.reserved_in == 0 || t.armed_seq == 0 || t.armed_seq >= t.reserved_in) {
+        sprintf_s(why, bytes, "inconsistent record: entry marker %llu, armed %llu (the arm must precede the drain entry)", t.reserved_in, t.armed_seq);
+        return "FAIL";
+    }
+    if (!holding) {
+        if (t.state != AVB_DEBUG_PHC_HOLD_ARMED) {
+            sprintf_s(why, bytes, "the own arm was in state %u, not ARMED, when the drain began: the case's condition is not reached (never PASS)", t.state);
+            return "INCONCLUSIVE";
+        }
+        ok = (after == AVB_DEBUG_PHC_HOLD_ARMED || after == AVB_DEBUG_PHC_HOLD_EXPIRED) && t.hold_begin_seq == 0 && t.hold_end_seq == 0 &&
+             t.phc_write_enter_seq == 0 && t.phc_write_done_seq == 0 && t.holds_completed == own->holds_completed && !pending;
+        sprintf_s(why, bytes, "own (epoch, arm) (%llu, %llu): ARMED at the drain entry (marker %llu, armed %llu); after the drain state %u, hold %llu..%llu, "
+                  "write %llu..%llu, holds %u (at ARM %u), write in flight %d: required not consumed and nothing in flight", t.context_epoch, t.arm_id,
+                  t.reserved_in, t.armed_seq, after, t.hold_begin_seq, t.hold_end_seq, t.phc_write_enter_seq, t.phc_write_done_seq, t.holds_completed,
+                  own->holds_completed, pending);
+        return ok ? "PASS" : "FAIL";
+    }
+    if (t.state != AVB_DEBUG_PHC_HOLD_HOLDING) {
+        sprintf_s(why, bytes, "the own arm was in state %u, not HOLDING, when the drain began (hold %llu..%llu, entry marker %llu): the case's condition "
+                  "is not reached (never PASS)", t.state, t.hold_begin_seq, t.hold_end_seq, t.reserved_in);
+        return "INCONCLUSIVE";
+    }
+    ok = t.hold_begin_seq != 0 && t.hold_begin_seq < t.reserved_in && t.hold_end_seq > t.reserved_in && after == AVB_DEBUG_PHC_HOLD_RELEASED &&
+         t.holds_completed == own->holds_completed + 1u && !pending &&
+         ((t.phc_write_done_seq != 0 && t.phc_write_enter_seq > t.hold_end_seq && t.phc_write_done_seq > t.phc_write_enter_seq) ||
+          (t.phc_write_enter_seq == 0 && t.phc_write_done_seq == 0 && t.phc_rc != 0));
+    sprintf_s(why, bytes, "own (epoch, arm) (%llu, %llu): HOLDING at the drain entry (marker %llu, hold began %llu); after the drain state %u, hold ended %llu "
+              "(%u us), write %llu..%llu rc %d (printed, not judged), holds %u (at ARM %u), write in flight %d: required the hold ended after the "
+              "entry, released, its reseed's end recorded and nothing in flight", t.context_epoch, t.arm_id, t.reserved_in, t.hold_begin_seq, after,
+              t.hold_end_seq, t.hold_elapsed_us, t.phc_write_enter_seq, t.phc_write_done_seq, t.phc_rc, t.holds_completed, own->holds_completed, pending);
+    return ok ? "PASS" : "FAIL";
+}
+
 /* One verdict on every line of a list: a case that cannot run says so on each of its lines, none is dropped */
 static void holdctl_lines(const char *const *lines, unsigned n, const char *tag, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, const char *why)
 {
@@ -4739,8 +4864,9 @@ static void holdctl_cycle_verdict(const char *line, UINT32 index, const AVB_ADAP
  *   _OBSERVED     the own arm (epoch, arm id) is ARMED in a QUERY that returned before the disable was called
  *   _CYCLE        disable and enable complete within their bounds and the adapter returns bound
  *   _NEW_CONTEXT  the context after the cycle has another epoch and starts IDLE with no hold
- * TEARDOWN_ARMED itself - the arm still ARMED when the detach began - is not observed here: INCONCLUSIVE, never PASS. Neither the
- * configured arm timeout nor user-mode times are evidence of it. The cycle runs once the case holds its arm, whatever else was observed */
+ * TEARDOWN_ARMED itself - the arm still ARMED when the detach began its drain, and not consumed by it - only from the driver's teardown
+ * record (holdctl_teardown_judge). Neither the configured arm timeout nor user-mode times are evidence of it. The cycle runs once the
+ * case holds its arm, whatever else was observed */
 static void holdctl_teardown_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
 {
     static const char *const rest[] = { "TEARDOWN_ARMED_CYCLE", "TEARDOWN_ARMED_NEW_CONTEXT", "TEARDOWN_ARMED" };
@@ -4784,9 +4910,8 @@ static void holdctl_teardown_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
     holdctl_cycle_verdict("TEARDOWN_ARMED_CYCLE", index, id, &c);
     tag = holdctl_new_context(&c, &a, &n, &stn, id->net_luid, ctx, sizeof(ctx));
     verdict(tag, "TEARDOWN_ARMED_NEW_CONTEXT", index, id->device_id, ctx);
-    verdict("INCONCLUSIVE", "TEARDOWN_ARMED", index, id->device_id, "NOT ESTABLISHED whether the own arm was still ARMED when the detach began: nothing is "
-            "observed between the disable call and the detach, and neither the configured arm timeout nor user-mode times are evidence (#505); the "
-            "observed parts are TEARDOWN_ARMED_OBSERVED, _CYCLE and _NEW_CONTEXT (never PASS)");
+    tag = holdctl_teardown_judge(&c, &a, FALSE, id->net_luid, why, sizeof(why));
+    verdict(tag, "TEARDOWN_ARMED", index, id->device_id, why);
     holdctl_teardown_final("TEARDOWN_ARMED_CLEANUP", index, id, &c, FALSE);
 }
 
@@ -4797,9 +4922,9 @@ static void holdctl_teardown_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQU
  *   _WORKER        the held request's end is observed within its bound (its result is printed, not judged)
  *   _RESOURCES     the request's own handle was closed and its thread handle and storage were freed
  *   _NEW_CONTEXT   the context after the cycle has another epoch and starts IDLE with no hold
- * TEARDOWN_HOLDING itself - the hold still active when the detach began, and the order of its internal end against the detach - is not
- * observed here: INCONCLUSIVE, never PASS. User-mode return times and the configured hold are no evidence of it (#505); IDLE on the new
- * context says nothing about the old hold. DbgView lines, when captured, are evidence only */
+ * TEARDOWN_HOLDING itself - the hold still active when the detach began its drain, and drained by it - only from the driver's teardown
+ * record (holdctl_teardown_judge). User-mode return times and the configured hold are no evidence of it (#505); IDLE on the new context
+ * says nothing about the old hold. DbgView lines, when captured, are evidence only */
 static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
 {
     static const char *const rest[] = { "TEARDOWN_HOLDING_CYCLE", "TEARDOWN_HOLDING_WORKER", "TEARDOWN_HOLDING_RESOURCES", "TEARDOWN_HOLDING_NEW_CONTEXT",
@@ -4894,14 +5019,12 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     }
     tag = holdctl_new_context(&c, &a, &n, &stn, id->net_luid, ctx, sizeof(ctx));
     verdict(tag, "TEARDOWN_HOLDING_NEW_CONTEXT", index, id->device_id, ctx);
-    verdict("INCONCLUSIVE", "TEARDOWN_HOLDING", index, id->device_id, "NOT ESTABLISHED whether the hold was still active when the detach began, nor the "
-            "order of its internal end against the detach: nothing is observed between the disable call and the detach, user-mode return times and "
-            "the configured hold are no evidence (#505), and IDLE on the new context says nothing about the old hold; the observed parts are "
-            "TEARDOWN_HOLDING_OBSERVED, _CYCLE, _WORKER, _RESOURCES and _NEW_CONTEXT (never PASS)");
+    tag = holdctl_teardown_judge(&c, &a, TRUE, id->net_luid, why, sizeof(why));
+    verdict(tag, "TEARDOWN_HOLDING", index, id->device_id, why);
     holdctl_teardown_final("TEARDOWN_HOLDING_CLEANUP", index, id, &c, started && !done);
 }
 
-/* ---- CMP_UNHELD / CMP_HELD (#505 2026-12-03): the same PHC_OFFSET_ADJUST (+1000 ns, on its own bound handle) without and with a hold of
+/* ---- CMP_UNHELD / CMP_HELD (#505 2026-12-03): the same PHC_OFFSET_ADJUST (HOLDCTL_CMP_OFFSET_NS, on its own bound handle) without and with a hold of
  * the case's own arm (400 ms). Each case proves its own starting state and verifies its own end; neither depends on the other or on an
  * earlier line. Anchors as the diagnosis: P0, 500 ms with no step, P1, the step, P2, 500 ms, P3, the compensation, P4, 500 ms, P5. Every
  * physical judgement uses the anchors' V2 samples and only when both are REGISTER_DERIVED (#505 r3); GET_CLOCK_CONFIG reports no source
@@ -5651,7 +5774,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
                 "ACTIVATE_ARRIVAL", index, id->device_id, why);
     }
 
-    /* CLEANUP (test-owned): compensate the PHC steps, disarm, then verify independently against the hardware and the driver:
+    /* CLEANUP (test-owned): compensate the PHC steps, disarm, write back TRGTTIML0/H0 changed by them, then verify independently against the hardware and the driver:
      * every snapshot register read VALID before and after unchanged, the PHC continuous against wall time (within 1 ms), and a
      * readable control state that is neither ARMED nor HOLDING. A measured deviation is CLEANUP_FAILED; anything not measured is
      * INCONCLUSIVE, never PASS (the step sum alone proves no restoration). While an operation of this test may still be running
@@ -5687,6 +5810,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         (void)holdctl(hc, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &r, &info);
         stq = holdctl(hc, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
         holdctl_print("QUERY at cleanup", stq, info, &r);
+        holdctl_restore_trgttim(hc, &pre);   /* #505 r4: after the last PHC step of this test, before the independent verification */
         holdctl_capture(hc, &post, FALSE);
         differing = holdctl_regs_differing(&pre, &post, &compared, &not_applicable, &unmeasured_regs);
         QueryPerformanceFrequency(&freq);

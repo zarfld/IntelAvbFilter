@@ -675,6 +675,8 @@ typedef struct AVB_REGISTER_REQUEST {
 #define AVB_DEBUG_PHC_HOLD_ARM                1u   /* arm one hold of the next eligible PHC reseed on the bound context */
 #define AVB_DEBUG_PHC_HOLD_QUERY              2u   /* report state and evidence; never waits for a TAS claim or order lock */
 #define AVB_DEBUG_PHC_HOLD_DISARM             3u   /* cancel an unused ARMED control; no-op in any other state */
+#define AVB_DEBUG_PHC_HOLD_TEARDOWN           4u   /* report the teardown record of the last detached context of this adapter */
+#define AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING   0x100u   /* TEARDOWN reserved_out: a held reseed's write still marked in flight */
 #define AVB_DEBUG_PHC_HOLD_MIN_HOLD_MS        1u
 #define AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS        2000u
 #define AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS 1u
@@ -692,13 +694,18 @@ typedef struct AVB_REGISTER_REQUEST {
 /* Sequenced markers: values of one per-context counter that every marker increments (0 = not observed). Their order is the
  * driver-internal order of the events; a test never infers it from IOCTL return times. The ACTIVATE markers belong to the
  * first IOCTL_AVB_TAS_ACTIVATE that arrived while this arm was ARMED or HOLDING (activate_op_id); its commit marker is taken
- * where the record is published after its writes */
+ * where the record is published after its writes.
+ * TEARDOWN (#505 r4; hold_ms and arm_timeout_ms 0): the record the driver kept when a context of the bound adapter's NET_LUID was last
+ * detached, STATUS_NOT_FOUND when there is none. Its fields are those of the detached context and its arm, with three exceptions:
+ * state is the control state where the detach starts its remove-lock drain (new requests are refused from there), reserved_in the
+ * marker taken there, and reserved_out the state after the drain returned, ORed with AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING when a held
+ * reseed's write was still marked in flight; every other field is its value after the drain */
 typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 version;              /*   0 in:  AVB_DEBUG_PHC_HOLD_VERSION */
-    avb_u32 action;               /*   4 in:  AVB_DEBUG_PHC_HOLD_ARM / _QUERY / _DISARM */
+    avb_u32 action;               /*   4 in:  AVB_DEBUG_PHC_HOLD_ARM / _QUERY / _DISARM / _TEARDOWN */
     avb_u32 hold_ms;              /*   8 in:  ARM 1..2000; QUERY/DISARM 0. out: the arm's hold_ms */
     avb_u32 arm_timeout_ms;       /*  12 in:  ARM 1..10000; QUERY/DISARM 0. out: the arm's timeout */
-    avb_u64 reserved_in;          /*  16 in:  0 */
+    avb_u64 reserved_in;          /*  16 in:  0. out: 0; TEARDOWN: marker at the drain entry */
     avb_u64 arm_id;               /*  24 out: the arm the evidence belongs to (per context, non-zero); 0 = never armed */
     avb_u64 context_epoch;        /*  32 out: TAS context epoch of the bound adapter context (#352) */
     avb_u64 net_luid;             /*  40 out: NET_LUID.Value of the bound adapter */
@@ -717,7 +724,7 @@ typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 hold_elapsed_us;      /* 128 out: measured wait (kernel interrupt time), not a scheduling bound */
     avb_u32 activate_result;      /* 132 out: AVB_TAS_ACT_* of that ACTIVATE; 0xFFFFFFFF = none or not completed */
     avb_u32 status;               /* 136 out: NDIS_STATUS */
-    avb_u32 reserved_out;         /* 140 out: 0 */
+    avb_u32 reserved_out;         /* 140 out: 0; TEARDOWN: state after the drain | _TD_WRITE_PENDING */
 } AVB_DEBUG_PHC_HOLD_REQUEST, *PAVB_DEBUG_PHC_HOLD_REQUEST;   /* 144 bytes */
 #endif
 

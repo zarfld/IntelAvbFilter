@@ -426,8 +426,18 @@ typedef struct _AVB_DEVICE_CONTEXT {
     avb_u64 dbg_phc_next_arm;
     avb_u64 dbg_phc_write_arm;    /* arm whose held reseed's write is still in flight (0 = none); ARM is BUSY meanwhile */
     volatile LONG64 dbg_seq;
+    avb_u32 dbg_phc_td_state;     /* #505 r4: control state where FilterDetach starts the remove-lock drain (under dbg_phc_lock) */
+    avb_u64 dbg_phc_td_seq;       /* #505 r4: marker taken there (under dbg_phc_lock); 0 = no detach began */
 #endif
 } AVB_DEVICE_CONTEXT, *PAVB_DEVICE_CONTEXT;
+
+#if AVB_DBG_PHC_HOLD
+/* #505 r4 Debug-only teardown record of the PHC reseed hold control: FilterDetach calls Enter after the context is marked TEARDOWN
+ * and immediately before IoReleaseRemoveLockAndWait, and Drained after it returned (PASSIVE_LEVEL). The record is kept per NET_LUID
+ * and reported by AVB_DEBUG_PHC_HOLD_TEARDOWN on the adapter's next context */
+VOID AvbDbgPhcTeardownEnter(_In_ PAVB_DEVICE_CONTEXT ctx);
+VOID AvbDbgPhcTeardownDrained(_In_ PAVB_DEVICE_CONTEXT ctx);
+#endif
 
 /*
  * Per-open-instance context (#404; P2 step 3, logs/issue352-20261117/DELIVERY-PLAN-r3-20261117.md, recorded decisions r5):
