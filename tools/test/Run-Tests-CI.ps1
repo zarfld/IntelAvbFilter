@@ -417,16 +417,12 @@ $HardwareIntegrationAttendedOnly = [ordered]@{
 # NOT EXECUTED yet, declared in $HardwareIntegrationCoverageGaps (every run reports them as required, NOT EXECUTED):
 #   test_s3_sleep_wake          -- TC-S3-002 calls SetSuspendState (host S3; no unattended wake / recovery facility yet).
 #   test_vv_corr_001_stability  -- VV-CORR-001 24-hour PHC stability monitor (no long-duration lane yet; #317 Track E).
-#   test_hot_plug               -- disables/enables the NIC through devcon (#262).  Unsafe in $HilTestSafety (#343).
-#   test_lifecycle_coverage     -- CM_Disable_DevNode / CM_Enable_DevNode on the adapter.  Unsafe (#343).
-#   test_tas_isolated_arm       -- SETUP_TAS, restored by CM_Disable_DevNode / CM_Enable_DevNode.  Unsafe (#328).
-#   test_tas_activate           -- TAS_ACTIVATE (--hold #369, --pass #370, --fault, --fault-versioned #482), then its own NIC cycle.  Unsafe (#357).
-#   test_tas_query_clean        -- TAS_QUERY_HW checks (#366), then its own NIC cycle as cleanup.  Unsafe (#366).
-#   test_tas_query_clean --hw-verified -- TAS_ACTIVATE, queries past BaseT (#381), then its own NIC cycle.  Unsafe (#381).
-#   test_tas_query_clean --tiers-unbound -- unbound / non-TAS / tiers queries (#367), then its own NIC cycle.  Unsafe (#367).
-#   test_tas_query_clean --invalid -- invalid versioned TAS_ACTIVATE requests on 0x80C, legacy function-71 phase (#368), then its own NIC cycle.  Unsafe (#368).
-#   test_tas_query_clean --restore -- TAS_ACTIVATE HOLD, NIC cycle, reported restoration and PHC (#377).  Unsafe (#377).
-#   test_tas_query_clean --link-speed -- NIC cycle, query link_speed_mbps against GetIfEntry2 (#472, K8).  Unsafe (#472).
+#   test_hot_plug               -- runs in $HardwareUnitTests; only its devcon disable/enable part (TC-PNP-003/004) is not
+#                                  executed (#262).  Unsafe in $HilTestSafety (#343).
+#   test_lifecycle_coverage runs in $HardwareUnitTests, including its own CM_Disable_DevNode / CM_Enable_DevNode cycle
+#   (LocalSuites_20261202_073326, Debug and Release), so it is no HardwareIntegration coverage gap (#458).
+#   The test_tas_activate (--hold, --pass, --fault), test_tas_query_clean (all modes) and test_tas_isolated_arm entries
+#   are registered in $HardwareIntegrationTests (#458): their only blocker was the Unsafe class.
 #   Unsafe entries are dispatched like every classified entry (#458), listed or named in -Tests, attended or under
 #   GitHub Actions; only the state-integrity halt (lock ownership, an unterminated timed-out tree, ...) blocks them.
 # Mutating and Mutating:Target entries are listed in $HardwareUnitCoverageGaps (automatic HIL coverage gaps).
@@ -595,6 +591,23 @@ $HardwareIntegrationTests = @(
                                               # lookup of its #352 record on four kinds of instance; owned NIC-cycle cleanup. Unsafe
     "test_tas_activate --success-retrieval"   # #460 TC-TASAPI-020: a successful 0x80C ACTIVATE and the lookup of its #352 record; owned
                                               # NIC-cycle cleanup. Unsafe
+    # #458: formerly HardwareIntegration coverage-gap rows whose only blocker was the Unsafe class. Each mode owns its
+    # setup, its NIC-cycle cleanup and its restoration report; a failure is recorded, never a reason to withhold it.
+    "test_tas_activate --hold",               # #369 TEST-TAS-API-004: HOLD on the versioned 0x80C request on every TAS adapter
+    "test_tas_activate --pass",               # #370 TEST-TAS-API-005: a header-valid PASS must complete STATUS_NOT_IMPLEMENTED (#363)
+    "test_tas_activate --fault",              # D-C (#362/#482): the withdrawn 80-byte function-71 request must be refused, nothing changed
+    "test_tas_query_clean",                   # #366 TEST-TAS-API-001: TAS_QUERY_HW on every TAS adapter
+    "test_tas_query_clean --tiers-unbound",   # #367 TEST-TAS-API-002: unbound handle, non-TAS adapters, support tiers
+    "test_tas_query_clean --invalid",         # #368 TEST-TAS-API-003: invalid 0x80C requests change nothing; function-71 phase
+    "test_tas_query_clean --restore",         # #377 TEST-TAS-API-012: reported restoration across the NIC cycle
+    "test_tas_query_clean --link-speed",      # #472 TEST-TAS-API-021: link_speed_mbps against GetIfEntry2 (K8)
+    "test_tas_query_clean --hw-verified",     # #381 TEST-TAS-API-016: HARDWARE_VERIFIED never returned
+    # #328 isolated SETUP_TAS investigation modes, restored only by their own NIC cycle; listed last (ordering only)
+    "test_tas_isolated_arm",
+    "test_tas_isolated_arm --armed-period-ms 200",
+    "test_tas_isolated_arm --stall-probe 64",
+    "test_tas_isolated_arm --stall-probe 512",
+    "test_tas_isolated_arm --stall-probe 1400"
 )
 
 # ===========================
@@ -613,22 +626,7 @@ $HardwareIntegrationCoverageGaps = [ordered]@{
     # Formerly only commented out of every list (silently absent); declared so every run reports them NOT EXECUTED.
     'test_vv_corr_001_stability'    = 'ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-21 - VV-CORR-001 requires a 24-hour run, default --hours 24; no long-duration HIL lane exists and shortening the run would change its acceptance criterion; #317 Track E'
     'test_s3_sleep_wake'            = 'Unsafe: TC-S3-002 calls SetSuspendState, host S3 transition; no unattended wake facility such as an RTC wake timer or remote power control, and no recovery path if the host does not resume'
-    'test_hot_plug'                 = 'Unsafe: disables and re-enables the NIC through an external device-manager tool, #262; stays a coverage gap until bounded recovery and a final-state check of the testcase itself exist; the NIC may carry the host network connection, which is not a reason to withhold it, per #463'
-    'test_tas_isolated_arm --stall-probe 64' = 'Unsafe: same SETUP_TAS and NIC cycle with tagged 64 byte UDP frames and wire observers, separating packet buffer, ring, gate and completion causes of the armed TX stall, #328; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463'
-    'test_tas_isolated_arm --stall-probe 512' = 'Unsafe: same SETUP_TAS and NIC cycle with tagged 512 byte UDP frames and wire observers, separating packet buffer, ring, gate and completion causes of the armed TX stall, #328; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463'
-    'test_tas_isolated_arm --stall-probe 1400' = 'Unsafe: same SETUP_TAS and NIC cycle with tagged 1400 byte UDP frames and wire observers, separating packet buffer, ring, gate and completion causes of the armed TX stall, #328; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463'
-    'test_tas_isolated_arm --armed-period-ms 200' = 'Unsafe: same SETUP_TAS and NIC cycle at a 200 ms armed send period, separating a stall that follows time from one that follows frames, #328; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463'
-    'test_tas_isolated_arm'         = 'Unsafe: SETUP_TAS alone on every TAS adapter, then a NIC cycle as the only restoration path, #328; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463'
-    'test_tas_activate --hold'      = 'Unsafe: TAS_ACTIVATE with HOLD on every TAS adapter, TEST-TAS-API-004 #369 (amendments 2026-11-18 and 2026-11-19: AVB_TAS_OP_REQUEST with AVB_TAS_F_ACCEPT_UNVERIFIED on IOCTL_AVB_TAS_ACTIVATE_80C, which the current driver does not serve; ACCESS, METADATA, COMMIT race, STATE, REFUSE, GENERATION, LOOKUP evidence), then the test owned NIC cycle as primary cleanup, #357; the wire observer is any other enumerated adapter that receives the baseline, none is a precondition of the activation; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463; TAS restoration set (DES 12.5, BASET included) and TSN mode read back through TAS_QUERY_HW against its own pre-state query, #361; a pre-state not proved clean is recovered once by the test owned NIC cycle, #369'
-    'test_tas_activate --pass'      = 'Unsafe: TAS_ACTIVATE with PASS on every TAS adapter, TEST-TAS-API-005 #370 (amendment 2026-11-19: AVB_TAS_OP_REQUEST with pre_activation PASS on IOCTL_AVB_TAS_ACTIVATE_80C, which the current driver does not serve; a header-valid PASS must complete STATUS_NOT_IMPLEMENTED with no output and no state change, recorded SKIP_NOT_IMPLEMENTED, never PASS; function 71 is not called), then the test owned NIC cycle as primary cleanup, #357; the wire observer is any other enumerated adapter that receives the baseline (for the cleanup TX probe), none is a precondition; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463; TAS restoration set (DES 12.5, BASET included) and TSN mode read back through TAS_QUERY_HW against its own pre-state query, #361; a pre-state not proved clean is recovered once by the test owned NIC cycle, #369'
-    'test_tas_activate --fault'     = 'Unsafe: TAS_ACTIVATE failed-rollback path, Debug drivers inject a failed write and a failed restore write, Release drivers must refuse the request, then the test owned NIC cycle, #357; the owned NIC cycle may interrupt the host network; neither network topology nor operator attendance is a precondition, per #463; TAS restoration set (DES 12.5, BASET included) and TSN mode read back through TAS_QUERY_HW against its own pre-state query, #361; a pre-state not proved clean is recovered once by the test owned NIC cycle, #369'
-    'test_tas_query_clean'          = 'Unsafe: TAS_QUERY_HW on every TAS adapter, TEST-TAS-API-001 #366, read-only checks, then the test owned NIC cycle as cleanup with TAS query, PHC and TX on the wire; requires the I210 wire observer; the owned NIC cycle may interrupt the host network, network topology is not a precondition, per #463'
-    'test_tas_query_clean --tiers-unbound' = 'Unsafe: TEST-TAS-API-002 #367, unbound handle refused with STATUS_INVALID_DEVICE_STATE, query on adapters without the TAS capability, support tiers per #351, then the test owned NIC cycle of each TAS adapter as cleanup with TAS query, PHC and TX on the wire; requires the I210 wire observer; the owned NIC cycle may interrupt the host network, network topology is not a precondition, per #463'
-    'test_tas_query_clean --invalid' = 'Unsafe: TEST-TAS-API-003 #368 (amendment 2026-11-18), invalid AVB_TAS_OP_REQUEST requests on IOCTL_AVB_TAS_ACTIVATE_80C on every clean TAS adapter (header and semantic cases, each refused with the TAS query, record and counters unchanged against the test pre-test capture), then a separate LEGACY_FUNCTION_71 phase from its own proven-clean baseline that sends the valid 80-byte request on function 71, which the current driver can commit (recovered once by the test owned NIC cycle when not clean), then the test owned NIC cycle as cleanup with TAS query, PHC and TX on the wire; the wire observer is any other enumerated adapter that receives the baseline, none is a precondition of the field cases; the owned NIC cycle may interrupt the host network, network topology is not a precondition, per #463'
-    'test_tas_query_clean --restore' = 'Unsafe: TEST-TAS-API-012 #377, TAS_ACTIVATE HOLD on a clean TAS adapter, the reported restoration never COMPLETE while TSN is on, then the test owned NIC cycle as cleanup with TAS query, PHC and TX on the wire, the reported restoration against the test own register observation and the PHC across the cycle reported separately; requires the I210 wire observer; the owned NIC cycle may interrupt the host network, network topology is not a precondition, per #463'
-    'test_tas_query_clean --link-speed' = 'Unsafe: TEST-TAS-API-021 #472, the test owned NIC cycle of every TAS adapter as its setup, then TAS_QUERY_HW link_speed_mbps compared with GetIfEntry2 of the same NET_LUID in OS-bracketed observations (ATTACH, STEADY) and the final state (bound, link as before, TAS clean); TIMINCA and TSAUXC read back before the first NIC operation and after cleanup as cleanup-only evidence, never written; no TAS write, no traffic, no wire observer needed; the owned NIC cycle reseeds the PHC and may interrupt the host network, network topology is not a precondition, per #463'
-    'test_tas_query_clean --hw-verified' = 'Unsafe: TEST-TAS-API-016 #381, HARDWARE_VERIFIED never returned on a clean adapter, after TAS_ACTIVATE HOLD with BaseT ahead and with the PHC past BaseT, then the test owned NIC cycle as cleanup with TAS query, PHC and TX on the wire; requires the I210 wire observer; the owned NIC cycle may interrupt the host network, network topology is not a precondition, per #463'
-    'test_lifecycle_coverage'       = 'Unsafe: disables and re-enables the adapter device node through the configuration manager API; stays a coverage gap until bounded recovery and a final-state check of the testcase itself exist; the NIC may carry the host network connection, which is not a reason to withhold it, per #463'
+    'test_hot_plug'                 = 'Unsafe: only its NIC disable/enable part is not executed - TC-PNP-003 and TC-PNP-004 need the external device-manager tool, which is not in PATH on the HIL host, and the test reports that as SKIP; the entry itself runs in HardwareUnit, where TC-PNP-001, TC-PNP-002 and TC-PNP-005 execute, LocalSuites_20261202_073326; #262; this gap closes when the disable/enable part executes with bounded recovery and a final-state check of the testcase itself; the NIC may carry the host network connection, which is not a reason to withhold it, per #463'
     # Built test programs formerly in no list (TEST-COMPLETE-001, 2026-10-29): not runnable by this runner yet.
     'test_device_idle_regression'   = 'ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-29 - TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window and never triggers one itself, so unattended it can only end INCONCLUSIVE; needs an attended lane or an automated idle trigger, final verdict by Evaluate-IdleTransition.ps1, #328'
     'taef_tests'                    = 'Mutating: SET_TIMESTAMP and INIT_DEVICE, not target-aware; AvbTaefTests.dll is a TAEF module that needs the te.exe host, which this runner does not provide, and it is built only when the TAEF SDK is present'
@@ -890,14 +888,7 @@ if ($TestTimeoutSeconds -eq 0) {
 # default; it never lowers the suite timeout and never changes the test's acceptance criteria.  Every value is derived
 # from the test source or from a recorded measurement.  Keys are the suite-list entries exactly as listed.
 $HilTestTimeoutSeconds = [ordered]@{
-    # Worst case from its own bounds: 40 s TX windows + 120 s disable + 60 s enable + 60 s return + 60 s link + 25 s settle and
-    # probe = 365 s for one TAS adapter.  480 s = 365 s + 30 %, so a stalled NIC cycle ends in the test's verdict, not a kill.
-    'test_tas_isolated_arm' = 480
-    'test_tas_isolated_arm --armed-period-ms 200' = 480
-    'test_tas_isolated_arm --stall-probe 64' = 480
-    'test_tas_isolated_arm --stall-probe 512' = 480
-    'test_tas_isolated_arm --stall-probe 1400' = 480
-    # test_tas_activate: per adapter, see $HilTestTimeoutPerAdapter below.
+    # test_tas_activate, test_tas_query_clean, test_tas_isolated_arm: per adapter, see $HilTestTimeoutPerAdapter below.
     # Per adapter: TC-AEN-002 30 s + TC-AEN-005 60 s + TC-AEN-006 31 s of deadlines/sleeps (tests/atdecc/
     # test_atdecc_aen_protocol.c) = 121 s; 3 adapters on the HIL host = 363 s, killed at 300 s on adapter 3 in
     # LocalSuites_20261021_173805 .. 20261022_094632.  420 s = 363 s + 16 %.  TC-AEN-001 adds 80 s per adapter only with
@@ -972,6 +963,16 @@ $HilTestTimeoutPerAdapter = [ordered]@{
     # same 560 s per adapter. No inventory limit (#472 review r4619159471): the executable runs every TAS adapter, so the budget
     # scales with the enumerated count, uncapped.
     'test_tas_query_clean --link-speed' = @{ Seconds = 560 }
+    # test_tas_isolated_arm (#328), from its own bounds per TAS adapter: 40 s TX windows + 120 s disable + 60 s enable + 60 s
+    # return + 60 s link + 25 s settle and probe = 365 s; 480 s = 365 s + 30 %, so a stalled NIC cycle ends in the test's
+    # verdict, not a kill.  One process runs its TAS adapters one after another (#458 / PR #542 review r4775645368: a fixed
+    # 480 s entry was capped by the 600 s suite timeout, which two adapters can exceed during restoration).  MaxAdapters =
+    # ARRAYSIZE(ids) in tests/hardware/test_tas_isolated_arm.c, which also caps the TAS adapters it stores and runs.
+    'test_tas_isolated_arm' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --armed-period-ms 200' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --stall-probe 64' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --stall-probe 512' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --stall-probe 1400' = @{ Seconds = 480; MaxAdapters = 8 }
     # test_dev_lifecycle --init-retry-fault (#412), from its own bounds per adapter: 60 s READY before + phase A (120 s disable +
     # 60 s enable + 60 s return + 60 s READY) + phase B (120 + 60 + 60 s) + 60 s READY after the retry + cleanup (60 s READY, a
     # 120 + 60 s cycle, 60 s READY) = 960 s; 1220 s = + 27 %. No MaxAdapters: the test runs every validated identity (no
