@@ -480,10 +480,10 @@ else {
     if ($toVals.Count -ne 5 -or [int]$toVals[3] -ne 300) { $toBad += "a 300 s suite timeout was lowered to $($toVals[3]) s for test_ci_driver_deploy.ps1" }
     if ($toVals.Count -ne 5 -or [int]$toVals[4] -ne 900) { $toBad += "a 900 s suite timeout was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
     # Every other budget is unchanged and nothing is added or removed silently: snapshots of BOTH tables
-    # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).
+    # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).  #458 / PR #542 review
+    # r4775645368: the five test_tas_isolated_arm entries moved from the fixed table to the per-adapter table (TEST-HILGATE-098).
     $toWant = [ordered]@{
-        'test_tas_isolated_arm' = 480; 'test_tas_isolated_arm --armed-period-ms 200' = 480; 'test_tas_isolated_arm --stall-probe 64' = 480
-        'test_tas_isolated_arm --stall-probe 512' = 480; 'test_tas_isolated_arm --stall-probe 1400' = 480; 'test_atdecc_aen_protocol' = 420
+        'test_atdecc_aen_protocol' = 420
         'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 750; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
     }
     $toHave = [ordered]@{}
@@ -496,6 +496,9 @@ else {
         'test_tas_query_clean' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --hw-verified' = '@{ Seconds = 560; MaxAdapters = 8 }'
         'test_tas_query_clean --tiers-unbound' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --invalid' = '@{ Seconds = 935; PerOtherAdapterSeconds = 335 }'
         'test_tas_query_clean --restore' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --link-speed' = '@{ Seconds = 560 }'
+        'test_tas_isolated_arm' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --armed-period-ms 200' = '@{ Seconds = 480; MaxAdapters = 8 }'
+        'test_tas_isolated_arm --stall-probe 64' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --stall-probe 512' = '@{ Seconds = 480; MaxAdapters = 8 }'
+        'test_tas_isolated_arm --stall-probe 1400' = '@{ Seconds = 480; MaxAdapters = 8 }'
         'test_dev_lifecycle --init-retry-fault' = '@{ Seconds = 1220 }'; 'test_dev_lifecycle --init-concurrent' = '@{ Seconds = 1130 }'
     }
     $paHave = [ordered]@{}
@@ -529,6 +532,11 @@ tc_check 'TEST-HILGATE-095-safety-gate-test-specific-timeout-only' ($toBad.Count
 #      #313: test_dev_lifecycle --init-concurrent the tenth (per adapter: 887 s of its own bounds, budget 1130 s), likewise uncapped.
 #      Its limit is its supported inventory TAS_QUERY_CLEAN_MAX_ADAPTERS in tests/hardware/test_tas_query_clean.c, which also
 #      caps the TAS adapters that process runs, so the budget always covers them.
+#      #458 / PR #542 review r4775645368: the five test_tas_isolated_arm entries run their TAS adapters one after another in one
+#      process (per TAS adapter: 365 s of its own bounds, budget 480 s); a fixed 480 s entry was capped by the 600 s suite
+#      timeout, which two adapters can exceed during restoration.  Budget 480 s x the enumerated adapters, at most its
+#      limit ARRAYSIZE(ids) in tests/hardware/test_tas_isolated_arm.c (static source check), which also caps the TAS adapters
+#      it stores and runs; that limit when nothing was observed.  No fixed-table entry may remain for them.
 $paBad = @()
 $tasSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\hardware\test_tas_activate.c'))
 # #369 amendment: no fixed inventory (identities allocated from the driver's count) and no observer chosen by adapter model
@@ -542,6 +550,12 @@ $irfSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\ioctl\test_i
 if ($irfSrc -match '\bINIT_RETRY_FAULT_MAX_ADAPTERS\b') { $paBad += 'tests/ioctl/test_ioctl_dev_lifecycle.c still has a fixed --init-retry-fault inventory limit' }
 if ($irfSrc -notmatch 'for\s*\(\s*i\s*=\s*0\s*;\s*i\s*<\s*nall\s*;\s*i\+\+\s*\)\s*\{\s*irf_run_adapter\(') { $paBad += 'test_ioctl_dev_lifecycle.c --init-retry-fault does not run every validated identity' }
 if ($irfSrc -notmatch 'for\s*\(\s*i\s*=\s*0\s*;\s*i\s*<\s*nall\s*;\s*i\+\+\s*\)\s*\{\s*icc_run_adapter\(') { $paBad += 'test_ioctl_dev_lifecycle.c --init-concurrent does not run every validated identity' }
+# #458 / PR #542 review: test_tas_isolated_arm's own adapter limit, its capped identity loop and its serial per-adapter run (static)
+$iaSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\hardware\test_tas_isolated_arm.c'))
+$iaMax = [regex]::Match($iaSrc, '\bAVB_ADAPTER_IDENTITY_REQUEST\s+ids\s*\[\s*(\d+)\s*\]')
+if (-not $iaMax.Success) { $paBad += 'adapter limit ids[N] not found in tests/hardware/test_tas_isolated_arm.c' }
+elseif ($iaSrc -notmatch 'for\s*\(\s*i\s*=\s*0\s*;\s*i\s*<\s*count\s*&&\s*stored\s*<\s*ARRAYSIZE\(ids\)\s*;\s*i\+\+\s*\)') { $paBad += 'test_tas_isolated_arm.c does not cap the TAS adapters it stores at ARRAYSIZE(ids)' }
+elseif ($iaSrc -notmatch 'for\s*\(\s*i\s*=\s*0\s*;\s*i\s*<\s*stored\s*;\s*i\+\+\s*\)\s*\{\s*run_adapter\(') { $paBad += 'test_tas_isolated_arm.c no longer runs its stored TAS adapters one after another' }
 if (-not $toAsg -or -not $toFn -or -not $paAsg) { $paBad += 'timeout table, per-adapter table or Get-AvbTestTimeoutSeconds missing' }
 if ($paBad.Count -eq 0) {
     $paCheck = [scriptblock]::Create(('$script:IsSandbox = $false; $HilTestTimeoutSeconds = ' + $toAsg.Right.Extent.Text + "`n" +
@@ -581,13 +595,33 @@ foreach ($e in 'test_tas_query_clean', 'test_tas_query_clean --hw-verified', 'te
     $o["$e@suite600"] = Get-AvbTestTimeoutSeconds -Entry $e -SuiteSeconds 600 -AdapterCount 1
     $o["$e@limit"] = [int]$HilTestTimeoutPerAdapter[$e].MaxAdapters
 }
+$o['PlainArm'] = (@($HilTestTimeoutSeconds.Keys) -match '^test_tas_isolated_arm').Count
+foreach ($e in 'test_tas_isolated_arm', 'test_tas_isolated_arm --armed-period-ms 200', 'test_tas_isolated_arm --stall-probe 64', 'test_tas_isolated_arm --stall-probe 512', 'test_tas_isolated_arm --stall-probe 1400') {
+    foreach ($n in -1, 0, 1, 2, 3, 8, 20) { $o["$e@$n"] = Get-AvbTestTimeoutSeconds -Entry $e -SuiteSeconds 60 -AdapterCount $n }
+    $o["$e@suite600"] = Get-AvbTestTimeoutSeconds -Entry $e -SuiteSeconds 600 -AdapterCount 1
+    $o["$e@suite600x2"] = Get-AvbTestTimeoutSeconds -Entry $e -SuiteSeconds 600 -AdapterCount 2
+    $o["$e@limit"] = $(if ($HilTestTimeoutPerAdapter.Contains($e)) { [int]$HilTestTimeoutPerAdapter[$e].MaxAdapters } else { -1 })
+    $o["$e@perOther"] = $(if ($HilTestTimeoutPerAdapter.Contains($e)) { $HilTestTimeoutPerAdapter[$e].Contains('PerOtherAdapterSeconds') } else { $false })
+}
 $o['atdecc@9'] = Get-AvbTestTimeoutSeconds -Entry 'test_atdecc_aen_protocol' -SuiteSeconds 60 -AdapterCount 9
 $o['gate@9'] = Get-AvbTestTimeoutSeconds -Entry 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' -SuiteSeconds 60 -AdapterCount 9
 $o['other@9'] = Get-AvbTestTimeoutSeconds -Entry 'test_ptp_freq_complete' -SuiteSeconds 300 -AdapterCount 9
 $o
 '@))
     $pa = & $paCheck
-    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the four test_tas_activate entries (--fault-versioned: TEST-HILGATE-119), the six test_tas_query_clean entries, test_dev_lifecycle --init-retry-fault and test_dev_lifecycle --init-concurrent only" }
+    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the four test_tas_activate entries (--fault-versioned: TEST-HILGATE-119), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault and test_dev_lifecycle --init-concurrent only" }
+    # #458 / PR #542 review r4775645368: test_tas_isolated_arm, 480 s per enumerated adapter, at most its own limit ids[N]; that
+    # limit when nothing was observed; never a fixed one-adapter value, and never capped at the 600 s suite timeout for two adapters
+    $alim = [int]$iaMax.Groups[1].Value
+    if ($pa.PlainArm -ne 0) { $paBad += 'a test_tas_isolated_arm entry still has a fixed one-adapter timeout ($HilTestTimeoutSeconds)' }
+    $awant = [ordered]@{ '1' = 480; '2' = 960; '3' = 1440; '8' = 480 * [Math]::Min(8, $alim); '20' = 480 * $alim; '0' = 480; '-1' = 480 * $alim }
+    foreach ($e in 'test_tas_isolated_arm', 'test_tas_isolated_arm --armed-period-ms 200', 'test_tas_isolated_arm --stall-probe 64', 'test_tas_isolated_arm --stall-probe 512', 'test_tas_isolated_arm --stall-probe 1400') {
+        if ($pa["$e@limit"] -ne $alim) { $paBad += "$e adapter limit $($pa["$e@limit"]), its own limit ARRAYSIZE(ids) is $alim" }
+        if ($pa["$e@perOther"]) { $paBad += "$e declares PerOtherAdapterSeconds; its adapter runs do not work on the other adapters" }
+        foreach ($n in $awant.Keys) { if ([int]$pa["$e@$n"] -ne [int]$awant[$n]) { $paBad += "$e with $n enumerated adapter(s): $($pa["$e@$n"]) s, expected $($awant[$n]) s" } }
+        if ([int]$pa["$e@suite600"] -ne 600) { $paBad += "$e with one adapter under a 600 s suite: $($pa["$e@suite600"]) s, expected Max(600, 480) = 600 s (the suite timeout is never lowered)" }
+        if ([int]$pa["$e@suite600x2"] -ne 960) { $paBad += "$e with two adapters under a 600 s suite: $($pa["$e@suite600x2"]) s, expected 2 x 480 = 960 s (serial adapter runs)" }
+    }
     if ($pa['icc@hasLimit']) { $paBad += 'test_dev_lifecycle --init-concurrent declares MaxAdapters; it has no inventory limit' }
     $cwant = [ordered]@{ '1' = 1130; '2' = 2260; '3' = 3390; '8' = 9040; '20' = 22600; '0' = 1130; '-1' = 1130 }   # uncapped; unknown (-1) = one adapter
     foreach ($n in $cwant.Keys) { if ([int]$pa["icc@$n"] -ne [int]$cwant[$n]) { $paBad += "test_dev_lifecycle --init-concurrent with $n enumerated adapter(s): $($pa["icc@$n"]) s, expected $($cwant[$n]) s" } }

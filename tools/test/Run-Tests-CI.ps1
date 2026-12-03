@@ -888,14 +888,7 @@ if ($TestTimeoutSeconds -eq 0) {
 # default; it never lowers the suite timeout and never changes the test's acceptance criteria.  Every value is derived
 # from the test source or from a recorded measurement.  Keys are the suite-list entries exactly as listed.
 $HilTestTimeoutSeconds = [ordered]@{
-    # Worst case from its own bounds: 40 s TX windows + 120 s disable + 60 s enable + 60 s return + 60 s link + 25 s settle and
-    # probe = 365 s for one TAS adapter.  480 s = 365 s + 30 %, so a stalled NIC cycle ends in the test's verdict, not a kill.
-    'test_tas_isolated_arm' = 480
-    'test_tas_isolated_arm --armed-period-ms 200' = 480
-    'test_tas_isolated_arm --stall-probe 64' = 480
-    'test_tas_isolated_arm --stall-probe 512' = 480
-    'test_tas_isolated_arm --stall-probe 1400' = 480
-    # test_tas_activate: per adapter, see $HilTestTimeoutPerAdapter below.
+    # test_tas_activate, test_tas_query_clean, test_tas_isolated_arm: per adapter, see $HilTestTimeoutPerAdapter below.
     # Per adapter: TC-AEN-002 30 s + TC-AEN-005 60 s + TC-AEN-006 31 s of deadlines/sleeps (tests/atdecc/
     # test_atdecc_aen_protocol.c) = 121 s; 3 adapters on the HIL host = 363 s, killed at 300 s on adapter 3 in
     # LocalSuites_20261021_173805 .. 20261022_094632.  420 s = 363 s + 16 %.  TC-AEN-001 adds 80 s per adapter only with
@@ -970,6 +963,16 @@ $HilTestTimeoutPerAdapter = [ordered]@{
     # same 560 s per adapter. No inventory limit (#472 review r4619159471): the executable runs every TAS adapter, so the budget
     # scales with the enumerated count, uncapped.
     'test_tas_query_clean --link-speed' = @{ Seconds = 560 }
+    # test_tas_isolated_arm (#328), from its own bounds per TAS adapter: 40 s TX windows + 120 s disable + 60 s enable + 60 s
+    # return + 60 s link + 25 s settle and probe = 365 s; 480 s = 365 s + 30 %, so a stalled NIC cycle ends in the test's
+    # verdict, not a kill.  One process runs its TAS adapters one after another (#458 / PR #542 review r4775645368: a fixed
+    # 480 s entry was capped by the 600 s suite timeout, which two adapters can exceed during restoration).  MaxAdapters =
+    # ARRAYSIZE(ids) in tests/hardware/test_tas_isolated_arm.c, which also caps the TAS adapters it stores and runs.
+    'test_tas_isolated_arm' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --armed-period-ms 200' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --stall-probe 64' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --stall-probe 512' = @{ Seconds = 480; MaxAdapters = 8 }
+    'test_tas_isolated_arm --stall-probe 1400' = @{ Seconds = 480; MaxAdapters = 8 }
     # test_dev_lifecycle --init-retry-fault (#412), from its own bounds per adapter: 60 s READY before + phase A (120 s disable +
     # 60 s enable + 60 s return + 60 s READY) + phase B (120 + 60 + 60 s) + 60 s READY after the retry + cleanup (60 s READY, a
     # 120 + 60 s cycle, 60 s READY) = 960 s; 1220 s = + 27 %. No MaxAdapters: the test runs every validated identity (no
