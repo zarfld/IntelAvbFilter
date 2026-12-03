@@ -70,9 +70,15 @@
  *                      unchanged pair (unless the request carries a 0, refused whatever the current pair), past step 5 the same
  *                      speed in both. A missing or changed measurement is INCONCLUSIVE, never PASS, and never turns a correct
  *                      completion into FAIL; only WINDOW_MIN, whose invalidity depends on the speed, is not FAIL on a success
- *                      without a stable speed. UNBOUND: STATUS_INVALID_DEVICE_STATE is INCONCLUSIVE, because
- *                      NOT_BOUND and ADAPTER_MISMATCH share it and a dispatcher fallback could produce the latter. Passing
- *                      COMPLETION does not establish K2.
+ *                      without a stable speed. UNBOUND: NOT_BOUND and ADAPTER_MISMATCH share STATUS_INVALID_DEVICE_STATE and a
+ *                      dispatcher fallback could produce the latter, so the status alone attributes nothing. Before the valid
+ *                      request, the same request with version + 1 goes on the same never-bound handle (UNBOUND-ATTRIBUTION
+ *                      evidence); the bound VERSION case is its separately labelled control. UNBOUND-COMPLETION is judged after
+ *                      the field cases (tas_unbound_attribution, #365 13.5 header order): PASS only for both
+ *                      requests STATUS_INVALID_DEVICE_STATE with Information 0 and the control STATUS_REVISION_MISMATCH with
+ *                      Information 0; another measured completion of either request is FAIL; anything not measured, or a
+ *                      control that did not pass (its own lines keep its FAIL), is INCONCLUSIVE. Passing COMPLETION does not
+ *                      establish K2 or an internal result code.
  *   <case>-OTHERS      after UNBOUND and NET_LUID_MISMATCH, which name or may reach another adapter: every other TAS adapter's
  *                      query against its own capture before the cases. A change is FAIL and is recovered by that adapter's owned
  *                      NIC cycle (<case>-OTHERS-RECOVERY). Adapters without INTEL_CAP_TSN_TAS have no TAS state the query can
@@ -1504,6 +1510,11 @@ typedef struct {
 
 static avb_u64 g_inv_op_id;   /* client_op_id of the next request: non-zero, distinct per request */
 
+/* UNBOUND-COMPLETION attribution of one adapter run (#368, tas_unbound_attribution): the valid UNBOUND request, its companion and
+ * the bound VERSION control. Judged once after the field cases, so that the control is part of the same run */
+static TAS_UNBOUND_ATTR_EVIDENCE g_ua;
+static BOOL g_ua_pending;     /* UNBOUND reached its COMPLETION evaluation in this adapter run */
+
 static avb_u64 inv_next_op_id(void)
 {
     if (g_inv_op_id == 0) {
@@ -1881,6 +1892,37 @@ static BOOL run_inv_case(const INV_CTX *c, INV_ID k)
         inv_blocked3(t->name, c->index, did, "cannot open an unbound handle with write access");
         return TRUE;   /* nothing sent */
     }
+    if (k == INV_UNBOUND) {
+        /* #368 attribution measurement (no verdict of its own): before the valid request, on the SAME test-owned handle that is
+         * never bound, the same request with version + 1. #365 13.5 orders the header checks as listed in 13.3: NOT_BOUND, the
+         * lengths, version (STATUS_REVISION_MISMATCH), ..., net_luid (ADAPTER_MISMATCH). Its raw reply is recorded for the later
+         * oracle step; the bound VERSION case is the separate control. The after-observations below cover both requests */
+        AVB_TAS_OP_REQUEST comp = req;
+        DWORD cgot = 0;
+        LONG cst;
+
+        comp.version = AVB_TAS_OP_VERSION + 1u;
+        comp.client_op_id = inv_next_op_id();   /* distinct per request */
+        printf("    [EVIDENCE] UNBOUND-ATTRIBUTION companion request (sent first, same unbound handle): IOCTL_AVB_TAS_ACTIVATE_80C "
+               "0x%08lX version=%u size=%u luid=0x%016llX op=0x%016llX gen=%llu epoch=%llu flags=0x%X pre=%u fault=0x%X reserved0=0x%X "
+               "base=%llu cycle=%u in=%lu out=%lu handle=unbound\n", (unsigned long)IOCTL_AVB_TAS_ACTIVATE_80C, comp.version, comp.size,
+               comp.net_luid, comp.client_op_id, comp.expected_generation, comp.context_epoch, comp.flags, comp.pre_activation,
+               comp.debug_fault, comp.reserved0, comp.schedule.base_time_ns, comp.schedule.cycle_ns, (unsigned long)sizeof(comp),
+               (unsigned long)sizeof(comp));
+        cst = avb_ioctl_ntstatus(unbound, IOCTL_AVB_TAS_ACTIVATE_80C, &comp, (DWORD)sizeof(comp), &comp, (DWORD)sizeof(comp), &cgot);
+        if (cst == AVB_NTSTATUS_UNAVAILABLE) {
+            printf("    [EVIDENCE] UNBOUND-ATTRIBUTION companion reply: raw NTSTATUS not captured, information=%lu\n", cgot);
+        } else {
+            printf("    [EVIDENCE] UNBOUND-ATTRIBUTION companion reply: ntstatus=0x%08lX information=%lu\n", (unsigned long)cst, cgot);
+        }
+        /* Judged in UNBOUND-COMPLETION. A possible write is decided by the measured state after this case (UNCHANGED, OTHERS cover
+         * both requests): a measured change stops the sequence as before, an unexpected reply alone does not suppress the
+         * independent cases, among them the bound VERSION control */
+        g_ua.companion_sent = TRUE;
+        g_ua.companion_captured = cst != AVB_NTSTATUS_UNAVAILABLE;
+        g_ua.companion_status = cst;
+        g_ua.companion_information = cgot;
+    }
     sent_gen = req.expected_generation;   /* the buffer is in/out: keep what was sent */
     sent_epoch = req.context_epoch;
     st = avb_ioctl_ntstatus(hreq, IOCTL_AVB_TAS_ACTIVATE_80C, &req, inlen, &req, outlen, &got);
@@ -1888,6 +1930,15 @@ static BOOL run_inv_case(const INV_CTX *c, INV_ID k)
     not_served = st == (LONG)STATUS_INVALID_DEVICE_REQUEST;
     printf("    [EVIDENCE] %s reply: ntstatus=0x%08lX information=%lu%s\n", t->name, (unsigned long)st, got,
            st == 0 && got == sizeof(req) ? "" : (st == 0 ? " (success without the complete reply)" : ""));
+    if (k == INV_VERSION) {
+        /* the same request with version + 1 on a bound handle: the control for the UNBOUND-ATTRIBUTION companion (#368) */
+        printf("    [EVIDENCE] UNBOUND-ATTRIBUTION bound version control (this VERSION request): ntstatus=0x%08lX information=%lu\n",
+               (unsigned long)st, got);
+        g_ua.control_sent = TRUE;
+        g_ua.control_captured = st != AVB_NTSTATUS_UNAVAILABLE;
+        g_ua.control_status = st;
+        g_ua.control_information = got;
+    }
 
     /* REFUSED: the observation alone, whatever the completion contract says */
     sprintf_s(check, sizeof(check), "%s-REFUSED", t->name);
@@ -2016,15 +2067,17 @@ static BOOL run_inv_case(const INV_CTX *c, INV_ID k)
             verdict("FAIL", check, c->index, did, reason);
             break;
         }
+    } else if (k == INV_UNBOUND) {
+        /* PR #479 r4621508729: NOT_BOUND and ADAPTER_MISMATCH complete with the same status and no output, so the status alone does
+         * not show that the unbound gate ran. Judged after the field cases from this request, its companion and the bound VERSION
+         * control (inv_unbound_completion, tas_unbound_attribution, #365 13.5 header order) */
+        g_ua.valid_captured = st != AVB_NTSTATUS_UNAVAILABLE;
+        g_ua.valid_status = st;
+        g_ua.valid_information = got;
+        g_ua_pending = TRUE;
+        printf("    [EVIDENCE] %s: judged after the field cases, with the companion and the bound VERSION control\n", check);
     } else if (st == AVB_NTSTATUS_UNAVAILABLE) {
         verdict("INCONCLUSIVE", check, c->index, did, "raw NTSTATUS not captured");
-    } else if (k == INV_UNBOUND && st == t->required && got == 0) {   /* before the header PASS below (#479 round 2) */
-        /* PR #479 r4621508729: NOT_BOUND and ADAPTER_MISMATCH complete with the same status and no output; on a dispatcher that
-         * falls back to an adapter for an unbound handle, the later net_luid check can produce it too. The status alone does not
-         * show that the unbound gate ran; the result value (#352 record, #379) or a deterministic fallback would */
-        verdict("INCONCLUSIVE", check, c->index, did, "STATUS_INVALID_DEVICE_STATE with no output, as #365 13.3 requires, but NOT_BOUND "
-                "and ADAPTER_MISMATCH share it and an error completion carries no result: that the unbound gate refused it is not "
-                "established (other TAS adapters are checked in UNBOUND-OTHERS)");
     } else if (st == t->required && got == 0) {
         sprintf_s(reason, sizeof(reason), "ntstatus=0x%08lX with no output, as %s requires", (unsigned long)st, t->required_src);
         verdict("PASS", check, c->index, did, reason);
@@ -2040,6 +2093,66 @@ static BOOL run_inv_case(const INV_CTX *c, INV_ID k)
         return FALSE;
     }
     return (refused || (not_served && got == 0)) && measured && unchanged && !wrote;
+}
+
+/* One reply of the UNBOUND attribution as measured: never a value that was not captured */
+static void inv_ua_reply(char *buf, size_t n, BOOL sent, BOOL captured, LONG st, DWORD info)
+{
+    if (!sent) {
+        sprintf_s(buf, n, "not sent");
+    } else if (!captured) {
+        sprintf_s(buf, n, "raw NTSTATUS not captured");
+    } else {
+        sprintf_s(buf, n, "ntstatus=0x%08lX information=%lu", (unsigned long)st, info);
+    }
+}
+
+/** UNBOUND-COMPLETION, once per adapter run after the field cases (#368; tas_unbound_attribution): the valid request
+ *  and its companion on the same never-bound instance, attributed by the bound VERSION control under #365 13.5. stop: the case
+ *  after which the sequence stopped, NULL when every field case was submitted */
+static void inv_unbound_completion(UINT32 index, avb_u16 did, const char *stop)
+{
+    char valid[64], comp[64], ctrl[64], reason[700];
+    unsigned why = 0;
+    TAS_UA_CLASS cls;
+
+    if (!g_ua_pending) {
+        return;   /* UNBOUND did not reach its evaluation: its COMPLETION line is already reported */
+    }
+    g_ua_pending = FALSE;
+    cls = tas_unbound_attribution(&g_ua, &why);
+    inv_ua_reply(valid, sizeof(valid), TRUE, g_ua.valid_captured, g_ua.valid_status, g_ua.valid_information);
+    inv_ua_reply(comp, sizeof(comp), g_ua.companion_sent, g_ua.companion_captured, g_ua.companion_status, g_ua.companion_information);
+    inv_ua_reply(ctrl, sizeof(ctrl), g_ua.control_sent, g_ua.control_captured, g_ua.control_status, g_ua.control_information);
+    printf("    [EVIDENCE] UNBOUND-ATTRIBUTION: valid request %s; companion (version + 1, same never-bound instance, sent first) %s; "
+           "bound VERSION control %s\n", valid, comp, ctrl);
+    switch (cls) {
+    case TAS_UA_PASS:
+        verdict("PASS", "UNBOUND-COMPLETION", index, did, "STATUS_INVALID_DEVICE_STATE with no output for the valid request and for "
+                "its companion with version + 1 on the same never-bound instance, which a path reaching the header validation must "
+                "answer STATUS_REVISION_MISMATCH, as the bound VERSION control did: under #365 13.5 only NOT_BOUND precedes that "
+                "check. No internal result code and no K2 is measured");
+        break;
+    case TAS_UA_FAIL:
+        sprintf_s(reason, sizeof(reason), "#365 13.3/13.5 require STATUS_INVALID_DEVICE_STATE with no output on a never-bound instance, "
+                  "NOT_BOUND before every header check; observed: %s%s%s%s",
+                  (why & TAS_UA_VALID_VIOLATION) ? "valid request " : "", (why & TAS_UA_VALID_VIOLATION) ? valid : "",
+                  (why & TAS_UA_COMPANION_VIOLATION) ? ((why & TAS_UA_VALID_VIOLATION) ? "; companion " : "companion ") : "",
+                  (why & TAS_UA_COMPANION_VIOLATION) ? comp : "");
+        verdict("FAIL", "UNBOUND-COMPLETION", index, did, reason);
+        break;
+    default:
+        sprintf_s(reason, sizeof(reason), "that the unbound gate refused it is not established:%s%s%s%s%s%s",
+                  (why & TAS_UA_VALID_UNMEASURED) ? " the valid request's raw NTSTATUS was not captured;" : "",
+                  (why & TAS_UA_COMPANION_UNMEASURED) ? " the companion was not measured;" : "",
+                  (why & TAS_UA_CONTROL_UNMEASURED) ? " the bound VERSION control was not measured" : "",
+                  ((why & TAS_UA_CONTROL_UNMEASURED) && !g_ua.control_sent && stop != NULL) ? " (not submitted: the sequence stopped at " : "",
+                  ((why & TAS_UA_CONTROL_UNMEASURED) && !g_ua.control_sent && stop != NULL) ? stop : "",
+                  (why & TAS_UA_CONTROL_NOT_PASSED) ? " the bound VERSION control did not complete STATUS_REVISION_MISMATCH with no "
+                  "output (see its own VERSION lines)" : ((why & TAS_UA_CONTROL_UNMEASURED) && !g_ua.control_sent && stop != NULL ? ")" : ""));
+        verdict("INCONCLUSIVE", "UNBOUND-COMPLETION", index, did, reason);
+        break;
+    }
 }
 
 /** TX of the adapter under test, received by the established wire observer: a checked window against the baseline */
@@ -2188,6 +2301,8 @@ static void run_invalid(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, DE
     ZeroMemory(&c, sizeof(c));
     ZeroMemory(&base, sizeof(base));
     ZeroMemory(&ipv4, sizeof(ipv4));
+    ZeroMemory(&g_ua, sizeof(g_ua));   /* the UNBOUND attribution belongs to this adapter run only */
+    g_ua_pending = FALSE;
     c.hw = INVALID_HANDLE_VALUE;
     c.lead_ns = BASE_LEAD_NS;
     g_capture_luid = 0;   /* this mode establishes its own observer below, never by adapter model */
@@ -2378,6 +2493,7 @@ static void run_invalid(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, DE
         }
         inv_blocked3(g_inv[k].name, index, id->device_id, reason);   /* PR #479 r4621509113: three lines, never merged */
     }
+    inv_unbound_completion(index, id->device_id, stop);   /* after the bound VERSION control of this run, or its absence */
 
     /* TX after the field cases, before END_EQ_CYCLE, which the earlier protocol accepted */
     if (stop != NULL) {

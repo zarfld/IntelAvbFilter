@@ -1340,3 +1340,66 @@ static __inline TAS_STATUS_CLASS tas_status_reseed(BOOL before_valid, const AVB_
     }
     return TAS_STATUS_PASS;
 }
+
+/* ---- #368 UNBOUND-COMPLETION (TEST-TAS-API-003): attribution of the unbound refusal ----
+ * #365 13.3 gives NOT_BOUND (15) and ADAPTER_MISMATCH (16) the same STATUS_INVALID_DEVICE_STATE, and an error completion carries no
+ * retrievable result (13.4). 13.5 orders the header checks as listed in 13.3: NOT_BOUND, the lengths, version
+ * (STATUS_REVISION_MISMATCH), ..., net_luid (ADAPTER_MISMATCH). The companion is the same request with version + 1, sent first on
+ * the same never-bound instance: any path that reaches the header validation must answer STATUS_REVISION_MISMATCH. The bound
+ * VERSION case is the control that the version check answers so when reached. Measured violations of the published completions
+ * come first and are FAIL whatever else is missing; a missing measurement or a control that did not pass leaves the attribution
+ * not established (INCONCLUSIVE), never PASS. The control's own FAIL stays on its own VERSION lines. No internal result code and
+ * no K2 is measured. */
+typedef struct {
+    BOOL valid_captured;          /* the valid UNBOUND request: raw NTSTATUS captured */
+    LONG valid_status;
+    DWORD valid_information;
+    BOOL companion_sent;          /* the companion was sent on the same never-bound instance */
+    BOOL companion_captured;
+    LONG companion_status;
+    DWORD companion_information;
+    BOOL control_sent;            /* the bound VERSION request of the same adapter run was sent */
+    BOOL control_captured;
+    LONG control_status;
+    DWORD control_information;
+} TAS_UNBOUND_ATTR_EVIDENCE;
+
+#define TAS_UA_VALID_VIOLATION      0x01u   /* FAIL: the valid request completed other than INVALID_DEVICE_STATE with Information 0 */
+#define TAS_UA_COMPANION_VIOLATION  0x02u   /* FAIL: the companion completed other than INVALID_DEVICE_STATE with Information 0 */
+#define TAS_UA_VALID_UNMEASURED     0x04u   /* the valid request's raw NTSTATUS was not captured */
+#define TAS_UA_COMPANION_UNMEASURED 0x08u   /* the companion was not sent or its raw NTSTATUS not captured */
+#define TAS_UA_CONTROL_UNMEASURED   0x10u   /* the bound VERSION control was not sent or not captured */
+#define TAS_UA_CONTROL_NOT_PASSED   0x20u   /* the control did not complete REVISION_MISMATCH with Information 0 */
+
+typedef enum {
+    TAS_UA_PASS = 0,              /* PASS */
+    TAS_UA_FAIL,                  /* FAIL */
+    TAS_UA_NOT_ESTABLISHED        /* INCONCLUSIVE */
+} TAS_UA_CLASS;
+
+static __inline TAS_UA_CLASS tas_unbound_attribution(const TAS_UNBOUND_ATTR_EVIDENCE *e, unsigned *why)
+{
+    const LONG unbound = (LONG)STATUS_INVALID_DEVICE_STATE, version = (LONG)STATUS_REVISION_MISMATCH;
+    unsigned w = 0;
+
+    if (!e->valid_captured) {
+        w |= TAS_UA_VALID_UNMEASURED;
+    } else if (e->valid_status != unbound || e->valid_information != 0) {
+        w |= TAS_UA_VALID_VIOLATION;
+    }
+    if (!e->companion_sent || !e->companion_captured) {
+        w |= TAS_UA_COMPANION_UNMEASURED;
+    } else if (e->companion_status != unbound || e->companion_information != 0) {
+        w |= TAS_UA_COMPANION_VIOLATION;
+    }
+    if (!e->control_sent || !e->control_captured) {
+        w |= TAS_UA_CONTROL_UNMEASURED;
+    } else if (e->control_status != version || e->control_information != 0) {
+        w |= TAS_UA_CONTROL_NOT_PASSED;
+    }
+    *why = w;
+    if ((w & (TAS_UA_VALID_VIOLATION | TAS_UA_COMPANION_VIOLATION)) != 0) {
+        return TAS_UA_FAIL;
+    }
+    return w != 0 ? TAS_UA_NOT_ESTABLISHED : TAS_UA_PASS;
+}
