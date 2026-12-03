@@ -354,7 +354,8 @@ static void test_struct_sizes(void)
     TEST_ASSERT(AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS == 2000u && AVB_DEBUG_PHC_HOLD_MAX_ARM_TIMEOUT_MS == 10000u &&
                 AVB_DEBUG_PHC_HOLD_MIN_HOLD_MS == 1u && AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS == 1u, "ARM bounds 1..2000 ms, 1..10000 ms");
     TEST_ASSERT(AVB_DEBUG_PHC_HOLD_ARM == 1u && AVB_DEBUG_PHC_HOLD_QUERY == 2u && AVB_DEBUG_PHC_HOLD_DISARM == 3u && AVB_DEBUG_PHC_HOLD_TEARDOWN == 4u &&
-                AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING == 0x100u, "actions ARM 1, QUERY 2, DISARM 3, TEARDOWN 4 (#505 r4); TEARDOWN write-pending flag 0x100");
+                AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING == 0x100u && AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE == 0x200u,
+                "actions ARM 1, QUERY 2, DISARM 3, TEARDOWN 4 (#505 r4); TEARDOWN flags write-pending 0x100, at-release 0x200 (r5)");
 #else
 #ifdef IOCTL_AVB_DEBUG_PHC_RESEED_HOLD
 #error "#505: IOCTL_AVB_DEBUG_PHC_RESEED_HOLD must not be declared in a Release (NDEBUG) build"

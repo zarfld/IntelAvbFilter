@@ -677,6 +677,7 @@ typedef struct AVB_REGISTER_REQUEST {
 #define AVB_DEBUG_PHC_HOLD_DISARM             3u   /* cancel an unused ARMED control; no-op in any other state */
 #define AVB_DEBUG_PHC_HOLD_TEARDOWN           4u   /* report the teardown record of the last detached context of this adapter */
 #define AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING   0x100u   /* TEARDOWN reserved_out: a held reseed's write still marked in flight */
+#define AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE      0x200u   /* TEARDOWN reserved_out: taken immediately before the context is freed */
 #define AVB_DEBUG_PHC_HOLD_MIN_HOLD_MS        1u
 #define AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS        2000u
 #define AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS 1u
@@ -699,7 +700,8 @@ typedef struct AVB_REGISTER_REQUEST {
  * detached, STATUS_NOT_FOUND when there is none. Its fields are those of the detached context and its arm, with three exceptions:
  * state is the control state where the detach starts its remove-lock drain (new requests are refused from there), reserved_in the
  * marker taken there, and reserved_out the state after the drain returned, ORed with AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING when a held
- * reseed's write was still marked in flight; every other field is its value after the drain */
+ * reseed's write was still marked in flight and with AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE when it was taken on the release path itself,
+ * immediately before the context's memory is freed (#505 r5); every other field is its value at that point */
 typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 version;              /*   0 in:  AVB_DEBUG_PHC_HOLD_VERSION */
     avb_u32 action;               /*   4 in:  AVB_DEBUG_PHC_HOLD_ARM / _QUERY / _DISARM / _TEARDOWN */
@@ -724,7 +726,7 @@ typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 hold_elapsed_us;      /* 128 out: measured wait (kernel interrupt time), not a scheduling bound */
     avb_u32 activate_result;      /* 132 out: AVB_TAS_ACT_* of that ACTIVATE; 0xFFFFFFFF = none or not completed */
     avb_u32 status;               /* 136 out: NDIS_STATUS */
-    avb_u32 reserved_out;         /* 140 out: 0; TEARDOWN: state after the drain | _TD_WRITE_PENDING */
+    avb_u32 reserved_out;         /* 140 out: 0; TEARDOWN: state after the drain | _TD_WRITE_PENDING | _TD_AT_RELEASE */
 } AVB_DEBUG_PHC_HOLD_REQUEST, *PAVB_DEBUG_PHC_HOLD_REQUEST;   /* 144 bytes */
 #endif
 

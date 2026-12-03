@@ -433,10 +433,10 @@ typedef struct _AVB_DEVICE_CONTEXT {
 
 #if AVB_DBG_PHC_HOLD
 /* #505 r4 Debug-only teardown record of the PHC reseed hold control: FilterDetach calls Enter after the context is marked TEARDOWN
- * and immediately before IoReleaseRemoveLockAndWait, and Drained after it returned (PASSIVE_LEVEL). The record is kept per NET_LUID
- * and reported by AVB_DEBUG_PHC_HOLD_TEARDOWN on the adapter's next context */
+ * and immediately before IoReleaseRemoveLockAndWait; AvbCleanupDevice calls Released immediately before it frees the context (#505 r5;
+ * PASSIVE_LEVEL). The record is kept per NET_LUID and reported by AVB_DEBUG_PHC_HOLD_TEARDOWN on the adapter's next context */
 VOID AvbDbgPhcTeardownEnter(_In_ PAVB_DEVICE_CONTEXT ctx);
-VOID AvbDbgPhcTeardownDrained(_In_ PAVB_DEVICE_CONTEXT ctx);
+VOID AvbDbgPhcTeardownReleased(_In_ PAVB_DEVICE_CONTEXT ctx);
 #endif
 
 /*

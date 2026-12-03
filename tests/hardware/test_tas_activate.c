@@ -4770,8 +4770,9 @@ static const char *holdctl_new_context(const HOLDCTL_CYCLE *c, const AVB_DEBUG_P
  * evidence after the drain returned (reserved_out: the state then, plus AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING when a held reseed's write
  * was still marked in flight). Only a record of the case's own (luid, epoch, arm id) is judged; a condition the case did not reach at
  * the drain entry is INCONCLUSIVE, a record against the contract FAIL.
- *   ARMED:   ARMED at the drain entry, and after the drain still not consumed (no hold, no write marker, no hold counted, nothing in
- *            flight): the unused arm was never used, and its context ends with the detach.
+ *   ARMED:   ARMED at the drain entry, and in the record the driver takes on the release path itself - immediately before the context's
+ *            memory is freed, AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE (#505 r5) - still not consumed (no hold, no write marker, no hold counted,
+ *            nothing in flight): the unused arm ends unconsumed with its context. Without that flag: INCONCLUSIVE.
  *   HOLDING: HOLDING at the drain entry (its hold began before the entry marker), and after the drain RELEASED with its end after the
  *            entry marker, one more hold counted, the reseed's end recorded (its write done after the hold, or its real error without a
  *            write) and nothing in flight: the active hold was drained before the context went. The reseed's result is printed only */
@@ -4782,7 +4783,7 @@ static const char *holdctl_teardown_judge(const HOLDCTL_CYCLE *c, const AVB_DEBU
     DWORD info = 0;
     LONG st;
     avb_u32 after;
-    BOOL pending, ok;
+    BOOL pending, at_release, ok;
 
     if (c->h == INVALID_HANDLE_VALUE) {
         sprintf_s(why, bytes, "no bound handle on the context after the cycle: the teardown record is not read, so the state at the detach is NOT "
@@ -4798,9 +4799,10 @@ static const char *holdctl_teardown_judge(const HOLDCTL_CYCLE *c, const AVB_DEBU
     }
     after = t.reserved_out & 0xFFu;
     pending = (t.reserved_out & AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING) != 0;
+    at_release = (t.reserved_out & AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE) != 0;
     printf("    [EVIDENCE] TEARDOWN record: luid 0x%016llX (epoch, arm) (%llu, %llu) state at the drain entry %u, entry marker %llu, state after the "
-           "drain %u, write in flight after the drain %d, holds %u (at the case's ARM %u)\n", t.net_luid, t.context_epoch, t.arm_id, t.state,
-           t.reserved_in, after, pending, t.holds_completed, own->holds_completed);
+           "drain %u, write in flight after the drain %d, taken on the release path %d, holds %u (at the case's ARM %u)\n", t.net_luid, t.context_epoch,
+           t.arm_id, t.state, t.reserved_in, after, pending, at_release, t.holds_completed, own->holds_completed);
     if (t.net_luid != luid || t.context_epoch != own->context_epoch || t.arm_id != own->arm_id) {
         sprintf_s(why, bytes, "the record is not of the case's own arm: (luid, epoch, arm) record (0x%016llX, %llu, %llu), own (0x%016llX, %llu, %llu); "
                   "NOT ESTABLISHED (never PASS)", t.net_luid, t.context_epoch, t.arm_id, luid, own->context_epoch, own->arm_id);
@@ -4815,10 +4817,17 @@ static const char *holdctl_teardown_judge(const HOLDCTL_CYCLE *c, const AVB_DEBU
             sprintf_s(why, bytes, "the own arm was in state %u, not ARMED, when the drain began: the case's condition is not reached (never PASS)", t.state);
             return "INCONCLUSIVE";
         }
+        if (!at_release) {
+            sprintf_s(why, bytes, "own (epoch, arm) (%llu, %llu) ARMED at the drain entry (marker %llu), but the record was not taken on the release path "
+                      "(immediately before the context's memory is freed): that the unused arm ends with its context unconsumed is NOT ESTABLISHED "
+                      "(never PASS)", t.context_epoch, t.arm_id, t.reserved_in);
+            return "INCONCLUSIVE";
+        }
         ok = (after == AVB_DEBUG_PHC_HOLD_ARMED || after == AVB_DEBUG_PHC_HOLD_EXPIRED) && t.hold_begin_seq == 0 && t.hold_end_seq == 0 &&
              t.phc_write_enter_seq == 0 && t.phc_write_done_seq == 0 && t.holds_completed == own->holds_completed && !pending;
-        sprintf_s(why, bytes, "own (epoch, arm) (%llu, %llu): ARMED at the drain entry (marker %llu, armed %llu); after the drain state %u, hold %llu..%llu, "
-                  "write %llu..%llu, holds %u (at ARM %u), write in flight %d: required not consumed and nothing in flight", t.context_epoch, t.arm_id,
+        sprintf_s(why, bytes, "own (epoch, arm) (%llu, %llu): ARMED at the drain entry (marker %llu, armed %llu); immediately before its context is freed "
+                  "state %u, hold %llu..%llu, write %llu..%llu, holds %u (at ARM %u), write in flight %d: required not consumed and nothing in flight, "
+                  "so the unused arm ends unconsumed with its context", t.context_epoch, t.arm_id,
                   t.reserved_in, t.armed_seq, after, t.hold_begin_seq, t.hold_end_seq, t.phc_write_enter_seq, t.phc_write_done_seq, t.holds_completed,
                   own->holds_completed, pending);
         return ok ? "PASS" : "FAIL";
@@ -5810,7 +5819,11 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         (void)holdctl(hc, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &r, &info);
         stq = holdctl(hc, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
         holdctl_print("QUERY at cleanup", stq, info, &r);
-        holdctl_restore_trgttim(hc, &pre);   /* #505 r4: after the last PHC step of this test, before the independent verification */
+        if (!unsettled) {
+            holdctl_restore_trgttim(hc, &pre);   /* #505 r4: after the last PHC step of this test, before the independent verification */
+        } else {
+            printf("    [EVIDENCE] TRGTTIML0/H0 not restored: a PHC_OFFSET_ADJUST of this test may still be running and change them again\n");
+        }
         holdctl_capture(hc, &post, FALSE);
         differing = holdctl_regs_differing(&pre, &post, &compared, &not_applicable, &unmeasured_regs);
         QueryPerformanceFrequency(&freq);

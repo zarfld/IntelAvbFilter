@@ -211,9 +211,11 @@ VOID AvbDbgPhcTeardownEnter(_In_ PAVB_DEVICE_CONTEXT ctx)
     KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
 }
 
-/* FilterDetach, after IoReleaseRemoveLockAndWait returned (every request of the context has completed) and before AvbCleanupDevice:
- * the arm's evidence now, with the state and marker of Enter, stored for the adapter's NET_LUID */
-VOID AvbDbgPhcTeardownDrained(_In_ PAVB_DEVICE_CONTEXT ctx)
+/* AvbCleanupDevice, immediately before the context's memory is freed (#505 r5): the release path itself. Every caller has drained the
+ * remove lock before, so no request can reach the context any more (the arm is consumed only inside IOCTL handlers). The arm's
+ * evidence now, with the state and marker of Enter, stored for the adapter's NET_LUID and flagged AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE.
+ * A context whose detach never began a drain (Enter not called; the context is zero-initialized) leaves no record */
+VOID AvbDbgPhcTeardownReleased(_In_ PAVB_DEVICE_CONTEXT ctx)
 {
     AVB_DEBUG_PHC_HOLD_REQUEST rec;
     avb_u64 write_arm;
@@ -223,13 +225,13 @@ VOID AvbDbgPhcTeardownDrained(_In_ PAVB_DEVICE_CONTEXT ctx)
 
     KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
     avb_dbg_phc_expire_locked(ctx);
-    rec = ctx->dbg_phc;   /* the state after the drain, every field as now */
+    rec = ctx->dbg_phc;   /* the state at the release, after the drain: every field as now */
     write_arm = ctx->dbg_phc_write_arm;
     KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
-    if (luid == 0) {
-        return;   /* no adapter identity: nothing the next context could be matched with */
+    if (luid == 0 || ctx->dbg_phc_td_seq == 0) {
+        return;   /* no adapter identity, or no detach drain began: nothing the next context could be matched with */
     }
-    rec.reserved_out = rec.state | ((write_arm != 0) ? AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING : 0u);
+    rec.reserved_out = rec.state | AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE | ((write_arm != 0) ? AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING : 0u);
     rec.state = ctx->dbg_phc_td_state;    /* written only by Enter, on this same detach thread */
     rec.reserved_in = ctx->dbg_phc_td_seq;
     rec.version = AVB_DEBUG_PHC_HOLD_VERSION;
@@ -2460,6 +2462,9 @@ skip_pool_free:
         AvbUnmapIntelControllerMemory(AvbContext);
     }
     AvbContextListRemove(AvbContext);   // idempotent: no-op if already removed above
+#if AVB_DBG_PHC_HOLD
+    AvbDbgPhcTeardownReleased(AvbContext);   /* #505 r5: the hold control's evidence at the release, immediately before the free */
+#endif
     ExFreePoolWithTag(AvbContext, FILTER_ALLOC_TAG);
 }
 

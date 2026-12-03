@@ -1212,9 +1212,6 @@ NOTE: Called at PASSIVE_LEVEL and the filter is in paused state
         IoReleaseRemoveLockAndWait(&avbCtx->ioctl_remove_lock, avbCtx);
         DEBUGP(DL_ERROR, "!!! [#328] FilterDetach: IoReleaseRemoveLockAndWait RETURNED instance=%p\n",
                pFilter);
-#if AVB_DBG_PHC_HOLD
-        AvbDbgPhcTeardownDrained(avbCtx);   /* #505 r4: the arm's evidence after the drain, kept for the adapter's next context */
-#endif
         AvbCleanupDevice(avbCtx);
         pFilter->AvbContext = NULL;
     }
