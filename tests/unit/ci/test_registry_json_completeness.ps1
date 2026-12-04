@@ -51,6 +51,14 @@ function Get-AstStrings {
     }, $true) | ForEach-Object { $_.Value })
 }
 
+function Get-JsonProperty {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
 function Get-HashValue {
     param([System.Management.Automation.Language.HashtableAst]$Hash, [string]$Key)
     $pair = $Hash.KeyValuePairs | Where-Object { $_.Item1.Value -eq $Key } | Select-Object -First 1
@@ -104,8 +112,9 @@ try {
 tc_check 'TEST-REGISTRY-JSON-PARSE' ($null -ne $Registry) $jsonError
 if ($null -eq $Registry) { exit 1 }
 
-tc_check 'TEST-REGISTRY-JSON-SCHEMA-VERSION' ($Registry.schemaVersion -eq 1) 'schemaVersion must be 1'
-tc_check 'TEST-REGISTRY-JSON-SUITE-TIMEOUTS' ($null -ne $Registry.suiteTimeoutSeconds) 'suite timeout defaults must be represented in the registry'
+tc_check 'TEST-REGISTRY-JSON-SCHEMA-VERSION' ((Get-JsonProperty $Registry 'schemaVersion') -eq 1) 'schemaVersion must be 1'
+$suiteTimeoutsProperty = $Registry.PSObject.Properties['suiteTimeoutSeconds']
+tc_check 'TEST-REGISTRY-JSON-SUITE-TIMEOUTS' ($null -ne $suiteTimeoutsProperty) 'suite timeout defaults must be represented in the registry'
 $collectionsValid = $true
 foreach ($property in @('buildTargets', 'artifacts', 'testcases', 'suites', 'nonRunnerArtifacts')) {
     $present = $null -ne $Registry.PSObject.Properties[$property] -and $Registry.$property -is [array]
@@ -142,24 +151,24 @@ foreach ($hash in $buildHashes) {
         disabled = ((Get-HashValue $hash 'Disabled') -eq $true -or (Get-HashValue $hash 'Disabled') -eq '$true')
     }
 }
-$actualBuilds = @($Registry.buildTargets)
-$buildNames = @($actualBuilds | ForEach-Object { [string]$_.name })
+$actualBuilds = @(Get-JsonProperty $Registry 'buildTargets')
+$buildNames = @($actualBuilds | ForEach-Object { [string](Get-JsonProperty $_ 'name') })
 $duplicateBuildNames = @($buildNames | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
 $missingBuilds = @($expectedBuilds | Where-Object { $buildNames -notcontains $_.name } | ForEach-Object name)
-$unexpectedBuilds = @($actualBuilds | Where-Object { @($expectedBuilds.name) -notcontains [string]$_.name } | ForEach-Object name)
+$unexpectedBuilds = @($actualBuilds | Where-Object { @($expectedBuilds.name) -notcontains [string](Get-JsonProperty $_ 'name') } | ForEach-Object { Get-JsonProperty $_ 'name' })
 tc_check 'TEST-REGISTRY-JSON-ALL-BUILD-TARGETS' ($missingBuilds.Count -eq 0 -and $unexpectedBuilds.Count -eq 0 -and $duplicateBuildNames.Count -eq 0) ("missing=[$($missingBuilds -join ', ')]; unexpected=[$($unexpectedBuilds -join ', ')]; duplicate=[$($duplicateBuildNames -join ', ')]")
 
 $buildDifferences = @()
 foreach ($expected in $expectedBuilds) {
-    $actual = @($actualBuilds | Where-Object { [string]$_.name -eq $expected.name }) | Select-Object -First 1
+    $actual = @($actualBuilds | Where-Object { [string](Get-JsonProperty $_ 'name') -eq $expected.name }) | Select-Object -First 1
     if ($null -eq $actual) { continue }
-    if ([string]$actual.output -ne $expected.output) { $buildDifferences += "$($expected.name): output mismatch" }
-    if ([string]$actual.buildSystem -ne $expected.buildSystem) { $buildDifferences += "$($expected.name): buildSystem mismatch" }
-    if ([bool]$actual.disabled -ne [bool]$expected.disabled) { $buildDifferences += "$($expected.name): disabled state mismatch" }
-    if ([string]$actual.source -cne $expected.source) { $buildDifferences += "$($expected.name): source mismatch" }
-    if ([string]$actual.makefile -cne $expected.makefile) { $buildDifferences += "$($expected.name): makefile mismatch" }
-    if ([string]$actual.includes -cne $expected.includes) { $buildDifferences += "$($expected.name): includes mismatch" }
-    if ((@($actual.extraSources | ForEach-Object { [string]$_ }) -join '|') -cne (@($expected.extraSources) -join '|')) { $buildDifferences += "$($expected.name): extraSources mismatch" }
+    if ([string](Get-JsonProperty $actual 'output') -ne $expected.output) { $buildDifferences += "$($expected.name): output mismatch" }
+    if ([string](Get-JsonProperty $actual 'buildSystem') -ne $expected.buildSystem) { $buildDifferences += "$($expected.name): buildSystem mismatch" }
+    if ([bool](Get-JsonProperty $actual 'disabled') -ne [bool]$expected.disabled) { $buildDifferences += "$($expected.name): disabled state mismatch" }
+    if ([string](Get-JsonProperty $actual 'source') -cne $expected.source) { $buildDifferences += "$($expected.name): source mismatch" }
+    if ([string](Get-JsonProperty $actual 'makefile') -cne $expected.makefile) { $buildDifferences += "$($expected.name): makefile mismatch" }
+    if ([string](Get-JsonProperty $actual 'includes') -cne $expected.includes) { $buildDifferences += "$($expected.name): includes mismatch" }
+    if ((@(Get-JsonProperty $actual 'extraSources' | ForEach-Object { [string]$_ }) -join '|') -cne (@($expected.extraSources) -join '|')) { $buildDifferences += "$($expected.name): extraSources mismatch" }
 }
 tc_check 'TEST-REGISTRY-JSON-BUILD-IDENTITY-AND-OPTIONS' ($buildDifferences.Count -eq 0) ($buildDifferences -join '; ')
 
@@ -175,8 +184,8 @@ foreach ($suite in $suiteVariables.Keys) {
     $assignment = Get-AstAssignment $ciAst $suiteVariables[$suite]
     $expectedEntriesBySuite[$suite] = @(Get-AstStrings $assignment.Right)
 }
-$actualCases = @($Registry.testcases)
-$caseIds = @($actualCases | ForEach-Object { [string]$_.id })
+$actualCases = @(Get-JsonProperty $Registry 'testcases')
+$caseIds = @($actualCases | ForEach-Object { [string](Get-JsonProperty $_ 'id') })
 $duplicateCaseIds = @($caseIds | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
 tc_check 'TEST-REGISTRY-JSON-UNIQUE-TESTCASE-IDS' ($duplicateCaseIds.Count -eq 0 -and @($caseIds | Where-Object { -not $_ }).Count -eq 0) ("duplicate or empty testcase IDs: $($duplicateCaseIds -join ', ')")
 
@@ -186,7 +195,7 @@ foreach ($suite in $suiteVariables.Keys) {
     $members = @($actualCases | Where-Object {
         @($_.suiteMemberships | ForEach-Object { [string]$_.suiteId }) -contains $suite
     } | Sort-Object { [int](@($_.suiteMemberships | Where-Object { [string]$_.suiteId -eq $suite } | Select-Object -First 1).order) })
-    $actual = @($members | ForEach-Object { [string]$_.runnerKey })
+    $actual = @($members | ForEach-Object { [string](Get-JsonProperty $_ 'runnerKey') })
     if (($actual -join [Environment]::NewLine) -cne ($expected -join [Environment]::NewLine)) {
         $suiteDifferences += "$suite expected [$($expected -join ' | ')] got [$($actual -join ' | ')]"
     }
@@ -201,12 +210,12 @@ foreach ($entry in @($expectedEntriesBySuite.Values | ForEach-Object { $_ })) {
     $entryName = $tokens[0]
     $expectedArgs = @()
     if ($tokens.Count -gt 1) { $expectedArgs = @($tokens[1] -split '\s+') }
-    $cases = @($actualCases | Where-Object { [string]$_.runnerKey -ceq $entry })
+    $cases = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq $entry })
     if ($cases.Count -ne 1) {
         $argumentDifferences += "$entry: expected one canonical testcase, found $($cases.Count)"
         continue
     }
-    $actualArgs = @($cases[0].arguments | ForEach-Object { [string]$_ })
+    $actualArgs = @(Get-JsonProperty $cases[0] 'arguments' | ForEach-Object { [string]$_ })
     if (($actualArgs -join '|') -cne ($expectedArgs -join '|')) {
         $argumentDifferences += "$entry: arguments [$($actualArgs -join '|')] != [$($expectedArgs -join '|')]"
     }
@@ -231,7 +240,7 @@ foreach ($suite in $expectedSuiteTimeouts.Keys) {
 }
 $fixedTimeouts = Get-HashtableBaseline $ciAst 'HilTestTimeoutSeconds'
 foreach ($key in $fixedTimeouts.Keys) {
-    $case = @($actualCases | Where-Object { [string]$_.runnerKey -ceq [string]$key }) | Select-Object -First 1
+    $case = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key }) | Select-Object -First 1
     if ($null -eq $case) {
         $timeoutDifferences += "$key: fixed-timeout testcase missing"
     } elseif ($null -eq $case.timeout -or [int]$case.timeout.fixedSeconds -ne [int]$fixedTimeouts[$key]) {
@@ -248,7 +257,7 @@ if ($null -eq $perAdapterHash) {
     foreach ($pair in $perAdapterHash.KeyValuePairs) {
         $key = [string]$pair.Item1.Value
         $budget = $pair.Item2.Find({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true)
-        $case = @($actualCases | Where-Object { [string]$_.runnerKey -ceq $key }) | Select-Object -First 1
+        $case = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq $key }) | Select-Object -First 1
         if ($null -eq $budget -or $null -eq $case) {
             $timeoutDifferences += "$key: per-adapter timeout testcase or budget missing"
             continue
@@ -277,7 +286,7 @@ if ($null -eq $safetyBaseline) {
     $safetyDifferences += 'could not read the current $HilTestSafety baseline'
 } else {
     foreach ($key in $safetyBaseline.Keys) {
-        $matches = @($actualCases | Where-Object { [string]$_.runnerKey -ceq [string]$key })
+        $matches = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key })
         if ($matches.Count -ne 1) {
             $safetyDifferences += "$key: expected exactly one testcase, found $($matches.Count)"
         } elseif ([string]$matches[0].safetyClass -cne [string]$safetyBaseline[$key]) {
