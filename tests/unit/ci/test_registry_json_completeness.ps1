@@ -1,0 +1,242 @@
+# TEST-REGISTRY-JSON-001: canonical JSON registry completeness and compatibility.
+# Scope: #486, governed by the test-layer architecture in #132.
+# RED-first migration characterization: compare tests/Registry.json with the current
+# Build-Tests.ps1 / Run-Tests-CI.ps1 declarations. Once those authored catalogs move
+# into JSON, replace source extraction below with a reviewed immutable baseline snapshot;
+# do not make the registry its own oracle.
+#
+# Offline only. This test does not execute build recipes, test executables, or HIL.
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$RepoRoot = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
+$RegistryPath = Join-Path $RepoRoot 'tests\Registry.json'
+$BuildPath = Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'
+$CiRunnerPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$LocalRunnerPath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
+
+$total = 0
+$passed = 0
+$failed = 0
+
+function tc_check {
+    param([string]$Name, [bool]$Passed, [string]$Reason)
+    $script:total++
+    if ($Passed) {
+        $script:passed++
+        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
+    } else {
+        $script:failed++
+        Write-Host ("  [FAIL] {0}: {1}" -f $Name, $Reason) -ForegroundColor Red
+    }
+}
+
+function Get-AstAssignment {
+    param([System.Management.Automation.Language.ScriptBlockAst]$Ast, [string]$Name)
+    $left = '$' + $Name
+    return $Ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -eq $left
+    }, $true) | Select-Object -First 1
+}
+
+function Get-AstStrings {
+    param($Node)
+    if ($null -eq $Node) { return @() }
+    return @($Node.FindAll({
+        param($child)
+        $child -is [System.Management.Automation.Language.StringConstantExpressionAst]
+    }, $true) | ForEach-Object { $_.Value })
+}
+
+function Get-HashValue {
+    param([System.Management.Automation.Language.HashtableAst]$Hash, [string]$Key)
+    $pair = $Hash.KeyValuePairs | Where-Object { $_.Item1.Value -eq $Key } | Select-Object -First 1
+    if ($null -eq $pair) { return $null }
+    $v = $pair.Item2.Find({
+        param($child)
+        $child -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+        $child -is [System.Management.Automation.Language.ConstantExpressionAst] -or
+        $child -is [System.Management.Automation.Language.VariableExpressionAst]
+    }, $true)
+    if ($null -eq $v) { return $pair.Item2.Extent.Text }
+    return $v.Value
+}
+
+function Get-HashtableBaseline {
+    param([System.Management.Automation.Language.ScriptBlockAst]$Ast, [string]$Name)
+    $assignment = Get-AstAssignment $Ast $Name
+    if ($null -eq $assignment) { return $null }
+    $hash = $assignment.Right.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.HashtableAst]
+    }, $true)
+    if ($null -eq $hash) { return $null }
+    $result = [ordered]@{}
+    foreach ($pair in $hash.KeyValuePairs) {
+        $result[[string]$pair.Item1.Value] = Get-HashValue $hash ([string]$pair.Item1.Value)
+    }
+    return $result
+}
+
+Write-Host ''
+Write-Host 'TEST-REGISTRY-JSON-001: build, suite, safety and invocation completeness (offline)' -ForegroundColor Cyan
+
+foreach ($path in @($BuildPath, $CiRunnerPath, $LocalRunnerPath)) {
+    tc_check ("TEST-REGISTRY-JSON-ENTRYPOINT-" + [IO.Path]::GetFileName($path)) (Test-Path -LiteralPath $path) "required script is missing: $path"
+}
+
+if (-not (Test-Path -LiteralPath $RegistryPath)) {
+    tc_check 'TEST-REGISTRY-JSON-PRESENT' $false "canonical registry is missing: $RegistryPath"
+    Write-Host ("Summary: {0} failed; registry parsing and parity checks not started" -f $script:failed) -ForegroundColor Red
+    exit 1
+}
+
+try {
+    $Registry = Get-Content -LiteralPath $RegistryPath -Raw | ConvertFrom-Json
+    $jsonError = ''
+} catch {
+    $Registry = $null
+    $jsonError = $_.Exception.Message
+}
+tc_check 'TEST-REGISTRY-JSON-PARSE' ($null -ne $Registry) $jsonError
+if ($null -eq $Registry) { exit 1 }
+
+tc_check 'TEST-REGISTRY-JSON-SCHEMA-VERSION' ($Registry.schemaVersion -eq 1) 'schemaVersion must be 1'
+foreach ($property in @('buildTargets', 'artifacts', 'testcases', 'suites', 'nonRunnerArtifacts')) {
+    $present = $null -ne $Registry.PSObject.Properties[$property] -and $Registry.$property -is [array]
+    tc_check ("TEST-REGISTRY-JSON-COLLECTION-" + $property) $present "required JSON array '$property' is absent or has the wrong type"
+}
+
+$buildAst = [System.Management.Automation.Language.Parser]::ParseFile($BuildPath, [ref]$null, [ref]$null)
+$ciAst = [System.Management.Automation.Language.Parser]::ParseFile($CiRunnerPath, [ref]$null, [ref]$null)
+
+# Build-Tests.ps1 is the RED migration baseline. Compare target identity, output,
+# build-system selection and disabled state without running the build.
+$buildAssignment = Get-AstAssignment $buildAst 'AllTests'
+$buildHashes = @()
+if ($buildAssignment) {
+    $buildHashes = @($buildAssignment.Right.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.HashtableAst]
+    }, $true))
+}
+$expectedBuilds = @()
+foreach ($hash in $buildHashes) {
+    $name = [string](Get-HashValue $hash 'Name')
+    if (-not $name) { continue }
+    $expectedBuilds += [pscustomobject]@{
+        name = $name
+        output = [string](Get-HashValue $hash 'Output')
+        buildSystem = [string](Get-HashValue $hash 'BuildSystem')
+        disabled = ((Get-HashValue $hash 'Disabled') -eq $true -or (Get-HashValue $hash 'Disabled') -eq '$true')
+    }
+}
+$actualBuilds = @($Registry.buildTargets)
+$buildNames = @($actualBuilds | ForEach-Object { [string]$_.name })
+$duplicateBuildNames = @($buildNames | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
+$missingBuilds = @($expectedBuilds | Where-Object { $buildNames -notcontains $_.name } | ForEach-Object name)
+$unexpectedBuilds = @($actualBuilds | Where-Object { @($expectedBuilds.name) -notcontains [string]$_.name } | ForEach-Object name)
+tc_check 'TEST-REGISTRY-JSON-ALL-BUILD-TARGETS' ($missingBuilds.Count -eq 0 -and $unexpectedBuilds.Count -eq 0 -and $duplicateBuildNames.Count -eq 0) ("missing=[$($missingBuilds -join ', ')]; unexpected=[$($unexpectedBuilds -join ', ')]; duplicate=[$($duplicateBuildNames -join ', ')]")
+
+$buildDifferences = @()
+foreach ($expected in $expectedBuilds) {
+    $actual = @($actualBuilds | Where-Object { [string]$_.name -eq $expected.name }) | Select-Object -First 1
+    if ($null -eq $actual) { continue }
+    if ([string]$actual.output -ne $expected.output) { $buildDifferences += "$($expected.name): output mismatch" }
+    if ([string]$actual.buildSystem -ne $expected.buildSystem) { $buildDifferences += "$($expected.name): buildSystem mismatch" }
+    if ([bool]$actual.disabled -ne [bool]$expected.disabled) { $buildDifferences += "$($expected.name): disabled state mismatch" }
+}
+tc_check 'TEST-REGISTRY-JSON-BUILD-IDENTITY-AND-OPTIONS' ($buildDifferences.Count -eq 0) ($buildDifferences -join '; ')
+
+# Preserve the exact existing suite keys and order, including empty Integration.
+$suiteVariables = [ordered]@{
+    Unit = 'UnitTests'
+    Integration = 'IntegrationTests'
+    HardwareUnit = 'HardwareUnitTests'
+    HardwareIntegration = 'HardwareIntegrationTests'
+}
+$expectedEntriesBySuite = [ordered]@{}
+foreach ($suite in $suiteVariables.Keys) {
+    $assignment = Get-AstAssignment $ciAst $suiteVariables[$suite]
+    $expectedEntriesBySuite[$suite] = @(Get-AstStrings $assignment.Right)
+}
+$actualCases = @($Registry.testcases)
+$caseIds = @($actualCases | ForEach-Object { [string]$_.id })
+$duplicateCaseIds = @($caseIds | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
+tc_check 'TEST-REGISTRY-JSON-UNIQUE-TESTCASE-IDS' ($duplicateCaseIds.Count -eq 0 -and @($caseIds | Where-Object { -not $_ }).Count -eq 0) ("duplicate or empty testcase IDs: $($duplicateCaseIds -join ', ')")
+
+$suiteDifferences = @()
+foreach ($suite in $suiteVariables.Keys) {
+    $expected = @($expectedEntriesBySuite[$suite])
+    $members = @($actualCases | Where-Object {
+        @($_.suiteMemberships | ForEach-Object { [string]$_.suiteId }) -contains $suite
+    } | Sort-Object { [int](@($_.suiteMemberships | Where-Object { [string]$_.suiteId -eq $suite } | Select-Object -First 1).order) })
+    $actual = @($members | ForEach-Object { [string]$_.runnerKey })
+    if (($actual -join [Environment]::NewLine) -cne ($expected -join [Environment]::NewLine)) {
+        $suiteDifferences += "$suite expected [$($expected -join ' | ')] got [$($actual -join ' | ')]"
+    }
+}
+tc_check 'TEST-REGISTRY-JSON-EXISTING-SUITE-PARITY' ($suiteDifferences.Count -eq 0) ($suiteDifferences -join '; ')
+
+# A flattened runner key is retained only as a parity key. The JSON arguments
+# remain a token array and must reproduce the registered argument tail exactly.
+$argumentDifferences = @()
+foreach ($entry in @($expectedEntriesBySuite.Values | ForEach-Object { $_ })) {
+    $tokens = $entry -split '\s+', 2
+    $entryName = $tokens[0]
+    $expectedArgs = @()
+    if ($tokens.Count -gt 1) { $expectedArgs = @($tokens[1] -split '\s+') }
+    $cases = @($actualCases | Where-Object { [string]$_.runnerKey -ceq $entry })
+    if ($cases.Count -ne 1) {
+        $argumentDifferences += "$entry: expected one canonical testcase, found $($cases.Count)"
+        continue
+    }
+    $actualArgs = @($cases[0].arguments | ForEach-Object { [string]$_ })
+    if (($actualArgs -join '|') -cne ($expectedArgs -join '|')) {
+        $argumentDifferences += "$entry: arguments [$($actualArgs -join '|')] != [$($expectedArgs -join '|')]"
+    }
+}
+tc_check 'TEST-REGISTRY-JSON-ARGUMENT-BOUNDARIES' ($argumentDifferences.Count -eq 0) ($argumentDifferences -join '; ')
+
+# Preserve the attached safety table one entry at a time, independently of suite membership.
+$safetyBaseline = Get-HashtableBaseline $ciAst 'HilTestSafety'
+$safetyDifferences = @()
+if ($null -eq $safetyBaseline) {
+    $safetyDifferences += 'could not read the current $HilTestSafety baseline'
+} else {
+    foreach ($key in $safetyBaseline.Keys) {
+        $matches = @($actualCases | Where-Object { [string]$_.runnerKey -ceq [string]$key })
+        if ($matches.Count -ne 1) {
+            $safetyDifferences += "$key: expected exactly one testcase, found $($matches.Count)"
+        } elseif ([string]$matches[0].safetyClass -cne [string]$safetyBaseline[$key]) {
+            $safetyDifferences += "$key: safetyClass mismatch"
+        }
+    }
+}
+tc_check 'TEST-REGISTRY-JSON-SAFETY-METADATA-PARITY' ($safetyDifferences.Count -eq 0) ($safetyDifferences -join '; ')
+
+# Public parameter checks are a compatibility tripwire; this test does not execute
+# or replace any of the established script entry points.
+$parameterContracts = @(
+    [pscustomobject]@{ Path = $BuildPath; Names = @('Configuration', 'TestName') },
+    [pscustomobject]@{ Path = $CiRunnerPath; Names = @('Suite', 'Tests', 'FailFast', 'TestTimeoutSeconds', 'LogsDir', 'ResultsJson') },
+    [pscustomobject]@{ Path = $LocalRunnerPath; Names = @('Configuration', 'Quick', 'Full', 'SkipHardwareCheck', 'CollectLogs', 'TestExecutable', 'TestArgs', 'HardwareOnly', 'SecureBootCheck') }
+)
+$parameterDifferences = @()
+foreach ($contract in $parameterContracts) {
+    $text = Get-Content -LiteralPath $contract.Path -Raw
+    foreach ($parameter in $contract.Names) {
+        if ($text -notmatch ('(?im)^\s*\$' + [regex]::Escape($parameter) + '\s*(?:=|,)')) {
+            $parameterDifferences += "$(Split-Path -Leaf $contract.Path): missing established parameter $parameter"
+        }
+    }
+}
+tc_check 'TEST-REGISTRY-JSON-SCRIPT-INTERFACES-PRESERVED' ($parameterDifferences.Count -eq 0) ($parameterDifferences -join '; ')
+
+Write-Host ''
+Write-Host ("Summary: {0} passed, {1} failed of {2} checks" -f $script:passed, $script:failed, $script:total) -ForegroundColor $(if ($script:failed) { 'Red' } else { 'Green' })
+if ($script:failed) { exit 1 }
+exit 0
