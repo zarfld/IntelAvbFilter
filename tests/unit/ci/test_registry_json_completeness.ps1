@@ -364,6 +364,29 @@ foreach ($contract in $parameterContracts) {
 }
 tc_check 'TEST-REGISTRY-JSON-SCRIPT-INTERFACES-PRESERVED' ($parameterDifferences.Count -eq 0) ($parameterDifferences -join '; ')
 
+
+# Guard the established responsibilities and dispatch path, not only parameter names.
+$buildText = Get-Content -LiteralPath $BuildPath -Raw
+$ciText = Get-Content -LiteralPath $CiRunnerPath -Raw
+$localText = Get-Content -LiteralPath $LocalRunnerPath -Raw
+$responsibilityDifferences = @()
+if ($buildText -notmatch '\$TestsToBuild\s*=\s*@\(\$AllTests\)') {
+    $responsibilityDifferences += 'Build-Tests no longer has the full-build path'
+}
+if ($buildText -notmatch '\$AllTests\s*\|\s*Where-Object\s*\{\s*\$_\.Name\s*-eq\s*\$TestName') {
+    $responsibilityDifferences += 'Build-Tests no longer supports single-target selection'
+}
+if ($ciText -notmatch '\$HardwareUnitTests' -or $ciText -notmatch '\$HardwareIntegrationTests') {
+    $responsibilityDifferences += 'Run-Tests-CI lost a baseline hardware suite dispatch table'
+}
+if ($localText -notmatch 'Run-Tests-CI\.ps1' -or $localText -notmatch '&\s*\$runCi\s+@ciArgs') {
+    $responsibilityDifferences += 'Run-Tests no longer dispatches through Run-Tests-CI.ps1'
+}
+if ($buildText -notmatch 'nmake' -or $buildText -notmatch 'cl\.exe') {
+    $responsibilityDifferences += 'Build-Tests lost one of its existing build-system paths'
+}
+tc_check 'TEST-REGISTRY-JSON-ENTRYPOINT-RESPONSIBILITIES-PRESERVED' ($responsibilityDifferences.Count -eq 0) ($responsibilityDifferences -join '; ')
+
 Write-Host ''
 Write-Host ("Summary: {0} passed, {1} failed of {2} checks" -f $script:passed, $script:failed, $script:total) -ForegroundColor $(if ($script:failed) { 'Red' } else { 'Green' })
 if ($script:failed) { exit 1 }
