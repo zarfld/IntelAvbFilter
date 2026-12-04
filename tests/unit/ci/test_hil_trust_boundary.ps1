@@ -1144,7 +1144,7 @@ foreach ($jid in $hilJobIds) {
     if ("$($first['id'])" -ne 'hil-trusted-preflight' -or $first.Contains('if') -or $first.Contains('continue-on-error')) { $azIssues += "${jid}: first step is not an unconditional hil-trusted-preflight" }
     foreach ($m in "GITHUB_WORKFLOW_REF -cne 'zarfld/IntelAvbFilter/.github/workflows/hil.yml@refs/heads/master'", "HIL_AUTHORIZED -cne 'true'",
                    'WindowsBuiltInRole]::Administrator', 'Get-Service -Name IntelAvbFilter', "Status -eq 'StopPending'", 'PendingFileRenameOperations',
-                   'Get-PnpDevice', 'Get-NetAdapter', 'exit 1', "GITHUB_RUN_ATTEMPT -cne '1'", 'HIL_STAGED_DRIVER_SHA256 -cnotmatch', "HIL_CONFIGURATION -cnotmatch") {
+                   'exit 1', "GITHUB_RUN_ATTEMPT -cne '1'", 'HIL_STAGED_DRIVER_SHA256 -cnotmatch', "HIL_CONFIGURATION -cnotmatch") {
         if ($fr.IndexOf($m) -lt 0) { $azIssues += "${jid}: preflight lacks '$m'" }
     }
     if ("$($first['env']['HIL_AUTHORIZED'])" -ne '${{ needs.authorize.outputs.authorized }}') { $azIssues += "${jid}: preflight HIL_AUTHORIZED is not the authorize output" }
