@@ -105,10 +105,13 @@ tc_check 'TEST-REGISTRY-JSON-PARSE' ($null -ne $Registry) $jsonError
 if ($null -eq $Registry) { exit 1 }
 
 tc_check 'TEST-REGISTRY-JSON-SCHEMA-VERSION' ($Registry.schemaVersion -eq 1) 'schemaVersion must be 1'
+$collectionsValid = $true
 foreach ($property in @('buildTargets', 'artifacts', 'testcases', 'suites', 'nonRunnerArtifacts')) {
     $present = $null -ne $Registry.PSObject.Properties[$property] -and $Registry.$property -is [array]
     tc_check ("TEST-REGISTRY-JSON-COLLECTION-" + $property) $present "required JSON array '$property' is absent or has the wrong type"
+    if (-not $present) { $collectionsValid = $false }
 }
+if (-not $collectionsValid) { exit 1 }
 
 $buildAst = [System.Management.Automation.Language.Parser]::ParseFile($BuildPath, [ref]$null, [ref]$null)
 $ciAst = [System.Management.Automation.Language.Parser]::ParseFile($CiRunnerPath, [ref]$null, [ref]$null)
@@ -130,7 +133,10 @@ foreach ($hash in $buildHashes) {
     $expectedBuilds += [pscustomobject]@{
         name = $name
         output = [string](Get-HashValue $hash 'Output')
-        buildSystem = [string](Get-HashValue $hash 'BuildSystem')
+        buildSystem = [string](Get-HashValue $hash 'Type')
+        source = [string](Get-HashValue $hash 'Source')
+        makefile = [string](Get-HashValue $hash 'Makefile')
+        includes = [string](Get-HashValue $hash 'Includes')
         disabled = ((Get-HashValue $hash 'Disabled') -eq $true -or (Get-HashValue $hash 'Disabled') -eq '$true')
     }
 }
@@ -148,6 +154,9 @@ foreach ($expected in $expectedBuilds) {
     if ([string]$actual.output -ne $expected.output) { $buildDifferences += "$($expected.name): output mismatch" }
     if ([string]$actual.buildSystem -ne $expected.buildSystem) { $buildDifferences += "$($expected.name): buildSystem mismatch" }
     if ([bool]$actual.disabled -ne [bool]$expected.disabled) { $buildDifferences += "$($expected.name): disabled state mismatch" }
+    if ([string]$actual.source -cne $expected.source) { $buildDifferences += "$($expected.name): source mismatch" }
+    if ([string]$actual.makefile -cne $expected.makefile) { $buildDifferences += "$($expected.name): makefile mismatch" }
+    if ([string]$actual.includes -cne $expected.includes) { $buildDifferences += "$($expected.name): includes mismatch" }
 }
 tc_check 'TEST-REGISTRY-JSON-BUILD-IDENTITY-AND-OPTIONS' ($buildDifferences.Count -eq 0) ($buildDifferences -join '; ')
 
