@@ -385,7 +385,7 @@ jobs:
             if ($svc -and [string]$svc.Status -eq 'StopPending') { $r += 'service IntelAvbFilter is STOP_PENDING: reboot required (never automatic)' }
             $pend = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
             if (@($pend | Where-Object { $_ -match '(?i)IntelAvbFilter' }).Count -gt 0) { $r += 'reboot-time replacement of IntelAvbFilter pending: reboot required (never automatic)' }
-            foreach ($did in '125B', '1533', '15BB') {
+            foreach ($did in '1533', '1534', '1535', '1536', '1537', '1538', '1539', '157B', '157C', '153A', '153B', '15A0', '15A1', '15A2', '15A3', '15B7', '15B8', '15B9', '15BB', '15BC', '15BD', '15BE', '15D6', '15D7', '15D8', '0DC7', '1570', '15E3', '15F2', '15F3', '15F4', '15F5', '15F6', '15F7', '15F8', '15F9', '15FA', '15FB', '15FC', '0D9F', '125B', '125C', '125D', '1521', '1522', '1523', '1524', '1546') {
               $pnp = @(Get-PnpDevice -Class Net -ErrorAction Stop | Where-Object { $_.InstanceId -match "VEN_8086&DEV_$did" })
               if ($pnp.Count -eq 0 -or @($pnp | Where-Object { [string]$_.Status -ne 'OK' }).Count -gt 0) { $r += "adapter DEV_$did PnP: $(@($pnp | ForEach-Object { [string]$_.Status }) -join ',')" }
               $na = @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.PnPDeviceID -match "VEN_8086&DEV_$did" })
