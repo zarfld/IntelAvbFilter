@@ -428,6 +428,13 @@ typedef struct _AVB_DEVICE_CONTEXT {
     volatile LONG64 dbg_seq;
     avb_u32 dbg_phc_td_state;     /* #505 r4: control state where FilterDetach starts the remove-lock drain (under dbg_phc_lock) */
     avb_u64 dbg_phc_td_seq;       /* #505 r4: marker taken there (under dbg_phc_lock); 0 = no detach began */
+    /* #505 r8: the PHC_OFFSET_ADJUST record. dbg_phc_op is the published one (under dbg_phc_lock). dbg_phc_op_work is built by that
+     * handler alone, under tas_meta_order, without a lock. dbg_phc_op_trace/_thread are set by it only around its PHC write call:
+     * AvbDbgPhcTracedMmioWrite records into the work record only on that thread. */
+    AVB_DEBUG_PHC_OP_RECORD dbg_phc_op;
+    AVB_DEBUG_PHC_OP_RECORD dbg_phc_op_work;
+    PAVB_DEBUG_PHC_OP_RECORD volatile dbg_phc_op_trace;
+    PKTHREAD volatile dbg_phc_op_thread;
 #endif
 } AVB_DEVICE_CONTEXT, *PAVB_DEVICE_CONTEXT;
 
@@ -437,6 +444,14 @@ typedef struct _AVB_DEVICE_CONTEXT {
  * PASSIVE_LEVEL). The record is kept per NET_LUID and reported by AVB_DEBUG_PHC_HOLD_TEARDOWN on the adapter's next context */
 VOID AvbDbgPhcTeardownEnter(_In_ PAVB_DEVICE_CONTEXT ctx);
 VOID AvbDbgPhcTeardownReleased(_In_ PAVB_DEVICE_CONTEXT ctx);
+
+/* #505 r8 Debug-only: the device's MMIO write of the I226 PHC set sequence. The same ndis_platform_ops.mmio_write; when the
+ * PHC_OFFSET_ADJUST record is being taken on the calling thread, also its QPC bracket into that record. No lock, no output */
+int AvbDbgPhcTracedMmioWrite(_In_ device_t *dev, _In_ avb_u32 offset, _In_ avb_u32 value);
+
+/* #505 r8 Debug-only: intel_gettime (unchanged behaviour), also reporting which of its branches gave the value
+ * (AVB_DEBUG_PHC_OP_SRC_DEVICE / _PLATFORM / _SYSTEM_TIME; source may be NULL). intel_gettime calls it with NULL */
+int intel_gettime_reported(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct timespec *system_time, avb_u32 *source);
 #endif
 
 /*

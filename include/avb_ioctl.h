@@ -728,6 +728,57 @@ typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 status;               /* 136 out: NDIS_STATUS */
     avb_u32 reserved_out;         /* 140 out: 0; TEARDOWN: state after the drain | _TD_WRITE_PENDING | _TD_AT_RELEASE */
 } AVB_DEBUG_PHC_HOLD_REQUEST, *PAVB_DEBUG_PHC_HOLD_REQUEST;   /* 144 bytes */
+
+/* #505 r8 Debug-only evidence of one IOCTL_AVB_PHC_OFFSET_ADJUST, read by QUERY in version 2 (AVB_DEBUG_PHC_HOLD_REQUEST_V2: the
+ * version-1 record unchanged, then this record). It describes the last PHC_OFFSET_ADJUST of the bound context that reached its
+ * write decision, held (arm_id != 0) or not; one that failed its read or validation earlier leaves the previous record in place.
+ * Times are KeQueryPerformanceCounter ticks (qpc_frequency per second) taken immediately around the named software accesses: they
+ * bound when the driver executed the read and issued each MMIO write. They do not establish when the device latched a value or
+ * adopted a written time. Nothing is printed and nothing waits between the read and the write for this record. */
+#define AVB_DEBUG_PHC_HOLD_VERSION_2      2u     /* QUERY only, with AVB_DEBUG_PHC_HOLD_REQUEST_V2 buffers */
+#define AVB_DEBUG_PHC_OP_MAX_MMIO         4u
+#define AVB_DEBUG_PHC_OP_SRC_DEVICE       1u     /* intel_gettime: the device's get_systime (SYSTIM register reads) */
+#define AVB_DEBUG_PHC_OP_SRC_PLATFORM     2u     /* intel_gettime: the platform read_timestamp fallback */
+#define AVB_DEBUG_PHC_OP_SRC_SYSTEM_TIME  3u     /* intel_gettime: the KeQuerySystemTime fallback, not a PHC value */
+#define AVB_DEBUG_PHC_OP_SRC_READ_TS      4u     /* AvbReadTimestamp, after intel_gettime failed */
+#define AVB_DEBUG_PHC_OP_WROTE            0x1u   /* the PHC write call was made (write_rc valid) */
+#define AVB_DEBUG_PHC_OP_REREAD           0x2u   /* the target came from the re-read after the hold */
+#define AVB_DEBUG_PHC_OP_MMIO_OVERFLOW    0x4u   /* more MMIO writes than entries: the later ones are not recorded */
+
+typedef struct AVB_DEBUG_PHC_OP_MMIO {
+    avb_u32 offset;               /*  0 out: register offset of the MMIO write */
+    avb_u32 value;                /*  4 out: value written */
+    avb_i64 qpc_before;           /*  8 out: immediately before the MMIO write call */
+    avb_i64 qpc_after;            /* 16 out: immediately after it returned */
+    avb_i32 rc;                   /* 24 out: its result (0 success) */
+    avb_u32 reserved;             /* 28 out: 0 */
+} AVB_DEBUG_PHC_OP_MMIO;          /* 32 bytes */
+
+typedef struct AVB_DEBUG_PHC_OP_RECORD {
+    avb_u64 op_seq;               /*   0 out: marker taken when the record was published, after the write decision; 0 = none */
+    avb_u64 arm_id;               /*   8 out: the arm this operation consumed (held); 0 = it did not hold */
+    avb_i64 offset_ns;            /*  16 out: the requested offset */
+    avb_u64 read_value;           /*  24 out: the PHC value the target was computed from (after a hold: the re-read) */
+    avb_i64 read_qpc_before;      /*  32 out: immediately before that read */
+    avb_i64 read_qpc_after;       /*  40 out: immediately after it */
+    avb_u64 target;               /*  48 out: the time passed to the PHC write; valid with AVB_DEBUG_PHC_OP_WROTE */
+    avb_i64 write_qpc_before;     /*  56 out: immediately before the PHC write call (AvbPhcSetOrdered) */
+    avb_i64 write_qpc_after;      /*  64 out: immediately after it returned */
+    avb_i64 qpc_frequency;        /*  72 out: QPC ticks per second */
+    avb_i32 read_rc;              /*  80 out: result of that read (0 success) */
+    avb_u32 read_source;          /*  84 out: AVB_DEBUG_PHC_OP_SRC_* of that read */
+    avb_i32 write_rc;             /*  88 out: result of the PHC write call */
+    avb_u32 flags;                /*  92 out: AVB_DEBUG_PHC_OP_* */
+    avb_u32 mmio_count;           /*  96 out: valid entries in mmio */
+    avb_u32 reserved;             /* 100 out: 0 */
+    AVB_DEBUG_PHC_OP_MMIO mmio[AVB_DEBUG_PHC_OP_MAX_MMIO];   /* 104 out: the device's MMIO writes inside the write call, in issue
+                                                             * order; recorded for the I226 set sequence only (else 0 entries) */
+} AVB_DEBUG_PHC_OP_RECORD, *PAVB_DEBUG_PHC_OP_RECORD;   /* 232 bytes */
+
+typedef struct AVB_DEBUG_PHC_HOLD_REQUEST_V2 {
+    AVB_DEBUG_PHC_HOLD_REQUEST hold;   /*   0: version AVB_DEBUG_PHC_HOLD_VERSION_2, action QUERY; otherwise as version 1 */
+    AVB_DEBUG_PHC_OP_RECORD op;        /* 144 out: the last PHC_OFFSET_ADJUST record (in: ignored) */
+} AVB_DEBUG_PHC_HOLD_REQUEST_V2;       /* 376 bytes */
 #endif
 
 typedef struct AVB_TIMESTAMP_REQUEST {

@@ -233,7 +233,8 @@
  *            bounds the rate's denominator); its own compensation, its own register baseline with TRGTTIML0/H0 written back as
  *            in CLEANUP, and its own independent verification in _CLEANUP; #505 r7: bounded V2 measurement samples on a third
  *            bound handle - before the request, during the confirmed hold (held case) and right after it returned - printed as
- *            phase evidence, never a verdict); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
+ *            phase evidence, never a verdict; #505 r8: the Debug driver's record of the request, read by QUERY version 2 before and
+ *            after it, set between those samples); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
  *            torn down by the bounded NIC cycle of this adapter). The teardown lines themselves are judged only from the driver's
  *            teardown record (Debug-only action TEARDOWN, #505 r4): the control state and a marker taken where the detach of the
  *            context starts its remove-lock drain, and the arm's evidence after that drain returned, for the case's own (epoch, arm
@@ -5068,7 +5069,12 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
  * (epoch, arm, hold begin marker), 150 ms apart (no dense loop); and a last sample right after the request returned. Each phase between
  * P1, the samples and P2 is printed as [DIAG] evidence: the PHC change less the pre-step rate's prediction, an interval, and whether it
  * contains the requested step and 0. Phases are resolved only as far as their intervals reach: external samples cannot show the driver's
- * internal read-to-write distance, and IOCTL return times are not used. No verdict changes */
+ * internal read-to-write distance, and IOCTL return times are not used. No verdict changes.
+ * #505 r8 (Q 2026-12-04, driver evidence): the Debug driver records each PHC_OFFSET_ADJUST that reaches its write decision - the read its
+ * target was computed from (value, source, rc, QPC bracket), the target, the write call's bracket and, on the I226, each MMIO write of
+ * the set sequence with its bracket - and QUERY version 2 reports it. The case reads it before and after its request (no read during the
+ * hold) and prints the phases last sample -> R (that read), R -> W (the written target) and W -> first sample after the return. Those
+ * brackets bound executed software accesses; they are not the device's latch or adoption instant. Evidence only, no verdict */
 typedef struct {
     BOOL ok;                   /* both anchors have a usable V2 sample, in order */
     BOOL hw;                   /* ... and both are REGISTER_DERIVED: a hardware PHC span */
@@ -5263,7 +5269,8 @@ static BOOL holdctl_m_holding(HANDLE hctl, HOLDCTL_MEAS *m, const AVB_DEBUG_PHC_
 
 /* One phase between two V2 samples: the PHC change less the change the pre-step rate predicts (an interval), and whether it contains the
  * requested step and 0. Evidence only, never a verdict or a cause */
-static void holdctl_m_phase(const HOLDCTL_DIAG *d, const char *name, const HOLDCTL_HWREAD *x, const HOLDCTL_HWREAD *y, HOLDCTL_IV r01)
+static void holdctl_m_phase(const HOLDCTL_DIAG *d, const char *name, const HOLDCTL_HWREAD *x, const HOLDCTL_HWREAD *y, HOLDCTL_IV r01,
+                            const char *kind)
 {
     HOLDCTL_SPAN sp;
     HOLDCTL_IV e;
@@ -5276,9 +5283,90 @@ static void holdctl_m_phase(const HOLDCTL_DIAG *d, const char *name, const HOLDC
         return;
     }
     e = holdctl_iv_excess(&sp, r01, 0.0);
-    printf("        [DIAG] phase %s: PHC change less the pre-step rate's prediction [%.0f, %.0f] ns over dWall %.3f ms +-%.0f ns (V2 REGISTER_DERIVED); "
-           "contains the requested %+lld ns: %s; contains 0: %s\n", name, e.lo, e.hi, sp.dwall / 1e6, sp.unc, (long long)HOLDCTL_CMP_OFFSET_NS,
+    printf("        [DIAG] phase %s: PHC change less the pre-step rate's prediction [%.0f, %.0f] ns over dWall %.3f ms +-%.0f ns (%s); "
+           "contains the requested %+lld ns: %s; contains 0: %s\n", name, e.lo, e.hi, sp.dwall / 1e6, sp.unc, kind, (long long)HOLDCTL_CMP_OFFSET_NS,
            off >= e.lo && off <= e.hi ? "yes" : "no", e.lo <= 0.0 && e.hi >= 0.0 ? "yes" : "no");
+}
+
+/* #505 r8: one QUERY in version 2 on the control handle: the version-1 record, then the context's last PHC_OFFSET_ADJUST record */
+static LONG holdctl_opq(HANDLE h, AVB_DEBUG_PHC_HOLD_REQUEST_V2 *x, DWORD *info)
+{
+    ZeroMemory(x, sizeof(*x));
+    x->hold.version = AVB_DEBUG_PHC_HOLD_VERSION_2;
+    x->hold.action = AVB_DEBUG_PHC_HOLD_QUERY;
+    *info = 0;
+    return avb_ioctl_ntstatus(h, IOCTL_AVB_DEBUG_PHC_RESEED_HOLD, x, sizeof(*x), x, sizeof(*x), info);
+}
+
+static const char *holdctl_op_src_name(avb_u32 s)
+{
+    switch (s) {
+    case AVB_DEBUG_PHC_OP_SRC_DEVICE:      return "DEVICE (get_systime, SYSTIM register reads)";
+    case AVB_DEBUG_PHC_OP_SRC_PLATFORM:    return "PLATFORM (read_timestamp fallback)";
+    case AVB_DEBUG_PHC_OP_SRC_SYSTEM_TIME: return "SYSTEM_TIME (KeQuerySystemTime fallback, not the PHC)";
+    case AVB_DEBUG_PHC_OP_SRC_READ_TS:     return "READ_TS (AvbReadTimestamp after intel_gettime failed)";
+    default:                               return "NONE";
+    }
+}
+
+/* #505 r8: the driver's record of the case's own request (Debug driver, QUERY version 2), set against the measurement samples. R is the
+ * PHC value the driver computed its target from, at an instant inside its read bracket; W is the written target, placed inside the QPC
+ * window of the device's MMIO writes (the whole write call when no MMIO write was recorded). Those brackets bound when the driver executed
+ * its read and issued its writes, not when the device latched a value or adopted the written time. Evidence only: no verdict, no cause */
+static void holdctl_op_report(const char *p, const HOLDCTL_DIAG *d, LONG st, DWORD info, const AVB_DEBUG_PHC_HOLD_REQUEST_V2 *x, avb_u64 seq_before,
+                              avb_u64 own_arm, BOOL held, const HOLDCTL_HWREAD *before, const char *before_name, const HOLDCTL_HWREAD *after,
+                              const char *after_name, HOLDCTL_IV r01)
+{
+    const AVB_DEBUG_PHC_OP_RECORD *o = &x->op;
+    HOLDCTL_HWREAD rd, wr;
+    avb_u32 i, n;
+    BOOL ours, usable;
+    char name[200];
+
+    if (st != 0 || info != sizeof(*x)) {
+        printf("    [DIAG] %s driver record: QUERY version 2 0x%08lX information %lu (required %u): not read\n", p, (unsigned long)st,
+               (unsigned long)info, (unsigned)sizeof(*x));
+        return;
+    }
+    n = o->mmio_count < AVB_DEBUG_PHC_OP_MAX_MMIO ? o->mmio_count : AVB_DEBUG_PHC_OP_MAX_MMIO;
+    printf("    [EVIDENCE] %s driver record: marker %llu (before the request %llu) arm %llu offset %+lld flags 0x%X; read source %s rc %d value %llu "
+           "qpc=[%.0f,%.0f]ns; target %llu (target - read %+lld ns); write call qpc=[%.0f,%.0f]ns rc %d; %u MMIO writes; QPC frequency %lld "
+           "(test %lld)\n", p, o->op_seq, seq_before, o->arm_id, (long long)o->offset_ns, o->flags, holdctl_op_src_name(o->read_source), o->read_rc,
+           o->read_value, holdctl_diag_ns(d, o->read_qpc_before), holdctl_diag_ns(d, o->read_qpc_after), o->target,
+           (long long)(o->target - o->read_value), holdctl_diag_ns(d, o->write_qpc_before), holdctl_diag_ns(d, o->write_qpc_after), o->write_rc,
+           o->mmio_count, (long long)o->qpc_frequency, (long long)d->freq);
+    for (i = 0; i < n; i++) {
+        printf("        [EVIDENCE] MMIO write %u: offset 0x%05X value 0x%08X rc %d qpc=[%.0f,%.0f]ns\n", i, o->mmio[i].offset, o->mmio[i].value,
+               o->mmio[i].rc, holdctl_diag_ns(d, o->mmio[i].qpc_before), holdctl_diag_ns(d, o->mmio[i].qpc_after));
+    }
+    ours = o->op_seq > seq_before && o->arm_id == own_arm && o->offset_ns == HOLDCTL_CMP_OFFSET_NS && (o->flags & AVB_DEBUG_PHC_OP_WROTE) != 0 &&
+           ((o->flags & AVB_DEBUG_PHC_OP_REREAD) != 0) == (held != FALSE);
+    printf("        [DIAG] the record is this request's: %s (new marker, arm %llu required %llu, offset, write made, %s)\n", ours ? "yes" : "NO",
+           o->arm_id, own_arm, held ? "target from the re-read after the hold" : "no re-read");
+    usable = ours && o->read_rc == 0 && o->read_source == AVB_DEBUG_PHC_OP_SRC_DEVICE && o->write_rc == 0 && o->qpc_frequency == d->freq;
+    if (!usable) {
+        printf("        [DIAG] no comparison with the samples (required: this request's record, a DEVICE read with rc 0, write rc 0, the same QPC "
+               "frequency)\n");
+        return;
+    }
+    ZeroMemory(&rd, sizeof(rd));
+    rd.ok = TRUE;
+    rd.src = AVB_PHC_SOURCE_REGISTER_DERIVED;   /* for the span arithmetic: a DEVICE read is the same get_systime as a V2 sample */
+    rd.phc = (long long)o->read_value;
+    rd.q0 = o->read_qpc_before;
+    rd.q1 = o->read_qpc_after;
+    wr = rd;
+    wr.phc = (long long)o->target;
+    wr.q0 = n > 0 ? o->mmio[0].qpc_before : o->write_qpc_before;
+    wr.q1 = n > 0 ? o->mmio[n - 1].qpc_after : o->write_qpc_after;
+    printf("        [DIAG] read to write: from the read bracket to the %s: [%.1f, %.1f] us (QPC; executed software accesses, not the device's "
+           "adoption)\n", n > 0 ? "MMIO write window" : "write call", (holdctl_diag_ns(d, wr.q0) - holdctl_diag_ns(d, rd.q1)) / 1e3,
+           (holdctl_diag_ns(d, wr.q1) - holdctl_diag_ns(d, rd.q0)) / 1e3);
+    sprintf_s(name, sizeof(name), "%s -> R (the driver's read the target was computed from)", before_name);
+    holdctl_m_phase(d, name, before, &rd, r01, "V2 and the driver's DEVICE read");
+    holdctl_m_phase(d, "R -> W (the written target against that read)", &rd, &wr, r01, "the driver's read and target");
+    sprintf_s(name, sizeof(name), "W -> %s (the PHC after the writes, from the written target)", after_name);
+    holdctl_m_phase(d, name, &wr, after, r01, "the written target and V2");
 }
 
 /* _START: QUERY, then P0, 500 ms with no step, P1. *active: an arm the case did not acquire is active (left alone, no recovery).
@@ -5346,6 +5434,11 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     int differing = -1;
     HOLDCTL_MEAS m;                                                         /* #505 r7: measurement samples */
     HOLDCTL_MSAMPLE *m0 = NULL, *m1 = NULL, *m2 = NULL, *mlast = NULL;
+    AVB_DEBUG_PHC_HOLD_REQUEST_V2 opq;                                      /* #505 r8: the driver's record of the request */
+    LONG stop = (LONG)AVB_NTSTATUS_UNAVAILABLE, stop0;
+    DWORD opinfo = 0, opinfo0 = 0;
+    avb_u64 op_seq_before = 0;
+    BOOL op_read = FALSE;
     HOLDCTL_PHC_JOB start, job, comp;
     OWNED_WORKER w;
     DEVINST inst = 0;
@@ -5421,6 +5514,11 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     m.h = open_bound(GENERIC_READ | GENERIC_WRITE, id->net_luid);   /* #505 r7: its own handle, bound to this adapter, V2 only */
     printf("    [EVIDENCE] %s: measurement handle %s (bound to luid 0x%016llX; separate from the control handle and the request's handle)\n", p,
            m.h != INVALID_HANDLE_VALUE ? "opened" : "NOT opened", id->net_luid);
+    /* #505 r8: the record's marker before the request, so the record read after it can be attributed to this request */
+    stop0 = holdctl_opq(h, &opq, &opinfo0);
+    op_seq_before = stop0 == 0 && opinfo0 == sizeof(opq) ? opq.op.op_seq : 0;
+    printf("    [DIAG] %s driver record before the request: QUERY version 2 0x%08lX information %lu, marker %llu\n", p, (unsigned long)stop0,
+           (unsigned long)opinfo0, op_seq_before);
 
     /* The step: the same request, unheld on its own handle, or held by the case's own arm through a worker on its own handle */
     ZeroMemory(&start, sizeof(start));
@@ -5437,6 +5535,8 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
         printf("    [EVIDENCE] PHC_OFFSET_ADJUST %+lld ns: opened=%d ntstatus=0x%08lX status=0x%X %lu ms\n", (long long)HOLDCTL_CMP_OFFSET_NS, job.opened,
                (unsigned long)job.st, job.status, (unsigned long)job.ms);
         done = TRUE;
+        stop = holdctl_opq(h, &opq, &opinfo);   /* #505 r8: printed with the phases */
+        op_read = TRUE;
         stafter = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &after, &info);
         holdctl_print("QUERY after the unheld request", stafter, info, &after);
     } else {
@@ -5486,6 +5586,8 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
                 released = job.closed && owned_worker_release(&w);
                 printf("    [EVIDENCE] held PHC_OFFSET_ADJUST %+lld ns: opened=%d ntstatus=0x%08lX status=0x%X %lu ms, own handle closed=%d\n",
                        (long long)HOLDCTL_CMP_OFFSET_NS, job.opened, (unsigned long)job.st, job.status, (unsigned long)job.ms, job.closed);
+                stop = holdctl_opq(h, &opq, &opinfo);   /* #505 r8: only once the request returned; printed with the phases */
+                op_read = TRUE;
             }
             stafter = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &after, &info);
             holdctl_print("QUERY after the held request", stafter, info, &after);
@@ -5582,22 +5684,29 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
         const HOLDCTL_HWREAD *p1 = &d.a[1].hw, *p2 = &d.a[2].hw;
         printf("    [DIAG] %s phases (measurement handle; %u V2 reads and %u control QUERYs added, %.3f ms inside them, %u ms sleep between the "
                "during-hold samples):\n", p, m.v2_reads, m.queries, (double)m.spent * 1e3 / (double)d.freq, (m1 != NULL && m2 != NULL) ? HOLDCTL_M_GAP_MS : 0u);
-        holdctl_m_phase(&d, "P1 -> M0 (before the request)", p1, &m0->r, r01);
+        holdctl_m_phase(&d, "P1 -> M0 (before the request)", p1, &m0->r, r01, "V2 REGISTER_DERIVED");
         if (!held) {
             if (mlast != NULL) {
-                holdctl_m_phase(&d, "M0 -> M1 (the request issued and returned)", &m0->r, &mlast->r, r01);
-                holdctl_m_phase(&d, "M1 -> P2 (after the request)", &mlast->r, p2, r01);
+                holdctl_m_phase(&d, "M0 -> M1 (the request issued and returned)", &m0->r, &mlast->r, r01, "V2 REGISTER_DERIVED");
+                holdctl_m_phase(&d, "M1 -> P2 (after the request)", &mlast->r, p2, r01, "V2 REGISTER_DERIVED");
             }
         } else if (m1 != NULL && m2 != NULL && m1->during && m2->during && mlast != NULL) {
-            holdctl_m_phase(&d, "M0 -> M1 (the request issued; its hold observed before and after M1)", &m0->r, &m1->r, r01);
-            holdctl_m_phase(&d, "M1 -> M2 (both during the same HOLDING)", &m1->r, &m2->r, r01);
-            holdctl_m_phase(&d, "M2 -> M3 (the hold ended and the request returned)", &m2->r, &mlast->r, r01);
-            holdctl_m_phase(&d, "M3 -> P2 (after the request)", &mlast->r, p2, r01);
+            holdctl_m_phase(&d, "M0 -> M1 (the request issued; its hold observed before and after M1)", &m0->r, &m1->r, r01, "V2 REGISTER_DERIVED");
+            holdctl_m_phase(&d, "M1 -> M2 (both during the same HOLDING)", &m1->r, &m2->r, r01, "V2 REGISTER_DERIVED");
+            holdctl_m_phase(&d, "M2 -> M3 (the hold ended and the request returned)", &m2->r, &mlast->r, r01, "V2 REGISTER_DERIVED");
+            holdctl_m_phase(&d, "M3 -> P2 (after the request)", &mlast->r, p2, r01, "V2 REGISTER_DERIVED");
         } else if (mlast != NULL) {
             printf("        [DIAG] no sample pair established during HOLDING (M1 %s, M2 %s): only the whole request is resolved\n",
                    m1 == NULL ? "not taken" : (m1->during ? "during" : "NOT during"), m2 == NULL ? "not taken" : (m2->during ? "during" : "NOT during"));
-            holdctl_m_phase(&d, "M0 -> M3 (the request issued and returned)", &m0->r, &mlast->r, r01);
-            holdctl_m_phase(&d, "M3 -> P2 (after the request)", &mlast->r, p2, r01);
+            holdctl_m_phase(&d, "M0 -> M3 (the request issued and returned)", &m0->r, &mlast->r, r01, "V2 REGISTER_DERIVED");
+            holdctl_m_phase(&d, "M3 -> P2 (after the request)", &mlast->r, p2, r01, "V2 REGISTER_DERIVED");
+        }
+        /* #505 r8: the driver's read and written target between the last sample before them and the first after the return (2 more
+         * QUERYs on the control handle, none during the hold) */
+        if (op_read && mlast != NULL) {
+            BOOL hold_pair = held && m1 != NULL && m2 != NULL && m1->during && m2->during;
+            holdctl_op_report(p, &d, stop, opinfo, &opq, op_seq_before, held ? a.arm_id : 0u, held, hold_pair ? &m2->r : &m0->r, hold_pair ? "M2" : "M0",
+                              &mlast->r, held ? "M3" : "M1", r01);
         }
     }
     /* _RUNNING: physical */
@@ -5793,7 +5902,11 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         verdict("FAIL", "MALFORMED", index, id->device_id, why);
     } else {
         struct { const char *what; avb_u32 version, action, hold, timeout; avb_u64 reserved; DWORD size; LONG want; } cases[] = {
-            { "version 2",            2u, AVB_DEBUG_PHC_HOLD_QUERY, 0u, 0u, 0u, sizeof(r), (LONG)STATUS_REVISION_MISMATCH },
+            { "version 3",            AVB_DEBUG_PHC_HOLD_VERSION_2 + 1u, AVB_DEBUG_PHC_HOLD_QUERY, 0u, 0u, 0u, sizeof(r), (LONG)STATUS_REVISION_MISMATCH },
+            { "version 2, 144 bytes", AVB_DEBUG_PHC_HOLD_VERSION_2, AVB_DEBUG_PHC_HOLD_QUERY, 0u, 0u, 0u, sizeof(r), (LONG)STATUS_BUFFER_TOO_SMALL },
+            /* r8: version 2 is QUERY only. A complete 376-byte ARM that version 1 would accept must be refused, changing nothing */
+            { "version 2 ARM, 376 bytes", AVB_DEBUG_PHC_HOLD_VERSION_2, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, 0u,
+              sizeof(AVB_DEBUG_PHC_HOLD_REQUEST_V2), (LONG)STATUS_INVALID_PARAMETER },
             { "4 bytes short",        AVB_DEBUG_PHC_HOLD_VERSION, AVB_DEBUG_PHC_HOLD_QUERY, 0u, 0u, 0u, sizeof(r) - 4, (LONG)STATUS_BUFFER_TOO_SMALL },
             { "unknown action 9",     AVB_DEBUG_PHC_HOLD_VERSION, 9u, 0u, 0u, 0u, sizeof(r), (LONG)STATUS_INVALID_PARAMETER },
             { "reserved_in 1",        AVB_DEBUG_PHC_HOLD_VERSION, AVB_DEBUG_PHC_HOLD_QUERY, 0u, 0u, 1u, sizeof(r), (LONG)STATUS_INVALID_PARAMETER },
@@ -5806,15 +5919,16 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         };
         unsigned i, bad = 0;
         char list[256] = "";
+        AVB_DEBUG_PHC_HOLD_REQUEST_V2 mr;   /* every row's buffer: large enough for the version-2 row; each row sends only its size */
 
         for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-            ZeroMemory(&r, sizeof(r));
-            r.version = cases[i].version;
-            r.action = cases[i].action;
-            r.hold_ms = cases[i].hold;
-            r.arm_timeout_ms = cases[i].timeout;
-            r.reserved_in = cases[i].reserved;
-            st = avb_ioctl_ntstatus(hc, IOCTL_AVB_DEBUG_PHC_RESEED_HOLD, &r, cases[i].size, &r, cases[i].size, &info);
+            ZeroMemory(&mr, sizeof(mr));
+            mr.hold.version = cases[i].version;
+            mr.hold.action = cases[i].action;
+            mr.hold.hold_ms = cases[i].hold;
+            mr.hold.arm_timeout_ms = cases[i].timeout;
+            mr.hold.reserved_in = cases[i].reserved;
+            st = avb_ioctl_ntstatus(hc, IOCTL_AVB_DEBUG_PHC_RESEED_HOLD, &mr, cases[i].size, &mr, cases[i].size, &info);
             printf("    [EVIDENCE] %s: ntstatus=0x%08lX (required 0x%08lX) information=%lu\n", cases[i].what, (unsigned long)st,
                    (unsigned long)cases[i].want, (unsigned long)info);
             if (st != cases[i].want) {
