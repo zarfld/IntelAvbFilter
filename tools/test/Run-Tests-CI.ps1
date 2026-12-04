@@ -936,6 +936,15 @@ $HilTestTimeoutPerAdapter = [ordered]@{
     'test_tas_activate --fault' = @{ Seconds = 980; PerOtherAdapterSeconds = 5 }
     # #482: F1 then F2 per adapter, each a complete run with the --fault bounds and its own observer trial per other adapter
     'test_tas_activate --fault-versioned' = @{ Seconds = 1960; PerOtherAdapterSeconds = 10 }
+    # --phc-hold-control (#505, PR #546 review r4791256362), from its own bounds per PHC adapter, the adapters one after another in one
+    # process: the primary lines (HOLD 3 s poll + 10 s worker + 30 s settle = 43 s, EXPIRY 0.8 s, and about 10 s of single IOCTLs without
+    # a wait, an estimate) = 53.8 s; CMP_UNHELD: one recovery NIC cycle when its start is not proven (120 s disable + 3 s + 60 s enable +
+    # 60 s return = 243 s), two proofs and two step-free intervals of 0.5 s each = 245 s; CMP_HELD: the same + 43 s for its held request =
+    # 288 s; TEARDOWN_ARMED: the cycle 243 s + the 60 s link wait and 0.05 s probe of its final verification = 303.1 s; TEARDOWN_HOLDING:
+    # 3 s poll + 243 s + 40 s for the held reseed after the cycle + 60.05 s = 346.1 s. 1236 s per adapter; 1610 s = + 30 % (1606.8 s,
+    # rounded up), the margin of the entries above. No inventory limit, and no work on the other adapters. Observed: 82 s to 88 s for 3
+    # adapters in the runs of 2026-12-03 (no recovery cycle and no bound reached)
+    'test_tas_activate --phc-hold-control' = @{ Seconds = 1610 }
     # test_tas_query_clean, from its own bounds per TAS adapter: 7 s TX windows + 2 x 60 s socket bind + 120 s disable + 3 s +
     # 60 s enable + 60 s return + 60 s link + 5 s settle + 3.5 s TX after the cycle = 438.5 s; 560 s = + 27 %.
     # MaxAdapters = TAS_QUERY_CLEAN_MAX_ADAPTERS in tests/hardware/test_tas_query_clean.c, which also caps the TAS adapters it runs.

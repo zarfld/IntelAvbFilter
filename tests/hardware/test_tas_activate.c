@@ -229,8 +229,9 @@
  *            arm, each from its own proven starting state - control neither ARMED nor HOLDING, hardware PHC running at a measured
  *            rate - reached by at most one own NIC cycle; status, control markers, worker completion and the physical PHC effect and
  *            rate on separate lines, judged only from REGISTER_DERIVED V2 cross-timestamps (#340; another time source is reported,
- *            never judged as the PHC) against measured QPC brackets and rate uncertainties; its own compensation and
- *            verification in _CLEANUP); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
+ *            never judged as the PHC) against conservative intervals from the measured QPC brackets (#505 r6: the bracket also
+ *            bounds the rate's denominator); its own compensation, its own register baseline with TRGTTIML0/H0 written back as
+ *            in CLEANUP, and its own independent verification in _CLEANUP); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
  *            torn down by the bounded NIC cycle of this adapter). The teardown lines themselves are judged only from the driver's
  *            teardown record (Debug-only action TEARDOWN, #505 r4): the control state and a marker taken where the detach of the
  *            context starts its remove-lock drain, and the arm's evidence after that drain returned, for the case's own (epoch, arm
@@ -5045,13 +5046,20 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
  *   _CONTROL   unheld: the control unchanged by the request (state, holds, write marker); held: HOLDING of the own arm observed, then
  *              RELEASED with one more hold, source PHC_OFFSET_ADJUST, rc 0 and the markers in strict order
  *   _WORKER    held only: the request's end observed within its bound, its handle and storage released
- *   _EFFECT    physical: the PHC change P1->P2 less the pre-step rate, against the requested offset. Beyond the measured uncertainty: FAIL;
- *              within it, PASS only when the uncertainty is below the request (resolved), otherwise INCONCLUSIVE
- *   _RUNNING   physical: the rate P2->P3 against the rate P0->P1, within their measured uncertainties
+ *   _EFFECT    physical: the interval of the PHC change P1->P2 less the change the pre-step rate predicts for that span. The requested
+ *              offset outside it: FAIL; inside it, PASS only when the interval also excludes no change and its half-width is below the
+ *              request (resolved), otherwise INCONCLUSIVE
+ *   _RUNNING   physical: the rate interval P2->P3 against the rate interval P0->P1: disjoint FAIL, overlapping PASS
  *   _CLEANUP   own: an unconsumed own arm disarmed, the completed step compensated, the control neither ARMED nor HOLDING, the rate P4->P5
- *              as before and the net change P1->P4 (less the pre-step rate and the completed steps) within its measured uncertainty of 0
- * No configured tolerance: every bound is a measured QPC bracket and rate uncertainty. Status, markers, worker completion and the physical
- * effect are judged apart; no line names a cause */
+ *              as before, the net change P1->P4 (less the predicted change and the completed steps) an interval containing 0, and - from
+ *              the case's own register snapshot taken before its step, TRGTTIML0/H0 written back as in CLEANUP once the request has
+ *              returned - the snapshot registers unchanged (#505 r6, PR #546 review: a net-zero PHC alone is never a cleanup PASS)
+ * No configured tolerance: every bound is a conservative interval from the measured QPC brackets (#505 r6, PR #546 review r4791256226). A V2
+ * sample is one PHC value read at one instant inside its QPC bracket: the PHC value is exact, the instant is known only within the bracket.
+ * So a span's wall time (QPC ns) lies in dWall -+ the two half-widths, the PHC rate against QPC in dPHC / (dWall -+ them), and a predicted PHC
+ * change is that rate interval times the span's wall interval; QPC time never stands in for PHC time. A wall interval reaching 0 gives no
+ * rate: not resolved, INCONCLUSIVE, never a verdict. The prediction assumes the pre-step rate across the step; _RUNNING checks the rate after
+ * it. Status, markers, worker completion and the physical effect are judged apart; no line names a cause */
 typedef struct {
     BOOL ok;                   /* both anchors have a usable V2 sample, in order */
     BOOL hw;                   /* ... and both are REGISTER_DERIVED: a hardware PHC span */
@@ -5086,22 +5094,94 @@ static void holdctl_span(const HOLDCTL_DIAG *d, int i, int j, HOLDCTL_SPAN *s)
     }
 }
 
-/* The rate across s against the rate across base (P0->P1): 1 consistent, 0 a measured difference, -1 not a hardware measurement */
+/* #505 r6: a closed interval [lo, hi]; ok FALSE: not resolved (no bound) */
+typedef struct {
+    BOOL ok;
+    double lo, hi;
+} HOLDCTL_IV;
+
+/* The span's wall time in QPC ns: dWall -+ the two bracket half-widths */
+static HOLDCTL_IV holdctl_iv_wall(const HOLDCTL_SPAN *s)
+{
+    HOLDCTL_IV w;
+
+    w.ok = s->hw;
+    w.lo = s->dwall - s->unc;
+    w.hi = s->dwall + s->unc;
+    return w;
+}
+
+/* The hardware PHC rate across s in PHC ns per QPC ns: dPHC / (dWall -+ unc), conservative; not resolved when the wall interval reaches 0 */
+static HOLDCTL_IV holdctl_iv_rate(const HOLDCTL_SPAN *s)
+{
+    HOLDCTL_IV r;
+    double a, b;
+
+    ZeroMemory(&r, sizeof(r));
+    if (!s->hw || s->dwall - s->unc <= 0.0) {
+        return r;
+    }
+    a = s->dphc / (s->dwall + s->unc);
+    b = s->dphc / (s->dwall - s->unc);
+    r.ok = TRUE;
+    r.lo = a < b ? a : b;
+    r.hi = a < b ? b : a;
+    return r;
+}
+
+/* x times y: the smallest and the largest corner product */
+static HOLDCTL_IV holdctl_iv_mul(HOLDCTL_IV x, HOLDCTL_IV y)
+{
+    HOLDCTL_IV r;
+    double c[4];
+    int i;
+
+    c[0] = x.lo * y.lo;
+    c[1] = x.lo * y.hi;
+    c[2] = x.hi * y.lo;
+    c[3] = x.hi * y.hi;
+    r.ok = x.ok && y.ok;
+    r.lo = c[0];
+    r.hi = c[0];
+    for (i = 1; i < 4; i++) {
+        r.lo = c[i] < r.lo ? c[i] : r.lo;
+        r.hi = c[i] > r.hi ? c[i] : r.hi;
+    }
+    return r;
+}
+
+/* The PHC change across s less the known steps less the change the rate predicts for s (rate times s's wall interval) */
+static HOLDCTL_IV holdctl_iv_excess(const HOLDCTL_SPAN *s, HOLDCTL_IV rate, double steps_ns)
+{
+    HOLDCTL_IV pred = holdctl_iv_mul(rate, holdctl_iv_wall(s)), e;
+
+    e.ok = pred.ok;
+    e.lo = s->dphc - steps_ns - pred.hi;
+    e.hi = s->dphc - steps_ns - pred.lo;
+    return e;
+}
+
+/* The rate interval across s against the one across base (P0->P1): 1 overlapping (consistent), 0 disjoint (a measured difference),
+ * -1 not a hardware measurement or not resolved */
 static int holdctl_rate_consistent(const HOLDCTL_SPAN *base, const HOLDCTL_SPAN *s, char *why, size_t bytes)
 {
-    double r0, u0, rate, unc;
+    HOLDCTL_IV r0, r;
 
     if (!base->hw || !s->hw) {
         sprintf_s(why, bytes, "no hardware PHC rate: V2 sources %s/%s before the step, %s/%s here", base->src_i, base->src_j, s->src_i, s->src_j);
         return -1;
     }
-    r0 = (base->dphc - base->dwall) / base->dwall;
-    u0 = base->unc / base->dwall;
-    rate = (s->dphc - s->dwall) / s->dwall;
-    unc = s->unc / s->dwall;
-    sprintf_s(why, bytes, "rate %.1f ppm +-%.1f over %.1f ms against %.1f ppm +-%.1f before the step (V2, REGISTER_DERIVED)", rate * 1e6, unc * 1e6,
-              s->dwall / 1e6, r0 * 1e6, u0 * 1e6);
-    return fabs(rate - r0) > unc + u0 ? 0 : 1;
+    r0 = holdctl_iv_rate(base);
+    r = holdctl_iv_rate(s);
+    if (!r0.ok || !r.ok) {
+        sprintf_s(why, bytes, "rate not resolved: wall %.0f ns +-%.0f here, %.0f ns +-%.0f before the step (QPC brackets; an interval reaching 0 "
+                  "gives no rate)", s->dwall, s->unc, base->dwall, base->unc);
+        return -1;
+    }
+    sprintf_s(why, bytes, "rate [%.1f, %.1f] ppm over %.1f ms against [%.1f, %.1f] ppm before the step (PHC against QPC, dPHC / (dWall -+ the "
+              "QPC brackets); V2, REGISTER_DERIVED)", (r.lo - 1.0) * 1e6, (r.hi - 1.0) * 1e6, s->dwall / 1e6, (r0.lo - 1.0) * 1e6,
+              (r0.hi - 1.0) * 1e6);
+    return r.hi < r0.lo || r0.hi < r.lo ? 0 : 1;
 }
 
 /* _START: QUERY, then P0, 500 ms with no step, P1. *active: an arm the case did not acquire is active (left alone, no recovery).
@@ -5145,9 +5225,12 @@ static BOOL holdctl_cmp_prove(HANDLE h, const AVB_ADAPTER_IDENTITY_REQUEST *id, 
         *recover = TRUE;
         return FALSE;
     }
-    sprintf_s(why, bytes, "control (epoch, arm) (%llu, %llu) state %u holds %u; hardware PHC running at %.1f ppm +-%.1f over %.1f ms (P0->P1, V2 "
-              "REGISTER_DERIVED)", q->context_epoch, q->arm_id, q->state, q->holds_completed, (s.dphc - s.dwall) / s.dwall * 1e6, s.unc / s.dwall * 1e6,
-              s.dwall / 1e6);
+    {
+        HOLDCTL_IV r = holdctl_iv_rate(&s);
+        sprintf_s(why, bytes, "control (epoch, arm) (%llu, %llu) state %u holds %u; hardware PHC running, rate [%.1f, %.1f] ppm over %.1f ms +-%.0f ns "
+                  "(P0->P1 against QPC, V2 REGISTER_DERIVED)", q->context_epoch, q->arm_id, q->state, q->holds_completed, (r.lo - 1.0) * 1e6,
+                  (r.hi - 1.0) * 1e6, s.dwall / 1e6, s.unc);
+    }
     return TRUE;
 }
 
@@ -5160,7 +5243,10 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     HOLDCTL_DIAG d;
     HOLDCTL_CYCLE c;
     HOLDCTL_SPAN s01, s12, s23, s14, s45;
-    double r0 = 0.0, u0 = 0.0;   /* the hardware PHC rate P0->P1 (V2) and its uncertainty */
+    HOLDCTL_IV r01;              /* the hardware PHC rate P0->P1 (V2) against QPC, conservative */
+    HOLDCTL_STATE creg, cpost;   /* #505 r6: the case's own register baseline before its step, and the state at its cleanup */
+    unsigned compared = 0, not_applicable = 0, unmeasured_regs = 0;
+    int differing = -1;
     HOLDCTL_PHC_JOB start, job, comp;
     OWNED_WORKER w;
     DEVINST inst = 0;
@@ -5170,7 +5256,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     BOOL proven, active = FALSE, recover = FALSE, recovered = FALSE, armed_own = FALSE, sent = FALSE, done = FALSE, seen = FALSE, own = FALSE, released = FALSE;
     BOOL completed, comp_ok = TRUE, failed, unmeasured;
     int rc;
-    char why[800], start_why[400], part[300];
+    char why[1600], start_why[400], part[400];
 
     sprintf_s(l_start, sizeof(l_start), "%s_START", p);
     sprintf_s(l_status, sizeof(l_status), "%s_STATUS", p);
@@ -5230,6 +5316,8 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     }
     sprintf_s(why, sizeof(why), "%s%s", recovered ? "after the case's own recovery NIC cycle: " : "", start_why);
     verdict("PASS", l_start, index, id->device_id, why);
+    holdctl_capture(h, &creg, FALSE);   /* #505 r6: the case's own register baseline, before its step */
+    printf("    [EVIDENCE] %s: own register baseline before the step: snapshot %s\n", p, creg.snap_ok ? "read" : "NOT read");
 
     /* The step: the same request, unheld on its own handle, or held by the case's own arm through a worker on its own handle */
     ZeroMemory(&start, sizeof(start));
@@ -5335,10 +5423,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     }
     /* _EFFECT: physical, apart from status, markers and completion; only from REGISTER_DERIVED V2 samples */
     holdctl_span(&d, 0, 1, &s01);
-    if (s01.hw) {
-        r0 = (s01.dphc - s01.dwall) / s01.dwall;
-        u0 = s01.unc / s01.dwall;
-    }
+    r01 = holdctl_iv_rate(&s01);
     holdctl_span(&d, 1, 2, &s12);
     if (!sent) {
         verdict("INCONCLUSIVE", l_effect, index, id->device_id, "the request was not sent");
@@ -5348,14 +5433,20 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
         sprintf_s(why, sizeof(why), "no hardware PHC measurement across the step: V2 sources P0/P1 %s/%s, P1/P2 %s/%s", s01.src_i, s01.src_j, s12.src_i,
                   s12.src_j);
         verdict("INCONCLUSIVE", l_effect, index, id->device_id, why);
+    } else if (!r01.ok) {
+        sprintf_s(why, sizeof(why), "the pre-step rate is not resolved: P0->P1 wall %.0f ns +-%.0f (QPC brackets), so no PHC change can be predicted",
+                  s01.dwall, s01.unc);
+        verdict("INCONCLUSIVE", l_effect, index, id->device_id, why);
     } else {
-        double e = s12.dphc - s12.dwall * (1.0 + r0), u = s12.unc + u0 * s12.dwall, dev = e - (double)HOLDCTL_CMP_OFFSET_NS;
-        sprintf_s(why, sizeof(why), "hardware PHC change across the step less the pre-step rate %.0f ns +-%.0f (V2 REGISTER_DERIVED; dWall %.1f ms, dPHC %.0f ns) "
-                  "against the requested %+lld ns: "
-                  "deviation %.0f ns; %s", e, u, s12.dwall / 1e6, s12.dphc, (long long)HOLDCTL_CMP_OFFSET_NS, dev,
-                  fabs(dev) > u ? "beyond the measured uncertainty" : (u >= fabs((double)HOLDCTL_CMP_OFFSET_NS) ?
-                  "consistent, but the uncertainty does not resolve the request" : "consistent and resolved"));
-        verdict(fabs(dev) > u ? "FAIL" : (u >= fabs((double)HOLDCTL_CMP_OFFSET_NS) ? "INCONCLUSIVE" : "PASS"), l_effect, index, id->device_id, why);
+        HOLDCTL_IV e = holdctl_iv_excess(&s12, r01, 0.0);
+        double off = (double)HOLDCTL_CMP_OFFSET_NS;
+        BOOL hit = off >= e.lo && off <= e.hi, none = e.lo <= 0.0 && e.hi >= 0.0, wide = (e.hi - e.lo) / 2.0 >= fabs(off);
+        sprintf_s(why, sizeof(why), "hardware PHC change across the step less the change the pre-step rate predicts: [%.0f, %.0f] ns (V2 REGISTER_DERIVED; "
+                  "dWall %.1f ms +-%.0f ns, dPHC %.0f ns, pre-step rate [%.1f, %.1f] ppm) against the requested %+lld ns: %s", e.lo, e.hi,
+                  s12.dwall / 1e6, s12.unc, s12.dphc, (r01.lo - 1.0) * 1e6, (r01.hi - 1.0) * 1e6, (long long)HOLDCTL_CMP_OFFSET_NS,
+                  !hit ? "outside the interval" : (none ? "inside, but so is no change: not resolved" :
+                  (wide ? "inside, but the half-width does not resolve the request" : "inside, no change excluded, resolved")));
+        verdict(!hit ? "FAIL" : (none || wide ? "INCONCLUSIVE" : "PASS"), l_effect, index, id->device_id, why);
     }
     /* _RUNNING: physical */
     holdctl_span(&d, 2, 3, &s23);
@@ -5391,28 +5482,42 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     holdctl_diag_anchor(&d, h, id, "P5 after 500 ms with no step");
     stf = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &fin, &info);
     holdctl_print("QUERY at the case's cleanup", stf, info, &fin);
+    if (sent) {   /* the request has returned (one that may still run returned above): TRGTTIML0/H0 back to the case's own baseline */
+        holdctl_restore_trgttim(h, &creg);
+    }
+    holdctl_capture(h, &cpost, FALSE);
+    differing = holdctl_regs_differing(&creg, &cpost, &compared, &not_applicable, &unmeasured_regs);
     CloseHandle(h);
     holdctl_span(&d, 1, 4, &s14);
     holdctl_span(&d, 4, 5, &s45);
     rc = holdctl_rate_consistent(&s01, &s45, part, sizeof(part));
-    failed = !comp_ok || (stf == 0 && holdctl_active(&fin)) || rc == 0;
-    unmeasured = stf != 0 || rc < 0 || !s14.hw || !s01.hw;
+    failed = !comp_ok || (stf == 0 && holdctl_active(&fin)) || rc == 0 || differing > 0;
+    unmeasured = stf != 0 || rc < 0 || !s14.hw || !s01.hw || !r01.ok || differing < 0 || unmeasured_regs > 0;
     why[0] = '\0';
     {
         char seg[600];
         sprintf_s(seg, sizeof(seg), "compensation %s; control state %u (QUERY 0x%08lX); after the compensation (P4->P5): %s; ", !completed ? "not needed (no completed step)" :
                   (comp_ok ? "completed" : "FAILED"), fin.state, (unsigned long)stf, part);
         strcat_s(why, sizeof(why), seg);
-        if (s14.hw && s01.hw) {
-            double net = s14.dphc - s14.dwall * (1.0 + r0) - (double)d.total_ns, u = s14.unc + u0 * s14.dwall;
-            sprintf_s(seg, sizeof(seg), "net hardware PHC change P1->P4 less the pre-step rate and the completed steps (%lld ns): %.0f ns +-%.0f (V2 "
-                      "REGISTER_DERIVED)", (long long)d.total_ns, net, u);
+        if (s14.hw && s01.hw && r01.ok) {
+            HOLDCTL_IV net = holdctl_iv_excess(&s14, r01, (double)d.total_ns);
+            sprintf_s(seg, sizeof(seg), "net hardware PHC change P1->P4 less the completed steps (%lld ns) and the change the pre-step rate predicts: "
+                      "[%.0f, %.0f] ns, required to contain 0 (V2 REGISTER_DERIVED); ", (long long)d.total_ns, net.lo, net.hi);
             strcat_s(why, sizeof(why), seg);
-            failed = failed || fabs(net) > u;
+            failed = failed || net.lo > 0.0 || net.hi < 0.0;
         } else {
-            sprintf_s(seg, sizeof(seg), "net change P1->P4 not a hardware measurement (V2 sources %s/%s)", s14.src_i, s14.src_j);
+            sprintf_s(seg, sizeof(seg), "net change P1->P4 not a resolved hardware measurement (V2 sources %s/%s, pre-step rate %s); ", s14.src_i,
+                      s14.src_j, r01.ok ? "resolved" : "NOT resolved");
             strcat_s(why, sizeof(why), seg);
         }
+        if (differing < 0) {
+            sprintf_s(seg, sizeof(seg), "registers unmeasured: own baseline snapshot %s, at cleanup %s", creg.snap_ok ? "read" : "NOT read",
+                      cpost.snap_ok ? "read" : "NOT read");
+        } else {
+            sprintf_s(seg, sizeof(seg), "registers against the case's own baseline before its step: %d of %u compared differing, %u unmeasured, %u not "
+                      "applicable", differing, compared, unmeasured_regs, not_applicable);
+        }
+        strcat_s(why, sizeof(why), seg);
     }
     verdict(failed ? "CLEANUP_FAILED" : (unmeasured ? "INCONCLUSIVE_RESTORATION" : "PASS"), l_cleanup, index, id->device_id, why);
     return FALSE;
