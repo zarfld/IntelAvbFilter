@@ -223,12 +223,12 @@ foreach ($entry in @($expectedEntriesBySuite.Values | ForEach-Object { $_ })) {
     if ($tokens.Count -gt 1) { $expectedArgs = @($tokens[1] -split '\s+') }
     $cases = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq $entry })
     if ($cases.Count -ne 1) {
-        $argumentDifferences += "$entry: expected one canonical testcase, found $($cases.Count)"
+        $argumentDifferences += "${entry}: expected one canonical testcase, found $($cases.Count)"
         continue
     }
     $actualArgs = @(Get-JsonProperty $cases[0] 'arguments' | ForEach-Object { [string]$_ })
     if (($actualArgs -join '|') -cne ($expectedArgs -join '|')) {
-        $argumentDifferences += "$entry: arguments [$($actualArgs -join '|')] != [$($expectedArgs -join '|')]"
+        $argumentDifferences += "${entry}: arguments [$($actualArgs -join '|')] != [$($expectedArgs -join '|')]"
     }
 }
 tc_check 'TEST-REGISTRY-JSON-ARGUMENT-BOUNDARIES' ($argumentDifferences.Count -eq 0) ($argumentDifferences -join '; ')
@@ -254,10 +254,10 @@ $fixedTimeouts = Get-HashtableBaseline $ciAst 'HilTestTimeoutSeconds'
 foreach ($key in $fixedTimeouts.Keys) {
     $case = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key }) | Select-Object -First 1
     if ($null -eq $case) {
-        $timeoutDifferences += "$key: fixed-timeout testcase missing"
+        $timeoutDifferences += "${key}: fixed-timeout testcase missing"
     } elseif ($null -eq (Get-JsonProperty (Get-JsonProperty $case 'timeout') 'fixedSeconds') -or
         [int](Get-JsonProperty (Get-JsonProperty $case 'timeout') 'fixedSeconds') -ne [int]$fixedTimeouts[$key]) {
-        $timeoutDifferences += "$key: fixed timeout mismatch"
+        $timeoutDifferences += "${key}: fixed timeout mismatch"
     }
 }
 $perAdapterAssignment = Get-AstAssignment $ciAst 'HilTestTimeoutPerAdapter'
@@ -272,7 +272,7 @@ if ($null -eq $perAdapterHash) {
         $budget = $pair.Item2.Find({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true)
         $case = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq $key }) | Select-Object -First 1
         if ($null -eq $budget -or $null -eq $case) {
-            $timeoutDifferences += "$key: per-adapter timeout testcase or budget missing"
+            $timeoutDifferences += "${key}: per-adapter timeout testcase or budget missing"
             continue
         }
         $timeout = Get-JsonProperty $case 'timeout'
@@ -287,7 +287,7 @@ if ($null -eq $perAdapterHash) {
             }
             $actualValue = Get-JsonProperty $perAdapter $jsonField
             if ($null -eq $actualValue -or [int]$actualValue -ne [int]$expectedValue) {
-                $timeoutDifferences += "$key: perAdapter.$jsonField mismatch"
+                $timeoutDifferences += "${key}: perAdapter.$jsonField mismatch"
             }
         }
     }
@@ -319,13 +319,13 @@ foreach ($suite in $requiredSuiteIds) {
         $actualKeys = @($actualRows | ForEach-Object { [string](Get-JsonProperty $_ 'runnerKey') })
         $expectedKeys = @($baseline.Keys)
         if (($actualKeys -join [Environment]::NewLine) -cne ($expectedKeys -join [Environment]::NewLine)) {
-            $coverageDifferences += "$suite.$kind keys/order mismatch"
+            $coverageDifferences += "${suite}.${kind} keys/order mismatch"
             continue
         }
         foreach ($key in $expectedKeys) {
             $row = @($actualRows | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key }) | Select-Object -First 1
             if ([string](Get-JsonProperty $row 'reason') -cne [string]$baseline[$key]) {
-                $coverageDifferences += "$suite.$kind $key reason mismatch"
+                $coverageDifferences += "${suite}.${kind} $key reason mismatch"
             }
         }
     }
@@ -341,9 +341,9 @@ if ($null -eq $safetyBaseline) {
     foreach ($key in $safetyBaseline.Keys) {
         $matches = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key })
         if ($matches.Count -ne 1) {
-            $safetyDifferences += "$key: expected exactly one testcase, found $($matches.Count)"
+            $safetyDifferences += "${key}: expected exactly one testcase, found $($matches.Count)"
         } elseif ([string]$matches[0].safetyClass -cne [string]$safetyBaseline[$key]) {
-            $safetyDifferences += "$key: safetyClass mismatch"
+            $safetyDifferences += "${key}: safetyClass mismatch"
         }
     }
 }
