@@ -105,6 +105,7 @@ tc_check 'TEST-REGISTRY-JSON-PARSE' ($null -ne $Registry) $jsonError
 if ($null -eq $Registry) { exit 1 }
 
 tc_check 'TEST-REGISTRY-JSON-SCHEMA-VERSION' ($Registry.schemaVersion -eq 1) 'schemaVersion must be 1'
+tc_check 'TEST-REGISTRY-JSON-SUITE-TIMEOUTS' ($null -ne $Registry.suiteTimeoutSeconds) 'suite timeout defaults must be represented in the registry'
 $collectionsValid = $true
 foreach ($property in @('buildTargets', 'artifacts', 'testcases', 'suites', 'nonRunnerArtifacts')) {
     $present = $null -ne $Registry.PSObject.Properties[$property] -and $Registry.$property -is [array]
@@ -137,6 +138,7 @@ foreach ($hash in $buildHashes) {
         source = [string](Get-HashValue $hash 'Source')
         makefile = [string](Get-HashValue $hash 'Makefile')
         includes = [string](Get-HashValue $hash 'Includes')
+        extraSources = @(Get-AstStrings (($hash.KeyValuePairs | Where-Object { $_.Item1.Value -eq 'ExtraSources' } | Select-Object -First 1).Item2))
         disabled = ((Get-HashValue $hash 'Disabled') -eq $true -or (Get-HashValue $hash 'Disabled') -eq '$true')
     }
 }
@@ -157,6 +159,7 @@ foreach ($expected in $expectedBuilds) {
     if ([string]$actual.source -cne $expected.source) { $buildDifferences += "$($expected.name): source mismatch" }
     if ([string]$actual.makefile -cne $expected.makefile) { $buildDifferences += "$($expected.name): makefile mismatch" }
     if ([string]$actual.includes -cne $expected.includes) { $buildDifferences += "$($expected.name): includes mismatch" }
+    if ((@($actual.extraSources | ForEach-Object { [string]$_ }) -join '|') -cne (@($expected.extraSources) -join '|')) { $buildDifferences += "$($expected.name): extraSources mismatch" }
 }
 tc_check 'TEST-REGISTRY-JSON-BUILD-IDENTITY-AND-OPTIONS' ($buildDifferences.Count -eq 0) ($buildDifferences -join '; ')
 
@@ -210,6 +213,63 @@ foreach ($entry in @($expectedEntriesBySuite.Values | ForEach-Object { $_ })) {
 }
 tc_check 'TEST-REGISTRY-JSON-ARGUMENT-BOUNDARIES' ($argumentDifferences.Count -eq 0) ($argumentDifferences -join '; ')
 
+
+# Preserve suite timeout defaults and both per-entry timeout mechanisms.
+$timeoutDifferences = @()
+$expectedSuiteTimeouts = [ordered]@{
+    Unit = 60
+    Integration = 120
+    All = 120
+    HardwareUnit = 300
+    HardwareIntegration = 600
+}
+foreach ($suite in $expectedSuiteTimeouts.Keys) {
+    $actual = $Registry.suiteTimeoutSeconds.PSObject.Properties[$suite]
+    if ($null -eq $actual -or [int]$actual.Value -ne [int]$expectedSuiteTimeouts[$suite]) {
+        $timeoutDifferences += "$suite suite timeout mismatch"
+    }
+}
+$fixedTimeouts = Get-HashtableBaseline $ciAst 'HilTestTimeoutSeconds'
+foreach ($key in $fixedTimeouts.Keys) {
+    $case = @($actualCases | Where-Object { [string]$_.runnerKey -ceq [string]$key }) | Select-Object -First 1
+    if ($null -eq $case) {
+        $timeoutDifferences += "$key: fixed-timeout testcase missing"
+    } elseif ($null -eq $case.timeout -or [int]$case.timeout.fixedSeconds -ne [int]$fixedTimeouts[$key]) {
+        $timeoutDifferences += "$key: fixed timeout mismatch"
+    }
+}
+$perAdapterAssignment = Get-AstAssignment $ciAst 'HilTestTimeoutPerAdapter'
+$perAdapterHash = if ($perAdapterAssignment) {
+    $perAdapterAssignment.Right.Find({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true)
+} else { $null }
+if ($null -eq $perAdapterHash) {
+    $timeoutDifferences += 'could not read $HilTestTimeoutPerAdapter'
+} else {
+    foreach ($pair in $perAdapterHash.KeyValuePairs) {
+        $key = [string]$pair.Item1.Value
+        $budget = $pair.Item2.Find({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true)
+        $case = @($actualCases | Where-Object { [string]$_.runnerKey -ceq $key }) | Select-Object -First 1
+        if ($null -eq $budget -or $null -eq $case) {
+            $timeoutDifferences += "$key: per-adapter timeout testcase or budget missing"
+            continue
+        }
+        foreach ($field in @('Seconds', 'PerOtherAdapterSeconds', 'MaxAdapters')) {
+            $expectedValue = Get-HashValue $budget $field
+            if ($null -eq $expectedValue) { continue }
+            $jsonField = switch ($field) {
+                'Seconds' { 'seconds' }
+                'PerOtherAdapterSeconds' { 'perOtherAdapterSeconds' }
+                'MaxAdapters' { 'maxAdapters' }
+            }
+            if ($null -eq $case.timeout.perAdapter.PSObject.Properties[$jsonField] -or
+                [int]$case.timeout.perAdapter.$jsonField -ne [int]$expectedValue) {
+                $timeoutDifferences += "$key: perAdapter.$jsonField mismatch"
+            }
+        }
+    }
+}
+tc_check 'TEST-REGISTRY-JSON-TIMEOUT-PARITY' ($timeoutDifferences.Count -eq 0) ($timeoutDifferences -join '; ')
+
 # Preserve the attached safety table one entry at a time, independently of suite membership.
 $safetyBaseline = Get-HashtableBaseline $ciAst 'HilTestSafety'
 $safetyDifferences = @()
@@ -230,8 +290,8 @@ tc_check 'TEST-REGISTRY-JSON-SAFETY-METADATA-PARITY' ($safetyDifferences.Count -
 # Public parameter checks are a compatibility tripwire; this test does not execute
 # or replace any of the established script entry points.
 $parameterContracts = @(
-    [pscustomobject]@{ Path = $BuildPath; Names = @('Configuration', 'TestName') },
-    [pscustomobject]@{ Path = $CiRunnerPath; Names = @('Suite', 'Tests', 'FailFast', 'TestTimeoutSeconds', 'LogsDir', 'ResultsJson') },
+    [pscustomobject]@{ Path = $BuildPath; Names = @('Configuration', 'TestName', 'ShowDetails', 'BuildDiagnosticTools', 'RequireDriverSha256') },
+    [pscustomobject]@{ Path = $CiRunnerPath; Names = @('Suite', 'Tests', 'FailFast', 'TestTimeoutSeconds', 'LogsDir', 'ResultsJson', 'PriorResultsDir', 'HilLockWaitSeconds', 'LocalDiagnostic') },
     [pscustomobject]@{ Path = $LocalRunnerPath; Names = @('Configuration', 'Quick', 'Full', 'SkipHardwareCheck', 'CollectLogs', 'TestExecutable', 'TestArgs', 'HardwareOnly', 'SecureBootCheck') }
 )
 $parameterDifferences = @()
