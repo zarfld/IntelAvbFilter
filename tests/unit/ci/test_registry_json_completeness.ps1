@@ -70,6 +70,7 @@ function Get-HashValue {
         $child -is [System.Management.Automation.Language.VariableExpressionAst]
     }, $true)
     if ($null -eq $v) { return $pair.Item2.Extent.Text }
+    if ($v -is [System.Management.Automation.Language.VariableExpressionAst]) { return $v.Extent.Text }
     return $v.Value
 }
 
@@ -172,7 +173,14 @@ foreach ($expected in $expectedBuilds) {
 }
 tc_check 'TEST-REGISTRY-JSON-BUILD-IDENTITY-AND-OPTIONS' ($buildDifferences.Count -eq 0) ($buildDifferences -join '; ')
 
-# Preserve the exact existing suite keys and order, including empty Integration.
+# Preserve the existing suite declarations, exact suite keys, and order, including empty Integration.
+$declaredSuites = @(Get-JsonProperty $Registry 'suites')
+$declaredSuiteIds = @($declaredSuites | ForEach-Object { [string](Get-JsonProperty $_ 'id') })
+$requiredSuiteIds = @('Unit', 'Integration', 'HardwareUnit', 'HardwareIntegration')
+$missingSuiteIds = @($requiredSuiteIds | Where-Object { $declaredSuiteIds -notcontains $_ })
+$duplicateSuiteIds = @($declaredSuiteIds | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
+tc_check 'TEST-REGISTRY-JSON-EXISTING-SUITE-DECLARATIONS' ($missingSuiteIds.Count -eq 0 -and $duplicateSuiteIds.Count -eq 0) ("missing=[$($missingSuiteIds -join ', ')]; duplicate=[$($duplicateSuiteIds -join ', ')]")
+
 $suiteVariables = [ordered]@{
     Unit = 'UnitTests'
     Integration = 'IntegrationTests'
