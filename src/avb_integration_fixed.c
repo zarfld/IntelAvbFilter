@@ -370,6 +370,9 @@ static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG 
         }
     }
     snapshot = ctx->dbg_phc;
+    /* #505 r9: the one field written without the lock (AvbDbgPhcWriteEnter), read atomically: the snapshot holds the state before
+     * or after that publication, never a torn value */
+    snapshot.phc_write_enter_seq = (avb_u64)ReadAcquire64((LONG64 const volatile *)&ctx->dbg_phc.phc_write_enter_seq);
     if (with_op) {
         op_snapshot = ctx->dbg_phc_op;   /* the same lock section: one consistent pair */
     }
@@ -407,6 +410,13 @@ static avb_u64 AvbDbgPhcBeforeWrite(PAVB_DEVICE_CONTEXT ctx, avb_u32 source)
     LARGE_INTEGER interval;
     KIRQL irql;
 
+    /* #505 r9 (a candidate testing the lock hypothesis, not a confirmed cause fix): an unheld reseed takes no lock here. The decision
+     * point is one acquire load of the state, which only dbg_phc_lock holders write (values 0..4: a load during ARM's zeroing sees
+     * the old state or 0, never ARMED). Not ARMED: unheld, as if this reseed ran before a concurrent ARM; DISARM and expiry act on
+     * an ARMED arm only. ARMED: the locked decision below, unchanged */
+    if ((avb_u32)ReadAcquire((LONG const volatile *)&ctx->dbg_phc.state) != AVB_DEBUG_PHC_HOLD_ARMED) {
+        return 0;
+    }
     KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
     avb_dbg_phc_expire_locked(ctx);
     if (ctx->dbg_phc.state == AVB_DEBUG_PHC_HOLD_ARMED) {
@@ -435,19 +445,19 @@ static avb_u64 AvbDbgPhcBeforeWrite(PAVB_DEVICE_CONTEXT ctx, avb_u32 source)
     return arm;
 }
 
-/* Marker immediately before the physical PHC write of a reseed that held (only when a write actually follows) */
+/* Marker immediately before the physical PHC write of a reseed that held (only when a write actually follows). #505 r9 (a candidate
+ * testing the lock hypothesis): no dbg_phc_lock between the re-read and the write. The marker is published at once, before the write
+ * call, by one atomic exchange, so QUERY still sees a write in flight (enter set, done 0). The arm cannot change meanwhile: ARM is
+ * BUSY while dbg_phc_write_arm is set (BeforeWrite..AfterWrite), DISARM and expiry act on an ARMED arm only, and a detach drains this
+ * request first. QUERY reads this field atomically into its snapshot */
 static void AvbDbgPhcWriteEnter(PAVB_DEVICE_CONTEXT ctx, avb_u64 arm)
 {
-    KIRQL irql;
-
     if (arm == 0) {
         return;
     }
-    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
-    if (ctx->dbg_phc.arm_id == arm) {
-        ctx->dbg_phc.phc_write_enter_seq = avb_dbg_seq(ctx);
+    if ((avb_u64)ReadAcquire64((LONG64 const volatile *)&ctx->dbg_phc.arm_id) == arm) {
+        (void)InterlockedExchange64((LONG64 volatile *)&ctx->dbg_phc.phc_write_enter_seq, (LONG64)avb_dbg_seq(ctx));
     }
-    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
 }
 
 /* PHC reseed hook after a reseed that held: its real result, into that arm's record only. wrote = FALSE: the reseed ended
