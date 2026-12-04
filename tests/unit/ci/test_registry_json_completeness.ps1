@@ -141,6 +141,9 @@ $expectedBuilds = @()
 foreach ($hash in $buildHashes) {
     $name = [string](Get-HashValue $hash 'Name')
     if (-not $name) { continue }
+    $extraSourcePair = $hash.KeyValuePairs | Where-Object { $_.Item1.Value -eq 'ExtraSources' } | Select-Object -First 1
+    $extraSources = @()
+    if ($extraSourcePair) { $extraSources = @(Get-AstStrings $extraSourcePair.Item2) }
     $expectedBuilds += [pscustomobject]@{
         name = $name
         output = [string](Get-HashValue $hash 'Output')
@@ -148,7 +151,7 @@ foreach ($hash in $buildHashes) {
         source = [string](Get-HashValue $hash 'Source')
         makefile = [string](Get-HashValue $hash 'Makefile')
         includes = [string](Get-HashValue $hash 'Includes')
-        extraSources = @(Get-AstStrings (($hash.KeyValuePairs | Where-Object { $_.Item1.Value -eq 'ExtraSources' } | Select-Object -First 1).Item2))
+        extraSources = $extraSources
         disabled = ((Get-HashValue $hash 'Disabled') -eq $true -or (Get-HashValue $hash 'Disabled') -eq '$true')
     }
 }
