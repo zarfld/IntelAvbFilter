@@ -231,7 +231,9 @@
  *            rate on separate lines, judged only from REGISTER_DERIVED V2 cross-timestamps (#340; another time source is reported,
  *            never judged as the PHC) against conservative intervals from the measured QPC brackets (#505 r6: the bracket also
  *            bounds the rate's denominator); its own compensation, its own register baseline with TRGTTIML0/H0 written back as
- *            in CLEANUP, and its own independent verification in _CLEANUP); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
+ *            in CLEANUP, and its own independent verification in _CLEANUP; #505 r7: bounded V2 measurement samples on a third
+ *            bound handle - before the request, during the confirmed hold (held case) and right after it returned - printed as
+ *            phase evidence, never a verdict); TEARDOWN_ARMED and TEARDOWN_HOLDING (the case's own arm, unused or holding its own reseed,
  *            torn down by the bounded NIC cycle of this adapter). The teardown lines themselves are judged only from the driver's
  *            teardown record (Debug-only action TEARDOWN, #505 r4): the control state and a marker taken where the detach of the
  *            context starts its remove-lock drain, and the arm's evidence after that drain returned, for the case's own (epoch, arm
@@ -5059,7 +5061,14 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
  * So a span's wall time (QPC ns) lies in dWall -+ the two half-widths, the PHC rate against QPC in dPHC / (dWall -+ them), and a predicted PHC
  * change is that rate interval times the span's wall interval; QPC time never stands in for PHC time. A wall interval reaching 0 gives no
  * rate: not resolved, INCONCLUSIVE, never a verdict. The prediction assumes the pre-step rate across the step; _RUNNING checks the rate after
- * it. Status, markers, worker completion and the physical effect are judged apart; no line names a cause */
+ * it. Status, markers, worker completion and the physical effect are judged apart; no line names a cause.
+ * #505 r7 (Q 2026-12-04, investigation of the short steps): measurement samples M* on the case's own measurement handle - bound to the
+ * same adapter, separate from the control handle and from the request's handle - M0 before the request; in the held case M1 and M2
+ * during the hold, each counted as "during HOLDING" only when control QUERYs immediately before and after it show HOLDING of the same
+ * (epoch, arm, hold begin marker), 150 ms apart (no dense loop); and a last sample right after the request returned. Each phase between
+ * P1, the samples and P2 is printed as [DIAG] evidence: the PHC change less the pre-step rate's prediction, an interval, and whether it
+ * contains the requested step and 0. Phases are resolved only as far as their intervals reach: external samples cannot show the driver's
+ * internal read-to-write distance, and IOCTL return times are not used. No verdict changes */
 typedef struct {
     BOOL ok;                   /* both anchors have a usable V2 sample, in order */
     BOOL hw;                   /* ... and both are REGISTER_DERIVED: a hardware PHC span */
@@ -5067,20 +5076,12 @@ typedef struct {
     double dwall, dphc, unc;   /* ns between the two V2 samples; unc: the two QPC bracket half-widths */
 } HOLDCTL_SPAN;
 
-/* The span between the V2 samples of anchors i and j. Every CMP_* physical judgement uses these, never GET_CLOCK_CONFIG */
-static void holdctl_span(const HOLDCTL_DIAG *d, int i, int j, HOLDCTL_SPAN *s)
+/* The span between two V2 samples x and y (anchors, or the #505 r7 measurement samples) */
+static void holdctl_span_reads(const HOLDCTL_DIAG *d, const HOLDCTL_HWREAD *x, const HOLDCTL_HWREAD *y, HOLDCTL_SPAN *s)
 {
-    const HOLDCTL_HWREAD *x, *y;
     double xm, ym;
 
     ZeroMemory(s, sizeof(*s));
-    s->src_i = "NOT TAKEN";
-    s->src_j = "NOT TAKEN";
-    if (i >= d->n || j >= d->n) {
-        return;
-    }
-    x = &d->a[i].hw;
-    y = &d->a[j].hw;
     s->src_i = holdctl_src_name(x);
     s->src_j = holdctl_src_name(y);
     xm = (holdctl_diag_ns(d, x->q0) + holdctl_diag_ns(d, x->q1)) / 2.0;
@@ -5092,6 +5093,18 @@ static void holdctl_span(const HOLDCTL_DIAG *d, int i, int j, HOLDCTL_SPAN *s)
         s->dphc = (double)(y->phc - x->phc);
         s->unc = (holdctl_diag_ns(d, x->q1) - holdctl_diag_ns(d, x->q0)) / 2.0 + (holdctl_diag_ns(d, y->q1) - holdctl_diag_ns(d, y->q0)) / 2.0;
     }
+}
+
+/* The span between the V2 samples of anchors i and j. Every CMP_* physical judgement uses these, never GET_CLOCK_CONFIG */
+static void holdctl_span(const HOLDCTL_DIAG *d, int i, int j, HOLDCTL_SPAN *s)
+{
+    if (i >= d->n || j >= d->n) {
+        ZeroMemory(s, sizeof(*s));
+        s->src_i = "NOT TAKEN";
+        s->src_j = "NOT TAKEN";
+        return;
+    }
+    holdctl_span_reads(d, &d->a[i].hw, &d->a[j].hw, s);
 }
 
 /* #505 r6: a closed interval [lo, hi]; ok FALSE: not resolved (no bound) */
@@ -5184,6 +5197,90 @@ static int holdctl_rate_consistent(const HOLDCTL_SPAN *base, const HOLDCTL_SPAN 
     return r.hi < r0.lo || r0.hi < r.lo ? 0 : 1;
 }
 
+/* #505 r7: measurement samples of one CMP case (evidence only, see the block comment above) */
+#define HOLDCTL_M_MAX    4
+#define HOLDCTL_M_GAP_MS 150u   /* between the two during-hold samples; the case's hold is HOLDCTL_CMP_HOLD_MS */
+
+typedef struct {
+    HOLDCTL_HWREAD r;
+    const char *label;
+    BOOL during;   /* bracketed by HOLDING of the same (epoch, arm, hold begin) immediately before and after */
+} HOLDCTL_MSAMPLE;
+
+typedef struct {
+    HANDLE h;                       /* the measurement handle: bound to the case's adapter, used for V2 only */
+    HOLDCTL_MSAMPLE m[HOLDCTL_M_MAX];
+    int n;
+    unsigned v2_reads, queries;     /* the added work, printed */
+    LONGLONG spent;                 /* QPC ticks inside the added reads and queries */
+} HOLDCTL_MEAS;
+
+static HOLDCTL_MSAMPLE *holdctl_m_take(HOLDCTL_MEAS *m, const HOLDCTL_DIAG *d, const char *label)
+{
+    HOLDCTL_MSAMPLE *x;
+
+    if (m->n >= HOLDCTL_M_MAX) {
+        return NULL;
+    }
+    x = &m->m[m->n++];
+    ZeroMemory(x, sizeof(*x));
+    x->label = label;
+    x->r.src = AVB_PHC_SOURCE_UNKNOWN;
+    if (m->h == INVALID_HANDLE_VALUE) {
+        printf("        [DIAG] M%d '%s' not taken: no measurement handle\n", m->n - 1, label);
+        return x;
+    }
+    holdctl_hwread(m->h, &x->r);
+    m->v2_reads++;
+    m->spent += x->r.q1 - x->r.q0;
+    printf("        [DIAG] M%d '%s' V2 qpc=[%.0f,%.0f]ns st=0x%08lX info=%lu valid=%d source=%s rc=%d phc=%lld\n", m->n - 1, label,
+           holdctl_diag_ns(d, x->r.q0), holdctl_diag_ns(d, x->r.q1), (unsigned long)x->r.st, (unsigned long)x->r.info, x->r.ok,
+           holdctl_src_name(&x->r), x->r.rc, x->r.phc);
+    return x;
+}
+
+/* One control QUERY on the control handle: HOLDING of the same (epoch, arm) and hold begin marker as ref */
+static BOOL holdctl_m_holding(HANDLE hctl, HOLDCTL_MEAS *m, const AVB_DEBUG_PHC_HOLD_REQUEST *ref, const char *when)
+{
+    AVB_DEBUG_PHC_HOLD_REQUEST x;
+    LARGE_INTEGER a, b;
+    DWORD info = 0;
+    LONG st;
+    BOOL ok;
+
+    ZeroMemory(&x, sizeof(x));
+    QueryPerformanceCounter(&a);
+    st = holdctl(hctl, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &x, &info);
+    QueryPerformanceCounter(&b);
+    m->queries++;
+    m->spent += b.QuadPart - a.QuadPart;
+    ok = st == 0 && info == sizeof(x) && x.state == AVB_DEBUG_PHC_HOLD_HOLDING && x.context_epoch == ref->context_epoch && x.arm_id == ref->arm_id &&
+         x.hold_begin_seq == ref->hold_begin_seq;
+    printf("        [DIAG] QUERY %s: 0x%08lX state %u (epoch, arm) (%llu, %llu) hold %llu..%llu: %s\n", when, (unsigned long)st, x.state, x.context_epoch,
+           x.arm_id, x.hold_begin_seq, x.hold_end_seq, ok ? "HOLDING of the same own arm and hold" : "NOT the same HOLDING");
+    return ok;
+}
+
+/* One phase between two V2 samples: the PHC change less the change the pre-step rate predicts (an interval), and whether it contains the
+ * requested step and 0. Evidence only, never a verdict or a cause */
+static void holdctl_m_phase(const HOLDCTL_DIAG *d, const char *name, const HOLDCTL_HWREAD *x, const HOLDCTL_HWREAD *y, HOLDCTL_IV r01)
+{
+    HOLDCTL_SPAN sp;
+    HOLDCTL_IV e;
+    double off = (double)HOLDCTL_CMP_OFFSET_NS;
+
+    holdctl_span_reads(d, x, y, &sp);
+    if (!sp.hw || !r01.ok) {
+        printf("        [DIAG] phase %s: no hardware measurement (V2 %s/%s, in order %d, pre-step rate %s)\n", name, sp.src_i, sp.src_j, sp.ok,
+               r01.ok ? "resolved" : "NOT resolved");
+        return;
+    }
+    e = holdctl_iv_excess(&sp, r01, 0.0);
+    printf("        [DIAG] phase %s: PHC change less the pre-step rate's prediction [%.0f, %.0f] ns over dWall %.3f ms +-%.0f ns (V2 REGISTER_DERIVED); "
+           "contains the requested %+lld ns: %s; contains 0: %s\n", name, e.lo, e.hi, sp.dwall / 1e6, sp.unc, (long long)HOLDCTL_CMP_OFFSET_NS,
+           off >= e.lo && off <= e.hi ? "yes" : "no", e.lo <= 0.0 && e.hi >= 0.0 ? "yes" : "no");
+}
+
 /* _START: QUERY, then P0, 500 ms with no step, P1. *active: an arm the case did not acquire is active (left alone, no recovery).
  * *recover: a recovery NIC cycle may establish the state (V2 not readable, or a hardware PHC that does not run); a time source other
  * than REGISTER_DERIVED is reported, never "recovered" by a NIC cycle */
@@ -5247,6 +5344,8 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     HOLDCTL_STATE creg, cpost;   /* #505 r6: the case's own register baseline before its step, and the state at its cleanup */
     unsigned compared = 0, not_applicable = 0, unmeasured_regs = 0;
     int differing = -1;
+    HOLDCTL_MEAS m;                                                         /* #505 r7: measurement samples */
+    HOLDCTL_MSAMPLE *m0 = NULL, *m1 = NULL, *m2 = NULL, *mlast = NULL;
     HOLDCTL_PHC_JOB start, job, comp;
     OWNED_WORKER w;
     DEVINST inst = 0;
@@ -5318,6 +5417,10 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     verdict("PASS", l_start, index, id->device_id, why);
     holdctl_capture(h, &creg, FALSE);   /* #505 r6: the case's own register baseline, before its step */
     printf("    [EVIDENCE] %s: own register baseline before the step: snapshot %s\n", p, creg.snap_ok ? "read" : "NOT read");
+    ZeroMemory(&m, sizeof(m));
+    m.h = open_bound(GENERIC_READ | GENERIC_WRITE, id->net_luid);   /* #505 r7: its own handle, bound to this adapter, V2 only */
+    printf("    [EVIDENCE] %s: measurement handle %s (bound to luid 0x%016llX; separate from the control handle and the request's handle)\n", p,
+           m.h != INVALID_HANDLE_VALUE ? "opened" : "NOT opened", id->net_luid);
 
     /* The step: the same request, unheld on its own handle, or held by the case's own arm through a worker on its own handle */
     ZeroMemory(&start, sizeof(start));
@@ -5325,7 +5428,14 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     start.offset_ns = HOLDCTL_CMP_OFFSET_NS;
     if (!held) {
         sent = TRUE;
-        (void)holdctl_step(id->net_luid, HOLDCTL_CMP_OFFSET_NS, &job);
+        ZeroMemory(&job, sizeof(job));
+        job.luid = id->net_luid;
+        job.offset_ns = HOLDCTL_CMP_OFFSET_NS;
+        m0 = holdctl_m_take(&m, &d, "M0 before the request");
+        (void)holdctl_phc_worker(&job);   /* as holdctl_step, with the sample right after the return and the line printed after it */
+        mlast = holdctl_m_take(&m, &d, "M1 right after the request returned");
+        printf("    [EVIDENCE] PHC_OFFSET_ADJUST %+lld ns: opened=%d ntstatus=0x%08lX status=0x%X %lu ms\n", (long long)HOLDCTL_CMP_OFFSET_NS, job.opened,
+               (unsigned long)job.st, job.status, (unsigned long)job.ms);
         done = TRUE;
         stafter = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &after, &info);
         holdctl_print("QUERY after the unheld request", stafter, info, &after);
@@ -5335,6 +5445,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
         armed_own = sta == 0 && info == sizeof(a) && a.state == AVB_DEBUG_PHC_HOLD_ARMED && a.arm_id != 0 && a.arm_id != q.arm_id &&
                     a.context_epoch == q.context_epoch && a.net_luid == id->net_luid;
         if (armed_own) {
+            m0 = holdctl_m_take(&m, &d, "M0 before the request");
             sent = owned_worker_start(&w, holdctl_phc_worker, &start, sizeof(start));
             t0 = GetTickCount();
             while (sent && GetTickCount() - t0 < 3000u) {
@@ -5347,9 +5458,27 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
                 }
                 Sleep(2);
             }
+            if (seen && own) {   /* #505 r7: two samples during the hold, each bracketed by HOLDING of the same own arm and hold */
+                m1 = holdctl_m_take(&m, &d, "M1 during the hold");   /* before: the HOLDING QUERY just printed */
+                if (m1 != NULL) {
+                    m1->during = holdctl_m_holding(h, &m, &r, "after M1");
+                }
+                Sleep(HOLDCTL_M_GAP_MS);
+                {
+                    BOOL before = holdctl_m_holding(h, &m, &r, "before M2");
+                    m2 = holdctl_m_take(&m, &d, "M2 during the hold");
+                    if (m2 != NULL) {
+                        m2->during = before && holdctl_m_holding(h, &m, &r, "after M2");
+                    }
+                }
+            }
             if (sent && owned_worker_wait(&w, HOLDCTL_WORKER_MS) == OWNED_WORKER_RUNNING) {
                 printf("    [EVIDENCE] the held request did not return within %u ms; waiting up to %u ms more\n", HOLDCTL_WORKER_MS, HOLDCTL_SETTLE_MS);
                 (void)owned_worker_wait(&w, HOLDCTL_SETTLE_MS);
+            }
+            if (sent) {
+                mlast = holdctl_m_take(&m, &d, owned_worker_result(&w) != NULL ? "M3 right after the request returned" :
+                                       "M3 after the bounded wait, the request NOT returned");
             }
             if (sent && owned_worker_result(&w) != NULL) {
                 job = *(const HOLDCTL_PHC_JOB *)owned_worker_result(&w);
@@ -5448,6 +5577,29 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
                   (wide ? "inside, but the half-width does not resolve the request" : "inside, no change excluded, resolved")));
         verdict(!hit ? "FAIL" : (none || wide ? "INCONCLUSIVE" : "PASS"), l_effect, index, id->device_id, why);
     }
+    /* #505 r7: the phases between P1, the measurement samples and P2 (evidence only, no verdict, no cause) */
+    if (m0 != NULL && d.n > 2) {
+        const HOLDCTL_HWREAD *p1 = &d.a[1].hw, *p2 = &d.a[2].hw;
+        printf("    [DIAG] %s phases (measurement handle; %u V2 reads and %u control QUERYs added, %.3f ms inside them, %u ms sleep between the "
+               "during-hold samples):\n", p, m.v2_reads, m.queries, (double)m.spent * 1e3 / (double)d.freq, (m1 != NULL && m2 != NULL) ? HOLDCTL_M_GAP_MS : 0u);
+        holdctl_m_phase(&d, "P1 -> M0 (before the request)", p1, &m0->r, r01);
+        if (!held) {
+            if (mlast != NULL) {
+                holdctl_m_phase(&d, "M0 -> M1 (the request issued and returned)", &m0->r, &mlast->r, r01);
+                holdctl_m_phase(&d, "M1 -> P2 (after the request)", &mlast->r, p2, r01);
+            }
+        } else if (m1 != NULL && m2 != NULL && m1->during && m2->during && mlast != NULL) {
+            holdctl_m_phase(&d, "M0 -> M1 (the request issued; its hold observed before and after M1)", &m0->r, &m1->r, r01);
+            holdctl_m_phase(&d, "M1 -> M2 (both during the same HOLDING)", &m1->r, &m2->r, r01);
+            holdctl_m_phase(&d, "M2 -> M3 (the hold ended and the request returned)", &m2->r, &mlast->r, r01);
+            holdctl_m_phase(&d, "M3 -> P2 (after the request)", &mlast->r, p2, r01);
+        } else if (mlast != NULL) {
+            printf("        [DIAG] no sample pair established during HOLDING (M1 %s, M2 %s): only the whole request is resolved\n",
+                   m1 == NULL ? "not taken" : (m1->during ? "during" : "NOT during"), m2 == NULL ? "not taken" : (m2->during ? "during" : "NOT during"));
+            holdctl_m_phase(&d, "M0 -> M3 (the request issued and returned)", &m0->r, &mlast->r, r01);
+            holdctl_m_phase(&d, "M3 -> P2 (after the request)", &mlast->r, p2, r01);
+        }
+    }
     /* _RUNNING: physical */
     holdctl_span(&d, 2, 3, &s23);
     rc = holdctl_rate_consistent(&s01, &s23, part, sizeof(part));
@@ -5471,6 +5623,9 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
                 "is established");
         printf("    [EVIDENCE] the worker of the held request is left running: its handle and storage stay valid until the process ends\n");
         CloseHandle(h);
+        if (m.h != INVALID_HANDLE_VALUE) {
+            CloseHandle(m.h);
+        }
         return TRUE;
     }
     if (completed) {
@@ -5488,6 +5643,9 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
     holdctl_capture(h, &cpost, FALSE);
     differing = holdctl_regs_differing(&creg, &cpost, &compared, &not_applicable, &unmeasured_regs);
     CloseHandle(h);
+    if (m.h != INVALID_HANDLE_VALUE) {
+        CloseHandle(m.h);
+    }
     holdctl_span(&d, 1, 4, &s14);
     holdctl_span(&d, 4, 5, &s45);
     rc = holdctl_rate_consistent(&s01, &s45, part, sizeof(part));
