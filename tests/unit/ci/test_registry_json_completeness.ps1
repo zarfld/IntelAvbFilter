@@ -291,6 +291,44 @@ if ($null -eq $perAdapterHash) {
 }
 tc_check 'TEST-REGISTRY-JSON-TIMEOUT-PARITY' ($timeoutDifferences.Count -eq 0) ($timeoutDifferences -join '; ')
 
+
+# Coverage gaps and attended-only entries are required metadata, not suite passes.
+$coverageDifferences = @()
+$coverageVariables = [ordered]@{
+    HardwareUnit = 'HardwareUnitCoverageGaps'
+    HardwareIntegration = 'HardwareIntegrationCoverageGaps'
+}
+$attendedVariables = [ordered]@{
+    HardwareIntegration = 'HardwareIntegrationAttendedOnly'
+}
+foreach ($suite in $requiredSuiteIds) {
+    $suiteRecord = @($declaredSuites | Where-Object { [string](Get-JsonProperty $_ 'id') -eq $suite }) | Select-Object -First 1
+    if ($null -eq $suiteRecord) { continue }
+    foreach ($kind in @('coverageGaps', 'attendedOnly')) {
+        $variableMap = if ($kind -eq 'coverageGaps') { $coverageVariables } else { $attendedVariables }
+        $baselineName = $variableMap[$suite]
+        $baseline = if ($baselineName) { Get-HashtableBaseline $ciAst $baselineName } else { [ordered]@{} }
+        if ($null -eq $baseline) {
+            $coverageDifferences += ('{0}: could not read {1}' -f $suite, $baselineName)
+            continue
+        }
+        $actualRows = @(Get-JsonProperty $suiteRecord $kind)
+        $actualKeys = @($actualRows | ForEach-Object { [string](Get-JsonProperty $_ 'runnerKey') })
+        $expectedKeys = @($baseline.Keys)
+        if (($actualKeys -join [Environment]::NewLine) -cne ($expectedKeys -join [Environment]::NewLine)) {
+            $coverageDifferences += "$suite.$kind keys/order mismatch"
+            continue
+        }
+        foreach ($key in $expectedKeys) {
+            $row = @($actualRows | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key }) | Select-Object -First 1
+            if ([string](Get-JsonProperty $row 'reason') -cne [string]$baseline[$key]) {
+                $coverageDifferences += "$suite.$kind $key reason mismatch"
+            }
+        }
+    }
+}
+tc_check 'TEST-REGISTRY-JSON-COVERAGE-GAP-AND-ATTENDED-PARITY' ($coverageDifferences.Count -eq 0) ($coverageDifferences -join '; ')
+
 # Preserve the attached safety table one entry at a time, independently of suite membership.
 $safetyBaseline = Get-HashtableBaseline $ciAst 'HilTestSafety'
 $safetyDifferences = @()
