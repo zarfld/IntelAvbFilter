@@ -193,8 +193,8 @@ $suiteDifferences = @()
 foreach ($suite in $suiteVariables.Keys) {
     $expected = @($expectedEntriesBySuite[$suite])
     $members = @($actualCases | Where-Object {
-        @($_.suiteMemberships | ForEach-Object { [string]$_.suiteId }) -contains $suite
-    } | Sort-Object { [int](@($_.suiteMemberships | Where-Object { [string]$_.suiteId -eq $suite } | Select-Object -First 1).order) })
+        @(Get-JsonProperty $_ 'suiteMemberships' | ForEach-Object { [string](Get-JsonProperty $_ 'suiteId') }) -contains $suite
+    } | Sort-Object { [int](@(Get-JsonProperty $_ 'suiteMemberships' | Where-Object { [string](Get-JsonProperty $_ 'suiteId') -eq $suite } | Select-Object -First 1 | ForEach-Object { Get-JsonProperty $_ 'order' })) })
     $actual = @($members | ForEach-Object { [string](Get-JsonProperty $_ 'runnerKey') })
     if (($actual -join [Environment]::NewLine) -cne ($expected -join [Environment]::NewLine)) {
         $suiteDifferences += "$suite expected [$($expected -join ' | ')] got [$($actual -join ' | ')]"
@@ -232,8 +232,9 @@ $expectedSuiteTimeouts = [ordered]@{
     HardwareUnit = 300
     HardwareIntegration = 600
 }
+$suiteTimeoutMap = if ($suiteTimeoutsProperty) { $suiteTimeoutsProperty.Value } else { $null }
 foreach ($suite in $expectedSuiteTimeouts.Keys) {
-    $actual = $Registry.suiteTimeoutSeconds.PSObject.Properties[$suite]
+    $actual = if ($suiteTimeoutMap) { $suiteTimeoutMap.PSObject.Properties[$suite] } else { $null }
     if ($null -eq $actual -or [int]$actual.Value -ne [int]$expectedSuiteTimeouts[$suite]) {
         $timeoutDifferences += "$suite suite timeout mismatch"
     }
@@ -243,7 +244,8 @@ foreach ($key in $fixedTimeouts.Keys) {
     $case = @($actualCases | Where-Object { [string](Get-JsonProperty $_ 'runnerKey') -ceq [string]$key }) | Select-Object -First 1
     if ($null -eq $case) {
         $timeoutDifferences += "$key: fixed-timeout testcase missing"
-    } elseif ($null -eq $case.timeout -or [int]$case.timeout.fixedSeconds -ne [int]$fixedTimeouts[$key]) {
+    } elseif ($null -eq (Get-JsonProperty (Get-JsonProperty $case 'timeout') 'fixedSeconds') -or
+        [int](Get-JsonProperty (Get-JsonProperty $case 'timeout') 'fixedSeconds') -ne [int]$fixedTimeouts[$key]) {
         $timeoutDifferences += "$key: fixed timeout mismatch"
     }
 }
@@ -262,6 +264,8 @@ if ($null -eq $perAdapterHash) {
             $timeoutDifferences += "$key: per-adapter timeout testcase or budget missing"
             continue
         }
+        $timeout = Get-JsonProperty $case 'timeout'
+        $perAdapter = Get-JsonProperty $timeout 'perAdapter'
         foreach ($field in @('Seconds', 'PerOtherAdapterSeconds', 'MaxAdapters')) {
             $expectedValue = Get-HashValue $budget $field
             if ($null -eq $expectedValue) { continue }
@@ -270,8 +274,8 @@ if ($null -eq $perAdapterHash) {
                 'PerOtherAdapterSeconds' { 'perOtherAdapterSeconds' }
                 'MaxAdapters' { 'maxAdapters' }
             }
-            if ($null -eq $case.timeout.perAdapter.PSObject.Properties[$jsonField] -or
-                [int]$case.timeout.perAdapter.$jsonField -ne [int]$expectedValue) {
+            $actualValue = Get-JsonProperty $perAdapter $jsonField
+            if ($null -eq $actualValue -or [int]$actualValue -ne [int]$expectedValue) {
                 $timeoutDifferences += "$key: perAdapter.$jsonField mismatch"
             }
         }
