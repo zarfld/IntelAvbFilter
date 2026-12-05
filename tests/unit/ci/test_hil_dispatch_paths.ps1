@@ -256,7 +256,7 @@ function Get-FileLaunches([string]$Path) {
 $FxDir = Join-Path $env:TEMP ("hilpath_fx_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $FxDir -Force | Out-Null
 $fixtureTarget = @($Registry.buildTargets | Where-Object {
-    $_.properties.Output -match '\\.exe$' -and $Diagnostic -notcontains [System.IO.Path]::GetFileNameWithoutExtension([string]$_.properties.Output)
+    $_.properties.Output -match '\.exe$' -and $Diagnostic -notcontains [System.IO.Path]::GetFileNameWithoutExtension([string]$_.properties.Output)
 } | Select-Object -First 1)
 if ($fixtureTarget.Count -eq 0) { throw 'Registry has no non-diagnostic executable build target for detector fixtures' }
 $fixtureExe = [System.IO.Path]::GetFileName([string]$fixtureTarget[0].properties.Output)
