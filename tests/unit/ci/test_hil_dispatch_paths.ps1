@@ -154,7 +154,7 @@ function Get-PsLaunches([string]$Path) {
     $expand = $null
     $expMemo = @{}   # (depth, text) -> expansion: a pure function of this file's assignments (performance, same result)
     # The expansion is appended in a StringBuilder: the same text, in the same order, as the former "$out += ' ' + ..."
-    # (performance, 2026-10-30: that repeated copying was quadratic - 30 s for test_hil_trust_boundary.ps1, whose 15
+    # (performance, 2026-10-30: that repeated copying was quadratic - 30 s for the trust-boundary checker, whose 15
     # command targets expand to 46 MB).
     $expand = { param([string]$t, [int]$d)
         if ($d -le 0) { return $t }
@@ -791,7 +791,7 @@ tc_check 'TEST-HILPATH-021-STATIC-admitted-hil-run-and-test-matrices-continue-af
 #     hil-acceptance require workflow_run.conclusion == 'success', 'hil' and hil-acceptance also the authorization, and
 #     no status function lets 'hil' run past a failed or skipped authorize.  hil-gate only reports: it must still run
 #     (always()) for failed runs and never require a successful upstream.  The trust-boundary assertions in
-#     tests/unit/ci/test_hil_trust_boundary.ps1 (REAL-008, FX-023) are retained unchanged.
+#     the trust-boundary checker (REAL-008, FX-023) are retained unchanged.
 function Get-AvbHilAdmissionViolations([string]$HilText, [string]$CiText) {
     $bad = @()
     $dep = Get-YamlJobBlock $CiText 'deploy-staging'
@@ -850,7 +850,6 @@ $controls = @(
     @{ n = 'configuration Debug missing';           k = 'C'; j = 'hil';       p = 'configuration: \[Debug, Release\]';                 t = 'configuration: [Release]';    e = 'matrix configuration Debug missing' }
     @{ n = 'fail-fast true cancels the sibling';    k = 'C'; j = 'hil';       p = 'fail-fast: false';                                  t = 'fail-fast: true';             e = 'fail-fast is not false' }
     @{ n = 'fail-fast absent (default cancels)';    k = 'C'; j = 'hil';       p = '^      fail-fast: false\s*\r?\n';                   t = '';                            e = 'fail-fast is not false' }
-    @{ n = 'hardware suite without continuation condition'; k = 'C'; j = 'hil'; p = 'fail-fast: false'; t = 'fail-fast: true'; e = 'matrix fail-fast is not false' }
     @{ n = 'hil without the CI conclusion guard';   k = 'A'; j = 'hil';       p = "github\.event\.workflow_run\.conclusion == 'success' && "; t = '';                     e = "hil.yml hil: does not require workflow_run.conclusion" }
     @{ n = 'hil without the authorization guard';   k = 'A'; j = 'hil';       p = " && needs\.authorize\.outputs\.authorized == 'true'"; t = '';                          e = "hil.yml hil: does not require needs.authorize.outputs.authorized" }
     @{ n = 'hil runs past a failed authorize';      k = 'A'; j = 'hil';       p = '^    if: ';                                          t = '    if: always() && ';       e = 'hil.yml hil: condition overrides the status of authorize' }
@@ -863,7 +862,7 @@ $controls = @(
 )
 foreach ($suite in $HardwareSuites) {
     $suiteRx = [regex]::Escape($suite)
-    $controls += @{ n = "$suite without continuation condition"; k = 'C'; j = 'hil'; p = "(- name: Run $suiteRx\\r?\\n\\s+if: )$ifOk"; t = '$1${{ !cancelled() }}'; e = "the $suite step does not continue after an earlier failure" }
+    $controls += @{ n = "$suite without continuation condition"; k = 'C'; j = 'hil'; p = "(- name: Run $suiteRx\\r?\\n\\s+if: )$ifOk"; t = $null; e = "the $suite step does not continue after an earlier failure" }
     $controls += @{ n = "$suite step removed"; k = 'C'; j = 'hil'; p = "(?s)^      - name: Run $suiteRx\\r?\\n.*?(?=^      - name:)"; t = ''; e = "expected one $suite step definition, found 0" }
 }
 foreach ($c in $controls) {
