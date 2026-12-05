@@ -24,9 +24,9 @@
 # Classification of a dispatch-capable file:
 #   supported       - the authoritative dispatcher (Run-Tests-CI.ps1)
 #   gated           - active route: must execute test programs only through gated routes, on every path
-#   archived-gated  - tools/archive/** kept for audit/reproduction; delegates only through gated routes
-#   offline-test    - Registry-declared offline source check; launch text is fixture data or a sandboxed runner copy
-#   workflow-only   - registry-declared hosted static check; may delegate only to registry-declared validation scripts
+#   Registry-declared archived class  - tools/archive/** kept for audit/reproduction; delegates only through gated routes
+#   Registry-declared offline class    - Registry-declared offline source check; launch text is fixture data or a sandboxed runner copy
+#   Registry-declared hosted-only class   - registry-declared hosted static check; may delegate only to registry-declared validation scripts
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -267,12 +267,12 @@ $fixtureSuite = [string](@($Registry.suites | Where-Object { $_.sourceVariable }
 $fixtureRunnerLeaf = [System.IO.Path]::GetFileName([string]$Registry.sourceOfTruth.localRunnerScript)
 $fixtures = [ordered]@{
     'amp_var.ps1'        = @('direct', '$exe = Join-Path ''build\\tools\\avb_test\\x64\\Debug'' ''x.bin''; & $exe caps')
-    'amp_literal.ps1'    = @('direct', ("& ''.\\build\\tools\\avb_test\\x64\\Debug\\{0}'' caps" -f $fixtureExe))
-    'amp_nested.ps1'     = @('direct', ('$d = Join-Path $PSScriptRoot ''..\\build\\tools\\avb_test\\x64''; $exe = Join-Path $d ''Debug\\{0}''; & $exe' -f $fixtureExe))
+    'amp_literal.ps1'    = @('direct', ("& ''.\build\\tools\\avb_test\\x64\\Debug\\{0}'' caps" -f $fixtureExe))
+    'amp_nested.ps1'     = @('direct', ('$d = Join-Path $PSScriptRoot ''..\build\\tools\\avb_test\\x64''; $exe = Join-Path $d ''Debug\\{0}''; & $exe' -f $fixtureExe))
     'bare_exe.ps1'       = @('direct', ('.\\{0} selftest' -f $fixtureExe))
-    'start_proc.ps1'     = @('direct', ('$p = "C:\\r\\{0}"; Start-Process -FilePath $p -Wait' -f $fixtureExe))
+    'start_proc.ps1'     = @('direct', ('$p = "C:\r\\{0}"; Start-Process -FilePath $p -Wait' -f $fixtureExe))
     'dotnet.ps1'         = @('direct', ('$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = "$dir\\{0}"; [System.Diagnostics.Process]::Start($psi)' -f $fixtureExe))
-    'iex.ps1'            = @('direct', ('Invoke-Expression ".\\build\\tools\\avb_test\\x64\\Debug\\{0}"' -f $fixtureExe))
+    'iex.ps1'            = @('direct', ('Invoke-Expression ".\build\\tools\\avb_test\\x64\\Debug\\{0}"' -f $fixtureExe))
     'loop_all.ps1'       = @('direct', 'foreach ($t in (Get-ChildItem ''C:\\x'' -Filter *.exe)) { & $t.FullName }')
     'cmd_c.ps1'          = @('direct', ('cmd /c "{0} caps"' -f $fixtureExe))
     'launch.bat'         = @('direct', ("@echo off`r`n""%~dp0build\\tools\\avb_test\\x64\\Debug\\{0}"" caps" -f $fixtureExe))
@@ -507,7 +507,7 @@ tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.C
 # 017: offline tests are registered by suite metadata under tests/unit (their launch text is fixture data or a sandboxed
 #      runner copy - accepted by registration and their own sandbox contracts, e.g. TEST-HILGATE-028, not proven here).
 $offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq [string]$DispatchPolicy.roles.offlineTest -and $registeredOfflineTests -notcontains $_ })
-tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
+tc_check 'TEST-HILPATH-017-Registry-declared offline class-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
 
 # 018 (STATIC source contract, not runtime evidence - the installer requires Administrator): an attended driver
 #      installation (benchmark, LocalSuites, manual) changes what a HIL execution verifies, so it never runs beside an
@@ -764,13 +764,13 @@ function Get-AvbHilContinuationViolations([string]$HilText) {
     if (@($steps | Where-Object { $_ -match '(?m)^        id:\s*deploy\s*$' }).Count -ne 1) { $bad += "hil: no single deployment step" }
     foreach ($suite in $HardwareSuites) {
         $suiteRx = [regex]::Escape($suite)
-        $def = @($steps | Where-Object { $_ -match ("-Suite " + $suiteRx + "\\b") })
+        $def = @($steps | Where-Object { $_ -match ("-Suite " + $suiteRx + "\b") })
         if ($def.Count -ne 1) { $bad += "hil: expected one $suite step definition, found $($def.Count)"; continue }
         if ($def[0] -notmatch '(?m)^        if:\s*\$\{\{\s*!cancelled\(\)\s*&&\s*steps\.deploy\.outcome\s*==\s*''success''\s*\}\}\s*$') { $bad += "hil: the $suite step does not continue after an earlier failure following successful deployment" }
         if ($def[0] -notmatch '-Configuration \$env:HIL_CONFIGURATION\b') { $bad += "hil: the $suite step does not use its matrix configuration" }
     }
     $suiteRx = (($HardwareSuites | ForEach-Object { [regex]::Escape($_) }) -join '|')
-    $exec = @($steps | Where-Object { $_ -match ("-Suite (" + $suiteRx + ")\\b") }).Count * $cfgs.Count
+    $exec = @($steps | Where-Object { $_ -match ("-Suite (" + $suiteRx + ")\b") }).Count * $cfgs.Count
     $expected = $HardwareSuites.Count * $cfgs.Count
     if ($exec -ne $expected) { $bad += "hil: expected $expected hardware suite executions, found $exec" }
     return $bad
@@ -862,14 +862,14 @@ $controls = @(
 )
 foreach ($suite in $HardwareSuites) {
     $suiteRx = [regex]::Escape($suite)
-    $controls += @{ n = "$suite without continuation condition"; k = 'C'; j = 'hil'; p = "(- name: Run $suiteRx\\r?\\n\\s+if: )$ifOk"; t = $null; e = "the $suite step does not continue after an earlier failure" }
-    $controls += @{ n = "$suite step removed"; k = 'C'; j = 'hil'; p = "(?s)^      - name: Run $suiteRx\\r?\\n.*?(?=^      - name:)"; t = ''; e = "expected one $suite step definition, found 0" }
+    $controls += @{ n = "$suite without continuation condition"; k = 'C'; j = 'hil'; p = "(- name: Run $suiteRx\r?\n\s+if: )$ifOk"; t = $null; e = "the $suite step does not continue after an earlier failure" }
+    $controls += @{ n = "$suite step removed"; k = 'C'; j = 'hil'; p = "(?s)^      - name: Run $suiteRx\r?\n.*?(?=^      - name:)"; t = ''; e = "expected one $suite step definition, found 0" }
 }
 foreach ($c in $controls) {
     $src = if ($c.k -eq 'S') { $ciText } else { $hilText }
     $to = $c.t
     if ($null -eq $to) {
-        # keep the step header, replace only its condition: Integration loses !cancelled(), Unit loses the deployment
+        # keep the step header, replace only its condition: the hardware suite loses its deployment condition
         $to = $null; $m = [regex]::Match((Get-YamlJobBlock $src $c.j), $c.p)
         if ($m.Success) { $to = $m.Groups[1].Value + '${{ !cancelled() }}' }
     }
