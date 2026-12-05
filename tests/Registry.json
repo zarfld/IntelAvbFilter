@@ -596,7 +596,7 @@
         "Output": "ptp_bringup_fixed.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: PTP Bringup Fixed",
-        "Disabled": "$true  # Empty file, needs implementation"
+        "Disabled": true
       }
     },
     {
@@ -608,7 +608,7 @@
         "Output": "target_time_test.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: Target Time Test",
-        "Disabled": "$true  # Needs update: AVB_CLOCK_CONFIG.systim is now u64"
+        "Disabled": true
       }
     },
     {
@@ -642,7 +642,7 @@
         "Output": "avb_test_actual.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Test (Actual)",
-        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
+        "Disabled": true
       }
     },
     {
@@ -654,7 +654,7 @@
         "Output": "avb_test_app.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Test App",
-        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
+        "Disabled": true
       }
     },
     {
@@ -666,7 +666,7 @@
         "Output": "avb_test_standalone.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Test (Standalone)",
-        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
+        "Disabled": true
       }
     },
     {
@@ -678,7 +678,7 @@
         "Output": "AvbIntegrationTests.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Integration Test Suite",
-        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
+        "Disabled": true
       }
     },
     {
@@ -6608,63 +6608,72 @@
       "runnerKey": "test_tas_isolated_arm",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "480; MaxAdapters = 8"
+        "Seconds": 480,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_isolated_arm --armed-period-ms 200",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "480; MaxAdapters = 8"
+        "Seconds": 480,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_isolated_arm --stall-probe 64",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "480; MaxAdapters = 8"
+        "Seconds": 480,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_isolated_arm --stall-probe 512",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "480; MaxAdapters = 8"
+        "Seconds": 480,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_isolated_arm --stall-probe 1400",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "480; MaxAdapters = 8"
+        "Seconds": 480,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_activate --hold",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "980; PerOtherAdapterSeconds = 5"
+        "Seconds": 980,
+        "PerOtherAdapterSeconds": 5
       }
     },
     {
       "runnerKey": "test_tas_activate --pass",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "980; PerOtherAdapterSeconds = 5"
+        "Seconds": 980,
+        "PerOtherAdapterSeconds": 5
       }
     },
     {
       "runnerKey": "test_tas_activate --fault",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "980; PerOtherAdapterSeconds = 5"
+        "Seconds": 980,
+        "PerOtherAdapterSeconds": 5
       }
     },
     {
       "runnerKey": "test_tas_activate --fault-versioned",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "1960; PerOtherAdapterSeconds = 10"
+        "Seconds": 1960,
+        "PerOtherAdapterSeconds": 10
       }
     },
     {
@@ -6687,35 +6696,40 @@
       "runnerKey": "test_tas_query_clean",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "560; MaxAdapters = 8"
+        "Seconds": 560,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_query_clean --hw-verified",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "560; MaxAdapters = 8"
+        "Seconds": 560,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_query_clean --tiers-unbound",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "560; MaxAdapters = 8"
+        "Seconds": 560,
+        "MaxAdapters": 8
       }
     },
     {
       "runnerKey": "test_tas_query_clean --invalid",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "935; PerOtherAdapterSeconds = 335"
+        "Seconds": 935,
+        "PerOtherAdapterSeconds": 335
       }
     },
     {
       "runnerKey": "test_tas_query_clean --restore",
       "safetyClass": "Unsafe",
       "perAdapterTimeout": {
-        "Seconds": "560; MaxAdapters = 8"
+        "Seconds": 560,
+        "MaxAdapters": 8
       }
     },
     {
