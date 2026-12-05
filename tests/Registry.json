@@ -7134,7 +7134,8 @@
       "offlineTest": "offline-test",
       "workflowOnly": "workflow-only",
       "diagnosticArtifactPrefix": "Diagnostic:",
-      "offlineSuiteId": "Unit"
+      "offlineSuiteId": "Unit",
+      "hardwareSuitePrefix": "Hardware"
     },
     "fullRunSuiteOrder": [
       "Unit",
