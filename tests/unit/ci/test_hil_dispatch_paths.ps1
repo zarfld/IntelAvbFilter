@@ -26,6 +26,7 @@
 #   gated           - active route: must execute test programs only through gated routes, on every path
 #   archived-gated  - tools/archive/** kept for audit/reproduction; delegates only through gated routes
 #   offline-test    - tests/unit/** registered Unit test; the launch text is fixture data or a sandboxed runner copy
+#   workflow-only   - registry-declared hosted static check; may delegate only to registry-declared validation scripts
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -419,7 +420,7 @@ function Get-AvbReachable([string[]]$Start, $FactTable, $LeafMap) {
     }
     return @($seen.Keys)
 }
-$ActiveEntryPoints = @($Facts.Keys | Where-Object { ($_ -notlike 'tools/archive/*' -and -not ($Inventory.Contains($_) -and $Inventory[$_] -eq 'offline-test')) -or $ArchivedEntryPoints -contains $_ })
+$ActiveEntryPoints = @($Facts.Keys | Where-Object { ($_ -notlike 'tools/archive/*' -and -not ($Inventory.Contains($_) -and $Inventory[$_] -in 'offline-test', 'workflow-only')) -or $ArchivedEntryPoints -contains $_ })
 $Reachable = Get-AvbReachable $ActiveEntryPoints $Facts $leaf
 $ArchivedUnreachable = @($Facts.Keys | Where-Object { $_ -like 'tools/archive/*' -and (Test-Capable $_) -and $Reachable -notcontains $_ })
 foreach ($k in $ArchivedUnreachable) { Write-Host ("  [INFO] historical, no active caller (not a dispatch route): {0}" -f $k) -ForegroundColor DarkGray }
@@ -476,6 +477,20 @@ tc_check 'TEST-HILPATH-014-makefile-run-targets-route-through-the-gates' (@($mk 
 # 015: archived files are never renamed or quarantined (Q 2026-10-29: tools/archive is a historical record, kept as is).
 $qTracked = @($tracked | Where-Object { $_ -match '\.quarantined$' })
 tc_check 'TEST-HILPATH-015-archive-never-quarantined' ($qTracked.Count -eq 0) ("tracked *.quarantined files (archive files are never renamed): {0}" -f ($qTracked -join ', '))
+# 019: Registry-declared hosted-only validation workflows may invoke only their registered static checker script;
+#      they cannot dispatch test executables or enumerate and launch executables.
+$workflowOnlyChecks = @($Registry.validationChecks | Where-Object { $_.workflowClassification -ceq 'workflow-only' })
+$allowedValidationLeaves = @($workflowOnlyChecks | ForEach-Object { [System.IO.Path]::GetFileName([string]$_.script) })
+$workflowOnlyBad = @()
+foreach ($check in $workflowOnlyChecks) {
+    $path = [string]$check.workflow
+    $facts = $Facts[$path]
+    if (-not $facts -or $facts.DirectExec -or $facts.EnumeratesAll -or @($facts.Direct).Count -gt 0) { $workflowOnlyBad += (Show-Facts $path); continue }
+    $unexpected = @($facts.DelegatesTo | Where-Object { $_ -notin $allowedValidationLeaves })
+    if ($unexpected.Count -gt 0) { $workflowOnlyBad += ("{0}: unexpected delegates [{1}]" -f $path,($unexpected -join ',')) }
+}
+tc_check 'TEST-HILPATH-019-registry-declared-workflow-checks-never-dispatch-test-binaries' ($workflowOnlyChecks.Count -gt 0 -and $workflowOnlyBad.Count -eq 0) ($workflowOnlyBad -join ' || ')
+
 # 016: every active (non-archive) route classified gated is gated on every path - including callers of archived scripts.
 $actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in 'gated', 'supported' -and -not (Test-Gated $_) } | ForEach-Object { Show-Facts $_ })
 tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.Count -eq 0) ($actBad -join ' || ')
