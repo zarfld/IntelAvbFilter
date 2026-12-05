@@ -6987,7 +6987,7 @@
       "workflow": ".github/workflows/registry-completeness.yml",
       "executionContext": "windows-powershell",
       "dispatchClassification": "offline-test",
-      "workflowClassification": "gated"
+      "workflowClassification": "workflow-only"
     }
   ],
   "dispatchPathPolicy": {
