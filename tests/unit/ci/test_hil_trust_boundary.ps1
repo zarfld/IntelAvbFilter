@@ -1144,7 +1144,7 @@ foreach ($jid in $hilJobIds) {
     if ("$($first['id'])" -ne 'hil-trusted-preflight' -or $first.Contains('if') -or $first.Contains('continue-on-error')) { $azIssues += "${jid}: first step is not an unconditional hil-trusted-preflight" }
     foreach ($m in "GITHUB_WORKFLOW_REF -cne 'zarfld/IntelAvbFilter/.github/workflows/hil.yml@refs/heads/master'", "HIL_AUTHORIZED -cne 'true'",
                    'WindowsBuiltInRole]::Administrator', 'Get-Service -Name IntelAvbFilter', "Status -eq 'StopPending'", 'PendingFileRenameOperations',
-                   'Get-PnpDevice', 'Get-NetAdapter', 'exit 1', "GITHUB_RUN_ATTEMPT -cne '1'", 'HIL_STAGED_DRIVER_SHA256 -cnotmatch', "HIL_CONFIGURATION -cnotmatch") {
+                   'exit 1', "GITHUB_RUN_ATTEMPT -cne '1'", 'HIL_STAGED_DRIVER_SHA256 -cnotmatch', "HIL_CONFIGURATION -cnotmatch") {
         if ($fr.IndexOf($m) -lt 0) { $azIssues += "${jid}: preflight lacks '$m'" }
     }
     if ("$($first['env']['HIL_AUTHORIZED'])" -ne '${{ needs.authorize.outputs.authorized }}') { $azIssues += "${jid}: preflight HIL_AUTHORIZED is not the authorize output" }
@@ -1831,16 +1831,33 @@ srv.serve_forever()
 tc_check 'TEST-HILTRUST-REAL-017-pre-merge-gate-posts-success-only-for-passed-debug-and-release-hil-of-the-authorized-pr-head' ($x17.Count -eq 0) ($x17 -join ' || ')
 
 # ---------------------------------------------------------------------------------------------------------
-# REAL-016: the physical jobs' inline preflight, executed with stubbed read-only cmdlets (no machine query).
-# Fully automatic: machine readiness is derived from the machine (STOP_PENDING / pending reboot-time replacement
-# block; an absent or stopped driver does not - the deployment replaces it); former operator variables are ignored.
+# REAL-016: physical jobs' inline preflight, executed with stubbed read-only cmdlets (no machine query).
+# Adapter inventory and link state do not determine whether an authorized runner proceeds.
+# Authorization, elevation, STOP_PENDING and pending driver replacement remain enforced.
 # ---------------------------------------------------------------------------------------------------------
 $x16 = @()
 $pfRun = if ($null -ne $hilJobs['hil']) { "$(@($hilJobs['hil']['steps'])[0]['run'])" } else { '' }
 $isAdmin = (New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# Synthetic adapter fixtures vary inventory and state without prescribing any supported DID, model or adapter count.
+$pfPnpErrorInventory = @(
+    [ordered]@{
+        InstanceId = "SYNTHETIC\NET\$([guid]::NewGuid().ToString('N'))"
+        PnpStatus = 'Error'
+        LinkStatus = 'Up'
+    }
+) | ConvertTo-Json -Compress -Depth 4
+
+$pfLinkDownInventory = @(
+    [ordered]@{
+        InstanceId = "SYNTHETIC\NET\$([guid]::NewGuid().ToString('N'))"
+        PnpStatus = 'OK'
+        LinkStatus = 'Disconnected'
+    }
+) | ConvertTo-Json -Compress -Depth 4
+
 $pfStubs = @'
-# Load the modules first: an autoload triggered later (e.g. by New-Object) would replace these stubs with the real,
-# machine-querying commands.  A stub that does not resolve to this file aborts with exit 99 before the preflight runs.
+# Load modules first so later autoload cannot replace these stubs with real machine queries.
 Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management, Microsoft.PowerShell.Diagnostics, PnpDevice, NetAdapter -ErrorAction Stop
 function Get-Service { param($Name, $ErrorAction) if ($env:T_SVC -eq 'throw') { throw 'service not found' }; if ($env:T_SVC -eq 'absent') { return $null }; [pscustomobject]@{ Status = $env:T_SVC } }
 function Get-ItemProperty { param($Path, $Name, $ErrorAction) if ($env:T_PEND) { [pscustomobject]@{ PendingFileRenameOperations = @('\??\C:\Windows\System32\drivers\other.sys', $env:T_PEND) } } }
@@ -1851,62 +1868,113 @@ function Get-WinEvent { param($FilterHashtable, $ErrorAction)
     if ($n -gt 0 -and [datetime]::Parse($env:T_BC_TIME, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) -lt $FilterHashtable.StartTime) { $n = 0 }
     if ($n -eq 0) { throw (New-Object System.Management.Automation.ErrorRecord((New-Object Exception 'No events were found'), 'NoMatchingEventsFound', 'ObjectNotFound', $null)) }
     1..$n | ForEach-Object { [pscustomobject]@{ Id = 1001 } } }
-function Get-PnpDevice { param($Class, $ErrorAction) foreach ($d in '125B', '1533', '15BB') { [pscustomobject]@{ InstanceId = "PCI\VEN_8086&DEV_$d&SUBSYS_0"; Status = $(if ($env:T_PNP_BAD -eq $d) { 'Error' } else { 'OK' }) } } }
-function Get-NetAdapter { param($ErrorAction) foreach ($d in '125B', '1533', '15BB') { [pscustomobject]@{ PnPDeviceID = "PCI\VEN_8086&DEV_$d&SUBSYS_0"; Status = $(if ($env:T_LINK_DOWN -eq $d) { 'Disconnected' } else { 'Up' }) } } }
-foreach ($c in 'Get-Service', 'Get-ItemProperty', 'Get-FileHash', 'Get-WinEvent', 'Get-PnpDevice', 'Get-NetAdapter') { $g = Get-Command $c; if ($g.CommandType -ne 'Function' -or $g.ScriptBlock.File -ne $PSCommandPath) { Write-Host "STUB-INACTIVE $c"; exit 99 } }
-$null = New-Object System.Object
-foreach ($c in 'Get-Service', 'Get-ItemProperty', 'Get-FileHash', 'Get-WinEvent', 'Get-PnpDevice', 'Get-NetAdapter') { if ((Get-Command $c).ScriptBlock.File -ne $PSCommandPath) { Write-Host "STUB-INACTIVE-AFTER-AUTOLOAD $c"; exit 99 } }
-'@
-$pfBase = @{ GITHUB_REPOSITORY = 'zarfld/IntelAvbFilter'; GITHUB_EVENT_NAME = 'workflow_run'; GITHUB_WORKFLOW_REF = 'zarfld/IntelAvbFilter/.github/workflows/hil.yml@refs/heads/master'
-             GITHUB_RUN_ATTEMPT = '1'; HIL_AUTHORIZED = 'true'; AVB_HIL_EXPECTED_REVISION = ('0123456789abcdef' * 2 + '01234567'); HIL_UPSTREAM_RUN_ID = '4242'; HIL_UPSTREAM_RUN_ATTEMPT = '1'
-             HIL_STAGED_DRIVER_SHA256 = ('A' * 64); HIL_CONFIGURATION = 'Debug'
-             T_SVC = 'Running'; T_DRV = ('B' * 64); T_BC = '0'; T_BC_TIME = '2026-10-20T10:00:00.0000000+02:00'; T_PNP_BAD = ''; T_LINK_DOWN = ''; T_PEND = '' }
-$pfCases = [ordered]@{
-    'all checks pass'                       = @{ Set = @{}; Allow = $true }
-    'driver absent before deployment'       = @{ Set = @{ T_SVC = 'absent' }; Allow = $true }
-    'driver stopped before deployment'      = @{ Set = @{ T_SVC = 'Stopped' }; Allow = $true }
-    'wrong driver installed (replaced later)' = @{ Set = @{ T_DRV = ('C' * 64) }; Allow = $true }
-    'historical bugcheck: no acknowledgement needed' = @{ Set = @{ T_BC = '3'; T_BC_TIME = '2026-10-21T08:00:00.0000000+02:00' }; Allow = $true }
-    'former operator variables are ignored' = @{ Set = @{ HIL_HALT = 'true'; HIL_BUGCHECK_ACK = 'garbage'; HIL_AUTHORIZED_DRIVER_SHA256 = ('F' * 64) }; Allow = $true }
-    'service STOP_PENDING'                  = @{ Set = @{ T_SVC = 'StopPending' }; Why = 'STOP_PENDING: reboot required' }
-    'reboot-time driver replacement pending' = @{ Set = @{ T_PEND = '\??\C:\Windows\System32\drivers\IntelAvbFilter.sys.new' }; Why = 'reboot-time replacement of IntelAvbFilter pending' }
-    'unrelated pending rename'              = @{ Set = @{ T_PEND = '\??\C:\Windows\Temp\x.tmp' }; Allow = $true }
-    'staged driver unidentified'            = @{ Set = @{ HIL_STAGED_DRIVER_SHA256 = $null }; Why = 'did not identify the staged driver' }
-    'configuration not bound'               = @{ Set = @{ HIL_CONFIGURATION = 'Checked' }; Why = "configuration 'Checked'" }
-    'adapter PnP error'                     = @{ Set = @{ T_PNP_BAD = '1533' }; Why = 'adapter DEV_1533 PnP' }
-    'link down'                             = @{ Set = @{ T_LINK_DOWN = '125B' }; Why = 'adapter DEV_125B link' }
-    'authorize did not grant'               = @{ Set = @{ HIL_AUTHORIZED = $null }; Why = 'authorize job did not grant' }
-    'other workflow'                        = @{ Set = @{ GITHUB_WORKFLOW_REF = 'zarfld/IntelAvbFilter/.github/workflows/ci-standards-compliance.yml@refs/heads/master' }; Why = 'is not hil.yml on master' }
-    'HIL re-run'                            = @{ Set = @{ GITHUB_RUN_ATTEMPT = '2' }; Why = 'HIL re-run' }
-    'not workflow_run'                      = @{ Set = @{ GITHUB_EVENT_NAME = 'push' }; Why = 'is not workflow_run' }
-    'malformed revision'                    = @{ Set = @{ AVB_HIL_EXPECTED_REVISION = 'master' }; Why = 'is not a 40-hex commit id' }
+
+function Get-PfAdapterFixture {
+    if ([string]::IsNullOrWhiteSpace($env:T_ADAPTERS_JSON)) { return }
+    foreach ($adapter in @(ConvertFrom-Json -InputObject $env:T_ADAPTERS_JSON)) { Write-Output $adapter }
 }
+function Get-PnpDevice { param($Class, $ErrorAction)
+    Get-PfAdapterFixture | ForEach-Object {
+        [pscustomobject]@{ InstanceId = [string]$_.InstanceId; Status = [string]$_.PnpStatus }
+    }
+}
+function Get-NetAdapter { param($ErrorAction)
+    Get-PfAdapterFixture | ForEach-Object {
+        [pscustomobject]@{ PnPDeviceID = [string]$_.InstanceId; Status = [string]$_.LinkStatus }
+    }
+}
+
+foreach ($c in 'Get-Service', 'Get-ItemProperty', 'Get-FileHash', 'Get-WinEvent', 'Get-PnpDevice', 'Get-NetAdapter') {
+    $g = Get-Command $c
+    if ($g.CommandType -ne 'Function' -or $g.ScriptBlock.File -ne $PSCommandPath) { Write-Host "STUB-INACTIVE $c"; exit 99 }
+}
+$null = New-Object System.Object
+foreach ($c in 'Get-Service', 'Get-ItemProperty', 'Get-FileHash', 'Get-WinEvent', 'Get-PnpDevice', 'Get-NetAdapter') {
+    if ((Get-Command $c).ScriptBlock.File -ne $PSCommandPath) { Write-Host "STUB-INACTIVE-AFTER-AUTOLOAD $c"; exit 99 }
+}
+'@
+
+$pfBase = @{
+    GITHUB_REPOSITORY = 'zarfld/IntelAvbFilter'
+    GITHUB_EVENT_NAME = 'workflow_run'
+    GITHUB_WORKFLOW_REF = 'zarfld/IntelAvbFilter/.github/workflows/hil.yml@refs/heads/master'
+    GITHUB_RUN_ATTEMPT = '1'
+    HIL_AUTHORIZED = 'true'
+    AVB_HIL_EXPECTED_REVISION = ('0123456789abcdef' * 2 + '01234567')
+    HIL_UPSTREAM_RUN_ID = '4242'
+    HIL_UPSTREAM_RUN_ATTEMPT = '1'
+    HIL_STAGED_DRIVER_SHA256 = ('A' * 64)
+    HIL_CONFIGURATION = 'Debug'
+    T_SVC = 'Running'
+    T_DRV = ('B' * 64)
+    T_BC = '0'
+    T_BC_TIME = '2026-10-20T10:00:00.0000000+02:00'
+    T_PEND = ''
+    T_ADAPTERS_JSON = '[]'
+}
+
+$pfCases = [ordered]@{
+    'all checks pass'                         = @{ Set = @{}; Allow = $true }
+    'no adapters discovered'                  = @{ Set = @{ T_ADAPTERS_JSON = '[]' }; Allow = $true }
+    'adapter PnP error does not block HIL'     = @{ Set = @{ T_ADAPTERS_JSON = $pfPnpErrorInventory }; Allow = $true }
+    'adapter link down does not block HIL'     = @{ Set = @{ T_ADAPTERS_JSON = $pfLinkDownInventory }; Allow = $true }
+    'driver absent before deployment'          = @{ Set = @{ T_SVC = 'absent' }; Allow = $true }
+    'driver stopped before deployment'         = @{ Set = @{ T_SVC = 'Stopped' }; Allow = $true }
+    'wrong driver installed (replaced later)'  = @{ Set = @{ T_DRV = ('C' * 64) }; Allow = $true }
+    'historical bugcheck: no acknowledgement needed' = @{ Set = @{ T_BC = '3'; T_BC_TIME = '2026-10-21T08:00:00.0000000+02:00' }; Allow = $true }
+    'former operator variables are ignored'    = @{ Set = @{ HIL_HALT = 'true'; HIL_BUGCHECK_ACK = 'garbage'; HIL_AUTHORIZED_DRIVER_SHA256 = ('F' * 64) }; Allow = $true }
+    'service STOP_PENDING'                     = @{ Set = @{ T_SVC = 'StopPending' }; Why = 'STOP_PENDING: reboot required' }
+    'reboot-time driver replacement pending'   = @{ Set = @{ T_PEND = '\??\C:\Windows\System32\drivers\IntelAvbFilter.sys.new' }; Why = 'reboot-time replacement of IntelAvbFilter pending' }
+    'unrelated pending rename'                 = @{ Set = @{ T_PEND = '\??\C:\Windows\Temp\x.tmp' }; Allow = $true }
+    'staged driver unidentified'               = @{ Set = @{ HIL_STAGED_DRIVER_SHA256 = $null }; Why = 'did not identify the staged driver' }
+    'configuration not bound'                  = @{ Set = @{ HIL_CONFIGURATION = 'Checked' }; Why = "configuration 'Checked'" }
+    'authorize did not grant'                  = @{ Set = @{ HIL_AUTHORIZED = $null }; Why = 'authorize job did not grant' }
+    'other workflow'                           = @{ Set = @{ GITHUB_WORKFLOW_REF = 'zarfld/IntelAvbFilter/.github/workflows/ci-standards-compliance.yml@refs/heads/master' }; Why = 'is not hil.yml on master' }
+    'HIL re-run'                               = @{ Set = @{ GITHUB_RUN_ATTEMPT = '2' }; Why = 'HIL re-run' }
+    'not workflow_run'                         = @{ Set = @{ GITHUB_EVENT_NAME = 'push' }; Why = 'is not workflow_run' }
+    'malformed revision'                       = @{ Set = @{ AVB_HIL_EXPECTED_REVISION = 'master' }; Why = 'is not a 40-hex commit id' }
+}
+
 if (-not $pfRun) { $x16 += 'hil matrix preflight missing' }
 else {
     $pfFile = Join-Path $script:Tmp 'preflight.ps1'
     [System.IO.File]::WriteAllText($pfFile, $pfStubs + "`r`n" + ($pfRun -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
     foreach ($n in $pfCases.Keys) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = 'powershell.exe'; $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$pfFile`""
-        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-        foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'GITHUB_*' -or $k -like 'HIL_*' -or $k -like 'T_*' -or $k -like 'AVB_*') { $psi.EnvironmentVariables.Remove($k) } }
-        $envs = @{}; foreach ($k in $pfBase.Keys) { $envs[$k] = $pfBase[$k] }; foreach ($k in $pfCases[$n].Set.Keys) { $envs[$k] = $pfCases[$n].Set[$k] }
-        foreach ($k in $envs.Keys) { if ($null -ne $envs[$k] -and "$($envs[$k])" -ne '') { $psi.EnvironmentVariables[$k] = [string]$envs[$k] } }
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$pfFile`""
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        foreach ($k in @($psi.EnvironmentVariables.Keys)) {
+            if ($k -like 'GITHUB_*' -or $k -like 'HIL_*' -or $k -like 'T_*' -or $k -like 'AVB_*') { $psi.EnvironmentVariables.Remove($k) }
+        }
+        $envs = @{}
+        foreach ($k in $pfBase.Keys) { $envs[$k] = $pfBase[$k] }
+        foreach ($k in $pfCases[$n].Set.Keys) { $envs[$k] = $pfCases[$n].Set[$k] }
+        foreach ($k in $envs.Keys) {
+            if ($null -ne $envs[$k] -and "$($envs[$k])" -ne '') { $psi.EnvironmentVariables[$k] = [string]$envs[$k] }
+        }
         $pr = [System.Diagnostics.Process]::Start($psi)
-        $o = $pr.StandardOutput.ReadToEndAsync(); $e = $pr.StandardError.ReadToEndAsync()
+        $o = $pr.StandardOutput.ReadToEndAsync()
+        $e = $pr.StandardError.ReadToEndAsync()
         if (-not $pr.WaitForExit(60000)) { $pr.Kill(); $x16 += "${n}: timeout"; continue }
         $out = $o.Result + $e.Result
         if ($pr.ExitCode -eq 99) { $x16 += "${n}: harness stub inactive (would query the machine): $($out -replace '\s+', ' ')"; continue }
         $blocked = @(($out -split "`r?`n") | Where-Object { $_ -match '^\[HIL-PREFLIGHT\] BLOCKED: ' })
         if ($pfCases[$n].ContainsKey('Allow')) {
-            $ok = if ($isAdmin) { $pr.ExitCode -eq 0 -and $out -match '\[HIL-PREFLIGHT\] AUTHORIZED' } else { $pr.ExitCode -eq 1 -and $blocked.Count -eq 1 -and $blocked[0] -match 'runner is not elevated' }
+            $ok = if ($isAdmin) {
+                $pr.ExitCode -eq 0 -and $out -match '\[HIL-PREFLIGHT\] AUTHORIZED'
+            } else {
+                $pr.ExitCode -eq 1 -and $blocked.Count -eq 1 -and $blocked[0] -match 'runner is not elevated'
+            }
             if (-not $ok) { $x16 += "${n}: expected only the elevation outcome (admin=$isAdmin); exit $($pr.ExitCode): $($blocked -join ' / ')" }
         } elseif ($pr.ExitCode -ne 1 -or $out -match '\[HIL-PREFLIGHT\] AUTHORIZED' -or $out.IndexOf($pfCases[$n].Why) -lt 0) {
             $x16 += "${n}: expected BLOCKED '$($pfCases[$n].Why)', exit $($pr.ExitCode): $($out -replace '\s+', ' ')"
         }
     }
 }
-tc_check 'TEST-HILTRUST-REAL-016-inline-preflight-derives-readiness-from-the-machine-without-operator-variables' ($x16.Count -eq 0) ($x16 -join ' || ')
+tc_check 'TEST-HILTRUST-REAL-016-inline-preflight-preserves-authorization-and-safety-without-adapter-inventory-or-link-vetoes' ($x16.Count -eq 0) ($x16 -join ' || ')
 
 # ---------------------------------------------------------------------------------------------------------
 # REAL-013: evidence is this run's only (no committed test-evidence/ upload, HIL from RUNNER_TEMP) and each
