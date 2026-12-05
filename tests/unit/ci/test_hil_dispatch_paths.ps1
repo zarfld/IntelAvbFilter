@@ -565,12 +565,12 @@ $modeProbe = @($modeGroups | Sort-Object { $_.Entries.Count } -Descending | Sele
 $modeSuite = if ($modeProbe.Count) { [string]$modeProbe[0].Suite } else { '' }
 $modeProgram = if ($modeProbe.Count) { [string]$modeProbe[0].Executable } else { '' }
 $modeEntries = if ($modeProbe.Count) { @($modeProbe[0].Entries) } else { @() }
-$modeCase = @($Registry.testcases | Where-Object { $_.executable -ceq $modeProgram -and @($_.arguments).Count -gt 0 -and @($_.suiteMemberships | Where-Object { $_.suiteId -ceq $modeSuite }).Count -gt 0 } | Select-Object -First 1)
+$modeCase = @($ExecutableCases | Where-Object { $_.Case.executable -ceq $modeProgram -and @($_.Case.arguments).Count -gt 0 -and @($_.Case.suiteMemberships | Where-Object { $_.suiteId -ceq $modeSuite }).Count -gt 0 } | Select-Object -First 1 | ForEach-Object { $_.Case })
 $modeTarget = if ($modeCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $modeCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
 $modeExe = if ($modeTarget.Count -and $modeTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$modeTarget[0].properties.Output) } else { $modeProgram + '.exe' }
-$bareCase = @($Registry.testcases | Where-Object {
-    $_.executable -and @($_.arguments).Count -eq 0 -and @($_.suiteMemberships | Where-Object { $feReg.ContainsKey([string]$_.suiteId) }).Count -gt 0
-} | Select-Object -First 1)
+$bareCase = @($ExecutableCases | Where-Object {
+    $_.Case.executable -and @($_.Case.arguments).Count -eq 0 -and @($_.Case.suiteMemberships | Where-Object { $feReg.ContainsKey([string]$_.suiteId) }).Count -gt 0
+} | Select-Object -First 1 | ForEach-Object { $_.Case })
 $bareSuite = if ($bareCase.Count) { [string]$bareCase[0].suiteMemberships[0].suiteId } else { '' }
 $bareName = if ($bareCase.Count) { [string]$bareCase[0].executable } else { '' }
 $bareTarget = if ($bareCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $bareCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
@@ -586,10 +586,11 @@ if ($feBad.Count -eq 0) {
     if (-not $modeProbe.Count) { $feBad += 'Registry has no multi-mode runner sample' }
     if (-not $bareCase.Count) { $feBad += 'Registry has no bare executable runner sample' }
     $cases = @()
-    foreach ($case in @($Registry.testcases | Where-Object { $_.executable -and @($_.suiteMemberships).Count -gt 0 } | Select-Object -First 3)) {
+    foreach ($executableCase in @($ExecutableCases | Where-Object { @($_.Case.suiteMemberships).Count -gt 0 } | Select-Object -First 3)) {
+        $case = $executableCase.Case
         $membership = $case.suiteMemberships[0]
-        $target = @($Registry.buildTargets | Where-Object { $_.id -ceq $case.buildTargetId } | Select-Object -First 1)
-        $exe = if ($target.Count -and $target[0].properties.Output) { [System.IO.Path]::GetFileName([string]$target[0].properties.Output) } else { [string]$case.executable + '.exe' }
+        $target = @($executableCase.Target)
+        $exe = [System.IO.Path]::GetFileName([string]$target[0].properties.Output)
         $argText = @($case.arguments) -join ' '
         $expectedEntry = [string]$case.runnerKey
         $cases += ,@($exe, $argText, $expectedEntry, [string]$membership.suiteId)
