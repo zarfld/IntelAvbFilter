@@ -398,6 +398,7 @@ $Inventory = [ordered]@{
     '.vscode/tasks.json'                                              = 'gated'
     '.vscode/settings.json'                                           = 'gated'   # terminal auto-approval patterns name Run-Tests-Elevated.ps1
     '.github/workflows/ci-standards-compliance.yml'                   = 'gated'
+    '.github/workflows/registry-completeness.yml'                    = 'gated'   # Hosted static Registry check; dispatches no test binaries
     '.github/workflows/hil.yml'                                       = 'gated'
     'tests/integration/ndis_receive/Makefile.mak'                     = 'gated'
     'tests/integration/tx_timestamp/Makefile.mak'                     = 'gated'
