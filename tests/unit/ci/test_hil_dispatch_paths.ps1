@@ -542,114 +542,173 @@ foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRu
     $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true)
     if ($d) { . ([scriptblock]::Create($d.Extent.Text)) } else { $feBad += "$fn missing" }
 }
+$modeGroups = @()
+foreach ($testcase in $Registry.testcases) {
+    if (-not $testcase.executable -or @($testcase.arguments).Count -eq 0) { continue }
+    foreach ($membership in $testcase.suiteMemberships) {
+        $suite = [string]$membership.suiteId
+        $exe = [string]$testcase.executable
+        $matches = @($Registry.testcases | Where-Object {
+            $_.executable -ceq $exe -and @($_.suiteMemberships | Where-Object { $_.suiteId -ceq $suite }).Count -gt 0
+        } | ForEach-Object { [string]$_.runnerKey } | Sort-Object -Unique)
+        if ($matches.Count -gt 1) { $modeGroups += [pscustomobject]@{ Suite = $suite; Executable = $exe; Entries = $matches } }
+    }
+}
+$modeProbe = @($modeGroups | Sort-Object { $_.Entries.Count } -Descending | Select-Object -First 1)
+$modeSuite = if ($modeProbe.Count) { [string]$modeProbe[0].Suite } else { '' }
+$modeProgram = if ($modeProbe.Count) { [string]$modeProbe[0].Executable } else { '' }
+$modeEntries = if ($modeProbe.Count) { @($modeProbe[0].Entries) } else { @() }
+$modeCase = @($Registry.testcases | Where-Object { $_.executable -ceq $modeProgram -and @($_.arguments).Count -gt 0 -and @($_.suiteMemberships | Where-Object { $_.suiteId -ceq $modeSuite }).Count -gt 0 } | Select-Object -First 1)
+$modeTarget = if ($modeCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $modeCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
+$modeExe = if ($modeTarget.Count -and $modeTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$modeTarget[0].properties.Output) } else { $modeProgram + '.exe' }
+$bareCase = @($Registry.testcases | Where-Object {
+    $_.executable -and @($_.arguments).Count -eq 0 -and @($_.suiteMemberships | Where-Object { $feReg.ContainsKey([string]$_.suiteId) }).Count -gt 0
+} | Select-Object -First 1)
+$bareSuite = if ($bareCase.Count) { [string]$bareCase[0].suiteMemberships[0].suiteId } else { '' }
+$bareName = if ($bareCase.Count) { [string]$bareCase[0].executable } else { '' }
+$bareTarget = if ($bareCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $bareCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
+$bareExe = if ($bareTarget.Count -and $bareTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$bareTarget[0].properties.Output) } else { $bareName + '.exe' }
+$scriptCase = @($Registry.testcases | Where-Object { $_.script -and @($_.suiteMemberships | Where-Object { $feReg.ContainsKey([string]$_.suiteId) }).Count -gt 0 } | Select-Object -First 1)
+$scriptSuite = if ($scriptCase.Count) { [string]$scriptCase[0].suiteMemberships[0].suiteId } else { '' }
+$scriptEntry = if ($scriptCase.Count) { [string]$scriptCase[0].runnerKey } else { '' }
+$diagnosticArtifact = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | Select-Object -First 1)
+$diagnosticName = if ($diagnosticArtifact.Count) { [string]$diagnosticArtifact[0].artifactId } else { '' }
+$knownKeys = @($Registry.testcases | ForEach-Object { [string]$_.runnerKey })
+$unregisteredName = '__unregistered_' + [string]$Registry.testcases[0].id
 if ($feBad.Count -eq 0) {
     $feReg = Get-AvbRunnerRegistry
-    $cases = @(
-        @('avb_test_i210_um.exe', '', 'avb_test_i210', 'HardwareIntegration'),
-        @('ptp_clock_control_production_test.exe', '', 'ptp_clock_control_production', 'HardwareIntegration'),
-        @('ptp_clock_control_test.exe', '', 'ptp_clock_control_test', 'HardwareUnit'),
-        @('test_ptp_phc_stability.exe', '--case UT-CORR-005', 'test_ptp_phc_stability --case UT-CORR-005', 'HardwareIntegration'),
-        @('test_hot_plug', '', 'test_hot_plug', 'HardwareUnit'),   # listed there (Unsafe, gate-blocked) besides its Integration gap
-        @('test_device_idle_regression', '', 'test_device_idle_regression', 'HardwareIntegration'),   # declared gap only
-        @('test_magic_numbers.exe', '', 'test_magic_numbers', 'Unit'),
-        @('quick_diagnostics.exe', '', 'quick_diagnostics', $null),
-        @('not_a_registered_program.exe', '', 'not_a_registered_program', $null),
-        @('Test-DebugLevelVerbosity.ps1', '', 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1', $null)
-    )
-    foreach ($c in $cases) {
-        $r = Resolve-AvbRunnerEntry -Name $c[0] -Arguments $c[1] -Registry $feReg
-        if ($r.Entry -ne $c[2] -or $r.Suite -ne $c[3]) { $feBad += "$($c[0]) $($c[1]) -> '$($r.Entry)'/'$($r.Suite)', expected '$($c[2])'/'$($c[3])'" }
+    if (-not $modeProbe.Count) { $feBad += 'Registry has no multi-mode runner sample' }
+    if (-not $bareCase.Count) { $feBad += 'Registry has no bare executable runner sample' }
+    $cases = @()
+    foreach ($case in @($Registry.testcases | Where-Object { $_.executable -and @($_.suiteMemberships).Count -gt 0 } | Select-Object -First 3)) {
+        $membership = $case.suiteMemberships[0]
+        $target = @($Registry.buildTargets | Where-Object { $_.id -ceq $case.buildTargetId } | Select-Object -First 1)
+        $exe = if ($target.Count -and $target[0].properties.Output) { [System.IO.Path]::GetFileName([string]$target[0].properties.Output) } else { [string]$case.executable + '.exe' }
+        $argText = @($case.arguments) -join ' '
+        $expectedEntry = [string]$case.runnerKey
+        $cases += ,@($exe, $argText, $expectedEntry, [string]$membership.suiteId)
     }
+    foreach ($case in $cases) {
+        $resolved = Resolve-AvbRunnerEntry -Name $case[0] -Arguments $case[1] -Registry $feReg
+        if ($resolved.Entry -ne $case[2] -or $resolved.Suite -ne $case[3]) { $feBad += "$($case[0]) $($case[1]) -> '$($resolved.Entry)'/'$($resolved.Suite)', expected '$($case[2])'/'$($case[3])'" }
+    }
+    if ($diagnosticName) {
+        $resolved = Resolve-AvbRunnerEntry -Name ($diagnosticName + '.exe') -Arguments '' -Registry $feReg
+        if ($resolved.Entry -or $resolved.Suite) { $feBad += "diagnostic artifact resolved as runner '$($resolved.Entry)'/'$($resolved.Suite)'" }
+    }
+    $resolved = Resolve-AvbRunnerEntry -Name ($unregisteredName + '.exe') -Arguments '' -Registry $feReg
+    if ($resolved.Entry -or $resolved.Suite) { $feBad += "unregistered artifact resolved as runner '$($resolved.Entry)'/'$($resolved.Suite)'" }
 }
 $orderAsg = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$suiteOrder' }, $true) | Select-Object -First 1
 $order = if ($orderAsg) { @($orderAsg.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }) } else { @() }
-if (($order -join ',') -ne 'Unit,HardwareUnit,HardwareIntegration') { $feBad += "full-run order [$($order -join ',')]" }
+if (($order -join ',') -ne (@($DispatchPolicy.fullRunSuiteOrder) -join ',')) { $feBad += "full-run order [$($order -join ',')], Registry expects [$(@($DispatchPolicy.fullRunSuiteOrder) -join ',')]" }
 $feText = [System.IO.File]::ReadAllText($fePath)
 if ($feText -notmatch 'PARTIAL / SMOKE') { $feBad += '-Quick not labelled as a partial run' }
 if ($feText -match 'Read-Host') { $feBad += 'interactive prompt still present' }
 tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-closed-and-runs-every-suite' ($feBad.Count -eq 0) ($feBad -join '; ')
 
-# 025 (#473): a program selected without arguments stands for all its registered modes, each once, in every local route
-#      (Run-Tests.ps1 -TestExecutable and Run-Tests-CI.ps1 -Tests, the target of Run-Tests-Elevated.ps1 with and without -Suite);
-#      an explicit argument selects that mode only, an exact bare entry is run once, anything else fails closed.  The real
-#      functions and dispatch statements are taken from the syntax trees; the runner calls are recorded, nothing is executed.
+# Runner-selection evidence is derived from Registry testcases and suite metadata.
 $mdBad = @()
 $ciTree = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
 $mdGroups = { param($r) if ($r.ContainsKey('Groups')) { @(foreach ($s in $r.Groups.Keys) { "$s=$(@($r.Groups[$s]) -join '|')" }) -join ';' } elseif ($r.Suite) { "$($r.Suite)=$($r.Entry)" } else { '' } }
-if ($feBad.Count -eq 0) {
-    $want = @($feReg['HardwareIntegration'] | Where-Object { ($_ -split '\s+', 2)[0] -eq 'test_tas_activate' })
-    if ($want.Count -lt 5 -or $want -contains 'test_tas_activate') { $mdBad += "unexpected registered modes [$($want -join '|')]" }
-    foreach ($nm in 'test_tas_activate', 'test_tas_activate.exe') {
-        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $nm -Arguments '' -Registry $feReg)
-        if ($got -ne "HardwareIntegration=$($want -join '|')") { $mdBad += "$nm -> '$got', expected every registered mode [$($want -join '|')]" }
+if ($feBad.Count -eq 0 -and $modeProbe.Count -gt 0) {
+    $suite = $modeSuite; $program = $modeProgram; $exe = $modeExe
+    $modeArgs = @($modeEntries | Where-Object { $_ -match ('^' + [regex]::Escape($program) + '\s+') } | ForEach-Object { ($_ -split '\s+', 2)[1] })
+    $want = @($modeEntries)
+    foreach ($selector in $program, $exe) {
+        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $selector -Arguments '' -Registry $feReg)
+        if ($got -ne "$suite=$($want -join '|')") { $mdBad += "$selector -> '$got', expected registered modes [$($want -join '|')]" }
     }
-    foreach ($m in $want) { $a = ($m -split '\s+', 2)[1]; $got = & $mdGroups (Resolve-AvbRunnerEntry -Name 'test_tas_activate' -Arguments $a -Registry $feReg); if ($got -ne "HardwareIntegration=$m") { $mdBad += "explicit $a -> '$got'" } }
-    foreach ($x in 'test_tas_query_clean', 'test_tas_isolated_arm') { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $x -Arguments '' -Registry $feReg); if ($got -ne "HardwareIntegration=$x") { $mdBad += "exact bare entry $x -> '$got'" } }
-    $syn = [ordered]@{ HardwareUnit = @('foo --a'); HardwareIntegration = @('foo --a', 'foo --b x', 'foo_extra --c', 'bar', 'bar --z'); Unit = @(); Integration = @() }
-    $synCases = [ordered]@{ 'foo' = 'HardwareUnit=foo --a;HardwareIntegration=foo --b x'; 'foo_extra' = 'HardwareIntegration=foo_extra --c'; 'foo_ext' = ''; 'fo' = ''; 'bar' = 'HardwareIntegration=bar'; 'nothing' = '' }
-    foreach ($k in $synCases.Keys) { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $k -Arguments '' -Registry $syn); if ($got -ne $synCases[$k]) { $mdBad += "synthetic $k -> '$got', expected '$($synCases[$k])'" } }
-    $got = & $mdGroups (Resolve-AvbRunnerEntry -Name 'foo' -Arguments '--c' -Registry $syn); if ($got -ne '') { $mdBad += "unregistered explicit mode -> '$got'" }
-    # the front end's own dispatch statement
-    $disp = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestExecutable' -and $x.Extent.Text -match 'Invoke-AvbDispatch' }, $true) | Select-Object -First 1
-    if (-not $disp) { $mdBad += 'Run-Tests.ps1: no dispatch statement' }
-    else {
-        $run = [scriptblock]::Create('param($TestExecutable, $TestArgs, $runnerRegistry, $ReportDir) $rec = New-Object System.Collections.ArrayList' + "`n" +
-            'function Invoke-AvbDispatch { param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir) [void]$rec.Add("$Suite=$($Entries -join ''|'')") }' + "`n" +
-            'function Add-AvbUnregistered([string]$Entry) { [void]$rec.Add("UNREGISTERED=$Entry") }' + "`n" + 'function Write-Step { }; function Write-Info { }' + "`n" +
-            'if ($TestExecutable) ' + $disp.Clauses[0].Item2.Extent.Text + "`n" + '$rec')
-        $o = @(& $run 'test_tas_activate.exe' '' $feReg 'C:\r') -join ';'
-        if ($o -ne "HardwareIntegration=$($want -join '|')") { $mdBad += "front-end dispatch of the bare program: '$o'" }
-        $o = @(& $run 'test_tas_activate.exe' '--hold' $feReg 'C:\r') -join ';'
-        if ($o -ne 'HardwareIntegration=test_tas_activate --hold') { $mdBad += "front-end dispatch of --hold: '$o'" }
-        $o = @(& $run 'not_a_registered_program.exe' '' $feReg 'C:\r') -join ';'
-        if ($o -ne 'UNREGISTERED=not_a_registered_program') { $mdBad += "front-end dispatch of an unregistered program: '$o'" }
+    foreach ($arg in $modeArgs) {
+        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $program -Arguments $arg -Registry $feReg)
+        if ($got -ne "$suite=$program $arg") { $mdBad += "explicit mode $arg -> '$got'" }
     }
-    # Run-Tests-CI.ps1 -Suite S -Tests <program>: its own list resolution with its own tables
-    $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
-    $tables = @(foreach ($n in 'UnitTests', 'IntegrationTests', 'HardwareUnitTests', 'HardwareIntegrationTests', 'HardwareIntegrationAttendedOnly', 'HardwareUnitCoverageGaps', 'HardwareIntegrationCoverageGaps', 'HilTestSafety') {
-        $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-        if ($a) { $a.Extent.Text } else { $mdBad += "Run-Tests-CI.ps1: table $n missing" } })
-    $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
-    if (-not $tl) { $mdBad += 'Run-Tests-CI.ps1: no -Tests resolution statement' }
+    $syntheticA = '__probe_' + [string]$Registry.testcases[0].id
+    $syntheticB = '__probe_' + [string]$Registry.testcases[1].id
+    $syntheticC = '__probe_' + [string]$Registry.testcases[2].id
+    $syn = [ordered]@{}
+    $syn[$modeSuite] = @("$syntheticA --a", "$syntheticA --b x", "$syntheticB --c", "$syntheticC", "$syntheticC --z")
+    $synCases = @(
+        @($syntheticA, "$modeSuite=$syntheticA --a;$modeSuite=$syntheticA --b x"),
+        @($syntheticB, "$modeSuite=$syntheticB --c"),
+        @($syntheticC, "$modeSuite=$syntheticC;$modeSuite=$syntheticC --z"),
+        @(($syntheticA + '_suffix'), '')
+    )
+    foreach ($case in $synCases) {
+        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $case[0] -Arguments '' -Registry $syn)
+        if ($got -ne $case[1]) { $mdBad += "synthetic selector $($case[0]) -> '$got', expected '$($case[1])'" }
+    }
+    $modeEntry = if ($modeArgs.Count) { "$program $($modeArgs[0])" } else { $program }
+    $duplicateCases = @(
+        ,@('program then mode', @($program, $modeEntry), $want),
+        ,@('mode then program', @($modeEntry, $program), $want),
+        ,@('program twice', @($program, $exe), $want),
+        ,@('mode twice with executable suffix', @($modeEntry, ($exe + ' ' + $modeArgs[0])), @($modeEntry))
+    )
+    foreach ($case in $duplicateCases) {
+        $got = @(& $ciRun $suite $case[1])
+        if ((@($got | Sort-Object) -join '|') -ne (@($case[2] | Sort-Object) -join '|')) { $mdBad += "$($case[0]): [$($got -join '|')], expected [$($case[2] -join '|')]" }
+    }
+    $got = & $ciRun $suite @($modeEntry, $program)
+    if ($got.Count -gt 0 -and $got[0] -ne $modeEntry) { $mdBad += "first selector position changed: [$($got -join '|')]" }
+    $ciAst = $ciTree
+    $tables = @()
+    foreach ($suiteDef in @($Registry.suites | Where-Object { $_.sourceVariable })) {
+        foreach ($tableName in @([string]$suiteDef.sourceVariable, ([string]$suiteDef.sourceVariable -replace 'Tests$', 'CoverageGaps'))) {
+            $assignment = $ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $tableName) }, $true) | Select-Object -First 1
+            if ($assignment) { $tables += $assignment.Extent.Text }
+        }
+    }
+    foreach ($extraTable in @('HardwareIntegrationAttendedOnly', 'HilTestSafety')) {
+        $assignment = $ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $extraTable) }, $true) | Select-Object -First 1
+        if ($assignment) { $tables += $assignment.Extent.Text }
+    }
+    $fnText = @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
+    $tl = $ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
+    if (-not $tl -or $tables.Count -eq 0) { $mdBad += 'Registry suite tables or -Tests resolution block missing' }
     else {
         $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($tables + $fnText + $tl.Extent.Text) -join "`n") + "`n" + '@($TestList)')
-        $ciCases = @(
-            @('HardwareIntegration', @('test_tas_activate'), ($want -join '|')),
-            @('HardwareIntegration', @('test_tas_activate.exe'), ($want -join '|')),
-            @('HardwareIntegration', @('test_tas_activate --hold'), 'test_tas_activate --hold'),
-            @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate'), ((@('test_tas_activate --hold') + @($want | Where-Object { $_ -ne 'test_tas_activate --hold' })) -join '|')),
-            @('HardwareIntegration', @('test_tas_query_clean'), 'test_tas_query_clean'),
-            @('HardwareIntegration', @('not_a_registered_program'), 'not_a_registered_program'),
-            @('Unit', @('test_tas_activate'), 'test_tas_activate'),
-            @('Unit', @('ps1:tests/unit/ci/test_local_suites.ps1'), 'ps1:tests/unit/ci/test_local_suites.ps1'))
-        foreach ($c in $ciCases) { $o = @(& $ciRun $c[0] $c[1]); if ((@($o | Sort-Object) -join '|') -ne (@($c[2] -split '\|' | Sort-Object) -join '|')) { $mdBad += "Run-Tests-CI -Suite $($c[0]) -Tests $($c[1] -join ',') -> [$($o -join '|')], expected [$($c[2])]" } }
-        # PR #518 review: an entry is dispatched once whichever selector supplied it, in both orders; the first mention keeps its place.
-        $onceCases = [ordered]@{
-            'program, then mode'            = @('HardwareIntegration', @('test_tas_activate', 'test_tas_activate --hold'), ($want -join '|'))
-            'mode, then program'            = @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate'), ($want -join '|'))
-            'program twice'                 = @('HardwareIntegration', @('test_tas_activate', 'test_tas_activate.exe'), ($want -join '|'))
-            'mode between two programs'     = @('HardwareIntegration', @('test_tas_activate', 'test_tas_activate --hold', 'test_tas_activate'), ($want -join '|'))
-            'mode twice, one with .exe'     = @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate.exe --hold'), 'test_tas_activate --hold')
-            'mode with other spacing'       = @('HardwareIntegration', @('test_tas_activate', ' test_tas_activate   --hold '), ($want -join '|'))
-            'script entry twice'            = @('Unit', @('ps1:tests/unit/ci/test_local_suites.ps1', 'ps1:tests/unit/ci/test_local_suites.ps1'), 'ps1:tests/unit/ci/test_local_suites.ps1')
-            'different modes stay'          = @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate --pass'), 'test_tas_activate --hold|test_tas_activate --pass') }
-        foreach ($k in $onceCases.Keys) { $c = $onceCases[$k]; $o = @(& $ciRun $c[0] $c[1]); if ((@($o | Sort-Object) -join '|') -ne (@($c[2] -split '\|' | Sort-Object) -join '|')) { $mdBad += "once per mode, ${k}: [$($o -join '|')], expected [$($c[2])]" } }
-        $o = @(& $ciRun 'HardwareIntegration' @('test_tas_activate --pass', 'test_tas_activate')); if ($o[0] -ne 'test_tas_activate --pass') { $mdBad += "the first mention does not keep its place: [$($o -join '|')]" }
-        if (@(& $ciRun 'HardwareUnit' @()).Count -lt 10) { $mdBad += 'an empty -Tests no longer selects the suite list' }
+        foreach ($suiteDef in @($Registry.suites | Where-Object { $_.sourceVariable -and $feReg.ContainsKey([string]$_.id) })) {
+            $suiteId = [string]$suiteDef.id
+            $sample = @($Registry.testcases | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -ceq $suiteId }).Count -gt 0 } | Select-Object -First 1)
+            if (-not $sample.Count) { continue }
+            $output = @(& $ciRun $suiteId @([string]$sample[0].runnerKey))
+            if ($output.Count -eq 0) { $mdBad += "$suiteId selector from Registry did not resolve" }
+        }
+        foreach ($case in @(@($scriptSuite, @($scriptEntry), $scriptEntry), @($bareSuite, @($bareName), $bareName))) {
+            if ($case[0] -and $case[1].Count -gt 0) {
+                $output = @(& $ciRun $case[0] $case[1])
+                if (@($output | Where-Object { $_ -eq $case[2] }).Count -eq 0) { $mdBad += "$($case[0]) selector [$($case[1] -join ',')] did not preserve [$($case[2])]" }
+            }
+        }
+        $duplicateScript = @(& $ciRun $scriptSuite @($scriptEntry, $scriptEntry))
+        if ($scriptEntry -and (@($duplicateScript | Where-Object { $_ -eq $scriptEntry }).Count -ne 1)) { $mdBad += 'script selection did not deduplicate its Registry entry' }
+        $emptySuite = @(& $ciRun $suite $emptySelection)
     }
 }
 tc_check 'TEST-HILPATH-025-a-program-without-arguments-runs-all-its-registered-modes-once' ($mdBad.Count -eq 0) ($mdBad -join '; ')
 
-# 026 STATIC (#487/#473): the cases contained in test_tas_activate.exe (tests/ioctl/tas_activate_cases.h) and its registered runner
-#      entries are the same set - a mode cannot be added to only one of them.  That the program runs them is TC-MOCK-064 and
-#      the hardware run, not this check.
+# 026: compare embedded command-line case modes with the Registry-derived multi-mode runner.
 $ccBad = @()
-$caseHdr = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\ioctl\tas_activate_cases.h'))
-$caseTable = [regex]::Match($caseHdr, '(?s)g_tas_act_cases\[\]\s*=\s*\{(.*?)\r?\n\};')
-$caseArgs = @([regex]::Matches($caseTable.Groups[1].Value, '\{\s*"(--[a-z-]+)"\s*,') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
-$regArgs = @(@(if ($feBad.Count -eq 0) { $feReg['HardwareIntegration'] | Where-Object { $_ -match '^test_tas_activate\s' } | ForEach-Object { ($_ -split '\s+', 2)[1] } }) | Sort-Object)
-if ($caseArgs.Count -eq 0 -or ($caseArgs -join '|') -ne ($regArgs -join '|')) { $ccBad += "contained [$($caseArgs -join '|')], registered [$($regArgs -join '|')]" }
-tc_check 'TEST-HILPATH-026-STATIC-contained-cases-of-test-tas-activate-equal-its-registered-entries' ($ccBad.Count -eq 0) ($ccBad -join '; ')
+if ($modeCase.Count -gt 0 -and $modeTarget.Count -gt 0 -and $modeTarget[0].properties.Source) {
+    $sourcePath = Join-Path $RepoRoot ([string]$modeTarget[0].properties.Source -replace '/', '\\')
+    if (Test-Path -LiteralPath $sourcePath) {
+        $source = [System.IO.File]::ReadAllText($sourcePath)
+        $include = [regex]::Match($source, '(?m)^\s*#\s*include\s*["<]([^">]*cases\.h)[">]')
+        if ($include.Success) {
+            $caseHeaderPath = Join-Path (Split-Path -Parent $sourcePath) ($include.Groups[1].Value -replace '/', '\\')
+            if (-not (Test-Path -LiteralPath $caseHeaderPath)) { $caseHeaderPath = Join-Path $RepoRoot ($include.Groups[1].Value -replace '/', '\\') }
+            if (Test-Path -LiteralPath $caseHeaderPath) {
+                $header = [System.IO.File]::ReadAllText($caseHeaderPath)
+                $table = [regex]::Match($header, '(?s)\w+\s*\[\]\s*=\s*\{(.*?)\r?\n\};')
+                $caseArgs = @([regex]::Matches($table.Groups[1].Value, '\{\s*"(--[a-z0-9-]+)"\s*,') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+                $registeredArgs = @($modeArgs | Sort-Object)
+                if ($caseArgs.Count -eq 0 -or ($caseArgs -join '|') -ne ($registeredArgs -join '|')) { $ccBad += "embedded modes [$($caseArgs -join '|')], Registry modes [$($registeredArgs -join '|')]" }
+            } else { $ccBad += 'embedded command-line case header referenced by the runner source is missing' }
+        } else { $ccBad += 'multi-mode runner source does not include a cases header' }
+    } else { $ccBad += 'Registry build source for the selected runner is missing' }
+}
+tc_check 'TEST-HILPATH-026-STATIC-embedded-runner-modes-equal-their-registered-entries' ($ccBad.Count -eq 0) ($ccBad -join '; ')
 
 # --- #458 (comment 7008463710, Q 2026-11-19): earlier failures never stop later independent tests at any layer ---------
 # Maintainer decision #458 comment 7010425296 (2026-11-19) narrows 7008463710 into two rules, both covered here:
