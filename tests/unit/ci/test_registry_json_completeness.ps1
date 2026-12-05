@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
 $registryPath = Join-Path $root 'tests\Registry.json'
-$relativeTestPath = $MyInvocation.MyCommand.Path.Substring($root.Length).TrimStart([char[]]@('\\','/')).Replace('\\','/')
+$relativeTestPath = $MyInvocation.MyCommand.Path.Substring($root.Length).TrimStart([char[]]@(92,47)).Replace('\','/')
 $failed = 0; $passed = 0
 function check([string]$id,[bool]$ok,[string]$why) {
     if ($ok) { $script:passed++; Write-Host "PASS $id" }
