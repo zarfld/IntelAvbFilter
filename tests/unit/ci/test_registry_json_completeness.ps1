@@ -58,13 +58,13 @@ $a=assignment $ba 'AllTests';$hashes=@($a.Right.FindAll({param($n)$n -is [System
 foreach($h in $hashes){
  $p=[ordered]@{};foreach($kv in $h.KeyValuePairs){$p[[string]$kv.Item1.Value]=value $kv.Item2}
  if(!$p.Contains('Name')){continue}
- $rec=@($r.buildTargets|Where-Object { [string](getJsonProperty $_ 'id') -ceq [string]$p['Name'] })|Select-Object -First 1
+ $rec=@($r.buildTargets|Where-Object { [string]$_.id -ceq [string]$p['Name'] })|Select-Object -First 1
  if(!$rec){$diff+=("$($p.Name): target missing");continue}
  $expected=@($p.Keys|Sort-Object);$actual=@($rec.properties.PSObject.Properties.Name|Sort-Object)
  if(($expected -join '|') -cne ($actual -join '|')){$diff+=("$($p.Name): property set differs");continue}
  foreach($key in $expected){if((js $p[$key]) -cne (js $rec.properties.$key)){$diff+=("$($p.Name).$key differs")}}
 }
-$ids=@($r.buildTargets|ForEach-Object { [string](getJsonProperty $_ 'id') })
+$ids=@($r.buildTargets|ForEach-Object { [string]$_.id })
 $expectedIds=@($hashes|ForEach-Object { $h=$_; $pair=$h.KeyValuePairs|Where-Object { $_.Item1.Value -eq 'Name' }|Select-Object -First 1; if($pair){[string](value $pair.Item2)} })
 if(($ids|Group-Object|Where-Object Count -gt 1)){$diff+='duplicate build target id'}
 if($ids.Count -ne $expectedIds.Count){$diff+=('build target count differs: source={0}, registry={1}' -f $expectedIds.Count,$ids.Count)}
@@ -75,13 +75,13 @@ check 'all-build-targets-and-all-properties-preserved' ($diff.Count -eq 0) ($dif
 $suites=[ordered]@{Unit='UnitTests';Integration='IntegrationTests';HardwareUnit='HardwareUnitTests';HardwareIntegration='HardwareIntegrationTests'};$sd=@()
 foreach($sid in $suites.Keys){
  $a=assignment $ca $suites[$sid];$expected=@($a.Right.FindAll({param($n)$n -is [System.Management.Automation.Language.StringConstantExpressionAst]},$true)|ForEach-Object Value)
- $actual=@($r.testcases|Where-Object {@($_.suiteMemberships|Where-Object { [string](getJsonProperty $_ 'suiteId') -ceq [string]$sid }).Count -gt 0}|Sort-Object {[int](@($_.suiteMemberships|Where-Object { [string](getJsonProperty $_ 'suiteId') -ceq [string]$sid }|Select-Object -First 1).order)}|ForEach-Object { [string](getJsonProperty $_ 'runnerKey') })
+ $actual=@($r.testcases|Where-Object {@($_.suiteMemberships|Where-Object { [string]$_.suiteId -ceq [string]$sid }).Count -gt 0}|Sort-Object {[int](@($_.suiteMemberships|Where-Object { [string]$_.suiteId -ceq [string]$sid }|Select-Object -First 1).order)}|ForEach-Object { [string]$_.runnerKey })
  if(($expected -join [Environment]::NewLine) -cne ($actual -join [Environment]::NewLine)){$sd+=("$sid suite/order differs")}
 }
 check 'all-ci-executors-remain-in-the-same-suites' ($sd.Count -eq 0) ($sd -join '; ')
 $timeoutSource=Get-Content $ciPath -Raw;$timeoutDiff=@()
 $timeoutDefaults=[ordered]@{Unit=60;Integration=120;All=120;HardwareUnit=300;HardwareIntegration=600}
-foreach($name in $timeoutDefaults.Keys){$m=[regex]::Match($timeoutSource,('(?s)"'+[regex]::Escape($name)+'"\s*\{\s*(\d+)\s*\}'));$suite=@($r.suites|Where-Object { [string](getJsonProperty $_ 'id') -ceq [string]$name })|Select-Object -First 1;if(!$m.Success -or !$suite -or [int]$suite.defaultTimeoutSeconds -ne [int]$m.Groups[1].Value){$timeoutDiff+=("$name default timeout differs")}}
+foreach($name in $timeoutDefaults.Keys){$m=[regex]::Match($timeoutSource,('(?s)"'+[regex]::Escape($name)+'"\s*\{\s*(\d+)\s*\}'));$suite=@($r.suites|Where-Object { [string]$_.id -ceq [string]$name })|Select-Object -First 1;if(!$m.Success -or !$suite -or [int]$suite.defaultTimeoutSeconds -ne [int]$m.Groups[1].Value){$timeoutDiff+=("$name default timeout differs")}}
 check 'suite-timeout-defaults-preserved' ($timeoutDiff.Count -eq 0) ($timeoutDiff -join '; ')
 $argDiff=@()
 foreach($tc in $r.testcases){$head=([string]$tc.runnerKey -split '\s+',2);$expected=@();if($head.Count -gt 1){$expected=@($head[1] -split '\s+')};if((@($tc.arguments)-join '|') -cne ($expected -join '|')){$argDiff+=("$($tc.runnerKey): argument tail differs")}}
@@ -89,14 +89,14 @@ check 'runner-arguments-preserved' ($argDiff.Count -eq 0) ($argDiff -join '; ')
 
 # TDD 3: safety, timeout, coverage-gap, attended-only and artifact classification maps retain every key/value.
 $pd=@();$safe=mapFrom $ca 'HilTestSafety';$fixed=mapFrom $ca 'HilTestTimeoutSeconds'
-foreach($key in $safe.Keys){$x=@($r.executionPolicies|Where-Object { [string](getJsonProperty $_ 'runnerKey') -ceq [string]$key })|Select-Object -First 1;if(!$x -or $x.safetyClass -cne $safe[$key]){$pd+=("$key safety")}}
-foreach($key in $fixed.Keys){$x=@($r.executionPolicies|Where-Object { [string](getJsonProperty $_ 'runnerKey') -ceq [string]$key })|Select-Object -First 1;if(!$x -or [int]$x.fixedTimeoutSeconds -ne [int]$fixed[$key]){$pd+=("$key fixed timeout")}}
+foreach($key in $safe.Keys){$x=@($r.executionPolicies|Where-Object { [string]$_.runnerKey -ceq [string]$key })|Select-Object -First 1;if(!$x -or $x.safetyClass -cne $safe[$key]){$pd+=("$key safety")}}
+foreach($key in $fixed.Keys){$x=@($r.executionPolicies|Where-Object { [string]$_.runnerKey -ceq [string]$key })|Select-Object -First 1;if(!$x -or [int]$x.fixedTimeoutSeconds -ne [int]$fixed[$key]){$pd+=("$key fixed timeout")}}
 $per=mapFrom $ca 'HilTestTimeoutPerAdapter'
-foreach($key in $per.Keys){$x=@($r.executionPolicies|Where-Object { [string](getJsonProperty $_ 'runnerKey') -ceq [string]$key })|Select-Object -First 1;if(!$x -or (js $x.perAdapterTimeout) -cne (js $per[$key])){$pd+=("$key per-adapter timeout")}}
+foreach($key in $per.Keys){$x=@($r.executionPolicies|Where-Object { [string]$_.runnerKey -ceq [string]$key })|Select-Object -First 1;if(!$x -or (js $x.perAdapterTimeout) -cne (js $per[$key])){$pd+=("$key per-adapter timeout")}}
 foreach($spec in @(
  @{name='TestArtifactClassification';list=@($r.artifactClassifications);key='artifactId';val='classification'},
- @{name='HardwareIntegrationCoverageGaps';list=@(($r.suites|Where-Object { [string](getJsonProperty $_ 'id') -ceq 'HardwareIntegration' }).coverageGaps);key='runnerKey';val='reason'},
- @{name='HardwareIntegrationAttendedOnly';list=@(($r.suites|Where-Object { [string](getJsonProperty $_ 'id') -ceq 'HardwareIntegration' }).attendedOnly);key='runnerKey';val='reason'}
+ @{name='HardwareIntegrationCoverageGaps';list=@(($r.suites|Where-Object { [string]$_.id -ceq 'HardwareIntegration' }).coverageGaps);key='runnerKey';val='reason'},
+ @{name='HardwareIntegrationAttendedOnly';list=@(($r.suites|Where-Object { [string]$_.id -ceq 'HardwareIntegration' }).attendedOnly);key='runnerKey';val='reason'}
 )){
  $baseline=mapFrom $ca $spec.name
  foreach($key in $baseline.Keys){$x=@($spec.list|Where-Object { [string](getJsonProperty $_ $spec.key) -ceq [string]$key })|Select-Object -First 1;if(!$x -or [string](getJsonProperty $x $spec.val) -cne [string]$baseline[$key]){$pd+=("$($spec.name): $key")}}
