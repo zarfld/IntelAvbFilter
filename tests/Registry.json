@@ -6976,5 +6976,14 @@
   "notes": [
     "Every original Build-Tests.ps1 target property is retained under buildTargets[].properties using its original PowerShell property name and value.",
     "Runner keys with unresolved artifact mapping remain listed and are not silently excluded."
+  ],
+  "validationChecks": [
+    {
+      "id": "registry-completeness",
+      "script": "tests/unit/ci/test_registry_json_completeness.ps1",
+      "arguments": [],
+      "workflow": ".github/workflows/registry-completeness.yml",
+      "executionContext": "windows-powershell"
+    }
   ]
 }
