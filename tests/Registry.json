@@ -7135,6 +7135,11 @@
       "workflowOnly": "workflow-only",
       "diagnosticArtifactPrefix": "Diagnostic:",
       "offlineSuiteId": "Unit"
-    }
+    },
+    "fullRunSuiteOrder": [
+      "Unit",
+      "HardwareUnit",
+      "HardwareIntegration"
+    ]
   }
 }
