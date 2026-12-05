@@ -542,6 +542,7 @@ foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRu
     $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true)
     if ($d) { . ([scriptblock]::Create($d.Extent.Text)) } else { $feBad += "$fn missing" }
 }
+$feReg = Get-AvbRunnerRegistry
 $modeGroups = @()
 foreach ($testcase in $Registry.testcases) {
     if (-not $testcase.executable -or @($testcase.arguments).Count -eq 0) { continue }
@@ -576,7 +577,6 @@ $diagnosticName = if ($diagnosticArtifact.Count) { [string]$diagnosticArtifact[0
 $knownKeys = @($Registry.testcases | ForEach-Object { [string]$_.runnerKey })
 $unregisteredName = '__unregistered_' + [string]$Registry.testcases[0].id
 if ($feBad.Count -eq 0) {
-    $feReg = Get-AvbRunnerRegistry
     if (-not $modeProbe.Count) { $feBad += 'Registry has no multi-mode runner sample' }
     if (-not $bareCase.Count) { $feBad += 'Registry has no bare executable runner sample' }
     $cases = @()
@@ -611,6 +611,22 @@ tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-
 $mdBad = @()
 $ciTree = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
 $mdGroups = { param($r) if ($r.ContainsKey('Groups')) { @(foreach ($s in $r.Groups.Keys) { "$s=$(@($r.Groups[$s]) -join '|')" }) -join ';' } elseif ($r.Suite) { "$($r.Suite)=$($r.Entry)" } else { '' } }
+$ciTables = @()
+foreach ($suiteDef in @($Registry.suites | Where-Object { $_.sourceVariable })) {
+    foreach ($tableName in @([string]$suiteDef.sourceVariable, ([string]$suiteDef.sourceVariable -replace 'Tests$', 'CoverageGaps'))) {
+        $assignment = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $tableName) }, $true) | Select-Object -First 1
+        if ($assignment) { $ciTables += $assignment.Extent.Text }
+    }
+}
+foreach ($extraTable in @('HardwareIntegrationAttendedOnly', 'HilTestSafety')) {
+    $assignment = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $extraTable) }, $true) | Select-Object -First 1
+    if ($assignment) { $ciTables += $assignment.Extent.Text }
+}
+$ciFn = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
+$ciResolution = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
+if ($ciResolution -and $ciTables.Count -gt 0) {
+    $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($ciTables + $ciFn + $ciResolution.Extent.Text) -join "`n") + "`n" + '@($TestList)')
+} else { $mdBad += 'Registry suite tables or -Tests resolution block missing' }
 if ($feBad.Count -eq 0 -and $modeProbe.Count -gt 0) {
     $suite = $modeSuite; $program = $modeProgram; $exe = $modeExe
     $modeArgs = @($modeEntries | Where-Object { $_ -match ('^' + [regex]::Escape($program) + '\s+') } | ForEach-Object { ($_ -split '\s+', 2)[1] })
@@ -683,8 +699,7 @@ if ($feBad.Count -eq 0 -and $modeProbe.Count -gt 0) {
         }
         $duplicateScript = @(& $ciRun $scriptSuite @($scriptEntry, $scriptEntry))
         if ($scriptEntry -and (@($duplicateScript | Where-Object { $_ -eq $scriptEntry }).Count -ne 1)) { $mdBad += 'script selection did not deduplicate its Registry entry' }
-        $emptySuite = @(& $ciRun $suite $emptySelection)
-    }
+        }
 }
 tc_check 'TEST-HILPATH-025-a-program-without-arguments-runs-all-its-registered-modes-once' ($mdBad.Count -eq 0) ($mdBad -join '; ')
 
