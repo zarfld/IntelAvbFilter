@@ -7141,6 +7141,10 @@
       "Unit",
       "HardwareUnit",
       "HardwareIntegration"
-    ]
+    ],
+    "runnerSelectionProbe": {
+      "issueNumber": 473,
+      "testcaseIdRef": "test_tas_activate --hold"
+    }
   }
 }
