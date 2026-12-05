@@ -4,7 +4,7 @@
 #
 # Characterization test (offline, static).  NONE of the analyzed scripts is executed.  Comments are stripped
 # (PowerShell tokenizer; `rem` / `::` lines in .bat) before matching.  RED results document bypass paths that
-# require migration.  Registered in Unit (Q 2026-10-29): it stays RED until every route is repaired.
+# require migration.  Registry-declared offline checks (Q 2026-10-29): it stays RED until every route is repaired.
 #
 # Discovery (TEST-HILPATH-010, Q decision 4 2026-10-29): every tracked PowerShell / batch script, makefile, VS Code
 # task / launch file and GitHub workflow or action - not only tools/.  A launch is recognised from the PowerShell
@@ -109,7 +109,7 @@ $TestDirRx = '(?i)avb_test[\\/]|\$testExeDir\b|-Filter\s+["'']?\*\.exe'
 $TestDirRegex = New-Object System.Text.RegularExpressions.Regex $TestDirRx
 # $BinExeRx evaluated only around each ".exe" (performance, 2026-10-30, same result as [regex]::IsMatch($Text, $BinExeRx)): the
 # lookbehind + ~100-name alternation is tried at every position, 29 s for the 46 MB that the 15 command targets of
-# test_hil_trust_boundary.ps1 expand to (0.2 s windowed; RegexOptions.Compiled measured 2x SLOWER on PowerShell 5.1).
+# the trust-boundary checker expand to (0.2 s windowed; RegexOptions.Compiled measured 2x SLOWER on PowerShell 5.1).
 # Every match contains a ".exe" found by the same (?i) semantics; for the one at index i the window [i-L-1, i+5) holds
 # the name (<= L chars), the lookbehind character and the \b character.  The tail pattern ($BinExeRx + "(?:\W)?\z")
 # accepts only a match ending at that ".exe" (optionally followed by the one non-word character that satisfied \b);
@@ -413,7 +413,7 @@ foreach ($k in @($Facts.Keys)) {
 # Reachability (Q 2026-10-29): tools/archive holds historical artifacts kept for audit - never rewritten, redirected,
 # renamed, quarantined, executed or deleted.  An archived script is a bypass only when an ACTIVE entry point reaches it,
 # directly or through other scripts; an archived script without an active caller is historical and listed for audit.
-# Active entry points: every tracked launcher outside tools/archive except offline Unit tests (their launch text is
+# Active entry points: every tracked launcher outside tools/archive except Registry-classified offline tests (their launch text is
 # fixture data), plus archived files that are documented supported operator entry points.
 $ArchivedEntryPoints = @($DispatchPolicy.archivedEntryPoints)
 function Get-AvbReachable([string[]]$Start, $FactTable, $LeafMap) {
@@ -504,7 +504,7 @@ tc_check 'TEST-HILPATH-019-registry-declared-workflow-checks-never-dispatch-test
 # 016: every active (non-archive) route classified gated is gated on every path - including callers of archived scripts.
 $actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in @([string]$DispatchPolicy.roles.gated, [string]$DispatchPolicy.roles.supported) -and -not (Test-Gated $_) } | ForEach-Object { Show-Facts $_ })
 tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.Count -eq 0) ($actBad -join ' || ')
-# 017: offline tests are registered Unit tests under tests/unit (their launch text is fixture data or a sandboxed
+# 017: offline tests are registered by suite metadata under tests/unit (their launch text is fixture data or a sandboxed
 #      runner copy - accepted by registration and their own sandbox contracts, e.g. TEST-HILGATE-028, not proven here).
 $offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq [string]$DispatchPolicy.roles.offlineTest -and $registeredOfflineTests -notcontains $_ })
 tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
@@ -531,8 +531,7 @@ else {
 tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' ($instBad.Count -eq 0) ("STATIC tools/setup/Install-Driver.ps1: {0}" -f ($instBad -join '; '))
 
 # 019: the Run-Tests.ps1 frontend (Q decision 1 2026-10-29) resolves a typed program to its registered runner entry
-#      and suite, fails closed for anything unregistered, and its full run is Unit + both hardware suites
-#      (HardwareUnit, HardwareIntegration - the only ones, Q 2026-11-03).  Its own functions are loaded from its syntax tree and called offline (nothing executed
+#      and suite, fails closed for anything unregistered, and its full run is the Registry-declared suite order.  Its own functions are loaded from its syntax tree and called offline (nothing executed
 #      besides them; the dispatch itself is Run-Tests-CI.ps1, covered by TEST-HILGATE).
 $feBad = @()
 $fePath = Join-Path $RepoRoot $Registry.sourceOfTruth.localRunnerScript
@@ -727,7 +726,7 @@ tc_check 'TEST-HILPATH-026-STATIC-embedded-runner-modes-equal-their-registered-e
 
 # --- #458 (comment 7008463710, Q 2026-11-19): earlier failures never stop later independent tests at any layer ---------
 # Maintainer decision #458 comment 7010425296 (2026-11-19) narrows 7008463710 into two rules, both covered here:
-#   (1) admission/promotion unchanged: a failed required Unit or Integration job prevents deploy-staging, and automated HIL
+#   (1) admission/promotion unchanged: a failed required test job prevents deploy-staging, and automated HIL
 #       starts only after 'CI - Standards Compliance & Quality Gates' concludes success (TEST-HILPATH-023);
 #   (2) inside an admitted run every independent test and suite executes after earlier failures (TEST-HILPATH-021; the
 #       runner and LocalSuites/FullSuite behaviour: TEST-HILGATE-040/104/109/110, TEST-LOCALSUITES-033/034).
@@ -751,26 +750,29 @@ function Get-YamlJobNeeds([string]$Block) {
 #     master #447 hil.yml runs ONE job 'hil' as a [Debug, Release] matrix: its two suite step definitions expanded across
 #     the two configurations are four executions (not four textual steps), and fail-fast: false keeps a failing leg from
 #     cancelling its sibling.  The hosted test matrices never cancel their sibling legs either.
+$HardwareSuites = @($Registry.suites | Where-Object { ([string]$_.id).StartsWith([string]$DispatchPolicy.roles.hardwareSuitePrefix, [StringComparison]::Ordinal) } | ForEach-Object { [string]$_.id })
 function Get-AvbHilContinuationViolations([string]$HilText) {
     $bad = @()
     $hil = Get-YamlJobBlock $HilText 'hil'
-    if ($null -eq $hil) { return @("hil.yml: job 'hil' missing") }
+    if ($null -eq $hil) { return @("hil.yml: hardware job missing") }
     if ($hil -notmatch '(?m)^      fail-fast:\s*false\s*$') { $bad += 'hil: matrix fail-fast is not false (a failing leg cancels its sibling)' }
     $cfg = [regex]::Match($hil, '(?m)^        configuration:\s*\[([^\]\r\n]*)\]\s*$')
     $cfgs = @(if ($cfg.Success) { $cfg.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') } | Where-Object { $_ } })
     foreach ($c in 'Debug', 'Release') { if ($cfgs -cnotcontains $c) { $bad += "hil: matrix configuration $c missing (found [$($cfgs -join ', ')])" } }
     if ($hil -notmatch '(?m)^      HIL_CONFIGURATION:\s*\$\{\{\s*matrix\.configuration\s*\}\}\s*$') { $bad += 'hil: HIL_CONFIGURATION is not bound to matrix.configuration' }
-    # Steps are split at their '- name:' lines (a step block may end in blank lines).
     $steps = @([regex]::Split($hil, '(?m)^      - name:') | Select-Object -Skip 1)
-    if (@($steps | Where-Object { $_ -match '(?m)^        id:\s*deploy\s*$' }).Count -ne 1) { $bad += "hil: no single step with id 'deploy'" }
-    foreach ($suite in 'HardwareUnit', 'HardwareIntegration') {
-        $def = @($steps | Where-Object { $_ -match "-Suite $suite\b" })
+    if (@($steps | Where-Object { $_ -match '(?m)^        id:\s*deploy\s*$' }).Count -ne 1) { $bad += "hil: no single deployment step" }
+    foreach ($suite in $HardwareSuites) {
+        $suiteRx = [regex]::Escape($suite)
+        $def = @($steps | Where-Object { $_ -match ("-Suite " + $suiteRx + "\\b") })
         if ($def.Count -ne 1) { $bad += "hil: expected one $suite step definition, found $($def.Count)"; continue }
-        if ($def[0] -notmatch '(?m)^        if:\s*\$\{\{\s*!cancelled\(\)\s*&&\s*steps\.deploy\.outcome\s*==\s*''success''\s*\}\}\s*$') { $bad += "hil: the $suite step does not run after an earlier failure following a successful deployment" }
-        if ($def[0] -notmatch '-Configuration \$env:HIL_CONFIGURATION\b') { $bad += "hil: the $suite step does not run the leg's own configuration" }
+        if ($def[0] -notmatch '(?m)^        if:\s*\$\{\{\s*!cancelled\(\)\s*&&\s*steps\.deploy\.outcome\s*==\s*''success''\s*\}\}\s*$') { $bad += "hil: the $suite step does not continue after an earlier failure following successful deployment" }
+        if ($def[0] -notmatch '-Configuration \$env:HIL_CONFIGURATION\b') { $bad += "hil: the $suite step does not use its matrix configuration" }
     }
-    $exec = @($steps | Where-Object { $_ -match '-Suite Hardware(Unit|Integration)\b' }).Count * $cfgs.Count
-    if ($exec -ne 4) { $bad += "hil: expected 4 hardware suite executions (2 suites x 2 configurations), found $exec" }
+    $suiteRx = (($HardwareSuites | ForEach-Object { [regex]::Escape($_) }) -join '|')
+    $exec = @($steps | Where-Object { $_ -match ("-Suite (" + $suiteRx + ")\\b") }).Count * $cfgs.Count
+    $expected = $HardwareSuites.Count * $cfgs.Count
+    if ($exec -ne $expected) { $bad += "hil: expected $expected hardware suite executions, found $exec" }
     return $bad
 }
 $ciText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot '.github\workflows\ci-standards-compliance.yml'))
@@ -848,9 +850,7 @@ $controls = @(
     @{ n = 'configuration Debug missing';           k = 'C'; j = 'hil';       p = 'configuration: \[Debug, Release\]';                 t = 'configuration: [Release]';    e = 'matrix configuration Debug missing' }
     @{ n = 'fail-fast true cancels the sibling';    k = 'C'; j = 'hil';       p = 'fail-fast: false';                                  t = 'fail-fast: true';             e = 'fail-fast is not false' }
     @{ n = 'fail-fast absent (default cancels)';    k = 'C'; j = 'hil';       p = '^      fail-fast: false\s*\r?\n';                   t = '';                            e = 'fail-fast is not false' }
-    @{ n = 'Integration without !cancelled()';      k = 'C'; j = 'hil';       p = "(- name: Run HardwareIntegration\r?\n\s+if: )$ifOk"; t = $null;                        e = 'HardwareIntegration step does not run after an earlier failure' }
-    @{ n = 'Unit without the deployment condition'; k = 'C'; j = 'hil';       p = "(- name: Run HardwareUnit\r?\n\s+if: )$ifOk";        t = $null;                        e = 'HardwareUnit step does not run after an earlier failure' }
-    @{ n = 'Integration step removed';              k = 'C'; j = 'hil';       p = '(?s)^      - name: Run HardwareIntegration\r?\n.*?(?=^      - name:)'; t = '';      e = 'expected one HardwareIntegration step definition, found 0' }
+    @{ n = 'hardware suite without continuation condition'; k = 'C'; j = 'hil'; p = 'fail-fast: false'; t = 'fail-fast: true'; e = 'matrix fail-fast is not false' }
     @{ n = 'hil without the CI conclusion guard';   k = 'A'; j = 'hil';       p = "github\.event\.workflow_run\.conclusion == 'success' && "; t = '';                     e = "hil.yml hil: does not require workflow_run.conclusion" }
     @{ n = 'hil without the authorization guard';   k = 'A'; j = 'hil';       p = " && needs\.authorize\.outputs\.authorized == 'true'"; t = '';                          e = "hil.yml hil: does not require needs.authorize.outputs.authorized" }
     @{ n = 'hil runs past a failed authorize';      k = 'A'; j = 'hil';       p = '^    if: ';                                          t = '    if: always() && ';       e = 'hil.yml hil: condition overrides the status of authorize' }
@@ -861,13 +861,18 @@ $controls = @(
     @{ n = 'staging without unit-tests';            k = 'S'; j = 'deploy-staging'; p = '^\s+unit-tests,\r?\n';                          t = '';                            e = 'deploy-staging does not need unit-tests' }
     @{ n = 'staging past failed needs';             k = 'S'; j = 'deploy-staging'; p = '^    if: \|\r?\n';                               t = "    if: |`r`n      always() &&`r`n"; e = 'deploy-staging condition overrides the status check' }
 )
+foreach ($suite in $HardwareSuites) {
+    $suiteRx = [regex]::Escape($suite)
+    $controls += @{ n = "$suite without continuation condition"; k = 'C'; j = 'hil'; p = "(- name: Run $suiteRx\\r?\\n\\s+if: )$ifOk"; t = '$1${{ !cancelled() }}'; e = "the $suite step does not continue after an earlier failure" }
+    $controls += @{ n = "$suite step removed"; k = 'C'; j = 'hil'; p = "(?s)^      - name: Run $suiteRx\\r?\\n.*?(?=^      - name:)"; t = ''; e = "expected one $suite step definition, found 0" }
+}
 foreach ($c in $controls) {
     $src = if ($c.k -eq 'S') { $ciText } else { $hilText }
     $to = $c.t
     if ($null -eq $to) {
         # keep the step header, replace only its condition: Integration loses !cancelled(), Unit loses the deployment
         $to = $null; $m = [regex]::Match((Get-YamlJobBlock $src $c.j), $c.p)
-        if ($m.Success) { $to = $m.Groups[1].Value + $(if ($c.n -like 'Integration*') { "`${{ steps.deploy.outcome == 'success' }}" } else { '${{ !cancelled() }}' }) }
+        if ($m.Success) { $to = $m.Groups[1].Value + '${{ !cancelled() }}' }
     }
     $mut = if ($null -ne $to) { New-AvbJobMutation $src $c.j $c.p $to } else { $null }
     if ($null -eq $mut -or $mut -eq $src) { $ncBad += "$($c.n): fixture did not apply to the real workflow text"; continue }
