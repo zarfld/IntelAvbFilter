@@ -5,10 +5,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
-$buildPath = Join-Path $root 'tools\build\Build-Tests.ps1'
-$ciPath = Join-Path $root 'tools\test\Run-Tests-CI.ps1'
-$localPath = Join-Path $root 'tools\test\Run-Tests.ps1'
 $registryPath = Join-Path $root 'tests\Registry.json'
+$relativeTestPath = $MyInvocation.MyCommand.Path.Substring($root.Length).TrimStart([char[]]@('\\','/')).Replace('\\','/')
 $failed = 0; $passed = 0
 function check([string]$id,[bool]$ok,[string]$why) {
     if ($ok) { $script:passed++; Write-Host "PASS $id" }
@@ -53,6 +51,18 @@ if (!(Test-Path $registryPath)) { check 'registry-present' $false $registryPath;
 try {$r=Get-Content $registryPath -Raw|ConvertFrom-Json;$parse=$true}catch{$parse=$false;$parseError=$_.Exception.Message}
 check 'registry-json-parses' $parse $(if($parse){''}else{$parseError})
 if(!$parse){exit 1}
+$registryCheck = @($r.validationChecks | Where-Object { $_.id -ceq 'registry-completeness' })
+$check = $registryCheck | Select-Object -First 1
+$registeredPath = if ($check) { ([string]$check.script).Replace('\\','/') } else { '' }
+check 'validation-check-has-one-registry-path' ($registryCheck.Count -eq 1 -and $registeredPath -ceq $relativeTestPath) ("expected one Registry path for this checker; found $($registryCheck.Count), path='$registeredPath'")
+$buildPath = Join-Path $root ([string]$r.sourceOfTruth.buildScript)
+$ciPath = Join-Path $root ([string]$r.sourceOfTruth.suiteAndPolicyScript)
+$localPath = Join-Path $root ([string]$r.sourceOfTruth.localRunnerScript)
+$workflowPath = if ($check) { Join-Path $root ([string]$check.workflow) } else { $null }
+$workflowText = if ($workflowPath -and (Test-Path -LiteralPath $workflowPath)) { Get-Content -LiteralPath $workflowPath -Raw } else { '' }
+$workflowUsesRegistryPath = $workflowText -match '\$check\.script' -and $workflowText -match '\$check\.arguments' -and
+    $workflowText -match '\$registry\.validationChecks' -and $workflowText -notmatch [regex]::Escape($relativeTestPath)
+check 'workflow-resolves-test-path-and-arguments-from-registry' $workflowUsesRegistryPath 'workflow must resolve the checker and arguments from Registry.json without a second path literal'
 $ba=[System.Management.Automation.Language.Parser]::ParseFile($buildPath,[ref]$null,[ref]$null)
 $ca=[System.Management.Automation.Language.Parser]::ParseFile($ciPath,[ref]$null,[ref]$null)
 
