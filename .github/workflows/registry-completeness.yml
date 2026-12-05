@@ -6,9 +6,7 @@ on:
       - '.github/workflows/registry-completeness.yml'
       - 'tests/Registry.json'
       - 'tests/unit/ci/test_registry_json_completeness.ps1'
-      - 'tools/build/Build-Tests.ps1'
-      - 'tools/test/Run-Tests-CI.ps1'
-      - 'tools/test/Run-Tests.ps1'
+      - 'tools/**'
 
 permissions:
   contents: read
