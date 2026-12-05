@@ -7096,6 +7096,44 @@
         "path": "tools/archive/deprecated/test/issue328_tescase_selections.ps1",
         "classification": "archived-gated"
       }
+    ],
+    "requiredGates": [
+      {
+        "testId": "TEST-HILPATH-000-authoritative-dispatcher-enforces-provenance-and-classification",
+        "path": "tools/test/Run-Tests-CI.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-001-run-tests-ps1-routes-through-the-gates",
+        "path": "tools/test/Run-Tests.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-002-run-tests-elevated-routes-through-the-gates",
+        "path": "tools/test/Run-Tests-Elevated.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-003-driver-benchmark-routes-through-the-gates",
+        "path": "tools/benchmark/Run-DriverBenchmark.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-009-check-system-does-not-execute-test-binaries",
+        "path": "tools/development/Check-System.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-005-deprecated-fullsuite-routes-through-the-gates",
+        "path": "tools/archive/deprecated/FullSuite.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-012-build-and-test-script-routes-through-the-gates",
+        "path": "scripts/build_and_test.ps1"
+      },
+      {
+        "testId": "TEST-HILPATH-013-vscode-tasks-launch-tests-only-through-the-gates",
+        "path": ".vscode/tasks.json"
+      }
+    ],
+    "historicalLaunchers": [
+      "tools/archive/deprecated/test/Quick-Test-Debug.bat",
+      "tools/archive/deprecated/test/Quick-Test-Release.bat"
     ]
   }
 }
