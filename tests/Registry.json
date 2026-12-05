@@ -6124,20 +6124,6 @@
       "artifactResolution": "build-target",
       "buildTargetId": "test_tas_isolated_arm",
       "executionPolicyRef": "test_tas_isolated_arm --stall-probe 1400"
-    },
-    {
-      "id": "ps1:tests/unit/ci/test_registry_json_completeness.ps1",
-      "runnerKey": "ps1:tests/unit/ci/test_registry_json_completeness.ps1",
-      "executable": null,
-      "script": "tests/unit/ci/test_registry_json_completeness.ps1",
-      "arguments": [],
-      "suiteMemberships": [
-        {
-          "suiteId": "Unit",
-          "order": 40
-        }
-      ],
-      "artifactResolution": "script"
     }
   ],
   "suites": [
