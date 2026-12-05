@@ -3,7 +3,8 @@
   "sourceOfTruth": {
     "buildScript": "tools/build/Build-Tests.ps1",
     "suiteAndPolicyScript": "tools/test/Run-Tests-CI.ps1",
-    "definitionSourceRef": "master"
+    "definitionSourceRef": "master",
+    "localRunnerScript": "tools/test/Run-Tests.ps1"
   },
   "buildTargets": [
     {
@@ -6983,7 +6984,118 @@
       "script": "tests/unit/ci/test_registry_json_completeness.ps1",
       "arguments": [],
       "workflow": ".github/workflows/registry-completeness.yml",
-      "executionContext": "windows-powershell"
+      "executionContext": "windows-powershell",
+      "dispatchClassification": "offline-test",
+      "workflowClassification": "gated"
     }
-  ]
+  ],
+  "dispatchPathPolicy": {
+    "authoritativeDispatcher": "tools/test/Run-Tests-CI.ps1",
+    "dispatchScripts": [
+      "tools/test/Run-Tests.ps1",
+      "tools/test/Run-Tests-Elevated.ps1",
+      "tools/test/Run-Tests-CI.ps1"
+    ],
+    "archivedEntryPoints": [
+      "tools/archive/deprecated/LocalSuites.ps1"
+    ],
+    "classifications": [
+      {
+        "path": "tools/test/Run-Tests-CI.ps1",
+        "classification": "supported"
+      },
+      {
+        "path": "tools/test/Run-Tests.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "tools/test/Run-Tests-Elevated.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "tools/benchmark/Run-DriverBenchmark.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "tools/development/Check-System.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "scripts/build_and_test.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": ".vscode/tasks.json",
+        "classification": "gated"
+      },
+      {
+        "path": ".vscode/settings.json",
+        "classification": "gated"
+      },
+      {
+        "path": ".github/workflows/ci-standards-compliance.yml",
+        "classification": "gated"
+      },
+      {
+        "path": ".github/workflows/registry-completeness.yml",
+        "classification": "gated"
+      },
+      {
+        "path": "tests/unit/ci/test_registry_json_completeness.ps1",
+        "classification": "offline-test"
+      },
+      {
+        "path": ".github/workflows/hil.yml",
+        "classification": "gated"
+      },
+      {
+        "path": "tests/integration/ndis_receive/Makefile.mak",
+        "classification": "gated"
+      },
+      {
+        "path": "tests/integration/tx_timestamp/Makefile.mak",
+        "classification": "gated"
+      },
+      {
+        "path": "tools/test/Invoke-AvbTxTimestampProbe.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "tools/test/New-AvbHilBaselineEvidence.ps1",
+        "classification": "gated"
+      },
+      {
+        "path": "tools/archive/deprecated/LocalSuites.ps1",
+        "classification": "archived-gated"
+      },
+      {
+        "path": "tools/archive/deprecated/FullSuite.ps1",
+        "classification": "archived-gated"
+      },
+      {
+        "path": "tools/archive/deprecated/328_diagnostic_run.ps1",
+        "classification": "archived-gated"
+      },
+      {
+        "path": "tools/archive/deprecated/issue_328repro.ps1",
+        "classification": "archived-gated"
+      },
+      {
+        "path": "tools/archive/deprecated/run-check-elevated.ps1",
+        "classification": "archived-gated"
+      },
+      {
+        "path": "tools/archive/deprecated/test/investigation_proc_issue328.ps1",
+        "classification": "archived-gated"
+      },
+      {
+        "path": "tools/archive/deprecated/test/issue328_tescase_selections.ps1",
+        "classification": "archived-gated"
+      }
+    ]
+  }
 }
