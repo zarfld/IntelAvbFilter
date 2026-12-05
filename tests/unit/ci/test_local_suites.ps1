@@ -406,13 +406,15 @@ if ($dlBad.Count -eq 0) {
     $hold = { param([int]$n) $m = [Math]::Max(1, $n); 980 * $m + 5 * $m * ($m - 1) }
     foreach ($n in -1, 0, 1, 3, 9) {
         $b = & $bud 'test_tas_activate' '--hold' $n $(if ($n -eq 3) { '' } else { 'HardwareIntegration' }); if ($b.Seconds -ne (& $hold $n) + 360) { $dlBad += "--hold with $n adapter(s): $($b.Seconds) s, expected $((& $hold $n) + 360) s" }
-        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 4 * 600 + 8 * 60 + 300
+        # #505 (PR #546 review r4791256362): three entries keep the flat 600 s; --phc-hold-control has 1610 s per PHC adapter
+        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 3 * 600 + 1610 * [Math]::Max(1, $n) + 8 * 60 + 300
         foreach ($s in $(if ($n -eq 3) { '', 'HardwareIntegration' } else { 'HardwareIntegration' })) {
             $b = & $bud 'test_tas_activate' '' $n $s
             if ($b.Seconds -ne $all -or @($b.Entries).Count -ne 8) { $dlBad += "bare program (suite '$s') with $n adapter(s): $($b.Seconds) s for $(@($b.Entries).Count) entries, expected $all s for 8" }
         }
     }
-    $b = & $bud 'test_tas_activate.exe' '--phc-hold-control' 3; if ($b.Seconds -ne 960) { $dlBad += "--phc-hold-control: $($b.Seconds) s, expected 960 s" }
+    # #505 (PR #546 review r4791256362): the mode's own registration, 1610 s per PHC adapter, plus the wrapper's 300 s and 60 s per item
+    $b = & $bud 'test_tas_activate.exe' '--phc-hold-control' 3; if ($b.Seconds -ne 3 * 1610 + 360) { $dlBad += "--phc-hold-control: $($b.Seconds) s, expected $(3 * 1610 + 360) s" }
     $b = & $bud 'test_x_not_registered' '' 3; if ($b.Seconds -ne 960 -or -not $b.Note) { $dlBad += "unregistered name: $($b.Seconds) s, note '$($b.Note)'" }
     $b = & $bud 'Test-DebugLevelVerbosity.ps1' '' 3; if (@($b.Entries).Count -ne 1 -or $b.Seconds -lt 960) { $dlBad += "registered script: $($b.Seconds) s for $(@($b.Entries) -join '|')" }
     $hi = & $bud '' '' 3 'HardwareIntegration'; $hu = & $bud '' '' 3 'HardwareUnit'; $full = & $bud '' '' 3 '' $true
