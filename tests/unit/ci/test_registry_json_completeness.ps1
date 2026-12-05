@@ -19,6 +19,9 @@ function assignment($ast,[string]$name) {
     $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $left},$true) | Select-Object -First 1
 }
 function value($n) {
+    if ($n -is [System.Management.Automation.Language.PipelineAst] -and $n.PipelineElements.Count -eq 1 -and $n.PipelineElements[0] -is [System.Management.Automation.Language.CommandExpressionAst]) {
+        return value $n.PipelineElements[0].Expression
+    }
     if ($n -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return $n.Value }
     if ($n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return ([string]$n.Value).Replace('$WdkKmDir',('$' + '{WdkKmDir}')) }
     if ($n -is [System.Management.Automation.Language.ConstantExpressionAst]) { return $n.Value }
