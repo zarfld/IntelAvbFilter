@@ -560,9 +560,12 @@ foreach ($executableCase in $ExecutableCases) {
         if ($matches.Count -gt 1) { $modeGroups += [pscustomobject]@{ Suite = $suite; Executable = $exe; Entries = $matches } }
     }
 }
-$modeProbe = @($modeGroups | Sort-Object { $_.Entries.Count } -Descending | Select-Object -First 1)
-$modeSuite = if ($modeProbe.Count) { [string]$modeProbe[0].Suite } else { '' }
-$modeProgram = if ($modeProbe.Count) { [string]$modeProbe[0].Executable } else { '' }
+$selectionProbeRef = [string]$DispatchPolicy.runnerSelectionProbe.testcaseIdRef
+$selectionProbeCase = @($Registry.testcases | Where-Object { $_.id -ceq $selectionProbeRef } | Select-Object -First 1)
+$modeSuite = if ($selectionProbeCase.Count) { [string]$selectionProbeCase[0].suiteMemberships[0].suiteId } else { '' }
+$modeProgram = if ($selectionProbeCase.Count) { [string]$selectionProbeCase[0].executable } else { '' }
+$modeProbe = @($modeGroups | Where-Object { $_.Suite -ceq $modeSuite -and $_.Executable -ceq $modeProgram } | Select-Object -First 1)
+if (-not $selectionProbeCase.Count -or -not $modeProbe.Count) { $feBad += 'Registry issue-specific runner-selection probe does not resolve' }
 $modeEntries = if ($modeProbe.Count) { @($modeProbe[0].Entries) } else { @() }
 $modeCase = @($ExecutableCases | Where-Object { $_.Case.executable -ceq $modeProgram -and @($_.Case.arguments).Count -gt 0 -and @($_.Case.suiteMemberships | Where-Object { $_.suiteId -ceq $modeSuite }).Count -gt 0 } | Select-Object -First 1 | ForEach-Object { $_.Case })
 $modeTarget = if ($modeCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $modeCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
@@ -613,7 +616,7 @@ if ($feText -notmatch 'PARTIAL / SMOKE') { $feBad += '-Quick not labelled as a p
 if ($feText -match 'Read-Host') { $feBad += 'interactive prompt still present' }
 tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-closed-and-runs-every-suite' ($feBad.Count -eq 0) ($feBad -join '; ')
 
-# Runner-selection evidence is derived from Registry testcases and suite metadata.
+# #473 runner-selection evidence uses the Registry issue reference and derives all modes from Registry testcases. #488 direct-executable behavior remains independently scoped.
 $mdBad = @()
 $ciTree = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
 $mdGroups = { param($r) if ($r.ContainsKey('Groups')) { @(foreach ($s in $r.Groups.Keys) { "$s=$(@($r.Groups[$s]) -join '|')" }) -join ';' } elseif ($r.Suite) { "$($r.Suite)=$($r.Entry)" } else { '' } }
