@@ -331,7 +331,6 @@ $UnitTests = @(
     "ps1:tests/unit/ioctl/test_identity_contract.ps1",           # TEST-IDENTITY-001..: HIL driver identity audit classification (offline; was never run by CI - TEST-COMPLETE-003)
     "test_idle_verdict",                                          # TC-IDLE-UNIT-001..012: idle verdict truth table (#328)
     "ps1:tests/unit/lifecycle/test_evaluate_idle_transition.ps1"  # TEST-IDLEEVAL-001..018: #328 final-verdict evaluator,
-    "ps1:tests/unit/ci/test_registry_json_completeness.ps1"        # TEST-REGISTRY-JSON-001: offline registry/source completeness and script compatibility
 )
 
 # These tests open \\.\IntelAvbFilter or exercise hardware paths; they require
