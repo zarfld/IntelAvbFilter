@@ -428,17 +428,13 @@ Write-Host ""
 foreach ($k in $Inventory.Keys) { Write-Host ("  [INFO] {0}" -f (Show-Facts $k)) -ForegroundColor Yellow }
 Write-Host ""
 
-tc_check 'TEST-HILPATH-000-authoritative-dispatcher-enforces-provenance-and-classification' (Test-Gated 'tools/test/Run-Tests-CI.ps1') (Show-Facts 'tools/test/Run-Tests-CI.ps1')
-tc_check 'TEST-HILPATH-001-run-tests-ps1-routes-through-the-gates' (Test-Gated 'tools/test/Run-Tests.ps1') (Show-Facts 'tools/test/Run-Tests.ps1')
-tc_check 'TEST-HILPATH-002-run-tests-elevated-routes-through-the-gates' (Test-Gated 'tools/test/Run-Tests-Elevated.ps1') (Show-Facts 'tools/test/Run-Tests-Elevated.ps1')
-tc_check 'TEST-HILPATH-003-driver-benchmark-routes-through-the-gates' (Test-Gated 'tools/benchmark/Run-DriverBenchmark.ps1') (Show-Facts 'tools/benchmark/Run-DriverBenchmark.ps1')
-tc_check 'TEST-HILPATH-009-check-system-does-not-execute-test-binaries' (Test-Gated 'tools/development/Check-System.ps1') (Show-Facts 'tools/development/Check-System.ps1')
+foreach ($route in $DispatchPolicy.requiredGates) { tc_check ([string]$route.testId) (Test-Gated ([string]$route.path)) (Show-Facts ([string]$route.path)) }
 # 004: the deprecated quick-test launchers (archived, historical) are no dispatch route: no active entry point reaches
 #      them, or every path through them is gated (Q 2026-10-29: reachability, never modification of the archive).
 $bats = @($DispatchPolicy.historicalLaunchers)
 $batBad = @(foreach ($b in $bats) { if ($Reachable -contains $b -and -not (Test-Gated $b)) { "reachable from an active entry point and not gated: $(Show-Facts $b)" } })
 tc_check 'TEST-HILPATH-004-deprecated-quick-test-launchers-unreachable-or-gated' ($batBad.Count -eq 0) ($batBad -join ' || ')
-tc_check 'TEST-HILPATH-005-deprecated-fullsuite-routes-through-the-gates' (Test-Gated 'tools/archive/deprecated/FullSuite.ps1') (Show-Facts 'tools/archive/deprecated/FullSuite.ps1')
+
 tc_check 'TEST-HILPATH-006-no-full-suite-launcher-bat-reintroduced' (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'Run-Full-Tests.bat'))) 'Run-Full-Tests.bat exists at the repository root'
 
 # 007: every dispatch-capable tracked launcher file that is an active entry point or reachable from one is classified
@@ -473,8 +469,8 @@ if ($fxR -contains 'tools/archive/deprecated/lonely.bat') { $rcBad += 'unreachab
 tc_check 'TEST-HILPATH-020-active-calls-into-archived-scripts-are-detected-directly-and-transitively' ($rcBad.Count -eq 0) ($rcBad -join '; ')
 
 # 012-014: routes found by the repository-wide discovery (2026-10-29).
-tc_check 'TEST-HILPATH-012-build-and-test-script-routes-through-the-gates' (Test-Gated 'scripts/build_and_test.ps1') (Show-Facts 'scripts/build_and_test.ps1')
-tc_check 'TEST-HILPATH-013-vscode-tasks-launch-tests-only-through-the-gates' (Test-Gated '.vscode/tasks.json') (Show-Facts '.vscode/tasks.json')
+
+
 $mk = @('tests/integration/ndis_receive/Makefile.mak', 'tests/integration/tx_timestamp/Makefile.mak')
 tc_check 'TEST-HILPATH-014-makefile-run-targets-route-through-the-gates' (@($mk | Where-Object { -not (Test-Gated $_) }).Count -eq 0) (($mk | ForEach-Object { Show-Facts $_ }) -join ' || ')
 # 015: archived files are never renamed or quarantined (Q 2026-10-29: tools/archive is a historical record, kept as is).
@@ -514,7 +510,7 @@ tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' 
 #      (HardwareUnit, HardwareIntegration - the only ones, Q 2026-11-03).  Its own functions are loaded from its syntax tree and called offline (nothing executed
 #      besides them; the dispatch itself is Run-Tests-CI.ps1, covered by TEST-HILGATE).
 $feBad = @()
-$fePath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
+$fePath = Join-Path $RepoRoot $Registry.sourceOfTruth.localRunnerScript
 $feAst = [System.Management.Automation.Language.Parser]::ParseFile($fePath, [ref]$null, [ref]$null)
 $runCi = Join-Path $RepoRoot $Registry.sourceOfTruth.suiteAndPolicyScript; $repoRoot = $RepoRoot
 foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRunnerEntry') {
@@ -787,7 +783,7 @@ tc_check 'TEST-HILPATH-024-negative-controls-reject-missing-configurations-sibli
 
 # 022 STATIC: Run-Tests.ps1 (needs elevation, so it is not executed offline) records a failed precondition check or a
 #     missing/empty test directory and still dispatches every suite; the only exit before dispatch is the elevation check.
-$rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), [ref]$null, [ref]$null)
+$rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot $Registry.sourceOfTruth.localRunnerScript), [ref]$null, [ref]$null)
 $dispatchAt = $rtAst.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$ReportDir' }, $true)
 $earlyExits = @(if ($dispatchAt) { $rtAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.ExitStatementAst] -and $x.Extent.StartOffset -lt $dispatchAt.Extent.StartOffset }, $true) })
 $rtBad = @()
