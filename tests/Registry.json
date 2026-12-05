@@ -4,7 +4,8 @@
     "buildScript": "tools/build/Build-Tests.ps1",
     "suiteAndPolicyScript": "tools/test/Run-Tests-CI.ps1",
     "definitionSourceRef": "master",
-    "localRunnerScript": "tools/test/Run-Tests.ps1"
+    "localRunnerScript": "tools/test/Run-Tests.ps1",
+    "elevatedRunnerScript": "tools/test/Run-Tests-Elevated.ps1"
   },
   "buildTargets": [
     {
@@ -6990,7 +6991,6 @@
     }
   ],
   "dispatchPathPolicy": {
-    "authoritativeDispatcher": "tools/test/Run-Tests-CI.ps1",
     "dispatchScripts": [
       "tools/test/Run-Tests.ps1",
       "tools/test/Run-Tests-Elevated.ps1",
@@ -7039,14 +7039,6 @@
       {
         "path": ".github/workflows/ci-standards-compliance.yml",
         "classification": "gated"
-      },
-      {
-        "path": ".github/workflows/registry-completeness.yml",
-        "classification": "gated"
-      },
-      {
-        "path": "tests/unit/ci/test_registry_json_completeness.ps1",
-        "classification": "offline-test"
       },
       {
         "path": ".github/workflows/hil.yml",
