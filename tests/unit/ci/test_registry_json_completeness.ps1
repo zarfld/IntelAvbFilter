@@ -67,6 +67,10 @@ foreach($sid in $suites.Keys){
  if(($expected -join [Environment]::NewLine) -cne ($actual -join [Environment]::NewLine)){$sd+=("$sid suite/order differs")}
 }
 check 'all-ci-executors-remain-in-the-same-suites' ($sd.Count -eq 0) ($sd -join '; ')
+$timeoutSource=Get-Content $ciPath -Raw;$timeoutDiff=@()
+$timeoutDefaults=[ordered]@{Unit=60;Integration=120;All=120;HardwareUnit=300;HardwareIntegration=600}
+foreach($name in $timeoutDefaults.Keys){$m=[regex]::Match($timeoutSource,('(?s)"'+[regex]::Escape($name)+'"\s*\{\s*(\d+)\s*\}'));$suite=@($r.suites|Where-Object id -CEQ $name)|Select-Object -First 1;if(!$m.Success -or !$suite -or [int]$suite.defaultTimeoutSeconds -ne [int]$m.Groups[1].Value){$timeoutDiff+=("$name default timeout differs")}}
+check 'suite-timeout-defaults-preserved' ($timeoutDiff.Count -eq 0) ($timeoutDiff -join '; ')
 $argDiff=@()
 foreach($tc in $r.testcases){$head=([string]$tc.runnerKey -split '\s+',2);$expected=@();if($head.Count -gt 1){$expected=@($head[1] -split '\s+')};if((@($tc.arguments)-join '|') -cne ($expected -join '|')){$argDiff+=("$($tc.runnerKey): argument tail differs")}}
 check 'runner-arguments-preserved' ($argDiff.Count -eq 0) ($argDiff -join '; ')
