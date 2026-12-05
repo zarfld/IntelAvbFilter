@@ -7126,6 +7126,15 @@
     "historicalLaunchers": [
       "tools/archive/deprecated/test/Quick-Test-Debug.bat",
       "tools/archive/deprecated/test/Quick-Test-Release.bat"
-    ]
+    ],
+    "roles": {
+      "supported": "supported",
+      "gated": "gated",
+      "archivedGated": "archived-gated",
+      "offlineTest": "offline-test",
+      "workflowOnly": "workflow-only",
+      "diagnosticArtifactPrefix": "Diagnostic:",
+      "offlineSuiteId": "Unit"
+    }
   }
 }
