@@ -3451,6 +3451,8 @@ static void holdctl_print(const char *label, LONG st, DWORD info, const AVB_DEBU
 /* Test-owned restoration evidence: the version-1 register snapshot of the bound adapter (#456) and a PHC/QPC pair. The PHC is
  * a running clock, so its restoration is judged as continuity against wall time, never from the sum of the steps sent */
 #define HOLDCTL_PHC_TOLERANCE_NS (1000000LL)   /* 1 ms: detects a lost step back or a reseed, not residual offsets of a few us */
+#define HOLDCTL_IDLE_CONTROL_MS  2000u         /* #505 r11: the idle control, about as long as the CLEANUP span (1.7-1.9 s on hardware) */
+#define HOLDCTL_RUN_PROBE_MS     50u           /* #505 r11: the V2 running probe of the pre-state, as the GET_TIMESTAMP probe */
 
 typedef struct {
     BOOL snap_ok;
@@ -3627,6 +3629,18 @@ static const char *holdctl_src_name(const HOLDCTL_HWREAD *r)
     case AVB_PHC_SOURCE_UNAVAILABLE:      return "UNAVAILABLE";
     default:                              return "UNKNOWN";
     }
+}
+
+/* #505 r11: wall time between two V2 samples (QPC bracket centres, ns) and the half-width of that difference */
+static double holdctl_hw_wall_ns(const HOLDCTL_HWREAD *a, const HOLDCTL_HWREAD *b, double *half_ns)
+{
+    LARGE_INTEGER f;
+
+    QueryPerformanceFrequency(&f);
+    if (half_ns != NULL) {
+        *half_ns = ((double)(a->q1 - a->q0) + (double)(b->q1 - b->q0)) / 2.0 * 1e9 / (double)f.QuadPart;
+    }
+    return ((double)(b->q0 + b->q1) - (double)(a->q0 + a->q1)) / 2.0 * 1e9 / (double)f.QuadPart;
 }
 
 typedef struct {
@@ -5837,6 +5851,8 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     BOOL armed_ok = FALSE;
     const avb_u32 HOLD_MS = 400u;
     HOLDCTL_STATE pre;
+    HOLDCTL_HWREAD pre_hw, pre_hw2;   /* #505 r11: the pre-state PHC as V2 samples with their source, HOLDCTL_RUN_PROBE_MS apart */
+    BOOL pre_hw_running = FALSE;
     HOLDCTL_DIAG diag;   /* #505 I226 drift diagnosis: evidence only, no verdict */
     OWNED_WORKER held;   /* the held reseed; owned until its completion is established */
     static const char *const outstanding_why = "the held PHC_OFFSET_ADJUST has not completed: another PHC operation would race with it, "
@@ -5878,9 +5894,46 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
             return;
         }
     }
+    {   /* #505 r11 idle control, evidence only (no verdict): the same register snapshot and V2 PHC sample, HOLDCTL_IDLE_CONTROL_MS apart
+         * with no action of this test in between, before its pre-state. A change the CLEANUP line reports can be set against what changes
+         * here without the test; agreement or disagreement is an observation, not a cause */
+        HOLDCTL_STATE i0, i1;
+        HOLDCTL_HWREAD h0, h1;
+        unsigned icmp = 0, ina = 0, ium = 0;
+        int idiff;
+
+        holdctl_capture(hc, &i0, FALSE);
+        holdctl_hwread(hc, &h0);
+        Sleep(HOLDCTL_IDLE_CONTROL_MS);
+        holdctl_capture(hc, &i1, FALSE);
+        holdctl_hwread(hc, &h1);
+        printf("    [EVIDENCE] idle control: %u ms without any action of this test; register differences follow\n", HOLDCTL_IDLE_CONTROL_MS);
+        idiff = holdctl_regs_differing(&i0, &i1, &icmp, &ina, &ium);
+        printf("    [EVIDENCE] idle control: %d of %u compared snapshot registers differ, %u unmeasured, %u not applicable; GET_TIMESTAMP (no "
+               "source) %lld -> %lld; V2 %s -> %s", idiff, icmp, ium, ina, i0.phc, i1.phc, holdctl_src_name(&h0), holdctl_src_name(&h1));
+        if (holdctl_hw(&h0) && holdctl_hw(&h1)) {
+            double half, wall = holdctl_hw_wall_ns(&h0, &h1, &half), drift = (double)(h1.phc - h0.phc) - wall;
+            printf(": PHC change %lld ns over wall %.0f ns +-%.0f ns, drift %+.0f ns (%.1f ppm)\n", h1.phc - h0.phc, wall, half, drift,
+                   wall > 0.0 ? drift / wall * 1e6 : 0.0);
+        } else {
+            printf(": PHC drift not measured (a sample is not REGISTER_DERIVED)\n");
+        }
+    }
     holdctl_capture(hc, &pre, TRUE);   /* test-owned pre-state for CLEANUP: register snapshot, a PHC/QPC pair and the PHC rate */
+    /* #505 r11: the PHC of the CLEANUP judgement, as V2 samples with their source (the rule of the CMP_* lines since r3): GET_TIMESTAMP
+     * reports no source, and on the I219 it gave wall-clock-fallback values (100 ns grid) and register values within one anchor */
+    holdctl_hwread(hc, &pre_hw);
+    Sleep(HOLDCTL_RUN_PROBE_MS);
+    holdctl_hwread(hc, &pre_hw2);
+    if (holdctl_hw(&pre_hw) && holdctl_hw(&pre_hw2)) {
+        pre_hw_running = (double)(pre_hw2.phc - pre_hw.phc) > holdctl_hw_wall_ns(&pre_hw, &pre_hw2, NULL) / 2.0;
+    }
     printf("    [EVIDENCE] pre-state: snapshot %s, PHC %s (%lld), PHC %s\n", pre.snap_ok ? "read" : "NOT read", pre.phc_ok ? "read" : "NOT read",
            pre.phc, pre.phc_running ? "running" : "NOT running (judged as unchanged, not as continuous)");
+    printf("    [EVIDENCE] pre-state V2: %s %lld -> %s %lld over %u ms: hardware PHC %s\n", holdctl_src_name(&pre_hw), pre_hw.phc,
+           holdctl_src_name(&pre_hw2), pre_hw2.phc, HOLDCTL_RUN_PROBE_MS,
+           !(holdctl_hw(&pre_hw) && holdctl_hw(&pre_hw2)) ? "not observable (a sample is not REGISTER_DERIVED)"
+           : (pre_hw_running ? "running" : "NOT running (judged as unchanged, not as continuous)"));
     ZeroMemory(&diag, sizeof(diag));
     printf("    [DIAG] PHC drift diagnosis (#505 plan): anchors of 3 GET_CLOCK_CONFIG + 3 GET_TIMESTAMP reads on this bound handle; neither "
            "reply reports a software fallback; each anchor also takes one V2 cross-timestamp that reports its own sample's source; the extra "
@@ -6176,6 +6229,8 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         const BOOL unsettled = holdctl_outstanding(&held, HOLDCTL_WORKER_MS, &net_ns);
         LONG stq;
         HOLDCTL_STATE post;
+        HOLDCTL_HWREAD post_hw;
+        BOOL hw_pair;
         TAS_ACT_PHC_FACT phc;
         long long wall_ns = 0;
         LARGE_INTEGER freq;
@@ -6208,13 +6263,22 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
             printf("    [EVIDENCE] TRGTTIML0/H0 not restored: a PHC_OFFSET_ADJUST of this test may still be running and change them again\n");
         }
         holdctl_capture(hc, &post, FALSE);
+        holdctl_hwread(hc, &post_hw);   /* #505 r11 */
         differing = holdctl_regs_differing(&pre, &post, &compared, &not_applicable, &unmeasured_regs);
         QueryPerformanceFrequency(&freq);
         wall_ns = (long long)((double)(post.qpc.QuadPart - pre.qpc.QuadPart) * 1e9 / (double)freq.QuadPart);
-        /* A running PHC must stay continuous against wall time; a PHC that was not running before (e.g. #389) must be unchanged */
-        phc = tas_act_phc(pre.phc_ok && post.phc_ok, post.phc - pre.phc, pre.phc_running ? wall_ns : 0, HOLDCTL_PHC_TOLERANCE_NS);
-        printf("    [EVIDENCE] PHC across the test: %s (before=%lld after=%lld wallNs=%lld drift=%lld ns, tolerance %lld ns)\n",
-               tas_act_phc_name(phc), pre.phc, post.phc, wall_ns, (post.phc - pre.phc) - wall_ns, (long long)HOLDCTL_PHC_TOLERANCE_NS);
+        printf("    [EVIDENCE] GET_TIMESTAMP across the test (no source; not judged): before=%lld after=%lld wallNs=%lld drift=%lld ns\n", pre.phc,
+               post.phc, wall_ns, (post.phc - pre.phc) - wall_ns);
+        /* A running PHC must stay continuous against wall time; a PHC that was not running before (e.g. #389) must be unchanged.
+         * #505 r11: judged only from V2 samples that are REGISTER_DERIVED before (both probe samples) and after; otherwise the hardware
+         * PHC is not measured (INCONCLUSIVE, never PASS). Tolerance and rule are unchanged */
+        hw_pair = holdctl_hw(&pre_hw) && holdctl_hw(&pre_hw2) && holdctl_hw(&post_hw);
+        wall_ns = hw_pair ? (long long)holdctl_hw_wall_ns(&pre_hw, &post_hw, NULL) : 0;
+        phc = tas_act_phc(hw_pair, post_hw.phc - pre_hw.phc, pre_hw_running ? wall_ns : 0, HOLDCTL_PHC_TOLERANCE_NS);
+        printf("    [EVIDENCE] PHC across the test: %s (V2 %s/%s before=%lld after=%lld wallNs=%lld drift=%lld ns, %s, tolerance %lld ns)\n",
+               tas_act_phc_name(phc), holdctl_src_name(&pre_hw), holdctl_src_name(&post_hw), pre_hw.phc, post_hw.phc, wall_ns,
+               (post_hw.phc - pre_hw.phc) - wall_ns, pre_hw_running ? "running" : "not running: judged as unchanged",
+               (long long)HOLDCTL_PHC_TOLERANCE_NS);
 
         why[0] = '\0';
         if (unsettled) {
