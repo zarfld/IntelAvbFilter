@@ -381,6 +381,10 @@ $Inventory = [ordered]@{}
 foreach ($classification in $DispatchPolicy.classifications) {
     $Inventory[[string]$classification.path] = [string]$classification.classification
 }
+foreach ($check in $Registry.validationChecks) {
+    if ($check.script -and $check.dispatchClassification) { $Inventory[[string]$check.script] = [string]$check.dispatchClassification }
+    if ($check.workflow -and $check.workflowClassification) { $Inventory[[string]$check.workflow] = [string]$check.workflowClassification }
+}
 $unitEntries = @()
 foreach ($testcase in $Registry.testcases) {
     if ($testcase.script -and @($testcase.suiteMemberships | Where-Object { $_.suiteId -ceq 'Unit' }).Count -gt 0) {
@@ -512,7 +516,7 @@ tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' 
 $feBad = @()
 $fePath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
 $feAst = [System.Management.Automation.Language.Parser]::ParseFile($fePath, [ref]$null, [ref]$null)
-$runCi = Join-Path $RepoRoot $DispatchPolicy.authoritativeDispatcher; $repoRoot = $RepoRoot
+$runCi = Join-Path $RepoRoot $Registry.sourceOfTruth.suiteAndPolicyScript; $repoRoot = $RepoRoot
 foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRunnerEntry') {
     $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true)
     if ($d) { . ([scriptblock]::Create($d.Extent.Text)) } else { $feBad += "$fn missing" }
