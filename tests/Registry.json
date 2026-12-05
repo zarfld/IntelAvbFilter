@@ -596,9 +596,7 @@
         "Output": "ptp_bringup_fixed.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: PTP Bringup Fixed",
-        "Disabled": {
-          "$powershellExpression": "$true  # Empty file, needs implementation"
-        }
+        "Disabled": "$true  # Empty file, needs implementation"
       }
     },
     {
@@ -610,9 +608,7 @@
         "Output": "target_time_test.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: Target Time Test",
-        "Disabled": {
-          "$powershellExpression": "$true  # Needs update: AVB_CLOCK_CONFIG.systim is now u64"
-        }
+        "Disabled": "$true  # Needs update: AVB_CLOCK_CONFIG.systim is now u64"
       }
     },
     {
@@ -646,9 +642,7 @@
         "Output": "avb_test_actual.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Test (Actual)",
-        "Disabled": {
-          "$powershellExpression": "$true  # Kernel-mode placeholder (precomp.h)"
-        }
+        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
       }
     },
     {
@@ -660,9 +654,7 @@
         "Output": "avb_test_app.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Test App",
-        "Disabled": {
-          "$powershellExpression": "$true  # Kernel-mode placeholder (precomp.h)"
-        }
+        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
       }
     },
     {
@@ -674,9 +666,7 @@
         "Output": "avb_test_standalone.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Test (Standalone)",
-        "Disabled": {
-          "$powershellExpression": "$true  # Kernel-mode placeholder (precomp.h)"
-        }
+        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
       }
     },
     {
@@ -688,9 +678,7 @@
         "Output": "AvbIntegrationTests.exe",
         "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
         "Description": "Integration: AVB Integration Test Suite",
-        "Disabled": {
-          "$powershellExpression": "$true  # Kernel-mode placeholder (precomp.h)"
-        }
+        "Disabled": "$true  # Kernel-mode placeholder (precomp.h)"
       }
     },
     {
@@ -3466,7 +3454,8 @@
           "order": 20
         }
       ],
-      "artifactResolution": "script"
+      "artifactResolution": "script",
+      "executionPolicyRef": "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1"
     },
     {
       "id": "ps1:tests/unit/ci/test_hil_binary_provenance.ps1",
@@ -3634,7 +3623,8 @@
           "order": 32
         }
       ],
-      "artifactResolution": "script"
+      "artifactResolution": "script",
+      "executionPolicyRef": "ps1:tests/unit/ci/test_ci_driver_deploy.ps1"
     },
     {
       "id": "ps1:tests/unit/ci/test_agent_testing_guidance.ps1",
@@ -6166,8 +6156,46 @@
       "id": "HardwareIntegration",
       "sourceVariable": "HardwareIntegrationTests",
       "defaultTimeoutSeconds": 600,
-      "coverageGaps": [],
-      "attendedOnly": []
+      "coverageGaps": [
+        {
+          "runnerKey": "test_vv_corr_001_stability",
+          "reason": "ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-21 - VV-CORR-001 requires a 24-hour run, default --hours 24; no long-duration HIL lane exists and shortening the run would change its acceptance criterion; #317 Track E"
+        },
+        {
+          "runnerKey": "test_s3_sleep_wake",
+          "reason": "Unsafe: TC-S3-002 calls SetSuspendState, host S3 transition; no unattended wake facility such as an RTC wake timer or remote power control, and no recovery path if the host does not resume"
+        },
+        {
+          "runnerKey": "test_hot_plug",
+          "reason": "Unsafe: only its NIC disable/enable part is not executed - TC-PNP-003 and TC-PNP-004 need the external device-manager tool, which is not in PATH on the HIL host, and the test reports that as SKIP; the entry itself runs in HardwareUnit, where TC-PNP-001, TC-PNP-002 and TC-PNP-005 execute, LocalSuites_20261202_073326; #262; this gap closes when the disable/enable part executes with bounded recovery and a final-state check of the testcase itself; the NIC may carry the host network connection, which is not a reason to withhold it, per #463"
+        },
+        {
+          "runnerKey": "test_device_idle_regression",
+          "reason": "ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-29 - TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window and never triggers one itself, so unattended it can only end INCONCLUSIVE; needs an attended lane or an automated idle trigger, final verdict by Evaluate-IdleTransition.ps1, #328"
+        },
+        {
+          "runnerKey": "taef_tests",
+          "reason": "Mutating: SET_TIMESTAMP and INIT_DEVICE, not target-aware; AvbTaefTests.dll is a TAEF module that needs the te.exe host, which this runner does not provide, and it is built only when the TAEF SDK is present"
+        },
+        {
+          "runnerKey": "integration_suite",
+          "reason": "Mutating: SET_TIMESTAMP and INIT_DEVICE, not target-aware; tests/integration/Makefile.mak links AvbIntegrationTests.exe into build\\tests\\integration, outside the runner test directory, and Build-Tests declares no Output for it"
+        },
+        {
+          "runnerKey": "target_time_test",
+          "reason": "Mutating: SET_TARGET_TIME, not target-aware; build target Disabled because the source predates the 64-bit AVB_CLOCK_CONFIG.systim and must be updated before it can run"
+        }
+      ],
+      "attendedOnly": [
+        {
+          "runnerKey": "test_ptp_phc_stability --case UT-CORR-005",
+          "reason": "Mutating:Target: SET_TIMESTAMP 1 ms plus restore; UT-CORR-009 split into test_ptp_phc_lifecycle 2026-10-22, TEST-HILSUITE-REAL-003; attended runs only until UT-CORR-005 is hardware-verified, decision B"
+        },
+        {
+          "runnerKey": "test_ptp_phc_stability --case UT-CORR-006",
+          "reason": "Mutating:Target: ADJUST_FREQUENCY +1 ns plus restore; UT-CORR-009 split into test_ptp_phc_lifecycle 2026-10-22, TEST-HILSUITE-REAL-003; attended runs only until UT-CORR-006 is hardware-verified, decision B"
+        }
+      ]
     }
   ],
   "executionPolicies": [
@@ -6193,7 +6221,8 @@
     },
     {
       "runnerKey": "test_atdecc_aen_protocol",
-      "safetyClass": "ReadOnly"
+      "safetyClass": "ReadOnly",
+      "fixedTimeoutSeconds": 420
     },
     {
       "runnerKey": "test_ioctl_version",
@@ -6577,39 +6606,66 @@
     },
     {
       "runnerKey": "test_tas_isolated_arm",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "480; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_isolated_arm --armed-period-ms 200",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "480; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_isolated_arm --stall-probe 64",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "480; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_isolated_arm --stall-probe 512",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "480; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_isolated_arm --stall-probe 1400",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "480; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_activate --hold",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "980; PerOtherAdapterSeconds = 5"
+      }
     },
     {
       "runnerKey": "test_tas_activate --pass",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "980; PerOtherAdapterSeconds = 5"
+      }
     },
     {
       "runnerKey": "test_tas_activate --fault",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "980; PerOtherAdapterSeconds = 5"
+      }
     },
     {
       "runnerKey": "test_tas_activate --fault-versioned",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "1960; PerOtherAdapterSeconds = 10"
+      }
     },
     {
       "runnerKey": "test_tas_activate --phc-hold-control",
@@ -6629,35 +6685,59 @@
     },
     {
       "runnerKey": "test_tas_query_clean",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "560; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_query_clean --hw-verified",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "560; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_query_clean --tiers-unbound",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "560; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_query_clean --invalid",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "935; PerOtherAdapterSeconds = 335"
+      }
     },
     {
       "runnerKey": "test_tas_query_clean --restore",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": "560; MaxAdapters = 8"
+      }
     },
     {
       "runnerKey": "test_tas_query_clean --link-speed",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": 560
+      }
     },
     {
       "runnerKey": "test_dev_lifecycle --init-retry-fault",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": 1220
+      }
     },
     {
       "runnerKey": "test_dev_lifecycle --init-concurrent",
-      "safetyClass": "Unsafe"
+      "safetyClass": "Unsafe",
+      "perAdapterTimeout": {
+        "Seconds": 1130
+      }
     },
     {
       "runnerKey": "test_dev_lifecycle --init-contract",
@@ -6794,9 +6874,50 @@
     {
       "runnerKey": "test_control_device_lifecycle",
       "safetyClass": "Unsafe"
+    },
+    {
+      "runnerKey": "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1",
+      "fixedTimeoutSeconds": 750
+    },
+    {
+      "runnerKey": "ps1:tests/unit/ci/test_ci_driver_deploy.ps1",
+      "fixedTimeoutSeconds": 180
     }
   ],
-  "artifactClassifications": [],
+  "artifactClassifications": [
+    {
+      "artifactId": "tas_gate_investigation",
+      "classification": "Diagnostic: exploratory register investigation for #328 through the generic Debug-only WRITE_REGISTER; operator-started, LOCAL_DIAGNOSTIC evidence, never a suite entry; findings move to a dedicated IOCTL verified by hardware TDD"
+    },
+    {
+      "artifactId": "quick_diagnostics",
+      "classification": "Diagnostic: never opens the driver; runs wmic PnP queries and ping 8.8.8.8, prints them and always returns 0 - no verdict, manual triage only"
+    },
+    {
+      "artifactId": "intel_avb_diagnostics",
+      "classification": "Diagnostic: informational by its own contract, main always returns 0 whatever it finds; no state-changing IOCTL; pings 8.8.8.8 - manual triage only"
+    },
+    {
+      "artifactId": "avb_test_actual",
+      "classification": "Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it"
+    },
+    {
+      "artifactId": "avb_test_app",
+      "classification": "Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it"
+    },
+    {
+      "artifactId": "avb_test_standalone",
+      "classification": "Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it"
+    },
+    {
+      "artifactId": "AvbIntegrationTests",
+      "classification": "Obsolete: evidence - tests/integration/AvbIntegrationTests.c is a 7-line kernel-mode placeholder (no main), Build-Tests target Disabled, no other consumer; the real suite AvbIntegrationTests.cpp is the integration_suite target"
+    },
+    {
+      "artifactId": "ptp_bringup_fixed",
+      "classification": "Obsolete: evidence - tests/integration/ptp/ptp_bringup_fixed.c is 0 bytes, Build-Tests target Disabled, no other consumer"
+    }
+  ],
   "informationalSets": [
     {
       "id": "HardwareDependentTests",
@@ -6839,7 +6960,7 @@
     }
   },
   "notes": [
-    "Every original Build-Tests.ps1 target property is retained under buildTargets[].properties using its original PowerShell key.",
-    "Artifact resolution is recorded separately from execution membership; unresolved runner entries remain present and are not silently excluded."
+    "Every original Build-Tests.ps1 target property is retained under buildTargets[].properties using its original PowerShell property name and value.",
+    "Runner keys with unresolved artifact mapping remain listed and are not silently excluded."
   ]
 }
