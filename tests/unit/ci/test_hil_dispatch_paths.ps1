@@ -32,6 +32,9 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
+$registryPath = Join-Path $RepoRoot 'tests\Registry.json'
+$Registry = Get-Content -LiteralPath $registryPath -Raw | ConvertFrom-Json
+$DispatchPolicy = $Registry.dispatchPathPolicy
 
 $total = 0; $passed = 0; $failed = 0
 function tc_pass { param([string]$n) $script:total++; $script:passed++; Write-Host ("  [PASS] {0}" -f $n) -ForegroundColor Green }
@@ -74,7 +77,7 @@ function Get-CodeText([string]$Path) {
 $ExecRx = '&\s*\$testPath\b|&\s*\$testExe\b|&\s*\$\w+\s*\.\s*FullName\b|"%TEST_EXE%"|&\s*\$exePath\b|Start-Process\s+[^\r\n]*\$exePath'
 # Enumerating every *.exe counts only together with executing enumerated items (listing them is harmless).
 $EnumAllRx = '(?s)Get-ChildItem\s+[^\r\n]*-Filter\s+"?\*\.exe"?(?=[\s)]|$).*&\s*\$\w+\s*\.\s*FullName\b'
-$DispatchScripts = @('Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Run-Tests-CI.ps1')
+$DispatchScripts = @($DispatchPolicy.dispatchScripts | ForEach-Object { [System.IO.Path]::GetFileName([string]$_) })
 # Delegation = a dispatch-script name inside an actual command (invocation, Join-Path, Start-Process, ...),
 # not inside a message (Write-*/Out-*) or a throw statement.  .bat: any non-comment mention.
 function Get-DelegationTargets([string]$Path) {
@@ -91,25 +94,12 @@ function Get-DelegationTargets([string]$Path) {
 # ---------------------------------------------------------------------------------------------------------
 # Test-program identity (Build-Tests names and outputs; Diagnostic artifacts are not test programs)
 # ---------------------------------------------------------------------------------------------------------
-$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-function Get-RunnerTable([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    $t = [ordered]@{}
-    if ($a) { $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-        if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } } }
-    return $t
-}
-function Get-RunnerStrings([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    if (-not $a) { return @() }
-    return @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
-}
-$cls = Get-RunnerTable 'TestArtifactClassification'
-$Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
+$Diagnostic = @($Registry.artifactClassifications | Where-Object { [string]$_.classification -match '^Diagnostic:' } | ForEach-Object { [string]$_.artifactId })
 $TestBins = @()
-foreach ($l in (Get-Content -LiteralPath (Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'))) {
-    if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $TestBins += $Matches[1] }
-    if ($l -match '^\s*Output\s*=\s*"([^"]+)"') { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
+foreach ($target in $Registry.buildTargets) {
+    $properties = $target.properties
+    if ($properties.Name) { $TestBins += [string]$properties.Name }
+    if ($properties.Output) { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension([string]$properties.Output) }
 }
 $TestBins = @($TestBins | Sort-Object -Unique | Where-Object { $Diagnostic -notcontains $_ })
 $BinExeRx  = '(?i)(?<![\w-])(' + (($TestBins | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\.exe\b'
@@ -387,33 +377,19 @@ function Show-Facts([string]$Rel) {
 # ---------------------------------------------------------------------------------------------------------
 # Classification of every dispatch-capable file
 # ---------------------------------------------------------------------------------------------------------
-$Inventory = [ordered]@{
-    'tools/test/Run-Tests-CI.ps1'                                     = 'supported'
-    'tools/test/Run-Tests.ps1'                                        = 'gated'
-    'tools/test/Run-Tests-Elevated.ps1'                               = 'gated'
-    'tools/benchmark/Run-DriverBenchmark.ps1'                         = 'gated'
-    'tools/development/Check-System.ps1'                              = 'gated'
-    'scripts/build_and_test.ps1'                                      = 'gated'
-    'tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1'     = 'gated'
-    '.vscode/tasks.json'                                              = 'gated'
-    '.vscode/settings.json'                                           = 'gated'   # terminal auto-approval patterns name Run-Tests-Elevated.ps1
-    '.github/workflows/ci-standards-compliance.yml'                   = 'gated'
-    '.github/workflows/registry-completeness.yml'                    = 'gated'   # Hosted static Registry check; dispatches no test binaries
-    'tests/unit/ci/test_registry_json_completeness.ps1'                = 'gated'   # Workflow-only source/registry check; not a suite executor
-    '.github/workflows/hil.yml'                                       = 'gated'
-    'tests/integration/ndis_receive/Makefile.mak'                     = 'gated'
-    'tests/integration/tx_timestamp/Makefile.mak'                     = 'gated'
-    'tools/test/Invoke-AvbTxTimestampProbe.ps1'                       = 'gated'
-    'tools/test/New-AvbHilBaselineEvidence.ps1'                       = 'gated'
-    'tools/archive/deprecated/LocalSuites.ps1'                        = 'archived-gated'   # actively used manual orchestrator
-    'tools/archive/deprecated/FullSuite.ps1'                          = 'archived-gated'
-    'tools/archive/deprecated/328_diagnostic_run.ps1'                 = 'archived-gated'
-    'tools/archive/deprecated/issue_328repro.ps1'                     = 'archived-gated'
-    'tools/archive/deprecated/run-check-elevated.ps1'                 = 'archived-gated'
-    'tools/archive/deprecated/test/investigation_proc_issue328.ps1'   = 'archived-gated'
-    'tools/archive/deprecated/test/issue328_tescase_selections.ps1'   = 'archived-gated'
+$Inventory = [ordered]@{}
+foreach ($classification in $DispatchPolicy.classifications) {
+    $Inventory[[string]$classification.path] = [string]$classification.classification
 }
-$unitEntries = @(Get-RunnerStrings 'UnitTests' | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
+$unitEntries = @()
+foreach ($testcase in $Registry.testcases) {
+    if ($testcase.script -and @($testcase.suiteMemberships | Where-Object { $_.suiteId -ceq 'Unit' }).Count -gt 0) {
+        $unitEntries += [string]$testcase.script
+    }
+}
+foreach ($check in $Registry.validationChecks) {
+    if ($check.script) { $unitEntries += [string]$check.script }
+}
 foreach ($k in @($Facts.Keys)) {
     if ($Inventory.Contains($k)) { continue }
     if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = 'offline-test' }
@@ -424,7 +400,7 @@ foreach ($k in @($Facts.Keys)) {
 # directly or through other scripts; an archived script without an active caller is historical and listed for audit.
 # Active entry points: every tracked launcher outside tools/archive except offline Unit tests (their launch text is
 # fixture data), plus archived files that are documented supported operator entry points.
-$ArchivedEntryPoints = @('tools/archive/deprecated/LocalSuites.ps1')   # .github/skills/run-tests/SKILL.md: the current operator-driven complete local run
+$ArchivedEntryPoints = @($DispatchPolicy.archivedEntryPoints)
 function Get-AvbReachable([string[]]$Start, $FactTable, $LeafMap) {
     $seen = @{}; $queue = New-Object System.Collections.Generic.Queue[string]
     foreach ($s in $Start) { if ($FactTable.Contains($s) -and -not $seen.ContainsKey($s)) { $seen[$s] = $true; $queue.Enqueue($s) } }
@@ -455,7 +431,7 @@ tc_check 'TEST-HILPATH-003-driver-benchmark-routes-through-the-gates' (Test-Gate
 tc_check 'TEST-HILPATH-009-check-system-does-not-execute-test-binaries' (Test-Gated 'tools/development/Check-System.ps1') (Show-Facts 'tools/development/Check-System.ps1')
 # 004: the deprecated quick-test launchers (archived, historical) are no dispatch route: no active entry point reaches
 #      them, or every path through them is gated (Q 2026-10-29: reachability, never modification of the archive).
-$bats = @('tools/archive/deprecated/test/Quick-Test-Debug.bat', 'tools/archive/deprecated/test/Quick-Test-Release.bat')
+$bats = @($DispatchPolicy.historicalLaunchers)
 $batBad = @(foreach ($b in $bats) { if ($Reachable -contains $b -and -not (Test-Gated $b)) { "reachable from an active entry point and not gated: $(Show-Facts $b)" } })
 tc_check 'TEST-HILPATH-004-deprecated-quick-test-launchers-unreachable-or-gated' ($batBad.Count -eq 0) ($batBad -join ' || ')
 tc_check 'TEST-HILPATH-005-deprecated-fullsuite-routes-through-the-gates' (Test-Gated 'tools/archive/deprecated/FullSuite.ps1') (Show-Facts 'tools/archive/deprecated/FullSuite.ps1')
@@ -506,7 +482,7 @@ tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.C
 # 017: offline tests are registered Unit tests under tests/unit (their launch text is fixture data or a sandboxed
 #      runner copy - accepted by registration and their own sandbox contracts, e.g. TEST-HILGATE-028, not proven here).
 $offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq 'offline-test' -and $unitEntries -notcontains $_ })
-tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-registered-unit-tests' ($offBad.Count -eq 0) ("not registered in UnitTests: {0}" -f ($offBad -join ', '))
+tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
 
 # 018 (STATIC source contract, not runtime evidence - the installer requires Administrator): an attended driver
 #      installation (benchmark, LocalSuites, manual) changes what a HIL execution verifies, so it never runs beside an
@@ -536,7 +512,7 @@ tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' 
 $feBad = @()
 $fePath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
 $feAst = [System.Management.Automation.Language.Parser]::ParseFile($fePath, [ref]$null, [ref]$null)
-$runCi = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'; $repoRoot = $RepoRoot
+$runCi = Join-Path $RepoRoot $DispatchPolicy.authoritativeDispatcher; $repoRoot = $RepoRoot
 foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRunnerEntry') {
     $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true)
     if ($d) { . ([scriptblock]::Create($d.Extent.Text)) } else { $feBad += "$fn missing" }
