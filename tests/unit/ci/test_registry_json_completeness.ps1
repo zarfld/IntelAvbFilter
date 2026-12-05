@@ -54,18 +54,18 @@ $ba=[System.Management.Automation.Language.Parser]::ParseFile($buildPath,[ref]$n
 $ca=[System.Management.Automation.Language.Parser]::ParseFile($ciPath,[ref]$null,[ref]$null)
 
 # TDD 1: every Build-Tests target and every authored target property/value survives.
-$a=assignment $ba 'AllTests';$hashes=@($a.Right.FindAll({param($n)$n -is [System.Management.Automation.Language.HashtableAst]},$true));$diff=@()
+$a=assignment $ba 'AllTests';$hashes=@($a.Right.FindAll({param($n)$n -is [System.Management.Automation.Language.HashtableAst]},$true));$diff=@();$expectedIds=@()
 foreach($h in $hashes){
  $p=[ordered]@{};foreach($kv in $h.KeyValuePairs){$p[[string]$kv.Item1.Value]=value $kv.Item2}
  if(!$p.Contains('Name')){continue}
+ $expectedIds+=([string]$p['Name'])
  $rec=$null;foreach($candidate in $r.buildTargets){if([string]$candidate.id -ceq [string]$p['Name']){$rec=$candidate;break}}
- if(!$rec){$diff+=("$($p.Name): target missing");continue}
+ if(!$rec){$sampleIds=@($r.buildTargets|Select-Object -First 3 -ExpandProperty id);$diff+=("$($p.Name): target missing (registry sample ids: $($sampleIds -join ', '))");continue}
  $expected=@($p.Keys|Sort-Object);$actual=@($rec.properties.PSObject.Properties.Name|Sort-Object)
  if(($expected -join '|') -cne ($actual -join '|')){$diff+=("$($p.Name): property set differs");continue}
  foreach($key in $expected){if((js $p[$key]) -cne (js $rec.properties.$key)){$diff+=("$($p.Name).$key differs")}}
 }
 $ids=@($r.buildTargets|ForEach-Object { [string]$_.id })
-$expectedIds=@($hashes|ForEach-Object { $h=$_; $pair=$h.KeyValuePairs|Where-Object { $_.Item1.Value -eq 'Name' }|Select-Object -First 1; if($pair){[string](value $pair.Item2)} })
 if(($ids|Group-Object|Where-Object Count -gt 1)){$diff+='duplicate build target id'}
 if($ids.Count -ne $expectedIds.Count){$diff+=('build target count differs: source={0}, registry={1}' -f $expectedIds.Count,$ids.Count)}
 if(@($ids|Where-Object {$_ -notin $expectedIds}).Count -gt 0){$diff+=('unexpected build target ids: '+(@($ids|Where-Object {$_ -notin $expectedIds}) -join ', '))}
@@ -89,8 +89,8 @@ check 'runner-arguments-preserved' ($argDiff.Count -eq 0) ($argDiff -join '; ')
 
 # TDD 3: safety, timeout, coverage-gap, attended-only and artifact classification maps retain every key/value.
 $pd=@();$safe=mapFrom $ca 'HilTestSafety';$fixed=mapFrom $ca 'HilTestTimeoutSeconds'
-foreach($key in $safe.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or $x.safetyClass -cne $safe[$key]){$pd+=("$key safety")}}
-foreach($key in $fixed.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or [int]$x.fixedTimeoutSeconds -ne [int]$fixed[$key]){$pd+=("$key fixed timeout")}}
+foreach($key in $safe.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or $x.safetyClass -cne $safe[$key]){$pd+=("$key safety (expected=$($safe[$key]); actual=$(if($x){$x.safetyClass}else{'missing'}))")}}
+foreach($key in $fixed.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or [int]$x.fixedTimeoutSeconds -ne [int]$fixed[$key]){$pd+=("$key fixed timeout (expected=$($fixed[$key]); actual=$(if($x){$x.fixedTimeoutSeconds}else{'missing'}))")}}
 $per=mapFrom $ca 'HilTestTimeoutPerAdapter'
 foreach($key in $per.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or (js $x.perAdapterTimeout) -cne (js $per[$key])){$pd+=("$key per-adapter timeout")}}
 foreach($spec in @(
