@@ -58,7 +58,7 @@ $a=assignment $ba 'AllTests';$hashes=@($a.Right.FindAll({param($n)$n -is [System
 foreach($h in $hashes){
  $p=[ordered]@{};foreach($kv in $h.KeyValuePairs){$p[[string]$kv.Item1.Value]=value $kv.Item2}
  if(!$p.Contains('Name')){continue}
- $rec=@($r.buildTargets|Where-Object { [string]$_.id -ceq [string]$p['Name'] })|Select-Object -First 1
+ $rec=$null;foreach($candidate in $r.buildTargets){if([string]$candidate.id -ceq [string]$p['Name']){$rec=$candidate;break}}
  if(!$rec){$diff+=("$($p.Name): target missing");continue}
  $expected=@($p.Keys|Sort-Object);$actual=@($rec.properties.PSObject.Properties.Name|Sort-Object)
  if(($expected -join '|') -cne ($actual -join '|')){$diff+=("$($p.Name): property set differs");continue}
@@ -89,17 +89,17 @@ check 'runner-arguments-preserved' ($argDiff.Count -eq 0) ($argDiff -join '; ')
 
 # TDD 3: safety, timeout, coverage-gap, attended-only and artifact classification maps retain every key/value.
 $pd=@();$safe=mapFrom $ca 'HilTestSafety';$fixed=mapFrom $ca 'HilTestTimeoutSeconds'
-foreach($key in $safe.Keys){$x=@($r.executionPolicies|Where-Object { [string]$_.runnerKey -ceq [string]$key })|Select-Object -First 1;if(!$x -or $x.safetyClass -cne $safe[$key]){$pd+=("$key safety")}}
-foreach($key in $fixed.Keys){$x=@($r.executionPolicies|Where-Object { [string]$_.runnerKey -ceq [string]$key })|Select-Object -First 1;if(!$x -or [int]$x.fixedTimeoutSeconds -ne [int]$fixed[$key]){$pd+=("$key fixed timeout")}}
+foreach($key in $safe.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or $x.safetyClass -cne $safe[$key]){$pd+=("$key safety")}}
+foreach($key in $fixed.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or [int]$x.fixedTimeoutSeconds -ne [int]$fixed[$key]){$pd+=("$key fixed timeout")}}
 $per=mapFrom $ca 'HilTestTimeoutPerAdapter'
-foreach($key in $per.Keys){$x=@($r.executionPolicies|Where-Object { [string]$_.runnerKey -ceq [string]$key })|Select-Object -First 1;if(!$x -or (js $x.perAdapterTimeout) -cne (js $per[$key])){$pd+=("$key per-adapter timeout")}}
+foreach($key in $per.Keys){$x=$null;foreach($candidate in $r.executionPolicies){if([string]$candidate.runnerKey -ceq [string]$key){$x=$candidate;break}};if(!$x -or (js $x.perAdapterTimeout) -cne (js $per[$key])){$pd+=("$key per-adapter timeout")}}
 foreach($spec in @(
  @{name='TestArtifactClassification';list=@($r.artifactClassifications);key='artifactId';val='classification'},
  @{name='HardwareIntegrationCoverageGaps';list=@(($r.suites|Where-Object { [string]$_.id -ceq 'HardwareIntegration' }).coverageGaps);key='runnerKey';val='reason'},
  @{name='HardwareIntegrationAttendedOnly';list=@(($r.suites|Where-Object { [string]$_.id -ceq 'HardwareIntegration' }).attendedOnly);key='runnerKey';val='reason'}
 )){
  $baseline=mapFrom $ca $spec.name
- foreach($key in $baseline.Keys){$x=@($spec.list|Where-Object { [string](getJsonProperty $_ $spec.key) -ceq [string]$key })|Select-Object -First 1;if(!$x -or [string](getJsonProperty $x $spec.val) -cne [string]$baseline[$key]){$pd+=("$($spec.name): $key")}}
+ foreach($key in $baseline.Keys){$x=$null;foreach($candidate in $spec.list){if([string](getJsonProperty $candidate $spec.key) -ceq [string]$key){$x=$candidate;break}};if(!$x -or [string](getJsonProperty $x $spec.val) -cne [string]$baseline[$key]){$pd+=("$($spec.name): $key")}}
 }
 check 'execution-and-classification-properties-preserved' ($pd.Count -eq 0) ($pd -join '; ')
 
