@@ -102,6 +102,7 @@ $build=Get-Content $buildPath -Raw;$ci=Get-Content $ciPath -Raw;$local=Get-Conte
 if($build -notmatch '\$TestsToBuild\s*=\s*@\(\$AllTests\)' -or $build -notmatch '\$AllTests\s*\|\s*Where-Object\s*\{'){ $ifd+='Build all/single-target path changed' }
 if($build -notmatch 'cl\.exe' -or $build -notmatch 'nmake'){$ifd+='cl/nmake build path changed'}
 if($ci -notmatch '\$HardwareUnitTests' -or $ci -notmatch '\$HardwareIntegrationTests'){$ifd+='CI suite declarations missing'}
+if($ci -notmatch '"All"\s*\{\s*\$UnitTests\s*\+\s*\$IntegrationTests\s*\}'){$ifd+='CI All suite union changed'}
 if($local -notmatch 'Run-Tests-CI\.ps1' -or $local -notmatch '&\s*\$runCi\s+@ciArgs'){$ifd+='local runner CI dispatch changed'}
 check 'three-script-interface-and-usage-preserved' ($ifd.Count -eq 0) ($ifd -join '; ')
 
