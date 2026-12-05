@@ -545,12 +545,13 @@ $feReg = Get-AvbRunnerRegistry
 $ExecutableCases = @()
 foreach ($candidate in $Registry.testcases) {
     if (-not $candidate.executable) { continue }
-    $target = @($Registry.buildTargets | Where-Object { $_.id -ceq $candidate.buildTargetId -and ([string]$_.properties.Output) -match '\\.exe$' } | Select-Object -First 1)
+    $target = @($Registry.buildTargets | Where-Object { $_.id -ceq $candidate.buildTargetId -and ([string]$_.properties.Output) -match '\.exe$' } | Select-Object -First 1)
     if ($target.Count -gt 0) { $ExecutableCases += [pscustomobject]@{ Case = $candidate; Target = $target[0] } }
 }
 $modeGroups = @()
-foreach ($testcase in $Registry.testcases) {
-    if (-not $testcase.executable -or @($testcase.arguments).Count -eq 0) { continue }
+foreach ($executableCase in $ExecutableCases) {
+    $testcase = $executableCase.Case
+    if (@($testcase.arguments).Count -eq 0) { continue }
     foreach ($membership in $testcase.suiteMemberships) {
         $suite = [string]$membership.suiteId
         $exe = [string]$testcase.executable
