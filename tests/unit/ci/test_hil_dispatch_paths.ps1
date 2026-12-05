@@ -405,9 +405,8 @@ foreach ($testcase in $Registry.testcases) {
 foreach ($check in $Registry.validationChecks) {
     if ($check.script) { $registeredOfflineTests += [string]$check.script }
 }
-foreach ($k in @($Facts.Keys)) {
-    if ($Inventory.Contains($k)) { continue }
-    if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = [string]$DispatchPolicy.roles.offlineTest }
+foreach ($offlinePath in $registeredOfflineTests) {
+    $Inventory[[string]$offlinePath] = [string]$DispatchPolicy.roles.offlineTest
 }
 
 # Reachability (Q 2026-10-29): tools/archive holds historical artifacts kept for audit - never rewritten, redirected,
