@@ -1,0 +1,54 @@
+name: Registry completeness (RED / GREEN)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/registry-completeness.yml'
+      - 'tests/Registry.json'
+      - 'tests/unit/ci/test_registry_json_completeness.ps1'
+      - 'tools/build/Build-Tests.ps1'
+      - 'tools/test/Run-Tests-CI.ps1'
+      - 'tools/test/Run-Tests.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  registry-completeness:
+    name: Registry completeness (Windows PowerShell)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: RED - verify missing registry fails for the expected reason
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = 'tests/unit/ci/test_registry_json_completeness.ps1'
+          $fixture = Join-Path $env:RUNNER_TEMP ('registry-red-' + [guid]::NewGuid().ToString('N'))
+          $fixtureTest = Join-Path $fixture $test
+          New-Item -ItemType Directory -Path (Split-Path -Parent $fixtureTest) -Force | Out-Null
+          Copy-Item -LiteralPath $test -Destination $fixtureTest
+          foreach ($scriptPath in @('tools/build/Build-Tests.ps1', 'tools/test/Run-Tests-CI.ps1', 'tools/test/Run-Tests.ps1')) {
+            $destination = Join-Path $fixture $scriptPath
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $scriptPath -Destination $destination
+          }
+          $output = & powershell.exe -NoProfile -NonInteractive -File $fixtureTest
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 1 -or -not ($output -match '^FAIL registry-present\s')) {
+            throw "RED not proven: expected exit 1 and FAIL registry-present; got exit $code."
+          }
+          Write-Host 'RED proven: the same test exited 1 because the registry was absent.'
+          exit 0
+
+      - name: GREEN - verify the committed registry matches the scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell.exe -NoProfile -NonInteractive -File 'tests/unit/ci/test_registry_json_completeness.ps1'
+          exit $LASTEXITCODE
