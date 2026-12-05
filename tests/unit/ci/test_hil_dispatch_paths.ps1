@@ -95,7 +95,7 @@ function Get-DelegationTargets([string]$Path) {
 # ---------------------------------------------------------------------------------------------------------
 # Test-program identity (Build-Tests names and outputs; Diagnostic artifacts are not test programs)
 # ---------------------------------------------------------------------------------------------------------
-$Diagnostic = @($Registry.artifactClassifications | Where-Object { [string]$_.classification -match '^Diagnostic:' } | ForEach-Object { [string]$_.artifactId })
+$Diagnostic = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | ForEach-Object { [string]$_.artifactId })
 $TestBins = @()
 foreach ($target in $Registry.buildTargets) {
     $properties = $target.properties
@@ -255,28 +255,38 @@ function Get-FileLaunches([string]$Path) {
 # ---------------------------------------------------------------------------------------------------------
 $FxDir = Join-Path $env:TEMP ("hilpath_fx_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $FxDir -Force | Out-Null
+$fixtureTarget = @($Registry.buildTargets | Where-Object {
+    $_.properties.Output -match '\\.exe$' -and $Diagnostic -notcontains [System.IO.Path]::GetFileNameWithoutExtension([string]$_.properties.Output)
+} | Select-Object -First 1)
+if ($fixtureTarget.Count -eq 0) { throw 'Registry has no non-diagnostic executable build target for detector fixtures' }
+$fixtureExe = [System.IO.Path]::GetFileName([string]$fixtureTarget[0].properties.Output)
+$fixtureStem = [System.IO.Path]::GetFileNameWithoutExtension($fixtureExe)
+$diagnosticTarget = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | Select-Object -First 1)
+$diagnosticExe = if ($diagnosticTarget.Count -gt 0) { [string]$diagnosticTarget[0].artifactId + '.exe' } else { $fixtureExe }
+$fixtureSuite = [string](@($Registry.suites | Where-Object { $_.sourceVariable } | Select-Object -First 1)[0].id)
+$fixtureRunnerLeaf = [System.IO.Path]::GetFileName([string]$Registry.sourceOfTruth.localRunnerScript)
 $fixtures = [ordered]@{
-    'amp_var.ps1'      = @('direct', '$exe = Join-Path ''build\tools\avb_test\x64\Debug'' ''x.bin''; & $exe caps')
-    'amp_literal.ps1'  = @('direct', "& '.\build\tools\avb_test\x64\Debug\avb_test_i226.exe' caps")
-    'amp_nested.ps1'   = @('direct', '$d = Join-Path $PSScriptRoot ''..\build\tools\avb_test\x64''; $exe = Join-Path $d ''Debug\test_ptp_freq.exe''; & $exe')
-    'bare_exe.ps1'     = @('direct', '.\avb_test_i226.exe selftest')
-    'start_proc.ps1'   = @('direct', '$p = "C:\r\test_ioctl_tas.exe"; Start-Process -FilePath $p -Wait')
-    'dotnet.ps1'       = @('direct', '$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = "$dir\test_ioctl_tas.exe"; [System.Diagnostics.Process]::Start($psi)')
-    'iex.ps1'          = @('direct', 'Invoke-Expression ".\build\tools\avb_test\x64\Debug\test_ioctl_tas.exe"')
-    'loop_all.ps1'     = @('direct', 'foreach ($t in (Get-ChildItem ''C:\x'' -Filter *.exe)) { & $t.FullName }')
-    'cmd_c.ps1'        = @('direct', 'cmd /c "avb_test_i226.exe caps"')
-    'launch.bat'       = @('direct', "@echo off`r`n""%~dp0build\tools\avb_test\x64\Debug\avb_test_i226.exe"" caps")
-    'setvar.cmd'       = @('direct', "set T=build\tools\avb_test\x64\Debug\x.bin`r`n%T% caps")
-    'run.mak'          = @('direct', "TARGET = test_ptp_freq.exe`r`nrun: `$(TARGET)`r`n`t.\`$(TARGET)")
-    'tasks.json'       = @('direct', '{ "tasks": [ { "command": "powershell", "args": [ "-Command", "./avb_test_i226.exe" ] } ] }')
-    'wf.yml'           = @('direct', "jobs:`r`n  t:`r`n    steps:`r`n      - run: |`r`n          & build\tools\avb_test\x64\Debug\test_ioctl_tas.exe")
-    'deleg_frontend.ps1' = @('delegates', '& (Join-Path $PSScriptRoot ''Run-Tests.ps1'') -Full')
-    'benign_msg.ps1'   = @('none', 'Write-Host "run avb_test_i226.exe manually"; $x = ''avb_test_i226.exe''')
-    'benign_link.mak'  = @('none', "TARGET = test_ptp_freq.exe`r`nall: `$(TARGET)`r`n`tlink /OUT:`$(OUTDIR)\`$(TARGET) a.obj`r`n`t@if exist `$(TARGET) del `$(TARGET)")
-    'benign_diag.json' = @('none', '{ "tasks": [ { "args": [ "-Command", "./quick_diagnostics.exe" ] } ] }')
-    'benign_build.cmd' = @('none', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`nnmake -f tools\avb_test\avb_diagnostic.mak`r`ndir ""build\tools\avb_test\x64\Debug\*.exe""")
-    'bat_after_build.bat' = @('direct', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`navb_test_i219.exe")
-    'benign_ci.ps1'    = @('none', '& (Join-Path $PSScriptRoot ''Run-Tests-CI.ps1'') -Suite HardwareUnit -Tests @(''test_ptp_freq'')')
+    'amp_var.ps1'        = @('direct', '$exe = Join-Path ''build\\tools\\avb_test\\x64\\Debug'' ''x.bin''; & $exe caps')
+    'amp_literal.ps1'    = @('direct', ("& ''.\\build\\tools\\avb_test\\x64\\Debug\\{0}'' caps" -f $fixtureExe))
+    'amp_nested.ps1'     = @('direct', ('$d = Join-Path $PSScriptRoot ''..\\build\\tools\\avb_test\\x64''; $exe = Join-Path $d ''Debug\\{0}''; & $exe' -f $fixtureExe))
+    'bare_exe.ps1'       = @('direct', ('.\\{0} selftest' -f $fixtureExe))
+    'start_proc.ps1'     = @('direct', ('$p = "C:\\r\\{0}"; Start-Process -FilePath $p -Wait' -f $fixtureExe))
+    'dotnet.ps1'         = @('direct', ('$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = "$dir\\{0}"; [System.Diagnostics.Process]::Start($psi)' -f $fixtureExe))
+    'iex.ps1'            = @('direct', ('Invoke-Expression ".\\build\\tools\\avb_test\\x64\\Debug\\{0}"' -f $fixtureExe))
+    'loop_all.ps1'       = @('direct', 'foreach ($t in (Get-ChildItem ''C:\\x'' -Filter *.exe)) { & $t.FullName }')
+    'cmd_c.ps1'          = @('direct', ('cmd /c "{0} caps"' -f $fixtureExe))
+    'launch.bat'         = @('direct', ("@echo off`r`n""%~dp0build\\tools\\avb_test\\x64\\Debug\\{0}"" caps" -f $fixtureExe))
+    'setvar.cmd'         = @('direct', "set T=build\\tools\\avb_test\\x64\\Debug\\x.bin`r`n%T% caps")
+    'run.mak'            = @('direct', ("TARGET = {0}`r`nrun: `$(TARGET)`r`n`t.\\`$(TARGET)" -f $fixtureExe))
+    'tasks.json'         = @('direct', ('{ "tasks": [ { "command": "powershell", "args": [ "-Command", "./{0}" ] } ] }' -f $fixtureExe))
+    'wf.yml'             = @('direct', ("jobs:`r`n  t:`r`n    steps:`r`n      - run: |`r`n          & build\\tools\\avb_test\\x64\\Debug\\{0}" -f $fixtureExe))
+    'deleg_frontend.ps1' = @('delegates', ("& (Join-Path $PSScriptRoot '..\\..\\..\\{0}') -Full" -f $Registry.sourceOfTruth.localRunnerScript))
+    'benign_msg.ps1'     = @('none', ('Write-Host "run {0} manually"; $x = ''{0}''' -f $fixtureExe))
+    'benign_link.mak'    = @('none', ("TARGET = {0}`r`nall: `$(TARGET)`r`n`tlink /OUT:`$(OUTDIR)\\`$(TARGET) a.obj`r`n`t@if exist `$(TARGET) del `$(TARGET)" -f $fixtureExe))
+    'benign_diag.json'   = @('none', ('{ "tasks": [ { "args": [ "-Command", "./{0}" ] } ] }' -f $diagnosticExe))
+    'benign_build.cmd'   = @('none', ("cl {0}.c /Fe:{0}.exe`r`nnmake -f tools\\avb_test\\avb_diagnostic.mak`r`ndir ""build\\tools\\avb_test\\x64\\Debug\\*.exe""" -f $fixtureStem))
+    'bat_after_build.bat' = @('direct', ("cl {0}.c /Fe:{0}.exe`r`n{0}.exe" -f $fixtureStem))
+    'benign_ci.ps1'      = @('none', ("& (Join-Path $PSScriptRoot '..\\..\\..\\{0}') -Suite {1} -Tests @(''{2}'')" -f $Registry.sourceOfTruth.suiteAndPolicyScript, $fixtureSuite, $fixtureStem))
 }
 $fxBad = @()
 foreach ($k in $fixtures.Keys) {
@@ -287,7 +297,7 @@ foreach ($k in $fixtures.Keys) {
     $want = $fixtures[$k][0]
     if ($want -eq 'direct' -and @($f.Direct).Count -eq 0) { $fxBad += "${k}: launch not detected" }
     if ($want -ne 'direct' -and @($f.Direct).Count -gt 0) { $fxBad += "${k}: false launch: $(@($f.Direct) -join ' | ')" }
-    if ($want -eq 'delegates' -and @($dl | Where-Object { $_ -ne 'Run-Tests-CI.ps1' }).Count -eq 0) { $fxBad += "${k}: delegation not detected" }
+    if ($want -eq 'delegates' -and @($dl | Where-Object { $_ -eq $fixtureRunnerLeaf }).Count -eq 0) { $fxBad += "${k}: delegation not detected" }
 }
 Remove-Item -LiteralPath $FxDir -Recurse -Force -ErrorAction SilentlyContinue
 tc_check 'TEST-HILPATH-011-launch-detector-recognises-every-fixture-form' ($fxBad.Count -eq 0) ($fxBad -join '; ')
@@ -388,7 +398,7 @@ foreach ($check in $Registry.validationChecks) {
 }
 $registeredOfflineTests = @()
 foreach ($testcase in $Registry.testcases) {
-    if ($testcase.script -and @($testcase.suiteMemberships | Where-Object { $_.suiteId -ceq 'Unit' }).Count -gt 0) {
+    if ($testcase.script -and @($testcase.suiteMemberships | Where-Object { $_.suiteId -ceq $DispatchPolicy.roles.offlineSuiteId }).Count -gt 0) {
         $registeredOfflineTests += [string]$testcase.script
     }
 }
@@ -397,7 +407,7 @@ foreach ($check in $Registry.validationChecks) {
 }
 foreach ($k in @($Facts.Keys)) {
     if ($Inventory.Contains($k)) { continue }
-    if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = 'offline-test' }
+    if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = [string]$DispatchPolicy.roles.offlineTest }
 }
 
 # Reachability (Q 2026-10-29): tools/archive holds historical artifacts kept for audit - never rewritten, redirected,
@@ -420,7 +430,7 @@ function Get-AvbReachable([string[]]$Start, $FactTable, $LeafMap) {
     }
     return @($seen.Keys)
 }
-$ActiveEntryPoints = @($Facts.Keys | Where-Object { ($_ -notlike 'tools/archive/*' -and -not ($Inventory.Contains($_) -and $Inventory[$_] -in 'offline-test', 'workflow-only')) -or $ArchivedEntryPoints -contains $_ })
+$ActiveEntryPoints = @($Facts.Keys | Where-Object { ($_ -notlike 'tools/archive/*' -and -not ($Inventory.Contains($_) -and $Inventory[$_] -in @([string]$DispatchPolicy.roles.offlineTest, [string]$DispatchPolicy.roles.workflowOnly))) -or $ArchivedEntryPoints -contains $_ })
 $Reachable = Get-AvbReachable $ActiveEntryPoints $Facts $leaf
 $ArchivedUnreachable = @($Facts.Keys | Where-Object { $_ -like 'tools/archive/*' -and (Test-Capable $_) -and $Reachable -notcontains $_ })
 foreach ($k in $ArchivedUnreachable) { Write-Host ("  [INFO] historical, no active caller (not a dispatch route): {0}" -f $k) -ForegroundColor DarkGray }
@@ -479,7 +489,7 @@ $qTracked = @($tracked | Where-Object { $_ -match '\.quarantined$' })
 tc_check 'TEST-HILPATH-015-archive-never-quarantined' ($qTracked.Count -eq 0) ("tracked *.quarantined files (archive files are never renamed): {0}" -f ($qTracked -join ', '))
 # 019: Registry-declared hosted-only validation workflows may invoke only their registered static checker script;
 #      they cannot dispatch test executables or enumerate and launch executables.
-$workflowOnlyChecks = @($Registry.validationChecks | Where-Object { $_.workflowClassification -ceq 'workflow-only' })
+$workflowOnlyChecks = @($Registry.validationChecks | Where-Object { $_.workflowClassification -ceq $DispatchPolicy.roles.workflowOnly })
 $allowedValidationLeaves = @($workflowOnlyChecks | ForEach-Object { [System.IO.Path]::GetFileName([string]$_.script) })
 $workflowOnlyBad = @()
 foreach ($check in $workflowOnlyChecks) {
@@ -492,11 +502,11 @@ foreach ($check in $workflowOnlyChecks) {
 tc_check 'TEST-HILPATH-019-registry-declared-workflow-checks-never-dispatch-test-binaries' ($workflowOnlyChecks.Count -gt 0 -and $workflowOnlyBad.Count -eq 0) ($workflowOnlyBad -join ' || ')
 
 # 016: every active (non-archive) route classified gated is gated on every path - including callers of archived scripts.
-$actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in 'gated', 'supported' -and -not (Test-Gated $_) } | ForEach-Object { Show-Facts $_ })
+$actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in @([string]$DispatchPolicy.roles.gated, [string]$DispatchPolicy.roles.supported) -and -not (Test-Gated $_) } | ForEach-Object { Show-Facts $_ })
 tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.Count -eq 0) ($actBad -join ' || ')
 # 017: offline tests are registered Unit tests under tests/unit (their launch text is fixture data or a sandboxed
 #      runner copy - accepted by registration and their own sandbox contracts, e.g. TEST-HILGATE-028, not proven here).
-$offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq 'offline-test' -and $registeredOfflineTests -notcontains $_ })
+$offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq [string]$DispatchPolicy.roles.offlineTest -and $registeredOfflineTests -notcontains $_ })
 tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
 
 # 018 (STATIC source contract, not runtime evidence - the installer requires Administrator): an attended driver
