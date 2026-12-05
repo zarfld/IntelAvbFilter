@@ -3,9 +3,8 @@ name: Registry completeness (RED / GREEN)
 on:
   pull_request:
     paths:
-      - '.github/workflows/registry-completeness.yml'
-      - 'tests/Registry.json'
-      - 'tests/unit/ci/test_registry_json_completeness.ps1'
+      - '.github/workflows/**'
+      - 'tests/**'
       - 'tools/**'
 
 permissions:
@@ -25,12 +24,15 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $test = 'tests/unit/ci/test_registry_json_completeness.ps1'
+          $registry = Get-Content -LiteralPath 'tests/Registry.json' -Raw | ConvertFrom-Json
+          $check = @($registry.validationChecks | Where-Object { $_.id -ceq 'registry-completeness' }) | Select-Object -First 1
+          if (-not $check) { throw 'Registry has no registry-completeness validation check.' }
+          $test = [string]$check.script
           $fixture = Join-Path $env:RUNNER_TEMP ('registry-red-' + [guid]::NewGuid().ToString('N'))
           $fixtureTest = Join-Path $fixture $test
           New-Item -ItemType Directory -Path (Split-Path -Parent $fixtureTest) -Force | Out-Null
           Copy-Item -LiteralPath $test -Destination $fixtureTest
-          foreach ($scriptPath in @('tools/build/Build-Tests.ps1', 'tools/test/Run-Tests-CI.ps1', 'tools/test/Run-Tests.ps1')) {
+          foreach ($scriptPath in @($registry.sourceOfTruth.buildScript, $registry.sourceOfTruth.suiteAndPolicyScript, $registry.sourceOfTruth.localRunnerScript)) {
             $destination = Join-Path $fixture $scriptPath
             New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
             Copy-Item -LiteralPath $scriptPath -Destination $destination
@@ -48,5 +50,8 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          & powershell.exe -NoProfile -NonInteractive -File 'tests/unit/ci/test_registry_json_completeness.ps1'
+          $registry = Get-Content -LiteralPath 'tests/Registry.json' -Raw | ConvertFrom-Json
+          $check = @($registry.validationChecks | Where-Object { $_.id -ceq 'registry-completeness' }) | Select-Object -First 1
+          if (-not $check) { throw 'Registry has no registry-completeness validation check.' }
+          & powershell.exe -NoProfile -NonInteractive -File ([string]$check.script) @($check.arguments)
           exit $LASTEXITCODE
