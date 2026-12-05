@@ -744,6 +744,14 @@ typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
 #define AVB_DEBUG_PHC_OP_WROTE            0x1u   /* the PHC write call was made (write_rc valid) */
 #define AVB_DEBUG_PHC_OP_REREAD           0x2u   /* the target came from the re-read after the hold */
 #define AVB_DEBUG_PHC_OP_MMIO_OVERFLOW    0x4u   /* more MMIO writes than entries: the later ones are not recorded */
+#define AVB_DEBUG_PHC_OP_STALE_REFUSED    0x8u   /* #505 r10: after a hold, every re-read exceeded the window: no write, the IOCTL failed */
+/* #505 r10: after a hold, the re-read, the target and the PHC write run at DISPATCH_LEVEL, and the write is made only when the QPC time from
+ * immediately before the re-read to immediately before the write is at most AVB_DEBUG_PHC_REREAD_WINDOW_US. The target is the re-read value
+ * plus the offset, so time passing after the PHC sample is lost from the step. A longer window is re-read, up to
+ * AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS reads in all; then nothing is written (AVB_DEBUG_PHC_OP_STALE_REFUSED). The window bounds the loss of
+ * the software path; it does not bound when the device adopts the written time */
+#define AVB_DEBUG_PHC_REREAD_WINDOW_US    100u
+#define AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS 3u
 
 typedef struct AVB_DEBUG_PHC_OP_MMIO {
     avb_u32 offset;               /*  0 out: register offset of the MMIO write */
@@ -770,7 +778,7 @@ typedef struct AVB_DEBUG_PHC_OP_RECORD {
     avb_i32 write_rc;             /*  88 out: result of the PHC write call */
     avb_u32 flags;                /*  92 out: AVB_DEBUG_PHC_OP_* */
     avb_u32 mmio_count;           /*  96 out: valid entries in mmio */
-    avb_u32 reserved;             /* 100 out: 0 */
+    avb_u32 read_attempts;        /* 100 out: #505 r10: re-reads after a hold (1..AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS); 0 without a hold */
     AVB_DEBUG_PHC_OP_MMIO mmio[AVB_DEBUG_PHC_OP_MAX_MMIO];   /* 104 out: the device's MMIO writes inside the write call, in issue
                                                              * order; recorded for the I226 set sequence only (else 0 entries) */
 } AVB_DEBUG_PHC_OP_RECORD, *PAVB_DEBUG_PHC_OP_RECORD;   /* 232 bytes */

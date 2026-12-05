@@ -369,6 +369,9 @@ static void test_struct_sizes(void)
     TEST_ASSERT(AVB_DEBUG_PHC_OP_SRC_DEVICE == 1u && AVB_DEBUG_PHC_OP_SRC_PLATFORM == 2u && AVB_DEBUG_PHC_OP_SRC_SYSTEM_TIME == 3u &&
                 AVB_DEBUG_PHC_OP_SRC_READ_TS == 4u && AVB_DEBUG_PHC_OP_WROTE == 0x1u && AVB_DEBUG_PHC_OP_REREAD == 0x2u &&
                 AVB_DEBUG_PHC_OP_MMIO_OVERFLOW == 0x4u, "read sources 1..4; flags wrote 0x1, re-read 0x2, MMIO overflow 0x4");
+    TEST_ASSERT(offsetof(AVB_DEBUG_PHC_OP_RECORD, read_attempts) == 100 && AVB_DEBUG_PHC_OP_STALE_REFUSED == 0x8u &&
+                AVB_DEBUG_PHC_REREAD_WINDOW_US == 100u && AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS == 3u,
+                "#505 r10: read_attempts at 100 (the former reserved field), flag stale-refused 0x8, re-read window 100 us, at most 3 reads");
 #else
 #ifdef IOCTL_AVB_DEBUG_PHC_RESEED_HOLD
 #error "#505: IOCTL_AVB_DEBUG_PHC_RESEED_HOLD must not be declared in a Release (NDEBUG) build"

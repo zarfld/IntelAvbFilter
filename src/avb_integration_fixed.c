@@ -4680,35 +4680,62 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                         {   /* #505: a Debug PHC reseed hold after the validation, immediately before the physical write */
                             avb_u64 dbg_arm = AvbDbgPhcBeforeWrite(phcCtx, AVB_DEBUG_PHC_HOLD_SRC_PHC_OFFSET_ADJUST);
                             BOOLEAN dbg_write = TRUE;
+                            KIRQL dbg_irql = PASSIVE_LEVEL;
                             if (dbg_arm != 0) {
                                 /* The hold delayed this step. Re-derive its target from the PHC now, by the same read and
                                  * rules as above, so the held step still moves the PHC by exactly offset_ns (its real
-                                 * operation), not by offset_ns minus the hold */
+                                 * operation), not by offset_ns minus the hold.
+                                 * #505 r10: the target is absolute, so every moment between the PHC sample and the write is lost
+                                 * from the step (hardware: held steps short by 2.8-4.2 ms, the loss before the write call). Re-read,
+                                 * target and write therefore run at DISPATCH_LEVEL, where this thread is not preempted (MMIO, QPC,
+                                 * the interlocked marker and AvbPhcSetOrdered's spin lock sections are all valid there), and the
+                                 * write is made only while the time from immediately before the re-read is within
+                                 * AVB_DEBUG_PHC_REREAD_WINDOW_US; a longer one (an interrupt, or the read itself) is re-read, a
+                                 * bounded number of times, and then refused without a write: a stale absolute target is never
+                                 * written. The unheld path and Release are unchanged */
                                 ULONGLONG now_t = 0;
+                                LARGE_INTEGER dbg_freq;
+                                LONGLONG dbg_window;
+                                (void)KeQueryPerformanceCounter(&dbg_freq);
+                                dbg_window = (dbg_freq.QuadPart * (LONGLONG)AVB_DEBUG_PHC_REREAD_WINDOW_US) / AVB_US_PER_SECOND;
                                 dbg_op->flags |= AVB_DEBUG_PHC_OP_REREAD;   /* #505 r8: the record now describes this read */
-                                dbg_op->read_qpc_before = KeQueryPerformanceCounter(NULL).QuadPart;
-                                rc = intel_gettime_reported(&phcCtx->intel_device, 0, &now_t, NULL, &dbg_op->read_source);
-                                dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
-                                if (rc != 0) {
-                                    rc = AvbReadTimestamp(&phcCtx->intel_device, &now_t);
+                                KeRaiseIrql(DISPATCH_LEVEL, &dbg_irql);
+                                for (;;) {
+                                    dbg_op->read_attempts++;
+                                    dbg_op->read_qpc_before = KeQueryPerformanceCounter(NULL).QuadPart;
+                                    rc = intel_gettime_reported(&phcCtx->intel_device, 0, &now_t, NULL, &dbg_op->read_source);
                                     dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
-                                    dbg_op->read_source = AVB_DEBUG_PHC_OP_SRC_READ_TS;
-                                }
-                                dbg_op->read_value = now_t;
-                                dbg_op->read_rc = (avb_i32)rc;
-                                if (rc != 0) {
-                                    dbg_write = FALSE;   /* no current PHC: no write, as for the first read */
-                                } else if (off_req->offset_ns < 0) {
-                                    ULONGLONG abs_off = (ULONGLONG)(-(off_req->offset_ns));
-                                    if (abs_off > now_t) {
-                                        dbg_write = FALSE;
-                                        dbg_invalid = TRUE;
-                                        rc = -1;
-                                    } else {
-                                        new_ts = now_t - abs_off;
+                                    if (rc != 0) {
+                                        rc = AvbReadTimestamp(&phcCtx->intel_device, &now_t);
+                                        dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
+                                        dbg_op->read_source = AVB_DEBUG_PHC_OP_SRC_READ_TS;
                                     }
-                                } else {
-                                    new_ts = now_t + (ULONGLONG)off_req->offset_ns;
+                                    dbg_op->read_value = now_t;
+                                    dbg_op->read_rc = (avb_i32)rc;
+                                    if (rc != 0) {
+                                        dbg_write = FALSE;   /* no current PHC: no write, as for the first read */
+                                        break;
+                                    } else if (off_req->offset_ns < 0) {
+                                        ULONGLONG abs_off = (ULONGLONG)(-(off_req->offset_ns));
+                                        if (abs_off > now_t) {
+                                            dbg_write = FALSE;
+                                            dbg_invalid = TRUE;
+                                            rc = -1;
+                                            break;
+                                        }
+                                        new_ts = now_t - abs_off;
+                                    } else {
+                                        new_ts = now_t + (ULONGLONG)off_req->offset_ns;
+                                    }
+                                    if (KeQueryPerformanceCounter(NULL).QuadPart - dbg_op->read_qpc_before <= dbg_window) {
+                                        break;   /* the write follows at once, at this IRQL */
+                                    }
+                                    if (dbg_op->read_attempts >= AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS) {
+                                        dbg_write = FALSE;   /* every target was stale before its write: none is written */
+                                        dbg_op->flags |= AVB_DEBUG_PHC_OP_STALE_REFUSED;
+                                        rc = -1;
+                                        break;
+                                    }
                                 }
                             }
                             if (dbg_write) {
@@ -4725,6 +4752,9 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                                 phcCtx->dbg_phc_op_trace = NULL;
                                 phcCtx->dbg_phc_op_thread = NULL;
                                 dbg_op->write_rc = (avb_i32)rc;
+                            }
+                            if (dbg_arm != 0) {
+                                KeLowerIrql(dbg_irql);   /* #505 r10: back to the order lock's level before the markers */
                             }
                             AvbDbgPhcAfterWrite(phcCtx, dbg_arm, dbg_write, rc);
                             AvbDbgPhcOpPublish(phcCtx, dbg_arm);   /* #505 r8: after the write decision */

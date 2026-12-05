@@ -5339,10 +5339,16 @@ static void holdctl_op_report(const char *p, const HOLDCTL_DIAG *d, LONG st, DWO
         printf("        [EVIDENCE] MMIO write %u: offset 0x%05X value 0x%08X rc %d qpc=[%.0f,%.0f]ns\n", i, o->mmio[i].offset, o->mmio[i].value,
                o->mmio[i].rc, holdctl_diag_ns(d, o->mmio[i].qpc_before), holdctl_diag_ns(d, o->mmio[i].qpc_after));
     }
+    /* #505 r10: a held request re-reads 1..AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS times within AVB_DEBUG_PHC_REREAD_WINDOW_US before its write,
+     * or refuses (STALE_REFUSED, no write); an unheld one takes no re-read */
+    printf("        [EVIDENCE] %s re-reads %u (held: 1..%u, window %u us), stale refused %s\n", p, o->read_attempts,
+           (unsigned)AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS, (unsigned)AVB_DEBUG_PHC_REREAD_WINDOW_US,
+           (o->flags & AVB_DEBUG_PHC_OP_STALE_REFUSED) != 0 ? "YES (no write)" : "no");
     ours = o->op_seq > seq_before && o->arm_id == own_arm && o->offset_ns == HOLDCTL_CMP_OFFSET_NS && (o->flags & AVB_DEBUG_PHC_OP_WROTE) != 0 &&
-           ((o->flags & AVB_DEBUG_PHC_OP_REREAD) != 0) == (held != FALSE);
+           ((o->flags & AVB_DEBUG_PHC_OP_REREAD) != 0) == (held != FALSE) &&
+           (held ? (o->read_attempts >= 1u && o->read_attempts <= AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS) : o->read_attempts == 0u);
     printf("        [DIAG] the record is this request's: %s (new marker, arm %llu required %llu, offset, write made, %s)\n", ours ? "yes" : "NO",
-           o->arm_id, own_arm, held ? "target from the re-read after the hold" : "no re-read");
+           o->arm_id, own_arm, held ? "target from the re-read after the hold, attempts in range" : "no re-read");
     usable = ours && o->read_rc == 0 && o->read_source == AVB_DEBUG_PHC_OP_SRC_DEVICE && o->write_rc == 0 && o->qpc_frequency == d->freq;
     if (!usable) {
         printf("        [DIAG] no comparison with the samples (required: this request's record, a DEVICE read with rc 0, write rc 0, the same QPC "
