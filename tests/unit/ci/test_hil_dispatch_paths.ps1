@@ -1,6 +1,6 @@
 # test_hil_dispatch_paths.ps1
 # TEST-HILPATH-*: every route that executes test binaries on the HIL machine must pass through the authoritative
-# dispatcher (tools/test/Run-Tests-CI.ps1: HIL safety classification + build provenance), or be retired.
+# authoritative dispatcher (HIL safety classification + build provenance), or be retired.
 #
 # Characterization test (offline, static).  NONE of the analyzed scripts is executed.  Comments are stripped
 # (PowerShell tokenizer; `rem` / `::` lines in .bat) before matching.  RED results document bypass paths that
@@ -25,7 +25,7 @@
 #   supported       - the authoritative dispatcher (Run-Tests-CI.ps1)
 #   gated           - active route: must execute test programs only through gated routes, on every path
 #   archived-gated  - tools/archive/** kept for audit/reproduction; delegates only through gated routes
-#   offline-test    - tests/unit/** registered Unit test; the launch text is fixture data or a sandboxed runner copy
+#   offline-test    - Registry-declared offline source check; launch text is fixture data or a sandboxed runner copy
 #   workflow-only   - registry-declared hosted static check; may delegate only to registry-declared validation scripts
 
 Set-StrictMode -Version Latest
@@ -386,14 +386,14 @@ foreach ($check in $Registry.validationChecks) {
     if ($check.script -and $check.dispatchClassification) { $Inventory[[string]$check.script] = [string]$check.dispatchClassification }
     if ($check.workflow -and $check.workflowClassification) { $Inventory[[string]$check.workflow] = [string]$check.workflowClassification }
 }
-$unitEntries = @()
+$registeredOfflineTests = @()
 foreach ($testcase in $Registry.testcases) {
     if ($testcase.script -and @($testcase.suiteMemberships | Where-Object { $_.suiteId -ceq 'Unit' }).Count -gt 0) {
-        $unitEntries += [string]$testcase.script
+        $registeredOfflineTests += [string]$testcase.script
     }
 }
 foreach ($check in $Registry.validationChecks) {
-    if ($check.script) { $unitEntries += [string]$check.script }
+    if ($check.script) { $registeredOfflineTests += [string]$check.script }
 }
 foreach ($k in @($Facts.Keys)) {
     if ($Inventory.Contains($k)) { continue }
@@ -496,7 +496,7 @@ $actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in 'gated', 'suppor
 tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.Count -eq 0) ($actBad -join ' || ')
 # 017: offline tests are registered Unit tests under tests/unit (their launch text is fixture data or a sandboxed
 #      runner copy - accepted by registration and their own sandbox contracts, e.g. TEST-HILGATE-028, not proven here).
-$offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq 'offline-test' -and $unitEntries -notcontains $_ })
+$offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq 'offline-test' -and $registeredOfflineTests -notcontains $_ })
 tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
 
 # 018 (STATIC source contract, not runtime evidence - the installer requires Administrator): an attended driver
