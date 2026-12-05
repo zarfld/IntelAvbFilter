@@ -569,13 +569,13 @@ $modeCase = @($ExecutableCases | Where-Object { $_.Case.executable -ceq $modePro
 $modeTarget = if ($modeCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $modeCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
 $modeExe = if ($modeTarget.Count -and $modeTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$modeTarget[0].properties.Output) } else { $modeProgram + '.exe' }
 $bareCase = @($ExecutableCases | Where-Object {
-    $_.Case.executable -and @($_.Case.arguments).Count -eq 0 -and @($_.Case.suiteMemberships | Where-Object { $feReg.ContainsKey([string]$_.suiteId) }).Count -gt 0
+    $_.Case.executable -and @($_.Case.arguments).Count -eq 0 -and @($_.Case.suiteMemberships | Where-Object { $feReg.Contains([string]$_.suiteId) }).Count -gt 0
 } | Select-Object -First 1 | ForEach-Object { $_.Case })
 $bareSuite = if ($bareCase.Count) { [string]$bareCase[0].suiteMemberships[0].suiteId } else { '' }
 $bareName = if ($bareCase.Count) { [string]$bareCase[0].executable } else { '' }
 $bareTarget = if ($bareCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $bareCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
 $bareExe = if ($bareTarget.Count -and $bareTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$bareTarget[0].properties.Output) } else { $bareName + '.exe' }
-$scriptCase = @($Registry.testcases | Where-Object { $_.script -and @($_.suiteMemberships | Where-Object { $feReg.ContainsKey([string]$_.suiteId) }).Count -gt 0 } | Select-Object -First 1)
+$scriptCase = @($Registry.testcases | Where-Object { $_.script -and @($_.suiteMemberships | Where-Object { $feReg.Contains([string]$_.suiteId) }).Count -gt 0 } | Select-Object -First 1)
 $scriptSuite = if ($scriptCase.Count) { [string]$scriptCase[0].suiteMemberships[0].suiteId } else { '' }
 $scriptEntry = if ($scriptCase.Count) { [string]$scriptCase[0].runnerKey } else { '' }
 $diagnosticArtifact = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | Select-Object -First 1)
