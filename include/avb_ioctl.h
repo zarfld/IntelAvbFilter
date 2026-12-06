@@ -675,6 +675,9 @@ typedef struct AVB_REGISTER_REQUEST {
 #define AVB_DEBUG_PHC_HOLD_ARM                1u   /* arm one hold of the next eligible PHC reseed on the bound context */
 #define AVB_DEBUG_PHC_HOLD_QUERY              2u   /* report state and evidence; never waits for a TAS claim or order lock */
 #define AVB_DEBUG_PHC_HOLD_DISARM             3u   /* cancel an unused ARMED control; no-op in any other state */
+#define AVB_DEBUG_PHC_HOLD_TEARDOWN           4u   /* report the teardown record of the last detached context of this adapter */
+#define AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING   0x100u   /* TEARDOWN reserved_out: a held reseed's write still marked in flight */
+#define AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE      0x200u   /* TEARDOWN reserved_out: taken immediately before the context is freed */
 #define AVB_DEBUG_PHC_HOLD_MIN_HOLD_MS        1u
 #define AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS        2000u
 #define AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS 1u
@@ -692,13 +695,19 @@ typedef struct AVB_REGISTER_REQUEST {
 /* Sequenced markers: values of one per-context counter that every marker increments (0 = not observed). Their order is the
  * driver-internal order of the events; a test never infers it from IOCTL return times. The ACTIVATE markers belong to the
  * first IOCTL_AVB_TAS_ACTIVATE that arrived while this arm was ARMED or HOLDING (activate_op_id); its commit marker is taken
- * where the record is published after its writes */
+ * where the record is published after its writes.
+ * TEARDOWN (#505 r4; hold_ms and arm_timeout_ms 0): the record the driver kept when a context of the bound adapter's NET_LUID was last
+ * detached, STATUS_NOT_FOUND when there is none. Its fields are those of the detached context and its arm, with three exceptions:
+ * state is the control state where the detach starts its remove-lock drain (new requests are refused from there), reserved_in the
+ * marker taken there, and reserved_out the state after the drain returned, ORed with AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING when a held
+ * reseed's write was still marked in flight and with AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE when it was taken on the release path itself,
+ * immediately before the context's memory is freed (#505 r5); every other field is its value at that point */
 typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 version;              /*   0 in:  AVB_DEBUG_PHC_HOLD_VERSION */
-    avb_u32 action;               /*   4 in:  AVB_DEBUG_PHC_HOLD_ARM / _QUERY / _DISARM */
+    avb_u32 action;               /*   4 in:  AVB_DEBUG_PHC_HOLD_ARM / _QUERY / _DISARM / _TEARDOWN */
     avb_u32 hold_ms;              /*   8 in:  ARM 1..2000; QUERY/DISARM 0. out: the arm's hold_ms */
     avb_u32 arm_timeout_ms;       /*  12 in:  ARM 1..10000; QUERY/DISARM 0. out: the arm's timeout */
-    avb_u64 reserved_in;          /*  16 in:  0 */
+    avb_u64 reserved_in;          /*  16 in:  0. out: 0; TEARDOWN: marker at the drain entry */
     avb_u64 arm_id;               /*  24 out: the arm the evidence belongs to (per context, non-zero); 0 = never armed */
     avb_u64 context_epoch;        /*  32 out: TAS context epoch of the bound adapter context (#352) */
     avb_u64 net_luid;             /*  40 out: NET_LUID.Value of the bound adapter */
@@ -717,8 +726,67 @@ typedef struct AVB_DEBUG_PHC_HOLD_REQUEST {
     avb_u32 hold_elapsed_us;      /* 128 out: measured wait (kernel interrupt time), not a scheduling bound */
     avb_u32 activate_result;      /* 132 out: AVB_TAS_ACT_* of that ACTIVATE; 0xFFFFFFFF = none or not completed */
     avb_u32 status;               /* 136 out: NDIS_STATUS */
-    avb_u32 reserved_out;         /* 140 out: 0 */
+    avb_u32 reserved_out;         /* 140 out: 0; TEARDOWN: state after the drain | _TD_WRITE_PENDING | _TD_AT_RELEASE */
 } AVB_DEBUG_PHC_HOLD_REQUEST, *PAVB_DEBUG_PHC_HOLD_REQUEST;   /* 144 bytes */
+
+/* #505 r8 Debug-only evidence of one IOCTL_AVB_PHC_OFFSET_ADJUST, read by QUERY in version 2 (AVB_DEBUG_PHC_HOLD_REQUEST_V2: the
+ * version-1 record unchanged, then this record). It describes the last PHC_OFFSET_ADJUST of the bound context that reached its
+ * write decision, held (arm_id != 0) or not; one that failed its read or validation earlier leaves the previous record in place.
+ * Times are KeQueryPerformanceCounter ticks (qpc_frequency per second) taken immediately around the named software accesses: they
+ * bound when the driver executed the read and issued each MMIO write. They do not establish when the device latched a value or
+ * adopted a written time. Nothing is printed and nothing waits between the read and the write for this record. */
+#define AVB_DEBUG_PHC_HOLD_VERSION_2      2u     /* QUERY only, with AVB_DEBUG_PHC_HOLD_REQUEST_V2 buffers */
+#define AVB_DEBUG_PHC_OP_MAX_MMIO         4u
+#define AVB_DEBUG_PHC_OP_SRC_DEVICE       1u     /* intel_gettime: the device's get_systime (SYSTIM register reads) */
+#define AVB_DEBUG_PHC_OP_SRC_PLATFORM     2u     /* intel_gettime: the platform read_timestamp fallback */
+#define AVB_DEBUG_PHC_OP_SRC_SYSTEM_TIME  3u     /* intel_gettime: the KeQuerySystemTime fallback, not a PHC value */
+#define AVB_DEBUG_PHC_OP_SRC_READ_TS      4u     /* AvbReadTimestamp, after intel_gettime failed */
+#define AVB_DEBUG_PHC_OP_WROTE            0x1u   /* the PHC write call was made (write_rc valid) */
+#define AVB_DEBUG_PHC_OP_REREAD           0x2u   /* the target came from the re-read after the hold */
+#define AVB_DEBUG_PHC_OP_MMIO_OVERFLOW    0x4u   /* more MMIO writes than entries: the later ones are not recorded */
+#define AVB_DEBUG_PHC_OP_STALE_REFUSED    0x8u   /* #505 r10: after a hold, every re-read exceeded the window: no write, the IOCTL failed */
+/* #505 r10: after a hold, the re-read, the target and the PHC write run at DISPATCH_LEVEL, and the write is made only when the QPC time from
+ * immediately before the re-read to immediately before the write is at most AVB_DEBUG_PHC_REREAD_WINDOW_US. The target is the re-read value
+ * plus the offset, so time passing after the PHC sample is lost from the step. A longer window is re-read, up to
+ * AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS reads in all; then nothing is written (AVB_DEBUG_PHC_OP_STALE_REFUSED). The window bounds the loss of
+ * the software path; it does not bound when the device adopts the written time */
+#define AVB_DEBUG_PHC_REREAD_WINDOW_US    100u
+#define AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS 3u
+
+typedef struct AVB_DEBUG_PHC_OP_MMIO {
+    avb_u32 offset;               /*  0 out: register offset of the MMIO write */
+    avb_u32 value;                /*  4 out: value written */
+    avb_i64 qpc_before;           /*  8 out: immediately before the MMIO write call */
+    avb_i64 qpc_after;            /* 16 out: immediately after it returned */
+    avb_i32 rc;                   /* 24 out: its result (0 success) */
+    avb_u32 reserved;             /* 28 out: 0 */
+} AVB_DEBUG_PHC_OP_MMIO;          /* 32 bytes */
+
+typedef struct AVB_DEBUG_PHC_OP_RECORD {
+    avb_u64 op_seq;               /*   0 out: marker taken when the record was published, after the write decision; 0 = none */
+    avb_u64 arm_id;               /*   8 out: the arm this operation consumed (held); 0 = it did not hold */
+    avb_i64 offset_ns;            /*  16 out: the requested offset */
+    avb_u64 read_value;           /*  24 out: the PHC value the target was computed from (after a hold: the re-read) */
+    avb_i64 read_qpc_before;      /*  32 out: immediately before that read */
+    avb_i64 read_qpc_after;       /*  40 out: immediately after it */
+    avb_u64 target;               /*  48 out: the time passed to the PHC write; valid with AVB_DEBUG_PHC_OP_WROTE */
+    avb_i64 write_qpc_before;     /*  56 out: immediately before the PHC write call (AvbPhcSetOrdered) */
+    avb_i64 write_qpc_after;      /*  64 out: immediately after it returned */
+    avb_i64 qpc_frequency;        /*  72 out: QPC ticks per second */
+    avb_i32 read_rc;              /*  80 out: result of that read (0 success) */
+    avb_u32 read_source;          /*  84 out: AVB_DEBUG_PHC_OP_SRC_* of that read */
+    avb_i32 write_rc;             /*  88 out: result of the PHC write call */
+    avb_u32 flags;                /*  92 out: AVB_DEBUG_PHC_OP_* */
+    avb_u32 mmio_count;           /*  96 out: valid entries in mmio */
+    avb_u32 read_attempts;        /* 100 out: #505 r10: re-reads after a hold (1..AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS); 0 without a hold */
+    AVB_DEBUG_PHC_OP_MMIO mmio[AVB_DEBUG_PHC_OP_MAX_MMIO];   /* 104 out: the device's MMIO writes inside the write call, in issue
+                                                             * order; recorded for the I226 set sequence only (else 0 entries) */
+} AVB_DEBUG_PHC_OP_RECORD, *PAVB_DEBUG_PHC_OP_RECORD;   /* 232 bytes */
+
+typedef struct AVB_DEBUG_PHC_HOLD_REQUEST_V2 {
+    AVB_DEBUG_PHC_HOLD_REQUEST hold;   /*   0: version AVB_DEBUG_PHC_HOLD_VERSION_2, action QUERY; otherwise as version 1 */
+    AVB_DEBUG_PHC_OP_RECORD op;        /* 144 out: the last PHC_OFFSET_ADJUST record (in: ignored) */
+} AVB_DEBUG_PHC_HOLD_REQUEST_V2;       /* 376 bytes */
 #endif
 
 typedef struct AVB_TIMESTAMP_REQUEST {

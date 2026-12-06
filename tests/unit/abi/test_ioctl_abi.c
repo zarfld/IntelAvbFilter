@@ -353,6 +353,25 @@ static void test_struct_sizes(void)
                 "field offsets reserved_in 16, arm_id 24, net_luid 40, state 48, armed_seq 64, activate_op_id 120, hold_elapsed_us 128, status 136");
     TEST_ASSERT(AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS == 2000u && AVB_DEBUG_PHC_HOLD_MAX_ARM_TIMEOUT_MS == 10000u &&
                 AVB_DEBUG_PHC_HOLD_MIN_HOLD_MS == 1u && AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS == 1u, "ARM bounds 1..2000 ms, 1..10000 ms");
+    TEST_ASSERT(AVB_DEBUG_PHC_HOLD_ARM == 1u && AVB_DEBUG_PHC_HOLD_QUERY == 2u && AVB_DEBUG_PHC_HOLD_DISARM == 3u && AVB_DEBUG_PHC_HOLD_TEARDOWN == 4u &&
+                AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING == 0x100u && AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE == 0x200u,
+                "actions ARM 1, QUERY 2, DISARM 3, TEARDOWN 4 (#505 r4); TEARDOWN flags write-pending 0x100, at-release 0x200 (r5)");
+    TEST_ASSERT(AVB_DEBUG_PHC_HOLD_VERSION_2 == 2u && sizeof(AVB_DEBUG_PHC_HOLD_REQUEST_V2) == 376 &&
+                offsetof(AVB_DEBUG_PHC_HOLD_REQUEST_V2, op) == 144 && sizeof(AVB_DEBUG_PHC_OP_RECORD) == 232 &&
+                sizeof(AVB_DEBUG_PHC_OP_MMIO) == 32 && AVB_DEBUG_PHC_OP_MAX_MMIO == 4u,
+                "#505 r8 QUERY version 2: 376 bytes, op record at 144 (232 bytes), 4 MMIO entries of 32 bytes");
+    TEST_ASSERT(offsetof(AVB_DEBUG_PHC_OP_RECORD, arm_id) == 8 && offsetof(AVB_DEBUG_PHC_OP_RECORD, read_value) == 24 &&
+                offsetof(AVB_DEBUG_PHC_OP_RECORD, target) == 48 && offsetof(AVB_DEBUG_PHC_OP_RECORD, qpc_frequency) == 72 &&
+                offsetof(AVB_DEBUG_PHC_OP_RECORD, read_source) == 84 && offsetof(AVB_DEBUG_PHC_OP_RECORD, flags) == 92 &&
+                offsetof(AVB_DEBUG_PHC_OP_RECORD, mmio) == 104 && offsetof(AVB_DEBUG_PHC_OP_MMIO, qpc_before) == 8 &&
+                offsetof(AVB_DEBUG_PHC_OP_MMIO, rc) == 24,
+                "op record offsets arm_id 8, read_value 24, target 48, qpc_frequency 72, read_source 84, flags 92, mmio 104; MMIO qpc_before 8, rc 24");
+    TEST_ASSERT(AVB_DEBUG_PHC_OP_SRC_DEVICE == 1u && AVB_DEBUG_PHC_OP_SRC_PLATFORM == 2u && AVB_DEBUG_PHC_OP_SRC_SYSTEM_TIME == 3u &&
+                AVB_DEBUG_PHC_OP_SRC_READ_TS == 4u && AVB_DEBUG_PHC_OP_WROTE == 0x1u && AVB_DEBUG_PHC_OP_REREAD == 0x2u &&
+                AVB_DEBUG_PHC_OP_MMIO_OVERFLOW == 0x4u, "read sources 1..4; flags wrote 0x1, re-read 0x2, MMIO overflow 0x4");
+    TEST_ASSERT(offsetof(AVB_DEBUG_PHC_OP_RECORD, read_attempts) == 100 && AVB_DEBUG_PHC_OP_STALE_REFUSED == 0x8u &&
+                AVB_DEBUG_PHC_REREAD_WINDOW_US == 100u && AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS == 3u,
+                "#505 r10: read_attempts at 100 (the former reserved field), flag stale-refused 0x8, re-read window 100 us, at most 3 reads");
 #else
 #ifdef IOCTL_AVB_DEBUG_PHC_RESEED_HOLD
 #error "#505: IOCTL_AVB_DEBUG_PHC_RESEED_HOLD must not be declared in a Release (NDEBUG) build"

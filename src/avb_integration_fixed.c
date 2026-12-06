@@ -192,15 +192,117 @@ static __inline void avb_dbg_phc_expire_locked(PAVB_DEVICE_CONTEXT ctx)
     }
 }
 
+/* #505 r4 teardown records (AVB_DEBUG_PHC_HOLD_TEARDOWN): the last detach of a context per NET_LUID, kept across the adapter's
+ * re-attach for this driver load. Guarded by g_AvbContextListLock (short copies only, never with dbg_phc_lock held); net_luid 0 =
+ * free slot. More adapters than slots: the oldest slot is reused */
+#define AVB_DBG_PHC_TD_SLOTS 8u
+static AVB_DEBUG_PHC_HOLD_REQUEST g_AvbDbgPhcTd[AVB_DBG_PHC_TD_SLOTS];
+static ULONG g_AvbDbgPhcTdNext;
+
+/* FilterDetach, after the context is marked TEARDOWN (no new request is admitted) and immediately before its remove-lock drain */
+VOID AvbDbgPhcTeardownEnter(_In_ PAVB_DEVICE_CONTEXT ctx)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
+    avb_dbg_phc_expire_locked(ctx);
+    ctx->dbg_phc_td_state = ctx->dbg_phc.state;
+    ctx->dbg_phc_td_seq = avb_dbg_seq(ctx);
+    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
+}
+
+/* AvbCleanupDevice, immediately before the context's memory is freed (#505 r5): the release path itself. Every caller has drained the
+ * remove lock before, so no request can reach the context any more (the arm is consumed only inside IOCTL handlers). The arm's
+ * evidence now, with the state and marker of Enter, stored for the adapter's NET_LUID and flagged AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE.
+ * A context whose detach never began a drain (Enter not called; the context is zero-initialized) leaves no record */
+VOID AvbDbgPhcTeardownReleased(_In_ PAVB_DEVICE_CONTEXT ctx)
+{
+    AVB_DEBUG_PHC_HOLD_REQUEST rec;
+    avb_u64 write_arm;
+    avb_u64 luid = (ctx->filter_instance != NULL) ? ctx->filter_instance->MiniportNetLuid.Value : 0u;
+    ULONG i, slot = AVB_DBG_PHC_TD_SLOTS;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
+    avb_dbg_phc_expire_locked(ctx);
+    rec = ctx->dbg_phc;   /* the state at the release, after the drain: every field as now */
+    write_arm = ctx->dbg_phc_write_arm;
+    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
+    if (luid == 0 || ctx->dbg_phc_td_seq == 0) {
+        return;   /* no adapter identity, or no detach drain began: nothing the next context could be matched with */
+    }
+    rec.reserved_out = rec.state | AVB_DEBUG_PHC_HOLD_TD_AT_RELEASE | ((write_arm != 0) ? AVB_DEBUG_PHC_HOLD_TD_WRITE_PENDING : 0u);
+    rec.state = ctx->dbg_phc_td_state;    /* written only by Enter, on this same detach thread */
+    rec.reserved_in = ctx->dbg_phc_td_seq;
+    rec.version = AVB_DEBUG_PHC_HOLD_VERSION;
+    rec.action = AVB_DEBUG_PHC_HOLD_TEARDOWN;
+    rec.context_epoch = ctx->tas_context_epoch;
+    rec.net_luid = luid;
+    rec.status = (avb_u32)NDIS_STATUS_SUCCESS;
+    NdisAcquireSpinLock(&g_AvbContextListLock);
+    for (i = 0; i < AVB_DBG_PHC_TD_SLOTS; i++) {
+        if (g_AvbDbgPhcTd[i].net_luid == luid) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == AVB_DBG_PHC_TD_SLOTS) {
+        for (i = 0; i < AVB_DBG_PHC_TD_SLOTS; i++) {
+            if (g_AvbDbgPhcTd[i].net_luid == 0) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == AVB_DBG_PHC_TD_SLOTS) {
+        slot = g_AvbDbgPhcTdNext % AVB_DBG_PHC_TD_SLOTS;
+        g_AvbDbgPhcTdNext++;
+    }
+    g_AvbDbgPhcTd[slot] = rec;
+    NdisReleaseSpinLock(&g_AvbContextListLock);
+}
+
+/* AVB_DEBUG_PHC_HOLD_TEARDOWN: the record of the last detached context with the bound adapter's NET_LUID; STATUS_NOT_FOUND if none */
+static NTSTATUS AvbDbgPhcTeardownQuery(PAVB_DEVICE_CONTEXT ctx, PAVB_DEBUG_PHC_HOLD_REQUEST r, ULONG_PTR *info)
+{
+    AVB_DEBUG_PHC_HOLD_REQUEST rec;
+    avb_u64 luid = (ctx->filter_instance != NULL) ? ctx->filter_instance->MiniportNetLuid.Value : 0u;
+    BOOLEAN found = FALSE;
+    ULONG i;
+
+    RtlZeroMemory(&rec, sizeof(rec));
+    if (luid == 0) {
+        return STATUS_NOT_FOUND;
+    }
+    NdisAcquireSpinLock(&g_AvbContextListLock);
+    for (i = 0; i < AVB_DBG_PHC_TD_SLOTS; i++) {
+        if (g_AvbDbgPhcTd[i].net_luid == luid) {
+            rec = g_AvbDbgPhcTd[i];
+            found = TRUE;
+            break;
+        }
+    }
+    NdisReleaseSpinLock(&g_AvbContextListLock);
+    if (!found) {
+        return STATUS_NOT_FOUND;
+    }
+    RtlCopyMemory(r, &rec, sizeof(rec));
+    *info = sizeof(rec);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG inLen, ULONG outLen, ULONG_PTR *info)
 {
     PAVB_DEBUG_PHC_HOLD_REQUEST r;
     AVB_DEBUG_PHC_HOLD_REQUEST snapshot;
+    AVB_DEBUG_PHC_OP_RECORD op_snapshot;
+    BOOLEAN with_op = FALSE;
     avb_u32 action, hold_ms, timeout_ms;
     NTSTATUS status = STATUS_SUCCESS;
     KIRQL irql;
 
     *info = 0;
+    RtlZeroMemory(&op_snapshot, sizeof(op_snapshot));
     if (buf == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -208,7 +310,16 @@ static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG 
         return STATUS_BUFFER_TOO_SMALL;   /* lengths before any dereference; METHOD_BUFFERED: kernel buffer, never probed */
     }
     r = (PAVB_DEBUG_PHC_HOLD_REQUEST)buf;
-    if (r->version != AVB_DEBUG_PHC_HOLD_VERSION) {
+    if (r->version == AVB_DEBUG_PHC_HOLD_VERSION_2) {
+        /* #505 r8: QUERY only; the version-1 record, then the last PHC_OFFSET_ADJUST record of this context */
+        if (inLen < sizeof(AVB_DEBUG_PHC_HOLD_REQUEST_V2) || outLen < sizeof(AVB_DEBUG_PHC_HOLD_REQUEST_V2)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (r->action != AVB_DEBUG_PHC_HOLD_QUERY) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        with_op = TRUE;
+    } else if (r->version != AVB_DEBUG_PHC_HOLD_VERSION) {
         return STATUS_REVISION_MISMATCH;
     }
     action = r->action;
@@ -222,12 +333,15 @@ static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG 
             timeout_ms < AVB_DEBUG_PHC_HOLD_MIN_ARM_TIMEOUT_MS || timeout_ms > AVB_DEBUG_PHC_HOLD_MAX_ARM_TIMEOUT_MS) {
             return STATUS_INVALID_PARAMETER;
         }
-    } else if (action == AVB_DEBUG_PHC_HOLD_QUERY || action == AVB_DEBUG_PHC_HOLD_DISARM) {
+    } else if (action == AVB_DEBUG_PHC_HOLD_QUERY || action == AVB_DEBUG_PHC_HOLD_DISARM || action == AVB_DEBUG_PHC_HOLD_TEARDOWN) {
         if (hold_ms != 0 || timeout_ms != 0) {
             return STATUS_INVALID_PARAMETER;
         }
     } else {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (action == AVB_DEBUG_PHC_HOLD_TEARDOWN) {
+        return AvbDbgPhcTeardownQuery(ctx, r, info);   /* the previous context's record; this context's control is untouched */
     }
 
     KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
@@ -256,12 +370,18 @@ static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG 
         }
     }
     snapshot = ctx->dbg_phc;
+    /* #505 r9: the one field written without the lock (AvbDbgPhcWriteEnter), read atomically: the snapshot holds the state before
+     * or after that publication, never a torn value */
+    snapshot.phc_write_enter_seq = (avb_u64)ReadAcquire64((LONG64 const volatile *)&ctx->dbg_phc.phc_write_enter_seq);
+    if (with_op) {
+        op_snapshot = ctx->dbg_phc_op;   /* the same lock section: one consistent pair */
+    }
     KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
 
     if (status != STATUS_SUCCESS) {
         return status;
     }
-    snapshot.version = AVB_DEBUG_PHC_HOLD_VERSION;
+    snapshot.version = with_op ? AVB_DEBUG_PHC_HOLD_VERSION_2 : AVB_DEBUG_PHC_HOLD_VERSION;
     snapshot.action = action;
     snapshot.reserved_in = 0;
     snapshot.reserved_out = 0;
@@ -270,6 +390,10 @@ static NTSTATUS AvbDbgPhcHoldControl(PAVB_DEVICE_CONTEXT ctx, PUCHAR buf, ULONG 
     snapshot.status = (avb_u32)NDIS_STATUS_SUCCESS;
     RtlCopyMemory(r, &snapshot, sizeof(snapshot));
     *info = sizeof(snapshot);
+    if (with_op) {
+        RtlCopyMemory(&((AVB_DEBUG_PHC_HOLD_REQUEST_V2 *)buf)->op, &op_snapshot, sizeof(op_snapshot));
+        *info = sizeof(AVB_DEBUG_PHC_HOLD_REQUEST_V2);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -286,6 +410,13 @@ static avb_u64 AvbDbgPhcBeforeWrite(PAVB_DEVICE_CONTEXT ctx, avb_u32 source)
     LARGE_INTEGER interval;
     KIRQL irql;
 
+    /* #505 r9 (a candidate testing the lock hypothesis, not a confirmed cause fix): an unheld reseed takes no lock here. The decision
+     * point is one acquire load of the state, which only dbg_phc_lock holders write (values 0..4: a load during ARM's zeroing sees
+     * the old state or 0, never ARMED). Not ARMED: unheld, as if this reseed ran before a concurrent ARM; DISARM and expiry act on
+     * an ARMED arm only. ARMED: the locked decision below, unchanged */
+    if ((avb_u32)ReadAcquire((LONG const volatile *)&ctx->dbg_phc.state) != AVB_DEBUG_PHC_HOLD_ARMED) {
+        return 0;
+    }
     KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
     avb_dbg_phc_expire_locked(ctx);
     if (ctx->dbg_phc.state == AVB_DEBUG_PHC_HOLD_ARMED) {
@@ -314,19 +445,19 @@ static avb_u64 AvbDbgPhcBeforeWrite(PAVB_DEVICE_CONTEXT ctx, avb_u32 source)
     return arm;
 }
 
-/* Marker immediately before the physical PHC write of a reseed that held (only when a write actually follows) */
+/* Marker immediately before the physical PHC write of a reseed that held (only when a write actually follows). #505 r9 (a candidate
+ * testing the lock hypothesis): no dbg_phc_lock between the re-read and the write. The marker is published at once, before the write
+ * call, by one atomic exchange, so QUERY still sees a write in flight (enter set, done 0). The arm cannot change meanwhile: ARM is
+ * BUSY while dbg_phc_write_arm is set (BeforeWrite..AfterWrite), DISARM and expiry act on an ARMED arm only, and a detach drains this
+ * request first. QUERY reads this field atomically into its snapshot */
 static void AvbDbgPhcWriteEnter(PAVB_DEVICE_CONTEXT ctx, avb_u64 arm)
 {
-    KIRQL irql;
-
     if (arm == 0) {
         return;
     }
-    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
-    if (ctx->dbg_phc.arm_id == arm) {
-        ctx->dbg_phc.phc_write_enter_seq = avb_dbg_seq(ctx);
+    if ((avb_u64)ReadAcquire64((LONG64 const volatile *)&ctx->dbg_phc.arm_id) == arm) {
+        (void)InterlockedExchange64((LONG64 volatile *)&ctx->dbg_phc.phc_write_enter_seq, (LONG64)avb_dbg_seq(ctx));
     }
-    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
 }
 
 /* PHC reseed hook after a reseed that held: its real result, into that arm's record only. wrote = FALSE: the reseed ended
@@ -348,6 +479,60 @@ static void AvbDbgPhcAfterWrite(PAVB_DEVICE_CONTEXT ctx, avb_u64 arm, BOOLEAN wr
     if (ctx->dbg_phc_write_arm == arm) {
         ctx->dbg_phc_write_arm = 0;
     }
+    KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
+}
+
+/* #505 r8: the MMIO write of the I226 PHC set sequence (devices/intel_i226_impl.c phc_set_write). It records only on the thread of
+ * the PHC_OFFSET_ADJUST handler whose write call is running (dbg_phc_op_thread, set by that thread itself), into its work record,
+ * which only that thread uses: no lock, no output. Every other caller gets the plain write */
+extern const struct platform_ops ndis_platform_ops;   /* defined below; the same write the device layer calls */
+
+int AvbDbgPhcTracedMmioWrite(_In_ device_t *dev, _In_ avb_u32 offset, _In_ avb_u32 value)
+{
+    PAVB_DEVICE_CONTEXT ctx = NULL;
+    PAVB_DEBUG_PHC_OP_RECORD rec = NULL;
+    LARGE_INTEGER q0, q1;
+    int rc;
+
+    if (dev != NULL && dev->private_data != NULL) {
+        ctx = (PAVB_DEVICE_CONTEXT)((struct intel_private *)dev->private_data)->platform_data;
+    }
+    if (ctx != NULL && ctx->dbg_phc_op_thread == KeGetCurrentThread()) {
+        rec = ctx->dbg_phc_op_trace;
+    }
+    if (rec == NULL) {
+        return ndis_platform_ops.mmio_write(dev, offset, value);
+    }
+    q0 = KeQueryPerformanceCounter(NULL);
+    rc = ndis_platform_ops.mmio_write(dev, offset, value);
+    q1 = KeQueryPerformanceCounter(NULL);
+    if (rec->mmio_count < AVB_DEBUG_PHC_OP_MAX_MMIO) {
+        AVB_DEBUG_PHC_OP_MMIO *e = &rec->mmio[rec->mmio_count];
+        e->offset = offset;
+        e->value = value;
+        e->qpc_before = q0.QuadPart;
+        e->qpc_after = q1.QuadPart;
+        e->rc = (avb_i32)rc;
+        rec->mmio_count++;
+    } else {
+        rec->flags |= AVB_DEBUG_PHC_OP_MMIO_OVERFLOW;
+    }
+    return rc;
+}
+
+/* #505 r8: publish the PHC_OFFSET_ADJUST work record after the write decision (after AvbDbgPhcAfterWrite), with the consumed arm
+ * (0 = not held) and a marker, so its order against the arm's markers is the driver-internal order */
+static void AvbDbgPhcOpPublish(PAVB_DEVICE_CONTEXT ctx, avb_u64 arm)
+{
+    LARGE_INTEGER freq;
+    KIRQL irql;
+
+    (void)KeQueryPerformanceCounter(&freq);
+    ctx->dbg_phc_op_work.arm_id = arm;
+    ctx->dbg_phc_op_work.qpc_frequency = freq.QuadPart;
+    KeAcquireSpinLock(&ctx->dbg_phc_lock, &irql);
+    ctx->dbg_phc_op = ctx->dbg_phc_op_work;
+    ctx->dbg_phc_op.op_seq = avb_dbg_seq(ctx);
     KeReleaseSpinLock(&ctx->dbg_phc_lock, irql);
 }
 
@@ -2360,6 +2545,9 @@ skip_pool_free:
         AvbUnmapIntelControllerMemory(AvbContext);
     }
     AvbContextListRemove(AvbContext);   // idempotent: no-op if already removed above
+#if AVB_DBG_PHC_HOLD
+    AvbDbgPhcTeardownReleased(AvbContext);   /* #505 r5: the hold control's evidence at the release, immediately before the free */
+#endif
     ExFreePoolWithTag(AvbContext, FILTER_ALLOC_TAG);
 }
 
@@ -4432,14 +4620,33 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                 ULONGLONG current_t = 0;
                 BOOLEAN retained;
                 int rc;
+#if AVB_DBG_PHC_HOLD
+                PAVB_DEBUG_PHC_OP_RECORD dbg_op = &phcCtx->dbg_phc_op_work;   /* #505 r8: this handler's, under tas_meta_order */
+#endif
                 /* #357 F1/F2: from the PHC read to the write and its transition. The read is inside: a step computed before a
                  * wait for the lock would be short by that wait */
                 avb_tas_order_acquire(phcCtx);
                 retained = avb_tas_schedule_retained(phcCtx);
+#if AVB_DBG_PHC_HOLD
+                /* #505 r8: the record of this operation; QPC immediately around the read, no output, no wait */
+                RtlZeroMemory(dbg_op, sizeof(*dbg_op));
+                dbg_op->offset_ns = off_req->offset_ns;
+                dbg_op->read_qpc_before = KeQueryPerformanceCounter(NULL).QuadPart;
+                rc = intel_gettime_reported(&phcCtx->intel_device, 0, &current_t, NULL, &dbg_op->read_source);
+                dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
+                if (rc != 0) {
+                    rc = AvbReadTimestamp(&phcCtx->intel_device, &current_t);
+                    dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
+                    dbg_op->read_source = AVB_DEBUG_PHC_OP_SRC_READ_TS;
+                }
+                dbg_op->read_value = current_t;
+                dbg_op->read_rc = (avb_i32)rc;
+#else
                 rc = intel_gettime(&phcCtx->intel_device, 0, &current_t, NULL);
                 if (rc != 0) {
                     rc = AvbReadTimestamp(&phcCtx->intel_device, &current_t);
                 }
+#endif
                 if (rc != 0) {
                     off_req->status = (avb_u32)NDIS_STATUS_FAILURE;
                     status = STATUS_UNSUCCESSFUL;
@@ -4473,35 +4680,84 @@ DEBUGP(DL_TRACE, "!!! SETTING target time %u: 0x%016llX (%llu ns), previous was 
                         {   /* #505: a Debug PHC reseed hold after the validation, immediately before the physical write */
                             avb_u64 dbg_arm = AvbDbgPhcBeforeWrite(phcCtx, AVB_DEBUG_PHC_HOLD_SRC_PHC_OFFSET_ADJUST);
                             BOOLEAN dbg_write = TRUE;
+                            KIRQL dbg_irql = PASSIVE_LEVEL;
                             if (dbg_arm != 0) {
                                 /* The hold delayed this step. Re-derive its target from the PHC now, by the same read and
                                  * rules as above, so the held step still moves the PHC by exactly offset_ns (its real
-                                 * operation), not by offset_ns minus the hold */
+                                 * operation), not by offset_ns minus the hold.
+                                 * #505 r10: the target is absolute, so every moment between the PHC sample and the write is lost
+                                 * from the step (hardware: held steps short by 2.8-4.2 ms, the loss before the write call). Re-read,
+                                 * target and write therefore run at DISPATCH_LEVEL, where this thread is not preempted (MMIO, QPC,
+                                 * the interlocked marker and AvbPhcSetOrdered's spin lock sections are all valid there), and the
+                                 * write is made only while the time from immediately before the re-read is within
+                                 * AVB_DEBUG_PHC_REREAD_WINDOW_US; a longer one (an interrupt, or the read itself) is re-read, a
+                                 * bounded number of times, and then refused without a write: a stale absolute target is never
+                                 * written. The unheld path and Release are unchanged */
                                 ULONGLONG now_t = 0;
-                                rc = intel_gettime(&phcCtx->intel_device, 0, &now_t, NULL);
-                                if (rc != 0) {
-                                    rc = AvbReadTimestamp(&phcCtx->intel_device, &now_t);
-                                }
-                                if (rc != 0) {
-                                    dbg_write = FALSE;   /* no current PHC: no write, as for the first read */
-                                } else if (off_req->offset_ns < 0) {
-                                    ULONGLONG abs_off = (ULONGLONG)(-(off_req->offset_ns));
-                                    if (abs_off > now_t) {
-                                        dbg_write = FALSE;
-                                        dbg_invalid = TRUE;
-                                        rc = -1;
-                                    } else {
-                                        new_ts = now_t - abs_off;
+                                LARGE_INTEGER dbg_freq;
+                                LONGLONG dbg_window;
+                                (void)KeQueryPerformanceCounter(&dbg_freq);
+                                dbg_window = (dbg_freq.QuadPart * (LONGLONG)AVB_DEBUG_PHC_REREAD_WINDOW_US) / AVB_US_PER_SECOND;
+                                dbg_op->flags |= AVB_DEBUG_PHC_OP_REREAD;   /* #505 r8: the record now describes this read */
+                                KeRaiseIrql(DISPATCH_LEVEL, &dbg_irql);
+                                for (;;) {
+                                    dbg_op->read_attempts++;
+                                    dbg_op->read_qpc_before = KeQueryPerformanceCounter(NULL).QuadPart;
+                                    rc = intel_gettime_reported(&phcCtx->intel_device, 0, &now_t, NULL, &dbg_op->read_source);
+                                    dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
+                                    if (rc != 0) {
+                                        rc = AvbReadTimestamp(&phcCtx->intel_device, &now_t);
+                                        dbg_op->read_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
+                                        dbg_op->read_source = AVB_DEBUG_PHC_OP_SRC_READ_TS;
                                     }
-                                } else {
-                                    new_ts = now_t + (ULONGLONG)off_req->offset_ns;
+                                    dbg_op->read_value = now_t;
+                                    dbg_op->read_rc = (avb_i32)rc;
+                                    if (rc != 0) {
+                                        dbg_write = FALSE;   /* no current PHC: no write, as for the first read */
+                                        break;
+                                    } else if (off_req->offset_ns < 0) {
+                                        ULONGLONG abs_off = (ULONGLONG)(-(off_req->offset_ns));
+                                        if (abs_off > now_t) {
+                                            dbg_write = FALSE;
+                                            dbg_invalid = TRUE;
+                                            rc = -1;
+                                            break;
+                                        }
+                                        new_ts = now_t - abs_off;
+                                    } else {
+                                        new_ts = now_t + (ULONGLONG)off_req->offset_ns;
+                                    }
+                                    if (KeQueryPerformanceCounter(NULL).QuadPart - dbg_op->read_qpc_before <= dbg_window) {
+                                        break;   /* the write follows at once, at this IRQL */
+                                    }
+                                    if (dbg_op->read_attempts >= AVB_DEBUG_PHC_REREAD_MAX_ATTEMPTS) {
+                                        dbg_write = FALSE;   /* every target was stale before its write: none is written */
+                                        dbg_op->flags |= AVB_DEBUG_PHC_OP_STALE_REFUSED;
+                                        rc = -1;
+                                        break;
+                                    }
                                 }
                             }
                             if (dbg_write) {
                                 AvbDbgPhcWriteEnter(phcCtx, dbg_arm);
+                                /* #505 r8: the target, and QPC immediately around the write call; the I226 set sequence adds
+                                 * the bracket of each of its MMIO writes (AvbDbgPhcTracedMmioWrite, this thread only) */
+                                dbg_op->target = new_ts;
+                                dbg_op->flags |= AVB_DEBUG_PHC_OP_WROTE;
+                                phcCtx->dbg_phc_op_thread = KeGetCurrentThread();
+                                phcCtx->dbg_phc_op_trace = dbg_op;
+                                dbg_op->write_qpc_before = KeQueryPerformanceCounter(NULL).QuadPart;
                                 rc = AvbPhcSetOrdered(phcCtx, retained, new_ts);
+                                dbg_op->write_qpc_after = KeQueryPerformanceCounter(NULL).QuadPart;
+                                phcCtx->dbg_phc_op_trace = NULL;
+                                phcCtx->dbg_phc_op_thread = NULL;
+                                dbg_op->write_rc = (avb_i32)rc;
+                            }
+                            if (dbg_arm != 0) {
+                                KeLowerIrql(dbg_irql);   /* #505 r10: back to the order lock's level before the markers */
                             }
                             AvbDbgPhcAfterWrite(phcCtx, dbg_arm, dbg_write, rc);
+                            AvbDbgPhcOpPublish(phcCtx, dbg_arm);   /* #505 r8: after the write decision */
                         }
                         if (dbg_invalid) {
                             off_req->status = (avb_u32)NDIS_STATUS_INVALID_PARAMETER;
