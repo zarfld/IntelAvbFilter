@@ -221,7 +221,8 @@
  *            armed is recorded with its op id and STATE_CONFLICT, no commit) and CLEANUP (PHC steps compensated; TRGTTIML0/H0 that
  *            differ from the pre-state - the I226 changes them at every PHC_OFFSET_ADJUST, observed 2026-12-03 - written back to
  *            their pre-state values through the Debug-only WRITE_REGISTER at the offsets the snapshot reports; then verified
- *            independently: snapshot registers read VALID before and after unchanged, the PHC continuous against wall time within
+ *            independently: snapshot registers read VALID before and after unchanged, the PHC on its course - the rate measured
+ *            from REGISTER_DERIVED V2 samples before the first mutation, plus the completed own steps (#505 r13) - within
  *            1 ms, a readable control state neither ARMED nor HOLDING; a measured deviation is CLEANUP_FAILED, anything unmeasured
  *            INCONCLUSIVE). After CLEANUP, independent of its result and each with its own prerequisites (#505 2026-12-03):
  *            ACCESS_HOLDCTL (ARM and QUERY on a read-only bound handle STATUS_ACCESS_DENIED with no output, the control state
@@ -3449,7 +3450,8 @@ static void holdctl_print(const char *label, LONG st, DWORD info, const AVB_DEBU
 }
 
 /* Test-owned restoration evidence: the version-1 register snapshot of the bound adapter (#456) and a PHC/QPC pair. The PHC is
- * a running clock, so its restoration is judged as continuity against wall time, never from the sum of the steps sent */
+ * a running clock, so its restoration is judged as continuity against its course measured before the first mutation (#505 r13;
+ * before r13: against wall time), never from the sum of the steps sent */
 #define HOLDCTL_PHC_TOLERANCE_NS (1000000LL)   /* 1 ms: detects a lost step back or a reseed, not residual offsets of a few us */
 #define HOLDCTL_IDLE_CONTROL_MS  2000u         /* #505 r11: the idle control, about as long as the CLEANUP span (1.7-1.9 s on hardware) */
 #define HOLDCTL_RUN_PROBE_MS     50u           /* #505 r11: the V2 running probe of the pre-state, as the GET_TIMESTAMP probe */
@@ -5194,6 +5196,38 @@ static HOLDCTL_IV holdctl_iv_excess(const HOLDCTL_SPAN *s, HOLDCTL_IV rate, doub
     return e;
 }
 
+/* #505 r13: the span between two V2 samples outside the drift diagnosis, on the QPC time base of holdctl_hw_wall_ns (bracket midpoints,
+ * unc the two bracket half-widths), as holdctl_span_reads builds it for the anchors */
+static void holdctl_span_hw(const HOLDCTL_HWREAD *x, const HOLDCTL_HWREAD *y, HOLDCTL_SPAN *s)
+{
+    double half = 0.0, wall = holdctl_hw_wall_ns(x, y, &half);
+
+    ZeroMemory(s, sizeof(*s));
+    s->src_i = holdctl_src_name(x);
+    s->src_j = holdctl_src_name(y);
+    s->ok = x->ok && y->ok && wall > 0.0;
+    s->hw = s->ok && holdctl_hw(x) && holdctl_hw(y);
+    if (s->ok) {
+        s->dwall = wall;
+        s->dphc = (double)(y->phc - x->phc);
+        s->unc = half;
+    }
+}
+
+/* #505 r13: the additional PHC deviation e (holdctl_iv_excess) against the tolerance, the whole interval decides: CONTINUOUS when it
+ * lies strictly inside (-tol, tol) (the bound of tas_act_phc), DISCONTINUOUS when it lies wholly outside, otherwise not resolved
+ * (UNMEASURED, never PASS) */
+static TAS_ACT_PHC_FACT holdctl_phc_course(HOLDCTL_IV e, double tol_ns)
+{
+    if (!e.ok) {
+        return TAS_ACT_PHC_UNMEASURED;
+    }
+    if (e.lo > -tol_ns && e.hi < tol_ns) {
+        return TAS_ACT_PHC_CONTINUOUS;
+    }
+    return (e.hi <= -tol_ns || e.lo >= tol_ns) ? TAS_ACT_PHC_DISCONTINUOUS : TAS_ACT_PHC_UNMEASURED;
+}
+
 /* The rate interval across s against the one across base (P0->P1): 1 overlapping (consistent), 0 disjoint (a measured difference),
  * -1 not a hardware measurement or not resolved */
 static int holdctl_rate_consistent(const HOLDCTL_SPAN *base, const HOLDCTL_SPAN *s, char *why, size_t bytes)
@@ -5852,6 +5886,8 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     const avb_u32 HOLD_MS = 400u;
     HOLDCTL_STATE pre;
     HOLDCTL_HWREAD pre_hw, pre_hw2;   /* #505 r11: the pre-state PHC as V2 samples with their source, HOLDCTL_RUN_PROBE_MS apart */
+    HOLDCTL_HWREAD course_hw;         /* #505 r13: the first REGISTER_DERIVED V2 sample of the idle control (else pre_hw): start of the course */
+    HOLDCTL_SPAN course;              /* #505 r13: course_hw -> pre_hw2, before the first mutation of this test */
     BOOL pre_hw_running = FALSE;
     HOLDCTL_DIAG diag;   /* #505 I226 drift diagnosis: evidence only, no verdict */
     OWNED_WORKER held;   /* the held reseed; owned until its completion is established */
@@ -5918,6 +5954,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         } else {
             printf(": PHC drift not measured (a sample is not REGISTER_DERIVED)\n");
         }
+        course_hw = holdctl_hw(&h0) ? h0 : h1;
     }
     holdctl_capture(hc, &pre, TRUE);   /* test-owned pre-state for CLEANUP: register snapshot, a PHC/QPC pair and the PHC rate */
     /* #505 r11: the PHC of the CLEANUP judgement, as V2 samples with their source (the rule of the CMP_* lines since r3): GET_TIMESTAMP
@@ -5933,7 +5970,23 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     printf("    [EVIDENCE] pre-state V2: %s %lld -> %s %lld over %u ms: hardware PHC %s\n", holdctl_src_name(&pre_hw), pre_hw.phc,
            holdctl_src_name(&pre_hw2), pre_hw2.phc, HOLDCTL_RUN_PROBE_MS,
            !(holdctl_hw(&pre_hw) && holdctl_hw(&pre_hw2)) ? "not observable (a sample is not REGISTER_DERIVED)"
-           : (pre_hw_running ? "running" : "NOT running (judged as unchanged, not as continuous)"));
+           : (pre_hw_running ? "running" : "NOT running (its course predicts no change)"));
+    /* #505 r13 (Q 2026-12-05): the PHC course that CLEANUP expects, fixed here from REGISTER_DERIVED V2 samples before the first mutation
+     * of this test (the idle control's first REGISTER_DERIVED sample, else pre_hw, to pre_hw2), never from the end value */
+    if (!holdctl_hw(&course_hw)) {
+        course_hw = pre_hw;
+    }
+    holdctl_span_hw(&course_hw, &pre_hw2, &course);
+    {
+        HOLDCTL_IV cr = holdctl_iv_rate(&course);
+        printf("    [EVIDENCE] PHC course before the first mutation: V2 %s -> %s, dPHC %.0f ns over wall %.0f ns +-%.0f ns: rate ", course.src_i,
+               course.src_j, course.dphc, course.dwall, course.unc);
+        if (cr.ok) {
+            printf("[%.1f, %.1f] ppm against QPC\n", (cr.lo - 1.0) * 1e6, (cr.hi - 1.0) * 1e6);
+        } else {
+            printf("NOT resolved (a sample is not REGISTER_DERIVED, or the wall interval reaches 0)\n");
+        }
+    }
     ZeroMemory(&diag, sizeof(diag));
     printf("    [DIAG] PHC drift diagnosis (#505 plan): anchors of 3 GET_CLOCK_CONFIG + 3 GET_TIMESTAMP reads on this bound handle; neither "
            "reply reports a software fallback; each anchor also takes one V2 cross-timestamp that reports its own sample's source; the extra "
@@ -6220,7 +6273,8 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     }
 
     /* CLEANUP (test-owned): compensate the PHC steps, disarm, write back TRGTTIML0/H0 changed by them, then verify independently against the hardware and the driver:
-     * every snapshot register read VALID before and after unchanged, the PHC continuous against wall time (within 1 ms), and a
+     * every snapshot register read VALID before and after unchanged, the PHC on its course from before the first mutation plus the
+     * completed own steps (within 1 ms; #505 r13), and a
      * readable control state that is neither ARMED nor HOLDING. A measured deviation is CLEANUP_FAILED; anything not measured is
      * INCONCLUSIVE, never PASS (the step sum alone proves no restoration). While an operation of this test may still be running
      * nothing is compensated and no final state is established: INCONCLUSIVE_RESTORATION, with what was measured */
@@ -6269,16 +6323,31 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         wall_ns = (long long)((double)(post.qpc.QuadPart - pre.qpc.QuadPart) * 1e9 / (double)freq.QuadPart);
         printf("    [EVIDENCE] GET_TIMESTAMP across the test (no source; not judged): before=%lld after=%lld wallNs=%lld drift=%lld ns\n", pre.phc,
                post.phc, wall_ns, (post.phc - pre.phc) - wall_ns);
-        /* A running PHC must stay continuous against wall time; a PHC that was not running before (e.g. #389) must be unchanged.
-         * #505 r11: judged only from V2 samples that are REGISTER_DERIVED before (both probe samples) and after; otherwise the hardware
-         * PHC is not measured (INCONCLUSIVE, never PASS). Tolerance and rule are unchanged */
-        hw_pair = holdctl_hw(&pre_hw) && holdctl_hw(&pre_hw2) && holdctl_hw(&post_hw);
-        wall_ns = hw_pair ? (long long)holdctl_hw_wall_ns(&pre_hw, &post_hw, NULL) : 0;
-        phc = tas_act_phc(hw_pair, post_hw.phc - pre_hw.phc, pre_hw_running ? wall_ns : 0, HOLDCTL_PHC_TOLERANCE_NS);
-        printf("    [EVIDENCE] PHC across the test: %s (V2 %s/%s before=%lld after=%lld wallNs=%lld drift=%lld ns, %s, tolerance %lld ns)\n",
-               tas_act_phc_name(phc), holdctl_src_name(&pre_hw), holdctl_src_name(&post_hw), pre_hw.phc, post_hw.phc, wall_ns,
-               (post_hw.phc - pre_hw.phc) - wall_ns, pre_hw_running ? "running" : "not running: judged as unchanged",
-               (long long)HOLDCTL_PHC_TOLERANCE_NS);
+        /* #505 r13 (Q 2026-12-05): the PHC at the end must follow its course, measured before the first mutation of this test (rate
+         * course_hw -> pre_hw2), plus the completed own steps (net_ns); the additional deviation must stay within 1 ms (tolerance
+         * unchanged). A PHC that did not run before (e.g. #389) has a course of no change. Every uncertainty enters: the course rate
+         * from its QPC brackets (holdctl_iv_rate), the test span from its own (holdctl_iv_wall); the whole deviation interval decides
+         * (holdctl_phc_course). Judged only from V2 samples that are REGISTER_DERIVED at the course start, pre_hw, pre_hw2 and at the end
+         * (r11); otherwise the hardware PHC is not measured (INCONCLUSIVE, never PASS). Constant rate across the test is the course's
+         * premise; a measured violation of it is a deviation, never fitted to the end value */
+        {
+            HOLDCTL_SPAN test_span;
+            HOLDCTL_IV rate = holdctl_iv_rate(&course), dev;
+
+            holdctl_span_hw(&pre_hw, &post_hw, &test_span);
+            hw_pair = course.hw && test_span.hw && holdctl_hw(&pre_hw2);
+            dev = holdctl_iv_excess(&test_span, rate, (double)net_ns);
+            dev.ok = dev.ok && hw_pair;
+            phc = holdctl_phc_course(dev, (double)HOLDCTL_PHC_TOLERANCE_NS);
+            wall_ns = test_span.ok ? (long long)test_span.dwall : 0;
+            printf("    [EVIDENCE] PHC across the test: %s (V2 %s/%s before=%lld after=%lld: dPHC %.0f ns over wall %.0f ns +-%.0f ns; completed own "
+                   "steps %lld ns; course rate %s [%.1f, %.1f] ppm from V2 %s/%s; additional deviation [%.0f, %.0f] ns, tolerance %lld ns; "
+                   "drift against wall time %lld ns, not judged)\n",
+                   tas_act_phc_name(phc), test_span.src_i, test_span.src_j, pre_hw.phc, post_hw.phc, test_span.dphc, test_span.dwall,
+                   test_span.unc, (long long)net_ns, rate.ok ? "resolved" : "NOT resolved", rate.ok ? (rate.lo - 1.0) * 1e6 : 0.0,
+                   rate.ok ? (rate.hi - 1.0) * 1e6 : 0.0, course.src_i, course.src_j, dev.ok ? dev.lo : 0.0, dev.ok ? dev.hi : 0.0,
+                   (long long)HOLDCTL_PHC_TOLERANCE_NS, (post_hw.phc - pre_hw.phc) - wall_ns);
+        }
 
         why[0] = '\0';
         if (unsettled) {
@@ -6301,7 +6370,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         }
         if (phc == TAS_ACT_PHC_UNMEASURED) {
             unmeasured = TRUE;
-            strcat_s(why, sizeof(why), "PHC continuity not measured; ");
+            strcat_s(why, sizeof(why), "PHC against its course not measured or not resolved; ");
         } else {
             sprintf_s(part, sizeof(part), "PHC %s; ", tas_act_phc_name(phc));
             strcat_s(why, sizeof(why), part);
