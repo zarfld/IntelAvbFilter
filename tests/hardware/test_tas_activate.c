@@ -243,8 +243,12 @@
  *            case has its own final verification (_CLEANUP: adapter back and bound, hardware PHC running, control neither ARMED nor
  *            HOLDING). A new context after the cycle is told apart by its epoch (arm ids restart per context) and must start IDLE
  *            with no hold. These cycles detach the filter and reset the PHC. Diagnostic anchors also read TRGTTIML0/H0 and TSAUXC
- *            from the snapshot and report the PHC against the pre-test rate: evidence only, never a verdict. Pause without detach
- *            (FilterRestart, S3) and unload are not exercised here. Against a Release driver (GET_VERSION, decided at run time:
+ *            from the snapshot and report the PHC against the pre-test rate: evidence only, never a verdict. PAUSE_ARMED (#505
+ *            2026-12-07): the case's own unused arm across a Pause and Restart of its filter instance without detach (the META-004
+ *            trigger); the published contract ends an unused arm only by DISARM, consumption, expiry or teardown, so it must stay the
+ *            same unused arm, then be consumed by the case's own request (lines _OBSERVED, _LIFECYCLE, PAUSE_ARMED, _RESTART - the
+ *            bring-up's end is observable on TSN_TAS adapters only - _CONSUMED, _CLEANUP). A Pause during an active hold, S3 and
+ *            unload are not exercised here. Against a Release driver (GET_VERSION, decided at run time:
  *            Release test builds do not define NDEBUG) the line RELEASE_ABSENT requires STATUS_INVALID_DEVICE_REQUEST and every
  *            other line is INCONCLUSIVE, never PASS. This is
  *            the control's own verification, not the #357 F1/F2 race result.
@@ -5053,6 +5057,236 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     holdctl_teardown_final("TEARDOWN_HOLDING_CLEANUP", index, id, &c, started && !done);
 }
 
+/* PAUSE_ARMED (#505 2026-12-07): the case's own unused arm across a Pause and Restart of its filter instance without detach, by the trigger
+ * of META-004 (IOCTL_FILTER_RESTART_ONE_INSTANCE). The published #505 contract ends an unused arm only by DISARM, by its consumption by the
+ * next eligible SET_TIMESTAMP or PHC_OFFSET_ADJUST of this context that reaches its write, by its expiry at arm_timeout_ms (a kernel time
+ * source independent of the PHC) or by teardown/cancellation. A Pause without detach keeps the context and is none of these, and the
+ * Restart's bring-up re-programs the PHC without such a request: the arm must stay the same unused arm of the same context. The observed
+ * parts, each on its own line:
+ *   _OBSERVED   the own (epoch, arm) ARMED and unused in a QUERY that returned before the trigger was sent; a deviation is FAIL only when
+ *               that QUERY returned before the arm could expire (the rule of PAUSE_ARMED below), otherwise INCONCLUSIVE
+ *   _LIFECYCLE  on this context's counters Pause +1, Restart +1, Pause/Restart generation +1, attach +0, detach +0 (tas_lifecycle_outcome),
+ *               and the control's epoch unchanged: one Pause and Restart of the same context. Otherwise INCONCLUSIVE, and the lines below
+ *               judge nothing
+ *   PAUSE_ARMED after the Restart entry was counted (the Pause had ended): the same (epoch, arm) ARMED, holds_completed as at the ARM, no
+ *               hold or write marker. Otherwise FAIL when that QUERY returned before the arm could expire (ARM sent after qa0, its expiry
+ *               not before qa0 + its timeout), INCONCLUSIVE when it returned later
+ *   _RESTART    the same, after the bring-up's end is shown: the TAS query reads registers again (it reopens only after a successful
+ *               bring-up, #350) and no further Pause began (tas_restart_stage). The TAS query serves TSN_TAS adapters only: elsewhere the
+ *               end is not observable and the line is INCONCLUSIVE
+ *   _CONSUMED   with _RESTART PASS: the case's own PHC_OFFSET_ADJUST (HOLDCTL_PAUSE_STEP_NS) consumes that arm: STATUS_SUCCESS, the same
+ *               (epoch, arm) RELEASED, one hold more, markers armed < hold begin < hold end < write enter < write done. An arm not
+ *               consumed is FAIL only when the request returned before the arm could expire; after that a regular expiry before the
+ *               request's write decision is not excluded: INCONCLUSIVE. Its physical effect is the CMP lines' subject, not judged here
+ *   _CLEANUP    the own arm DISARMed when not consumed, a completed step compensated, then the teardown cases' final verification on the
+ *               case's own handle (bound, hardware PHC running, control neither ARMED nor HOLDING). A Restart whose end is not shown, or
+ *               a trigger that has not returned, may still act: INCONCLUSIVE_RESTORATION. The Restart reseeds the PHC (META-004 RESEED),
+ *               so the PHC is not compared with before, as after the teardown cases' NIC cycle
+ * User-mode times and the configured timeout establish no driver order. A Pause during an active hold, S3 and unload are not covered */
+#define HOLDCTL_PAUSE_HOLD_MS  400u      /* the consuming request's hold, as HOLD's */
+#define HOLDCTL_PAUSE_STEP_NS  1000LL    /* the consuming PHC_OFFSET_ADJUST; compensated in _CLEANUP */
+
+/* The case's own arm, unused: the same (epoch, arm) ARMED, no hold counted since its ARM, no hold or write marker */
+static BOOL holdctl_pause_unused(const AVB_DEBUG_PHC_HOLD_REQUEST *own, LONG st, DWORD info, const AVB_DEBUG_PHC_HOLD_REQUEST *q)
+{
+    return st == 0 && info == sizeof(*q) && q->context_epoch == own->context_epoch && q->arm_id == own->arm_id &&
+           q->state == AVB_DEBUG_PHC_HOLD_ARMED && q->holds_completed == own->holds_completed && q->hold_begin_seq == 0 &&
+           q->hold_end_seq == 0 && q->phc_write_enter_seq == 0 && q->phc_write_done_seq == 0;
+}
+
+static const char *holdctl_pause_judge(const AVB_DEBUG_PHC_HOLD_REQUEST *own, LONG st, DWORD info, const AVB_DEBUG_PHC_HOLD_REQUEST *q,
+                                       BOOL before_expiry, const char *when, char *why, size_t bytes)
+{
+    sprintf_s(why, bytes, "%s: own (epoch, arm) (%llu, %llu) holds %u; QUERY 0x%08lX (%lu bytes) (%llu, %llu) state %u holds %u markers hold %llu..%llu "
+              "write %llu..%llu, returned %s the arm could expire: required the same arm ARMED and unused", when, own->context_epoch, own->arm_id,
+              own->holds_completed, (unsigned long)st, (unsigned long)info, q->context_epoch, q->arm_id, q->state, q->holds_completed,
+              q->hold_begin_seq, q->hold_end_seq, q->phc_write_enter_seq, q->phc_write_done_seq, before_expiry ? "before" : "NOT before");
+    if (st != 0 || info != sizeof(*q)) {
+        return "INCONCLUSIVE";
+    }
+    if (holdctl_pause_unused(own, st, info, q)) {
+        return "PASS";
+    }
+    return before_expiry ? "FAIL" : "INCONCLUSIVE";
+}
+
+static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
+{
+    static const char *const rest[] = { "PAUSE_ARMED_LIFECYCLE", "PAUSE_ARMED", "PAUSE_ARMED_RESTART", "PAUSE_ARMED_CONSUMED" };
+    AVB_DEBUG_PHC_HOLD_REQUEST a, q0, qp, qr, qc, d;
+    AVB_DRIVER_STATISTICS before, now;
+    TAS_LIFECYCLE_EVIDENCE le;
+    TAS_LIFECYCLE_OUTCOME outcome = TAS_LIFECYCLE_NOT_TRIGGERED;
+    TAS_RESTART_STAGE stage = TAS_RESTART_NOT_SHOWN;
+    META_RESTART_JOB job;
+    const META_RESTART_JOB *done = NULL;
+    OWNED_WORKER trigger;
+    HOLDCTL_PHC_JOB step;
+    HOLDCTL_CYCLE c;
+    QUERY_READ tq;
+    DEVINST inst = 0;
+    HANDLE h;
+    LARGE_INTEGER f;
+    LONG st0, stp = (LONG)AVB_NTSTATUS_UNAVAILABLE, str = (LONG)AVB_NTSTATUS_UNAVAILABLE, stc = (LONG)AVB_NTSTATUS_UNAVAILABLE, std;
+    DWORD i0 = 0, ip = 0, ir = 0, ic = 0, info = 0, t0;
+    LONGLONG qa0 = 0, expiry, qo1 = 0, qp1 = 0, qr1 = 0, qs1 = 0;
+    BOOL lifecycle = FALSE, unused_after = FALSE, stepped = FALSE, consumed = FALSE, trigger_open = FALSE, open_op;
+    const char *tag;
+    char why[900];
+
+    printf("\n  --- PAUSE_ARMED: the case's own unused arm across a Pause and Restart of its filter instance, no detach ---\n");
+    ZeroMemory(&c, sizeof(c));
+    c.h = INVALID_HANDLE_VALUE;
+    ZeroMemory(&qp, sizeof(qp));
+    ZeroMemory(&qr, sizeof(qr));
+    ZeroMemory(&qc, sizeof(qc));
+    ZeroMemory(&trigger, sizeof(trigger));
+    if (!holdctl_teardown_setup("PAUSE_ARMED_OBSERVED", index, id, HOLDCTL_PAUSE_HOLD_MS, AVB_DEBUG_PHC_HOLD_MAX_ARM_TIMEOUT_MS, &inst, &h, &a, &qa0)) {
+        holdctl_lines(rest, 4, "INCONCLUSIVE", index, id, "the case's own arm is not established (see PAUSE_ARMED_OBSERVED): not exercised (never PASS)");
+        verdict("INCONCLUSIVE", "PAUSE_ARMED_CLEANUP", index, id->device_id, "no arm of this case and no trigger: nothing of it to verify (never PASS)");
+        return;
+    }
+    QueryPerformanceFrequency(&f);
+    expiry = qa0 + (LONGLONG)AVB_DEBUG_PHC_HOLD_MAX_ARM_TIMEOUT_MS * f.QuadPart / 1000;
+    st0 = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &q0, &i0);
+    qo1 = holdctl_qpc();
+    holdctl_print("QUERY immediately before the trigger", st0, i0, &q0);
+    tag = holdctl_pause_judge(&a, st0, i0, &q0, qo1 < expiry, "before the trigger", why, sizeof(why));
+    verdict(tag, "PAUSE_ARMED_OBSERVED", index, id->device_id, why);
+
+    /* The trigger: the one filter instance of this adapter, Pause and Restart scheduled (#364); its returning is no evidence */
+    ZeroMemory(&job, sizeof(job));
+    job.luid = id->net_luid;
+    if (!holdctl_pause_unused(&a, st0, i0, &q0) || meta_find_instance(h, id->net_luid, &job) != TAS_INSTANCE_FOUND || !read_stats(h, &before)) {
+        holdctl_lines(rest, 4, "INCONCLUSIVE", index, id, "the restart was not triggered: the own arm was not observed unused, or no single filter "
+                      "instance of this adapter, or no statistics (never PASS)");
+    } else {
+        printf("    [EVIDENCE] PAUSE_ARMED trigger: pause=%llu restart=%llu gen=%llu attach=%llu detach=%llu\n", before.FilterPauseCount,
+               before.FilterRestartCount, before.PauseRestartGeneration, before.FilterAttachCount, before.FilterDetachCount);
+        trigger_open = owned_worker_start(&trigger, meta_restart_worker, &job, sizeof(job));
+        if (trigger_open) {
+            (void)owned_worker_wait(&trigger, META_RESTART_IOCTL_MS);
+            done = (const META_RESTART_JOB *)owned_worker_result(&trigger);
+            trigger_open = done == NULL || (done->opened && NT_SUCCESS(done->st));   /* refused or not sent: nothing was scheduled */
+        }
+        printf("    [EVIDENCE] IOCTL_FILTER_RESTART_ONE_INSTANCE: returned=%d opened=%d ntstatus=0x%08lX (no evidence of a restart)\n", done != NULL,
+               done != NULL && done->opened, (unsigned long)(done != NULL ? done->st : (LONG)AVB_NTSTATUS_UNAVAILABLE));
+        t0 = GetTickCount();
+        ZeroMemory(&le, sizeof(le));
+        now = before;
+        while (trigger_open && GetTickCount() - t0 < META_RESTART_BOUND_MS) {
+            if (read_stats(h, &now)) {
+                tas_lifecycle_evidence(&before, &now, FALSE, &le);
+                outcome = tas_lifecycle_outcome(&le);
+                if (outcome != TAS_LIFECYCLE_NOT_TRIGGERED && outcome != TAS_LIFECYCLE_PAUSE_ONLY) {
+                    break;
+                }
+            }
+            Sleep(20);
+        }
+        stp = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &qp, &ip);
+        qp1 = holdctl_qpc();
+        holdctl_print("QUERY after the Restart entry was counted", stp, ip, &qp);
+        lifecycle = outcome == TAS_LIFECYCLE_RESTART_ENTERED && stp == 0 && ip == sizeof(qp) && qp.context_epoch == a.context_epoch;
+        sprintf_s(why, sizeof(why), "after %lu ms: pause%+lld restart%+lld gen%+lld attach%+lld detach%+lld (outcome %d), control epoch %llu -> %llu: %s",
+                  (unsigned long)(GetTickCount() - t0), le.pause_delta, le.restart_delta, le.generation_delta, le.attach_delta, le.detach_delta,
+                  outcome, a.context_epoch, qp.context_epoch, lifecycle ? "one Pause and Restart of the same context, no detach" :
+                  "one Pause and Restart of the same context is not established: the lines below judge nothing");
+        verdict(lifecycle ? "PASS" : "INCONCLUSIVE", "PAUSE_ARMED_LIFECYCLE", index, id->device_id, why);
+        if (!lifecycle) {
+            holdctl_lines(rest + 1, 3, "INCONCLUSIVE", index, id, "no Pause and Restart of the same context established (see PAUSE_ARMED_LIFECYCLE): not "
+                          "exercised (never PASS)");
+        } else {
+            tag = holdctl_pause_judge(&a, stp, ip, &qp, qp1 < expiry, "after the Restart entry was counted (the Pause had ended)", why, sizeof(why));
+            verdict(tag, "PAUSE_ARMED", index, id->device_id, why);
+
+            /* _RESTART: the bring-up's end, shown by the TAS query reading registers again (TSN_TAS adapters only) */
+            t0 = GetTickCount();
+            do {
+                query(h, &tq);
+                if (!query_readable(&tq) && tq.status != (LONG)STATUS_NOT_SUPPORTED) {
+                    Sleep(50);
+                }
+            } while (!query_readable(&tq) && tq.status != (LONG)STATUS_NOT_SUPPORTED && GetTickCount() - t0 < META_RESTART_BOUND_MS);
+            str = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &qr, &ir);
+            qr1 = holdctl_qpc();
+            holdctl_print("QUERY after the bring-up's end was looked for", str, ir, &qr);
+            if (read_stats(h, &now)) {
+                tas_lifecycle_evidence(&before, &now, FALSE, &le);
+                outcome = tas_lifecycle_outcome(&le);   /* after the judged queries: a Pause that began since then is not missed */
+            } else {
+                outcome = TAS_LIFECYCLE_NOT_TRIGGERED;
+            }
+            stage = tas_restart_stage(TRUE, outcome == TAS_LIFECYCLE_RESTART_ENTERED, str == 0 && ir == sizeof(qr) && qr.context_epoch == a.context_epoch,
+                                      query_readable(&tq));
+            if (stage == TAS_RESTART_COMPLETED) {
+                tag = holdctl_pause_judge(&a, str, ir, &qr, qr1 < expiry, "after the bring-up's end was shown (TAS query hw_read READ)", why,
+                                          sizeof(why));
+                unused_after = strcmp(tag, "PASS") == 0;
+                verdict(tag, "PAUSE_ARMED_RESTART", index, id->device_id, why);
+            } else {
+                sprintf_s(why, sizeof(why), "the bring-up's end is not shown: TAS query 0x%08lX hw_read %u (%s), statistics outcome %d: the bring-up may "
+                          "still run (never PASS)", (unsigned long)tq.status, tq.q.hw_read, tq.status == (LONG)STATUS_NOT_SUPPORTED ?
+                          "no TSN_TAS on this adapter: the end is not observable here" : "not readable within the bound", outcome);
+                verdict("INCONCLUSIVE", "PAUSE_ARMED_RESTART", index, id->device_id, why);
+            }
+
+            /* _CONSUMED: the case's own request consumes that arm (synchronous: the hold, then its real write) */
+            if (!unused_after) {
+                verdict("INCONCLUSIVE", "PAUSE_ARMED_CONSUMED", index, id->device_id, "the arm was not shown unused after the bring-up's end (see "
+                        "PAUSE_ARMED_RESTART): no request of this case is sent (never PASS)");
+            } else {
+                stepped = holdctl_step(id->net_luid, HOLDCTL_PAUSE_STEP_NS, &step);
+                qs1 = holdctl_qpc();   /* the request has returned: its write decision, and any consumption, lie before this */
+                stc = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &qc, &ic);
+                holdctl_print("QUERY after the case's own PHC_OFFSET_ADJUST", stc, ic, &qc);
+                consumed = qc.context_epoch == a.context_epoch && qc.arm_id == a.arm_id && qc.state == AVB_DEBUG_PHC_HOLD_RELEASED &&
+                           qc.holds_completed == a.holds_completed + 1u;
+                sprintf_s(why, sizeof(why), "PHC_OFFSET_ADJUST %+lld ns opened=%d ntstatus=0x%08lX, returned %s the arm could expire; QUERY 0x%08lX "
+                          "(%llu, %llu) state %u holds %u -> %u, markers armed %llu hold %llu..%llu write %llu..%llu: required STATUS_SUCCESS, the own "
+                          "arm RELEASED, one hold more and the markers in this order; an arm not consumed is FAIL only when the request returned before "
+                          "it could expire", (long long)HOLDCTL_PAUSE_STEP_NS, step.opened, (unsigned long)step.st, qs1 < expiry ? "before" : "NOT before",
+                          (unsigned long)stc, qc.context_epoch, qc.arm_id, qc.state, a.holds_completed, qc.holds_completed, qc.armed_seq,
+                          qc.hold_begin_seq, qc.hold_end_seq, qc.phc_write_enter_seq, qc.phc_write_done_seq);
+                if (stc != 0 || ic != sizeof(qc)) {
+                    tag = "INCONCLUSIVE";
+                } else if (consumed) {
+                    tag = stepped && qc.armed_seq < qc.hold_begin_seq && qc.hold_begin_seq < qc.hold_end_seq && qc.hold_end_seq < qc.phc_write_enter_seq &&
+                          qc.phc_write_enter_seq < qc.phc_write_done_seq ? "PASS" : "FAIL";
+                } else {
+                    tag = qs1 < expiry ? "FAIL" : "INCONCLUSIVE";   /* later, a regular expiry before the write decision is not excluded */
+                }
+                verdict(tag, "PAUSE_ARMED_CONSUMED", index, id->device_id, why);
+            }
+        }
+    }
+
+    /* _CLEANUP: the case's own arm, its own step, then the final verification on its own handle */
+    if (!stepped) {
+        std = holdctl(h, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &d, &info);   /* the case's own arm; DISARM acts on an unused arm only */
+        holdctl_print("DISARM of the case's own arm", std, info, &d);
+    } else if (!holdctl_step(id->net_luid, -HOLDCTL_PAUSE_STEP_NS, &step)) {
+        CloseHandle(h);
+        verdict("CLEANUP_FAILED", "PAUSE_ARMED_CLEANUP", index, id->device_id, "the compensation of the case's own PHC_OFFSET_ADJUST did not complete: "
+                "its step stays in the PHC");
+        return;
+    }
+    (void)owned_worker_wait(&trigger, 0);   /* an end since the bounded wait above is collected */
+    open_op = trigger_open && (owned_worker_result(&trigger) == NULL || (lifecycle && stage != TAS_RESTART_COMPLETED));
+    if (open_op) {
+        printf("    [EVIDENCE] PAUSE_ARMED_CLEANUP: the trigger has not returned, or the Restart's end is not shown: the restart is an operation of "
+               "this case that may still act, reported below as still running\n");
+    }
+    if (!owned_worker_release(&trigger) && trigger.state == OWNED_WORKER_RUNNING) {
+        printf("    [EVIDENCE] the trigger's worker is left running: its handle and storage stay valid until the process ends\n");
+    }
+    c.ran = TRUE;
+    c.disabled = TRUE;
+    c.enabled = TRUE;
+    c.h = h;   /* no NIC cycle in this case: the teardown cases' final verification on the case's own bound handle (closed there) */
+    holdctl_teardown_final("PAUSE_ARMED_CLEANUP", index, id, &c, open_op);
+}
+
 /* ---- CMP_UNHELD / CMP_HELD (#505 2026-12-03): the same PHC_OFFSET_ADJUST (HOLDCTL_CMP_OFFSET_NS, on its own bound handle) without and with a hold of
  * the case's own arm (400 ms). Each case proves its own starting state and verifies its own end; neither depends on the other or on an
  * earlier line. Anchors as the diagnosis: P0, 500 ms with no step, P1, the step, P2, 500 ms, P3, the compensation, P4, 500 ms, P5. Every
@@ -5855,6 +6089,7 @@ static const char *const holdctl_new_lines[] = {
     "TEARDOWN_ARMED_OBSERVED", "TEARDOWN_ARMED_CYCLE", "TEARDOWN_ARMED_NEW_CONTEXT", "TEARDOWN_ARMED", "TEARDOWN_ARMED_CLEANUP",
     "TEARDOWN_HOLDING_OBSERVED", "TEARDOWN_HOLDING_CYCLE", "TEARDOWN_HOLDING_WORKER", "TEARDOWN_HOLDING_RESOURCES", "TEARDOWN_HOLDING_NEW_CONTEXT",
     "TEARDOWN_HOLDING", "TEARDOWN_HOLDING_CLEANUP",
+    "PAUSE_ARMED_OBSERVED", "PAUSE_ARMED_LIFECYCLE", "PAUSE_ARMED", "PAUSE_ARMED_RESTART", "PAUSE_ARMED_CONSUMED", "PAUSE_ARMED_CLEANUP",
 };
 #define HOLDCTL_NEW_LINES      (sizeof(holdctl_new_lines) / sizeof(holdctl_new_lines[0]))
 #define HOLDCTL_NEW_TEARDOWN   14u   /* index of TEARDOWN_ARMED_OBSERVED */
@@ -6413,11 +6648,12 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
 
             for (k = HOLDCTL_NEW_TEARDOWN; k < HOLDCTL_NEW_LINES; k++) {
                 verdict("INCONCLUSIVE", holdctl_new_lines[k], index, id->device_id, "the held PHC_OFFSET_ADJUST of CMP_HELD is still running: a NIC "
-                        "cycle now would tear down under it, not under the case's own arm, so it is not exercised (never PASS)");
+                        "cycle or a filter restart now would act under it, not under the case's own arm, so it is not exercised (never PASS)");
             }
         } else {
             holdctl_teardown_armed(index, id);
             holdctl_teardown_holding(index, id);
+            holdctl_pause_armed(index, id);   /* #505 2026-12-07: Pause and Restart without detach */
         }
     }
 #endif
