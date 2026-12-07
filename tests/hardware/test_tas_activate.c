@@ -246,8 +246,10 @@
  *            from the snapshot and report the PHC against the pre-test rate: evidence only, never a verdict. PAUSE_ARMED (#505
  *            2026-12-07): the case's own unused arm across a Pause and Restart of its filter instance without detach (the META-004
  *            trigger); the published contract ends an unused arm only by DISARM, consumption, expiry or teardown, so it must stay the
- *            same unused arm, then be consumed by the case's own request (lines _OBSERVED, _LIFECYCLE, PAUSE_ARMED, _RESTART - the
- *            bring-up's end is observable on TSN_TAS adapters only - _CONSUMED, _CLEANUP). PAUSE_HOLDING (#505 2026-12-07): the same
+ *            same unused arm, then be consumed by the case's own request (lines _OBSERVED, _LIFECYCLE, PAUSE_ARMED, _RESTART, _CONSUMED,
+ *            _CLEANUP). The bring-up's end, on every adapter: the restart's own Debug initialization record (#412 mechanism, a
+ *            record-only session of the case armed before its trigger: origin RESTART, site BRINGUP, result 0, nothing in flight),
+ *            and on TSN_TAS adapters also the TAS query reading registers again. PAUSE_HOLDING (#505 2026-12-07): the same
  *            trigger during the case's own active hold (2000 ms) of its own PHC_OFFSET_ADJUST; the Pause's entry is bracketed by two
  *            HOLDING queries of the same (epoch, arm, hold begin) around the statistics read that counted it, and the hold must run its
  *            course and end with the request's real result (lines _OBSERVED, _LIFECYCLE, _OVERLAP, _WORKER, _RESOURCES, PAUSE_HOLDING,
@@ -570,6 +572,7 @@
 #include "../ioctl/tas_lookup_eval.h"       /* --failure-retrieval: one #352 record lookup (#379), checked offline by TC-MOCK-081 */
 typedef int NDIS_PARAMETER_TYPE;           /* a kernel type in structures of filteruser.h that this test does not use (as in #364) */
 #include "../../src/filteruser.h"          /* IOCTL_FILTER_RESTART_ONE_INSTANCE, IOCTL_FILTER_ENUERATE_ALL_INSTANCES */
+#include "../../include/avb_init_fault_dbg.h"   /* #505 PAUSE_*: the restart's initialization record of #412, used record-only */
 #include "../common/avb_ntstatus.h"   /* exact NTSTATUS: STATUS_NOT_IMPLEMENTED and an unknown IOCTL share Win32 error 1 */
 #include "../ioctl/link_phy_restart.h"     /* META-007: the guarded auto-negotiation restart (copy of #472's helpers) */
 #include "tas_wire_observer.h"
@@ -5060,6 +5063,188 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     holdctl_teardown_final("TEARDOWN_HOLDING_CLEANUP", index, id, &c, started && !done);
 }
 
+/* The end of a Restart's bring-up on any adapter (#505 2026-12-07), from the Debug initialization record of #412
+ * (include/avb_init_fault_dbg.h) used record-only: a session of the case with no action (count 0) for its one adapter. The driver
+ * then writes back every initialization attempt of that adapter at an intel_init site at the attempt's exit, under the lock that
+ * admits it, with origin, site, result and QPC (comparable with QueryPerformanceCounter); nothing is failed, held or consumed. The
+ * restart's attempt is origin RESTART at site BRINGUP: after its intel_init the bring-up writes no register (AvbMarkPtpReady sets
+ * state only; FilterRestart then re-arms timers only for live subscriptions and, on TSN_TAS adapters, reopens the TAS query gate), so
+ * its record shows the end of the restart's hardware initialization - not FilterRestart's return. A reduced copy of the client of
+ * tests/ioctl/test_ioctl_dev_lifecycle.c (irf_*): the test never writes or deletes a fault value; arm and disarm go through
+ * IOCTL_AVB_DBG_INITFAULT_CONTROL, the rest is read */
+#define HOLDCTL_IRF_LIFETIME_S  300u                                   /* the arm's driver-enforced expiry, above the cases' bounds */
+#define HOLDCTL_IRF_DRAIN_MS    (2u * AVB_INITFAULT_MAX_HOLD_MS + 5000u)   /* an attempt in flight, the bound of the #412 client */
+
+static HKEY holdctl_irf_key(void)
+{
+    HKEY k = NULL;
+
+    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, AVB_INITFAULT_PARAMS_SUBKEY, 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS ? k : NULL;
+}
+
+static LONG holdctl_irf_ctl(HANDLE h, avb_u32 op, const AVB_INITFAULT_ARM *arm, AVB_INITFAULT_CONTROL *out)
+{
+    DWORD got = 0;
+    LONG st;
+
+    ZeroMemory(out, sizeof(*out));
+    out->version = AVB_INITFAULT_VERSION;
+    out->op = op;
+    if (arm != NULL) {
+        out->arm = *arm;
+    }
+    st = avb_ioctl_ntstatus(h, IOCTL_AVB_DBG_INITFAULT_CONTROL, out, sizeof(*out), out, sizeof(*out), &got);
+    return st == 0 && got != sizeof(*out) ? (LONG)AVB_NTSTATUS_UNAVAILABLE : st;
+}
+
+static BOOL holdctl_irf_read_arm(HKEY k, AVB_INITFAULT_ARM *a)
+{
+    DWORD type = 0, size = sizeof(*a);
+
+    ZeroMemory(a, sizeof(*a));
+    return RegQueryValueExW(k, AVB_INITFAULT_ARM_VALUE, NULL, &type, (BYTE *)a, &size) == ERROR_SUCCESS && type == REG_BINARY &&
+           size == sizeof(*a) && a->version == AVB_INITFAULT_VERSION;
+}
+
+static BOOL holdctl_irf_read_record(HKEY k, unsigned __int64 session, avb_u32 seq, AVB_INITFAULT_RECORD *r)
+{
+    WCHAR name[64];
+    DWORD type = 0, size = sizeof(*r);
+
+    swprintf_s(name, ARRAYSIZE(name), L"%ls%016llX_%02u", AVB_INITFAULT_LOG_PREFIX, session, seq);
+    ZeroMemory(r, sizeof(*r));
+    return RegQueryValueExW(k, name, NULL, &type, (BYTE *)r, &size) == ERROR_SUCCESS && type == REG_BINARY && size == sizeof(*r) &&
+           r->version == AVB_INITFAULT_VERSION && r->seq == seq && r->session == session;
+}
+
+/* A new record-only session for the one adapter; *session 0 when the driver did not accept it */
+static BOOL holdctl_irf_arm(HANDLE h, avb_u64 luid, unsigned __int64 *session)
+{
+    AVB_INITFAULT_ARM a;
+    AVB_INITFAULT_CONTROL c;
+    FILETIME ft;
+    ULARGE_INTEGER t;
+    LONG st;
+
+    ZeroMemory(&a, sizeof(a));
+    a.version = AVB_INITFAULT_VERSION;
+    a.count = 0;   /* record-only: no action, so no attempt is failed, held or consumed */
+    a.net_luid = luid;
+    a.session = ((unsigned __int64)holdctl_qpc() ^ ((unsigned __int64)GetCurrentProcessId() << 40)) | 1u;
+    GetSystemTimeAsFileTime(&ft);
+    t.LowPart = ft.dwLowDateTime;
+    t.HighPart = ft.dwHighDateTime;
+    a.expiry_100ns = t.QuadPart + (unsigned __int64)HOLDCTL_IRF_LIFETIME_S * 10000000ULL;
+    st = holdctl_irf_ctl(h, AVB_INITFAULT_OP_ARM, &a, &c);
+    printf("    [EVIDENCE] initialization record session 0x%016llX (record-only, no action, expiry %u s): ARM ntstatus=0x%08lX, values deleted "
+           "before arming %u\n", a.session, HOLDCTL_IRF_LIFETIME_S, (unsigned long)st, c.values_deleted);
+    *session = st == 0 ? a.session : 0;
+    return st == 0;
+}
+
+/* The end of the restart's bring-up in the session: the arm still the session's, not saturated, no attempt in flight, every record
+ * below next_seq present, and among them exactly one of origin RESTART at site BRINGUP, with init_result 0 (a successful bring-up, as
+ * the TAS query gate requires). Waits up to bound_ms; prints the session's records (QPC in ms from qref). FALSE: not shown */
+static BOOL holdctl_irf_restart_end(unsigned __int64 session, DWORD bound_ms, LONGLONG qref, AVB_INITFAULT_RECORD *end)
+{
+    AVB_INITFAULT_ARM a;
+    AVB_INITFAULT_RECORD r;
+    HKEY k;
+    DWORD t0 = GetTickCount();
+    avb_u32 i, found = 0, missing = 0;
+    BOOL complete = FALSE;
+
+    ZeroMemory(end, sizeof(*end));
+    ZeroMemory(&a, sizeof(a));
+    k = session != 0 ? holdctl_irf_key() : NULL;
+    if (k == NULL) {
+        printf("    [EVIDENCE] initialization record: %s\n", session == 0 ? "no session of this case" : "the driver's Parameters key not readable");
+        return FALSE;
+    }
+    for (;;) {
+        found = 0;
+        missing = 0;
+        complete = holdctl_irf_read_arm(k, &a) && a.session == session && a.next_seq < AVB_INITFAULT_MAX_RECORDS && a.inflight == 0;
+        for (i = 0; complete && i < a.next_seq; i++) {
+            if (!holdctl_irf_read_record(k, session, i, &r)) {
+                missing++;
+            } else if (r.origin == AVB_INITFAULT_ORIGIN_RESTART && r.site == AVB_INITFAULT_SITE_BRINGUP) {
+                found++;
+                *end = r;
+            }
+        }
+        if ((complete && missing == 0 && found != 0) || GetTickCount() - t0 >= bound_ms) {
+            break;
+        }
+        Sleep(20);
+    }
+    for (i = 0; i < a.next_seq && i < AVB_INITFAULT_MAX_RECORDS; i++) {
+        if (holdctl_irf_read_record(k, session, i, &r)) {
+            printf("    [EVIDENCE] initialization record %u: origin %u site %u applied %u result %d hw_state %u -> %u, QPC from the reference "
+                   "enter %.1f ms, exit %.1f ms\n", i, r.origin, r.site, r.applied, r.init_result, r.hw_state_before, r.hw_state_after,
+                   holdctl_qpc_ms(qref, r.qpc_enter), holdctl_qpc_ms(qref, r.qpc_exit));
+        }
+    }
+    printf("    [EVIDENCE] initialization record session 0x%016llX after %lu ms: arm %s, next_seq %u, inflight %u, missing %u, RESTART/BRINGUP "
+           "records %u\n", session, (unsigned long)(GetTickCount() - t0), a.session == session ? "this session" : "NOT this session",
+           a.next_seq, a.inflight, missing, found);
+    RegCloseKey(k);
+    return complete && missing == 0 && found == 1 && end->init_result == 0;
+}
+
+/* Ends the session: a bounded wait (read only) until no attempt is in flight, then the driver DISARMs (it deletes the arm and every
+ * fault value under its admission lock), then a read-only enumeration verifies that nothing is left. FALSE: residue, or not verified */
+static BOOL holdctl_irf_clear(HANDLE h, unsigned __int64 session)
+{
+    AVB_INITFAULT_ARM a;
+    AVB_INITFAULT_CONTROL c;
+    HKEY k;
+    DWORD t0 = GetTickCount(), i, len;
+    LONG st, rc = ERROR_SUCCESS;
+    unsigned left = 0;
+    BOOL drained = TRUE, enum_ok = FALSE;
+    size_t plen = wcslen(AVB_INITFAULT_NAME_PREFIX);
+
+    if (session == 0) {
+        return TRUE;   /* the driver accepted no session of this case: nothing of it to remove */
+    }
+    k = holdctl_irf_key();
+    while (k != NULL && holdctl_irf_read_arm(k, &a) && a.session == session && a.inflight != 0) {
+        if (GetTickCount() - t0 >= HOLDCTL_IRF_DRAIN_MS) {
+            drained = FALSE;
+            break;
+        }
+        Sleep(100);
+    }
+    st = holdctl_irf_ctl(h, AVB_INITFAULT_OP_DISARM, NULL, &c);
+    for (i = 0; k != NULL && i < 4096u; i++) {
+        WCHAR name[64];
+
+        len = ARRAYSIZE(name);
+        rc = RegEnumValueW(k, i, name, &len, NULL, NULL, NULL, NULL);
+        if (rc == ERROR_NO_MORE_ITEMS) {
+            enum_ok = TRUE;
+            break;
+        }
+        if (rc == ERROR_MORE_DATA) {
+            continue;   /* a longer name: not one of the mechanism's */
+        }
+        if (rc != ERROR_SUCCESS) {
+            break;
+        }
+        if (_wcsnicmp(name, AVB_INITFAULT_NAME_PREFIX, plen) == 0) {
+            left++;
+        }
+    }
+    if (k != NULL) {
+        RegCloseKey(k);
+    }
+    printf("    [EVIDENCE] initialization record session 0x%016llX: drained %d; DISARM ntstatus=0x%08lX inflight at disarm %u, values deleted %u; "
+           "fault values left %u (enumeration %s)\n", session, drained, (unsigned long)st, c.inflight_at_op, c.values_deleted, left,
+           enum_ok ? "complete" : "NOT complete");
+    return st == 0 && drained && enum_ok && left == 0;
+}
+
 /* PAUSE_ARMED (#505 2026-12-07): the case's own unused arm across a Pause and Restart of its filter instance without detach, by the trigger
  * of META-004 (IOCTL_FILTER_RESTART_ONE_INSTANCE). The published #505 contract ends an unused arm only by DISARM, by its consumption by the
  * next eligible SET_TIMESTAMP or PHC_OFFSET_ADJUST of this context that reaches its write, by its expiry at arm_timeout_ms (a kernel time
@@ -5074,9 +5259,11 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
  *   PAUSE_ARMED after the Restart entry was counted (the Pause had ended): the same (epoch, arm) ARMED, holds_completed as at the ARM, no
  *               hold or write marker. Otherwise FAIL when that QUERY returned before the arm could expire (ARM sent after qa0, its expiry
  *               not before qa0 + its timeout), INCONCLUSIVE when it returned later
- *   _RESTART    the same, after the bring-up's end is shown: the TAS query reads registers again (it reopens only after a successful
- *               bring-up, #350) and no further Pause began (tas_restart_stage). The TAS query serves TSN_TAS adapters only: elsewhere the
- *               end is not observable and the line is INCONCLUSIVE
+ *   _RESTART    the same, after the bring-up's end is shown and no further Pause began (tas_restart_stage). The end (2026-12-07): on
+ *               every adapter the restart's own initialization record (holdctl_irf_restart_end: RESTART/BRINGUP, result 0, nothing in
+ *               flight, in a record-only session armed before the trigger), and on TSN_TAS adapters also the TAS query reading registers
+ *               again (it reopens only after a successful bring-up, #350); the TAS query's STATUS_NOT_SUPPORTED elsewhere is no evidence
+ *               either way. Not shown: INCONCLUSIVE
  *   _CONSUMED   with _RESTART PASS: the case's own PHC_OFFSET_ADJUST (HOLDCTL_PAUSE_STEP_NS) consumes that arm: STATUS_SUCCESS, the same
  *               (epoch, arm) RELEASED, one hold more, markers armed < hold begin < hold end < write enter < write done. An arm not
  *               consumed is FAIL only when the request returned before the arm could expire; after that a regular expiry before the
@@ -5084,7 +5271,8 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
  *   _CLEANUP    the own arm DISARMed when not consumed, a completed step compensated, then the teardown cases' final verification on the
  *               case's own handle (bound, hardware PHC running, control neither ARMED nor HOLDING). A Restart whose end is not shown, or
  *               a trigger that has not returned, may still act: INCONCLUSIVE_RESTORATION. The Restart reseeds the PHC (META-004 RESEED),
- *               so the PHC is not compared with before, as after the teardown cases' NIC cycle
+ *               so the PHC is not compared with before, as after the teardown cases' NIC cycle. The case's record-only session is
+ *               drained and disarmed first; a fault value left behind is CLEANUP_FAILED
  * User-mode times and the configured timeout establish no driver order. A Pause during an active hold is PAUSE_HOLDING's; S3 and unload are
  * not covered */
 #define HOLDCTL_PAUSE_HOLD_MS  400u      /* the consuming request's hold, as HOLD's */
@@ -5133,12 +5321,15 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     LARGE_INTEGER f;
     LONG st0, stp = (LONG)AVB_NTSTATUS_UNAVAILABLE, str = (LONG)AVB_NTSTATUS_UNAVAILABLE, stc = (LONG)AVB_NTSTATUS_UNAVAILABLE, std;
     DWORD i0 = 0, ip = 0, ir = 0, ic = 0, info = 0, t0;
-    LONGLONG qa0 = 0, expiry, qo1 = 0, qp1 = 0, qr1 = 0, qs1 = 0;
-    BOOL lifecycle = FALSE, unused_after = FALSE, stepped = FALSE, consumed = FALSE, trigger_open = FALSE, open_op;
+    LONGLONG qa0 = 0, expiry, qo1 = 0, qp1 = 0, qr1 = 0, qs1 = 0, qt0 = 0;
+    BOOL lifecycle = FALSE, unused_after = FALSE, stepped = FALSE, consumed = FALSE, trigger_open = FALSE, open_op, rec_end = FALSE, irf_ok;
+    unsigned __int64 irf = 0;
+    AVB_INITFAULT_RECORD rend;
     const char *tag;
-    char why[900];
+    char why[900], when[300];
 
     printf("\n  --- PAUSE_ARMED: the case's own unused arm across a Pause and Restart of its filter instance, no detach ---\n");
+    ZeroMemory(&rend, sizeof(rend));
     ZeroMemory(&c, sizeof(c));
     c.h = INVALID_HANDLE_VALUE;
     ZeroMemory(&qp, sizeof(qp));
@@ -5167,6 +5358,8 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     } else {
         printf("    [EVIDENCE] PAUSE_ARMED trigger: pause=%llu restart=%llu gen=%llu attach=%llu detach=%llu\n", before.FilterPauseCount,
                before.FilterRestartCount, before.PauseRestartGeneration, before.FilterAttachCount, before.FilterDetachCount);
+        (void)holdctl_irf_arm(h, id->net_luid, &irf);   /* before the trigger: the restart's attempt is then recorded */
+        qt0 = holdctl_qpc();
         trigger_open = owned_worker_start(&trigger, meta_restart_worker, &job, sizeof(job));
         if (trigger_open) {
             (void)owned_worker_wait(&trigger, META_RESTART_IOCTL_MS);
@@ -5204,7 +5397,8 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
             tag = holdctl_pause_judge(&a, stp, ip, &qp, qp1 < expiry, "after the Restart entry was counted (the Pause had ended)", why, sizeof(why));
             verdict(tag, "PAUSE_ARMED", index, id->device_id, why);
 
-            /* _RESTART: the bring-up's end, shown by the TAS query reading registers again (TSN_TAS adapters only) */
+            /* _RESTART: the bring-up's end - the restart's initialization record on every adapter, and on TSN_TAS adapters also the
+             * TAS query reading registers again */
             t0 = GetTickCount();
             do {
                 query(h, &tq);
@@ -5212,6 +5406,7 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
                     Sleep(50);
                 }
             } while (!query_readable(&tq) && tq.status != (LONG)STATUS_NOT_SUPPORTED && GetTickCount() - t0 < META_RESTART_BOUND_MS);
+            rec_end = holdctl_irf_restart_end(irf, META_RESTART_BOUND_MS, qt0, &rend);
             str = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &qr, &ir);
             qr1 = holdctl_qpc();
             holdctl_print("QUERY after the bring-up's end was looked for", str, ir, &qr);
@@ -5221,17 +5416,21 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
             } else {
                 outcome = TAS_LIFECYCLE_NOT_TRIGGERED;
             }
+            /* the end evidence in the place of the helper's register read: the record always, the TAS query where it is served */
             stage = tas_restart_stage(TRUE, outcome == TAS_LIFECYCLE_RESTART_ENTERED, str == 0 && ir == sizeof(qr) && qr.context_epoch == a.context_epoch,
-                                      query_readable(&tq));
+                                      rec_end && (query_readable(&tq) || tq.status == (LONG)STATUS_NOT_SUPPORTED));
             if (stage == TAS_RESTART_COMPLETED) {
-                tag = holdctl_pause_judge(&a, str, ir, &qr, qr1 < expiry, "after the bring-up's end was shown (TAS query hw_read READ)", why,
-                                          sizeof(why));
+                sprintf_s(when, sizeof(when), "after the bring-up's end was shown (initialization record RESTART/BRINGUP result 0, exit %.1f ms after "
+                          "the trigger; TAS query %s)", holdctl_qpc_ms(qt0, rend.qpc_exit), query_readable(&tq) ? "hw_read READ" :
+                          "not served on this adapter");
+                tag = holdctl_pause_judge(&a, str, ir, &qr, qr1 < expiry, when, why, sizeof(why));
                 unused_after = strcmp(tag, "PASS") == 0;
                 verdict(tag, "PAUSE_ARMED_RESTART", index, id->device_id, why);
             } else {
-                sprintf_s(why, sizeof(why), "the bring-up's end is not shown: TAS query 0x%08lX hw_read %u (%s), statistics outcome %d: the bring-up may "
-                          "still run (never PASS)", (unsigned long)tq.status, tq.q.hw_read, tq.status == (LONG)STATUS_NOT_SUPPORTED ?
-                          "no TSN_TAS on this adapter: the end is not observable here" : "not readable within the bound", outcome);
+                sprintf_s(why, sizeof(why), "the bring-up's end is not shown: initialization record %s, TAS query 0x%08lX hw_read %u (%s), statistics "
+                          "outcome %d: the bring-up may still run (never PASS)", rec_end ? "RESTART/BRINGUP result 0" : "NOT shown",
+                          (unsigned long)tq.status, tq.q.hw_read, query_readable(&tq) ? "READ" : (tq.status == (LONG)STATUS_NOT_SUPPORTED ?
+                          "not served on this adapter" : "not readable within the bound"), outcome);
                 verdict("INCONCLUSIVE", "PAUSE_ARMED_RESTART", index, id->device_id, why);
             }
 
@@ -5265,7 +5464,8 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         }
     }
 
-    /* _CLEANUP: the case's own arm, its own step, then the final verification on its own handle */
+    /* _CLEANUP: the case's record-only session, its own arm, its own step, then the final verification on its own handle */
+    irf_ok = holdctl_irf_clear(h, irf);
     if (!stepped) {
         std = holdctl(h, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &d, &info);   /* the case's own arm; DISARM acts on an unused arm only */
         holdctl_print("DISARM of the case's own arm", std, info, &d);
@@ -5283,6 +5483,12 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     }
     if (!owned_worker_release(&trigger) && trigger.state == OWNED_WORKER_RUNNING) {
         printf("    [EVIDENCE] the trigger's worker is left running: its handle and storage stay valid until the process ends\n");
+    }
+    if (!irf_ok) {
+        CloseHandle(h);
+        verdict("CLEANUP_FAILED", "PAUSE_ARMED_CLEANUP", index, id->device_id, "the case's record-only initialization session was not removed (see "
+                "the evidence line): a fault value of this case may be left under the driver's Parameters key until its expiry");
+        return;
     }
     c.ran = TRUE;
     c.disabled = TRUE;
@@ -5315,8 +5521,10 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
  *               compensated only when no Restart of this case was scheduled - the Restart's bring-up reseeds the PHC and its order
  *               against the held write is not observed here, so a compensation could add a step instead of removing one; then the
  *               final verification on the case's own handle (bound, hardware PHC running, control neither ARMED nor HOLDING). A request
- *               still running, a trigger that has not returned or a Restart whose end is not shown (TAS query; TSN_TAS adapters only):
- *               INCONCLUSIVE_RESTORATION; a request still running keeps its handle and storage until the process ends
+ *               still running, a trigger that has not returned or a Restart whose end is not shown (as PAUSE_ARMED_RESTART: the
+ *               restart's initialization record on every adapter, the TAS query too on TSN_TAS adapters): INCONCLUSIVE_RESTORATION; a
+ *               request still running keeps its handle and storage until the process ends. The case's record-only session (armed
+ *               before its request) is drained and disarmed first; a fault value left behind is CLEANUP_FAILED
  * User-mode times and the configured hold establish no driver order. S3 and unload are not covered */
 static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
 {
@@ -5340,11 +5548,15 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     DWORD i1 = 0, i2 = 0, i3 = 0, iq = 0, info = 0, t0, tp = 0;
     LONGLONG qa0 = 0;
     BOOL started, seen = FALSE, sent = FALSE, scheduled = FALSE, counted = FALSE, overlap = FALSE, lifecycle = FALSE, done = FALSE;
-    BOOL released = FALSE, success, wrote, nowrite, ok, open_op;
+    BOOL released = FALSE, success, wrote, nowrite, ok, open_op, rec_end = FALSE, irf_ok;
+    unsigned __int64 irf = 0;
+    AVB_INITFAULT_RECORD rend;
+    LONGLONG qt0 = 0;
     const char *tag;
     char why[900];
 
     printf("\n  --- PAUSE_HOLDING: a Pause and Restart of the filter instance, no detach, during the case's own active hold ---\n");
+    ZeroMemory(&rend, sizeof(rend));
     ZeroMemory(&c, sizeof(c));
     c.h = INVALID_HANDLE_VALUE;
     ZeroMemory(&held, sizeof(held));
@@ -5378,6 +5590,9 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
         return;
     }
 
+    /* the record-only session before the request: nothing is added within the hold */
+    (void)holdctl_irf_arm(h, id->net_luid, &irf);
+
     /* _OBSERVED: the case's own request held under its own arm */
     ZeroMemory(&start, sizeof(start));
     start.luid = id->net_luid;
@@ -5399,6 +5614,7 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     if (seen && read_stats(h, &before)) {
         printf("    [EVIDENCE] PAUSE_HOLDING trigger: pause=%llu restart=%llu gen=%llu attach=%llu detach=%llu\n", before.FilterPauseCount,
                before.FilterRestartCount, before.PauseRestartGeneration, before.FilterAttachCount, before.FilterDetachCount);
+        qt0 = holdctl_qpc();
         sent = owned_worker_start(&trigger, meta_restart_worker, &job, sizeof(job));
         scheduled = sent;
         t0 = GetTickCount();
@@ -5507,8 +5723,14 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
             }
         } while (!query_readable(&tq) && tq.status != (LONG)STATUS_NOT_SUPPORTED && GetTickCount() - t0 < META_RESTART_BOUND_MS);
         printf("    [EVIDENCE] TAS query after the Restart entry: 0x%08lX hw_read %u (%s)\n", (unsigned long)tq.status, tq.q.hw_read,
-               query_readable(&tq) ? "the bring-up's end is shown" : (tq.status == (LONG)STATUS_NOT_SUPPORTED ?
-               "no TSN_TAS on this adapter: the end is not observable here" : "not readable within the bound"));
+               query_readable(&tq) ? "READ" : (tq.status == (LONG)STATUS_NOT_SUPPORTED ? "not served on this adapter" :
+               "not readable within the bound"));
+        rec_end = holdctl_irf_restart_end(irf, META_RESTART_BOUND_MS, qt0, &rend);
+        if (done) {
+            printf("    [EVIDENCE] PAUSE_HOLDING, QPC ms from the trigger (evidence only, no order claim): held request sent %.1f, returned %.1f; "
+                   "restart initialization record enter %.1f, exit %.1f\n", holdctl_qpc_ms(qt0, res.q0), holdctl_qpc_ms(qt0, res.q1),
+                   rec_end ? holdctl_qpc_ms(qt0, rend.qpc_enter) : -1.0, rec_end ? holdctl_qpc_ms(qt0, rend.qpc_exit) : -1.0);
+        }
     }
     stf = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &qf, &iq);
     holdctl_print("QUERY after the held request returned", stf, iq, &qf);
@@ -5519,8 +5741,12 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
         } else {
             outcome = TAS_LIFECYCLE_NOT_TRIGGERED;
         }
+        /* the end evidence in the place of the helper's register read, as PAUSE_ARMED_RESTART */
         stage = tas_restart_stage(TRUE, outcome == TAS_LIFECYCLE_RESTART_ENTERED, stf == 0 && iq == sizeof(qf) && qf.context_epoch == a.context_epoch,
-                                  query_readable(&tq));
+                                  rec_end && (query_readable(&tq) || tq.status == (LONG)STATUS_NOT_SUPPORTED));
+        printf("    [EVIDENCE] PAUSE_HOLDING: the Restart's end %s (initialization record %s, TAS query %s)\n", stage == TAS_RESTART_COMPLETED ?
+               "is shown" : "is NOT shown", rec_end ? "RESTART/BRINGUP result 0" : "NOT shown", query_readable(&tq) ? "READ" :
+               (tq.status == (LONG)STATUS_NOT_SUPPORTED ? "not served" : "not readable"));
     }
 
     /* PAUSE_HOLDING: the own hold's end against the contract, with the request's real result */
@@ -5550,7 +5776,15 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
         verdict(!ok ? "FAIL" : (overlap && lifecycle ? "PASS" : "INCONCLUSIVE"), "PAUSE_HOLDING", index, id->device_id, why);
     }
 
-    /* _CLEANUP: nothing while the case's own request may still run */
+    /* _CLEANUP: nothing while the case's own request may still run - its record-only session included, which then stays armed (record
+     * only) until its driver-enforced expiry; the line is not PASS then (open_op below) */
+    if (started && !done && irf != 0) {
+        printf("    [EVIDENCE] PAUSE_HOLDING_CLEANUP: the held request has not returned: the record-only session 0x%016llX is left armed until its "
+               "driver-enforced expiry (%u s)\n", irf, HOLDCTL_IRF_LIFETIME_S);
+        irf_ok = TRUE;
+    } else {
+        irf_ok = holdctl_irf_clear(h, irf);
+    }
     (void)owned_worker_wait(&trigger, 0);   /* an end since the waits above is collected */
     tdone = (const META_RESTART_JOB *)owned_worker_result(&trigger);
     if (tdone != NULL && !(tdone->opened && NT_SUCCESS(tdone->st))) {
@@ -5587,6 +5821,12 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     }
     if (!owned_worker_release(&trigger) && trigger.state == OWNED_WORKER_RUNNING) {
         printf("    [EVIDENCE] the trigger's worker is left running: its handle and storage stay valid until the process ends\n");
+    }
+    if (!irf_ok) {
+        CloseHandle(h);
+        verdict("CLEANUP_FAILED", "PAUSE_HOLDING_CLEANUP", index, id->device_id, "the case's record-only initialization session was not removed (see "
+                "the evidence line): a fault value of this case may be left under the driver's Parameters key until its expiry");
+        return;
     }
     c.ran = TRUE;
     c.disabled = TRUE;
