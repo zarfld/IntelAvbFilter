@@ -5302,6 +5302,68 @@ static const char *holdctl_pause_judge(const AVB_DEBUG_PHC_HOLD_REQUEST *own, LO
     return before_expiry ? "FAIL" : "INCONCLUSIVE";
 }
 
+/* #505 PAUSE_ARMED_CLEANUP compensation diagnosis (evidence only: no verdict, no cause). QUERY version 2 on the case's control handle
+ * returns the control state and the driver's existing record of the context's last PHC_OFFSET_ADJUST that reached its write decision.
+ * A request refused at its first read or validation, or before that handler, publishes no record, so the previous one stays: the
+ * record alone does not tell those refusals apart. A V2 sample is its own get_systime call, not the handler's read */
+static LONG holdctl_opq(HANDLE h, AVB_DEBUG_PHC_HOLD_REQUEST_V2 *x, DWORD *info);
+static const char *holdctl_op_src_name(avb_u32 s);
+
+static BOOL holdctl_comp_query(const char *when, HANDLE h, const AVB_DEBUG_PHC_HOLD_REQUEST *own, AVB_DEBUG_PHC_HOLD_REQUEST_V2 *x)
+{
+    const AVB_DEBUG_PHC_HOLD_REQUEST *c = &x->hold;
+    const AVB_DEBUG_PHC_OP_RECORD *o = &x->op;
+    DWORD info = 0;
+    LONG st = holdctl_opq(h, x, &info);
+
+    printf("    [EVIDENCE] compensation diagnosis, QUERY version 2 %s: ntstatus=0x%08lX information=%lu (required %u)\n", when, (unsigned long)st,
+           (unsigned long)info, (unsigned)sizeof(*x));
+    if (st != 0 || info != sizeof(*x)) {
+        return FALSE;
+    }
+    printf("        [EVIDENCE] control: (epoch %llu, arm %llu) state %u holds %u src %u rc %d, markers armed %llu hold %llu..%llu write %llu..%llu; "
+           "the case's own (epoch, arm) (%llu, %llu): %s\n", c->context_epoch, c->arm_id, c->state, c->holds_completed, c->phc_source, c->phc_rc,
+           c->armed_seq, c->hold_begin_seq, c->hold_end_seq, c->phc_write_enter_seq, c->phc_write_done_seq, own->context_epoch, own->arm_id,
+           c->context_epoch == own->context_epoch && c->arm_id == own->arm_id ? "the same" : "NOT the same");
+    printf("        [EVIDENCE] last PHC_OFFSET_ADJUST record: marker %llu arm %llu offset %+lld flags 0x%X (wrote %s, re-read %s, stale refused %s); "
+           "read source %s rc %d value %llu; target %llu write rc %d; re-reads %u\n", o->op_seq, o->arm_id, (long long)o->offset_ns, o->flags,
+           (o->flags & AVB_DEBUG_PHC_OP_WROTE) != 0 ? "yes" : "no", (o->flags & AVB_DEBUG_PHC_OP_REREAD) != 0 ? "yes" : "no",
+           (o->flags & AVB_DEBUG_PHC_OP_STALE_REFUSED) != 0 ? "yes" : "no", holdctl_op_src_name(o->read_source), o->read_rc, o->read_value,
+           o->target, o->write_rc, o->read_attempts);
+    return TRUE;
+}
+
+static void holdctl_comp_v2(const char *when, const HOLDCTL_HWREAD *r, const HOLDCTL_PHC_JOB *s)
+{
+    printf("    [EVIDENCE] compensation diagnosis, V2 %s: ntstatus=0x%08lX information=%lu valid=%d source %s (%u) rc %d value %lld", when,
+           (unsigned long)r->st, (unsigned long)r->info, r->ok, holdctl_src_name(r), r->src, r->rc, r->phc);
+    if (s->q0 != 0) {
+        printf(", QPC [%.1f, %.1f] us from the compensation's send (it returned at %.1f us)\n", holdctl_qpc_ms(s->q0, r->q0) * 1e3,
+               holdctl_qpc_ms(s->q0, r->q1) * 1e3, holdctl_qpc_ms(s->q0, s->q1) * 1e3);
+    } else {
+        printf(" (the compensation was not sent: no QPC reference)\n");
+    }
+}
+
+static void holdctl_comp_summary(BOOL rb, const AVB_DEBUG_PHC_HOLD_REQUEST_V2 *xb, BOOL ra, const AVB_DEBUG_PHC_HOLD_REQUEST_V2 *xa,
+                                 const HOLDCTL_PHC_JOB *s)
+{
+    printf("    [DIAG] compensation %+lld ns: opened=%d ntstatus=0x%08lX (with an error status the driver's output status is not delivered)",
+           (long long)s->offset_ns, s->opened, (unsigned long)s->st);
+    if (!rb || !ra) {
+        printf("; the record was not read both before and after: no comparison\n");
+        return;
+    }
+    if (xa->op.op_seq != xb->op.op_seq) {
+        printf("; a new record was published (marker %llu -> %llu, offset %+lld, flags 0x%X)", xb->op.op_seq, xa->op.op_seq,
+               (long long)xa->op.offset_ns, xa->op.flags);
+    } else {
+        printf("; no new record (marker %llu stays, offset %+lld)", xb->op.op_seq, (long long)xb->op.offset_ns);
+    }
+    printf("; control holds %u -> %u, state %u -> %u (evidence only: no refusal branch is assigned from these samples)\n",
+           xb->hold.holds_completed, xa->hold.holds_completed, xb->hold.state, xa->hold.state);
+}
+
 static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
 {
     static const char *const rest[] = { "PAUSE_ARMED_LIFECYCLE", "PAUSE_ARMED", "PAUSE_ARMED_RESTART", "PAUSE_ARMED_CONSUMED" };
@@ -5469,11 +5531,26 @@ static void holdctl_pause_armed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     if (!stepped) {
         std = holdctl(h, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &d, &info);   /* the case's own arm; DISARM acts on an unused arm only */
         holdctl_print("DISARM of the case's own arm", std, info, &d);
-    } else if (!holdctl_step(id->net_luid, -HOLDCTL_PAUSE_STEP_NS, &step)) {
-        CloseHandle(h);
-        verdict("CLEANUP_FAILED", "PAUSE_ARMED_CLEANUP", index, id->device_id, "the compensation of the case's own PHC_OFFSET_ADJUST did not complete: "
-                "its step stays in the PHC");
-        return;
+    } else {
+        /* #505: the compensation unchanged; around it, read-only evidence of its own arm, the control and the request record (no verdict) */
+        AVB_DEBUG_PHC_HOLD_REQUEST_V2 xb, xa;
+        HOLDCTL_HWREAD vb, va;
+        BOOL rb, ra, comp;
+
+        rb = holdctl_comp_query("before the compensation", h, &a, &xb);
+        holdctl_hwread(h, &vb);
+        comp = holdctl_step(id->net_luid, -HOLDCTL_PAUSE_STEP_NS, &step);
+        holdctl_hwread(h, &va);
+        ra = holdctl_comp_query("after the compensation", h, &a, &xa);
+        holdctl_comp_v2("immediately before", &vb, &step);
+        holdctl_comp_v2("immediately after", &va, &step);
+        holdctl_comp_summary(rb, &xb, ra, &xa, &step);
+        if (!comp) {
+            CloseHandle(h);
+            verdict("CLEANUP_FAILED", "PAUSE_ARMED_CLEANUP", index, id->device_id, "the compensation of the case's own PHC_OFFSET_ADJUST did not "
+                    "complete: its step stays in the PHC");
+            return;
+        }
     }
     (void)owned_worker_wait(&trigger, 0);   /* an end since the bounded wait above is collected */
     open_op = trigger_open && (owned_worker_result(&trigger) == NULL || (lifecycle && stage != TAS_RESTART_COMPLETED));
