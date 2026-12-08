@@ -73,18 +73,20 @@ if ($null -ne $regAst) {
     foreach ($kv in $ht.KeyValuePairs) { $registry[$kv.Item1.Value] = ($kv.Item2.Extent.Text.Trim() -replace "^'|'$", '') }
 }
 
-$buildLines = Get-Content $BuildPath
+# Statically disabled build targets (output name -> build target), from the registry build definitions Build-Tests.ps1
+# builds (#486, ADR #552).
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILPROV: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
 $staticDisabled = @{}
-for ($i = 0; $i -lt $buildLines.Count; $i++) {
-    if ($buildLines[$i] -match '^\s*Name\s*=\s*"([^"]+)"') {
-        $nm = $Matches[1]; $out = $nm; $dis = $false
-        for ($j = $i + 1; $j -lt [Math]::Min($i + 16, $buildLines.Count); $j++) {
-            if ($buildLines[$j] -match '^\s*Name\s*=') { break }
-            if ($buildLines[$j] -match '^\s*Output\s*=\s*"([^"]+)"') { $out = [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
-            if ($buildLines[$j] -match '^\s*Disabled\s*=\s*\$true') { $dis = $true }
-            if ($buildLines[$j] -match '^\s*\},?\s*$') { break }
-        }
-        if ($dis) { $staticDisabled[$out] = $nm }
+foreach ($p in @($RegistryRead.Registry.programs)) {
+    if ([string]$p.kind -cne 'executable') { continue }
+    foreach ($t in @($p.build.targets)) {
+        $bp = $t.properties; $nm = [string]$bp.Name; $out = $nm
+        $o = $bp.PSObject.Properties['Output']; if ($o) { $out = [System.IO.Path]::GetFileNameWithoutExtension([string]$o.Value) }
+        $d = $bp.PSObject.Properties['Disabled']
+        if ($d -and $d.Value -eq $true) { $staticDisabled[$out] = $nm }
     }
 }
 $disabledListed = @($staticDisabled.Keys | Where-Object { $suiteEntries.ContainsKey($_) } | Sort-Object |

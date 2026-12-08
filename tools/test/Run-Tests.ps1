@@ -142,10 +142,20 @@ function Resolve-AvbRunnerEntry {
         $n = if ($f) { 'ps1:' + $f.FullName.Substring($repoRoot.Length + 1).Replace('\', '/') } else { "ps1:$n" }
     } elseif (-not $n.StartsWith('ps1:')) {
         $base = $n -replace '(?i)\.exe$', ''
-        $name = $null
-        foreach ($l in (Get-Content -LiteralPath (Join-Path $repoRoot 'tools\build\Build-Tests.ps1'))) {
-            if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $name = $Matches[1] }
-            elseif ($name -and $l -match '^\s*Output\s*=\s*"([^"]+)"' -and [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) -eq $base) { $base = $name; break }
+        # An output executable name (artifact.fileName) stands for its build target (artifact.buildTargetId), from
+        # tests/Registry.json.  An invalid registry resolves nothing: fail closed with the findings.  The registry is read
+        # once per process; the shared reader is loaded here because this function is also extracted from this script
+        # and run on its own (Run-Tests-Elevated.ps1 budget, offline tests).
+        if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) {
+            if (-not (Get-Command Read-AvbTestRegistry -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+            $script:AvbTestRegistryRead = Read-AvbTestRegistry
+        }
+        $reg = $script:AvbTestRegistryRead
+        $regProblems = @(foreach ($k in @($reg.Problems.Keys)) { foreach ($m in @($reg.Problems[$k])) { "${k}: $m" } })
+        if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($reg.Path) is invalid ($($regProblems.Count) problem(s)); '$Name' was not resolved: $($regProblems -join '; ')" }
+        foreach ($p in @($reg.Registry.programs)) {
+            if ([string]$p.kind -cne 'executable' -or $null -eq $p.artifact) { continue }
+            if ([System.IO.Path]::GetFileNameWithoutExtension([string]$p.artifact.fileName) -eq $base) { $base = [string]$p.artifact.buildTargetId; break }
         }
         $n = $base
     }

@@ -107,9 +107,18 @@ function Get-RunnerStrings([string]$n) {
 $cls = Get-RunnerTable 'TestArtifactClassification'
 $Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
 $TestBins = @()
-foreach ($l in (Get-Content -LiteralPath (Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'))) {
-    if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $TestBins += $Matches[1] }
-    if ($l -match '^\s*Output\s*=\s*"([^"]+)"') { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
+# Build target names and output names from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILPATH: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
+foreach ($p in @($RegistryRead.Registry.programs)) {
+    if ([string]$p.kind -cne 'executable') { continue }
+    foreach ($t in @($p.build.targets)) {
+        $TestBins += [string]$t.properties.Name
+        $o = $t.properties.PSObject.Properties['Output']
+        if ($o) { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension([string]$o.Value) }
+    }
 }
 $TestBins = @($TestBins | Sort-Object -Unique | Where-Object { $Diagnostic -notcontains $_ })
 $BinExeRx  = '(?i)(?<![\w-])(' + (($TestBins | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\.exe\b'

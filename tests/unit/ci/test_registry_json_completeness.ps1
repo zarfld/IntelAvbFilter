@@ -4,11 +4,13 @@
 #
 # Offline, static characterization.  It executes no build recipe, test binary or HIL step.  The registry is read and
 # validated (closed schema, identities, references) only through the shared reader tools/lib/AvbTestRegistry.ps1 (#486
-# comment 7447283608, reader contract); this test is its first consumer.  No runtime consumer is migrated:
-# tools/build/Build-Tests.ps1 and tools/test/Run-Tests-CI.ps1 remain the authorities their callers read today.  The
-# expected data is taken independently from the syntax trees of those two scripts (never from the registry itself):
-# every Build-Tests target with every property and its order; every runner suite entry with its exact spelling, program,
-# argument vector, suite, disposition (scheduled / coverage-gap / attended-only) and position; coverage-gap and
+# comment 7447283608, reader contract); this test is its first consumer.  tools/build/Build-Tests.ps1 builds from the
+# registry through the same reader (#486 build migration); tools/test/Run-Tests-CI.ps1 remains the authority for test
+# execution.  The expected data is taken independently, never from the registry itself: the build targets from
+# tests/unit/ci/fixtures/build-targets-pre-migration.json - the $AllTests catalogue of Build-Tests.ps1 at 68e74d5, the
+# last revision that kept one, extracted once from its git blob - as a preservation reference (every target and property
+# unchanged and in order, additions reported as DELTA lines); from the syntax tree of Run-Tests-CI.ps1 every runner
+# suite entry with its exact spelling, program, argument vector, suite, disposition (scheduled / coverage-gap / attended-only) and position; coverage-gap and
 # attended-only reasons; safety class; fixed and per-adapter timeouts; artifact classifications; the informational
 # hardware list; suite default timeouts and the All derivation; and the issue references written in the trailing comment
 # of each entry line.  Entry keys and program names use the runner's own functions (ConvertTo-AvbHilEntryKey,
@@ -21,13 +23,15 @@
 #
 # -RegistryPath checks another file (fixture runs).  Without it, the registry under tests/ is checked and then mutated in
 # memory into one fixture per defect class; each fixture must fail exactly its own check with a diagnostic that names the
-# mutated record.  A green run is characterization evidence only: no build or runner consumer reads the registry yet, so
-# it proves no registry migration, no HIL behaviour and no #486 acceptance (#486 comment 7447767986, Finding 7).
+# mutated record.  A green run is characterization evidence only: the test runners do not read the registry yet, so it
+# proves no runner migration, no HIL behaviour and no #486 acceptance (#486 comment 7447767986, Finding 7).  The build
+# selection from the registry is exercised by tests/unit/ci/test_artifact_completeness.ps1.
 # In the same mode, reader-contract checks the shared reader itself on a synthetic registry: the model it returns must
 # equal an independently parsed model in every property, value, array order and argument boundary.
 #
 # -BaselineRef <git revision> adds the preservation check (baseline-preserved): the same baseline is built from
-# Build-Tests.ps1 and Run-Tests-CI.ps1 as committed at that revision (git object store, not the working tree), and every
+# Build-Tests.ps1 and Run-Tests-CI.ps1 as committed at that revision (git object store, not the working tree; for a
+# revision whose Build-Tests.ps1 has no $AllTests, the build targets of its committed tests/Registry.json), and every
 # build target with its properties and order, artifact classification, variant, argument vector, suite assignment with
 # disposition, reason and relative position, safety class, timeout, informational membership, issue reference and suite
 # declaration of that revision must be in the registry unchanged.  A removal from runner and registry together is caught
@@ -108,7 +112,7 @@ $InfoSets   = [ordered]@{ HardwareDependentTests = 'HardwareDependentTests' }
 # Baseline of one version of the two scripts, from their texts.  Both are passed as UTF-8 text (the repository encoding):
 # Build-Tests.ps1 has no BOM, so Windows PowerShell's own ParseFile / Get-Content would decode its non-ASCII text (e.g. the
 # section sign in Standard) as ANSI.  $Origin names the version in diagnostics.
-function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$Origin) {
+function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$Origin, [string]$TargetsText, [string]$TargetsOrigin) {
     $ciTokens = $null
     $ba = [System.Management.Automation.Language.Parser]::ParseInput($BuildText, "Build-Tests.ps1 ($Origin)", [ref]$null, [ref]$null)
     $ca = [System.Management.Automation.Language.Parser]::ParseInput($CiText, "Run-Tests-CI.ps1 ($Origin)", [ref]$ciTokens, [ref]$null)
@@ -159,14 +163,27 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
         foreach ($e in (Get-TableEntries $InfoSets[$set])) { $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line; if (-not $B.Info.ContainsKey($k)) { $B.Info[$k] = @() }; $B.Info[$k] += "$set|$i" }
     }
     $B.Classification = [ordered]@{}; foreach ($e in (Get-TableEntries 'TestArtifactClassification')) { $B.Classification[$e.Key] = [string]$e.Value }
-    # Build-Tests targets, every authored property, in $AllTests order
+    # Build targets, every authored property, in their order.  A Build-Tests.ps1 that still keeps its $AllTests catalogue
+    # is the reference (exact parity).  After the #486 migration Build-Tests.ps1 builds from the registry and keeps no
+    # catalogue; the reference is then $TargetsText: the build-target fixture (working tree) or the registry of an
+    # earlier revision (-BaselineRef), both preservation references (existing targets unchanged, additions are deltas).
     $B.Targets = @()
     $at = Get-Assignment $ba 'AllTests'
-    if (-not $at) { throw "Build-Tests.ps1 ($Origin) has no `$AllTests table" }
-    foreach ($h in @($at.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true))) {
-        $p = [ordered]@{}; foreach ($kv in $h.KeyValuePairs) { $p[[string]$kv.Item1.Value] = Get-AstValue $kv.Item2 }
-        if ($p.Contains('Name')) { $B.Targets += , $p }
-    }
+    if ($at) {
+        $B.TargetsSource = "Build-Tests.ps1 `$AllTests ($Origin)"; $B.TargetsExact = $true
+        foreach ($h in @($at.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true))) {
+            $p = [ordered]@{}; foreach ($kv in $h.KeyValuePairs) { $p[[string]$kv.Item1.Value] = Get-AstValue $kv.Item2 }
+            if ($p.Contains('Name')) { $B.Targets += , $p }
+        }
+    } elseif ($TargetsText) {
+        $B.TargetsSource = $TargetsOrigin; $B.TargetsExact = $false
+        $doc = ConvertFrom-Json $TargetsText
+        $list = if (Test-Has $doc 'targets') { @($doc.targets) }   # build-target fixture
+                elseif (Test-Has $doc 'programs') { @(foreach ($p in @($doc.programs)) { if ([string](Get-P $p 'kind') -ceq 'executable') { foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { if ($t) { Get-P $t 'properties' } } } }) }   # a registry
+                else { throw "$TargetsOrigin holds neither targets[] nor programs[]" }
+        foreach ($t in $list) { $p = [ordered]@{}; foreach ($q in @($t.PSObject.Properties)) { $p[$q.Name] = $q.Value }; $B.Targets += , $p }
+        if ($B.Targets.Count -eq 0) { throw "$TargetsOrigin holds no build target" }
+    } else { throw "Build-Tests.ps1 ($Origin) has no `$AllTests table and no build-target reference was given" }
     # Suite defaults and the All derivation (the runner's default-timeout and TestList switches)
     $B.SuiteDefaults = [ordered]@{}
     foreach ($m in [regex]::Matches($CiText, '(?m)^\s*"(\w+)"\s*\{\s*(\d+)\s*\}')) { $B.SuiteDefaults[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
@@ -178,7 +195,14 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
 
 $buildText = [System.IO.File]::ReadAllText($buildPath, [System.Text.Encoding]::UTF8)
 $ciText    = [System.IO.File]::ReadAllText($ciPath, [System.Text.Encoding]::UTF8)
-$B = New-AvbRegistryBaseline $buildText $ciText 'working tree'
+# Build-target preservation reference after the #486 migration: the effective build definitions of Build-Tests.ps1 at
+# 68e74d5 (last revision with $AllTests), extracted once from the git blob named in the file; never regenerated.
+$targetsFixture = Join-Path $PSScriptRoot 'fixtures\build-targets-pre-migration.json'
+$fixtureText = if (Test-Path -LiteralPath $targetsFixture) { [System.IO.File]::ReadAllText($targetsFixture, [System.Text.Encoding]::UTF8) } else { '' }
+$fixtureOrigin = 'tests/unit/ci/fixtures/build-targets-pre-migration.json'
+if ($fixtureText) { $fx = ConvertFrom-Json $fixtureText; $fixtureOrigin += " (Build-Tests.ps1 $($fx.source.revision.Substring(0, 7)), blob $($fx.source.gitBlob.Substring(0, 8)))" }
+$B = New-AvbRegistryBaseline $buildText $ciText 'working tree' $fixtureText $fixtureOrigin
+Write-Host "build-target reference: $($B.TargetsSource), $($B.Targets.Count) target(s), $(if ($B.TargetsExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
 # The checks below use the working tree's runner functions (Get-HilBinName).
 foreach ($def in @(Get-RunnerKeyFunctions ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)) 'working tree')) { . ([scriptblock]::Create($def)) }
 
@@ -188,6 +212,30 @@ foreach ($def in @(Get-RunnerKeyFunctions ([System.Management.Automation.Languag
 # and registry-identities.  Returns ordered check id -> problems.
 # ---------------------------------------------------------------------------------------------------------------------
 $DispatcherLeaves = @('Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Run-Tests-CI.ps1')   # entry points, never registered test scripts (#132)
+
+# Preservation of reference build targets (ordered property tables) in the registry's executable programs: every
+# reference target present, every reference property unchanged, the reference targets in their order.  Added targets and
+# properties are returned as deltas.
+function Compare-BuildTargetPreservation($Programs, $Targets) {
+    $bad = New-Object System.Collections.Generic.List[string]; $delta = New-Object System.Collections.Generic.List[string]
+    $regT = [ordered]@{}
+    foreach ($p in $Programs) { if ([string](Get-P $p 'kind') -eq 'executable') { foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { if ($t) { $regT[[string](Get-P $t 'id')] = $t } } } }
+    $baseT = @($Targets | ForEach-Object { [string]$_['Name'] })
+    foreach ($e in $Targets) {
+        $n = [string]$e['Name']
+        if (-not $regT.Contains($n)) { $bad.Add("build target '$n' removed"); continue }
+        $props = Get-P $regT[$n] 'properties'
+        $names = @(if ($props -is [System.Management.Automation.PSCustomObject]) { $props.PSObject.Properties.Name })
+        foreach ($k in $e.Keys) {
+            if ($names -cnotcontains $k) { $bad.Add("build target '$n': property $k removed") }
+            elseif ((ConvertTo-Js $e[$k]) -cne (ConvertTo-Js (Get-P $props $k))) { $bad.Add("build target '$n': property $k changed from $(ConvertTo-Js $e[$k]) to $(ConvertTo-Js (Get-P $props $k))") }
+        }
+        foreach ($k in $names) { if (-not $e.Contains($k)) { $delta.Add("build target '$n': property $k added") } }
+    }
+    if ((@($regT.Keys | Where-Object { $baseT -ccontains $_ }) -join '|') -cne (@($baseT | Where-Object { $regT.Contains($_) }) -join '|')) { $bad.Add('the existing build targets changed their order') }
+    foreach ($n in $regT.Keys) { if ($baseT -cnotcontains $n) { $delta.Add("build target '$n' added") } }
+    return @{ Problems = $bad; Deltas = $delta }
+}
 
 function Invoke-RegistryChecks($R, $Validation) {
     $res = [ordered]@{}
@@ -218,19 +266,29 @@ function Invoke-RegistryChecks($R, $Validation) {
         }
     }
     # --- build targets ------------------------------------------------------------------------------------------------
-    $regTargets = @($programs | Where-Object { [string](Get-P $_ 'kind') -eq 'executable' } | ForEach-Object { @(Get-P (Get-P $_ 'build') 'targets') } | Where-Object { $_ })
-    $expIds = @($B.Targets | ForEach-Object { [string]$_['Name'] }); $actIds = @($regTargets | ForEach-Object { [string](Get-P $_ 'id') })
-    foreach ($n in $expIds) { if ($actIds -cnotcontains $n) { $res['build-targets-parity'].Add("build target '$n' missing") } }
-    foreach ($n in $actIds) { if ($expIds -cnotcontains $n) { $res['build-targets-parity'].Add("build target '$n' is not in Build-Tests.ps1") } }
-    $common = @($actIds | Where-Object { $expIds -ccontains $_ })
-    if (($common -join '|') -cne (@($expIds | Where-Object { $actIds -ccontains $_ }) -join '|')) { $res['build-targets-parity'].Add('build target order differs from $AllTests') }
-    foreach ($e in $B.Targets) {
-        $t = @($regTargets | Where-Object { [string](Get-P $_ 'id') -ceq [string]$e['Name'] }) | Select-Object -First 1
-        if (-not $t) { continue }
-        $props = Get-P $t 'properties'
-        $act = @(@(if ($props -is [System.Management.Automation.PSCustomObject]) { $props.PSObject.Properties.Name }) | Sort-Object)
-        if ((@($e.Keys | Sort-Object) -join '|') -cne ($act -join '|')) { $res['build-targets-parity'].Add("$($e['Name']): property set differs"); continue }
-        foreach ($k in $e.Keys) { if ((ConvertTo-Js $e[$k]) -cne (ConvertTo-Js (Get-P $props $k))) { $res['build-targets-parity'].Add("$($e['Name']).$k differs") } }
+    $script:BuildTargetDeltas = @()
+    if (-not $B.TargetsExact) {
+        # Preservation reference (Build-Tests.ps1 builds from the registry): every reference target unchanged and in
+        # order; additions are deltas.
+        $bp = Compare-BuildTargetPreservation $programs $B.Targets
+        foreach ($m in $bp.Problems) { $res['build-targets-parity'].Add("$m (reference: $($B.TargetsSource))") }
+        $script:BuildTargetDeltas = @($bp.Deltas)
+    } else {
+        # Exact parity with a Build-Tests.ps1 $AllTests catalogue.
+        $regTargets = @($programs | Where-Object { [string](Get-P $_ 'kind') -eq 'executable' } | ForEach-Object { @(Get-P (Get-P $_ 'build') 'targets') } | Where-Object { $_ })
+        $expIds = @($B.Targets | ForEach-Object { [string]$_['Name'] }); $actIds = @($regTargets | ForEach-Object { [string](Get-P $_ 'id') })
+        foreach ($n in $expIds) { if ($actIds -cnotcontains $n) { $res['build-targets-parity'].Add("build target '$n' missing") } }
+        foreach ($n in $actIds) { if ($expIds -cnotcontains $n) { $res['build-targets-parity'].Add("build target '$n' is not in Build-Tests.ps1") } }
+        $common = @($actIds | Where-Object { $expIds -ccontains $_ })
+        if (($common -join '|') -cne (@($expIds | Where-Object { $actIds -ccontains $_ }) -join '|')) { $res['build-targets-parity'].Add('build target order differs from $AllTests') }
+        foreach ($e in $B.Targets) {
+            $t = @($regTargets | Where-Object { [string](Get-P $_ 'id') -ceq [string]$e['Name'] }) | Select-Object -First 1
+            if (-not $t) { continue }
+            $props = Get-P $t 'properties'
+            $act = @(@(if ($props -is [System.Management.Automation.PSCustomObject]) { $props.PSObject.Properties.Name }) | Sort-Object)
+            if ((@($e.Keys | Sort-Object) -join '|') -cne ($act -join '|')) { $res['build-targets-parity'].Add("$($e['Name']): property set differs"); continue }
+            foreach ($k in $e.Keys) { if ((ConvertTo-Js $e[$k]) -cne (ConvertTo-Js (Get-P $props $k))) { $res['build-targets-parity'].Add("$($e['Name']).$k differs") } }
+        }
     }
     # --- artifact classifications -------------------------------------------------------------------------------------
     $arts = @($programs | ForEach-Object { Get-P $_ 'artifact' } | Where-Object { $_ })
@@ -304,22 +362,8 @@ function Invoke-BaselinePreservation($R, $B0) {
     $suites = @(Get-P $R 'suites' | Where-Object { $null -ne $_ }); $programs = @(Get-P $R 'programs' | Where-Object { $null -ne $_ })
     function Format-Argv($a) { @($a | ForEach-Object { "[$_]" }) -join '' }
     # build targets: properties unchanged, existing targets in their order
-    $regT = [ordered]@{}
-    foreach ($p in $programs) { if ([string](Get-P $p 'kind') -eq 'executable') { foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { if ($t) { $regT[[string](Get-P $t 'id')] = $t } } } }
-    $baseT = @($B0.Targets | ForEach-Object { [string]$_['Name'] })
-    foreach ($e in $B0.Targets) {
-        $n = [string]$e['Name']
-        if (-not $regT.Contains($n)) { $bad.Add("build target '$n' removed"); continue }
-        $props = Get-P $regT[$n] 'properties'
-        $names = @(if ($props -is [System.Management.Automation.PSCustomObject]) { $props.PSObject.Properties.Name })
-        foreach ($k in $e.Keys) {
-            if ($names -cnotcontains $k) { $bad.Add("build target '$n': property $k removed") }
-            elseif ((ConvertTo-Js $e[$k]) -cne (ConvertTo-Js (Get-P $props $k))) { $bad.Add("build target '$n': property $k changed from $(ConvertTo-Js $e[$k]) to $(ConvertTo-Js (Get-P $props $k))") }
-        }
-        foreach ($k in $names) { if (-not $e.Contains($k)) { $delta.Add("build target '$n': property $k added") } }
-    }
-    if ((@($regT.Keys | Where-Object { $baseT -ccontains $_ }) -join '|') -cne (@($baseT | Where-Object { $regT.Contains($_) }) -join '|')) { $bad.Add('the existing build targets changed their order') }
-    foreach ($n in $regT.Keys) { if ($baseT -cnotcontains $n) { $delta.Add("build target '$n' added") } }
+    $bt = Compare-BuildTargetPreservation $programs $B0.Targets
+    foreach ($m in $bt.Problems) { $bad.Add($m) }; foreach ($m in $bt.Deltas) { $delta.Add($m) }
     # artifact classifications
     $arts = @{}; foreach ($p in $programs) { $a = Get-P $p 'artifact'; if ($a) { $arts[[string](Get-P $a 'id')] = $a } }
     foreach ($k in $B0.Classification.Keys) {
@@ -400,6 +444,20 @@ if ($null -eq $read.Registry) { Write-Host "Summary: $script:passed passed, $scr
 $R = $read.Registry
 $results = Invoke-RegistryChecks $R $read.Problems
 foreach ($id in $results.Keys) { Write-Check $id @($results[$id]) }
+foreach ($d in $script:BuildTargetDeltas) { Write-Host "  DELTA $d (against $($B.TargetsSource))" }
+
+# Build-Tests.ps1 keeps no build-target catalogue of its own (#486, ADR #552): it takes its build definitions from the
+# registry through the shared reader.  STATIC source check (the selection itself is exercised through the real build
+# entry point by tests/unit/ci/test_artifact_completeness.ps1, TEST-COMPLETE-005..007): no $AllTests assignment, no
+# hashtable literal with two or more build-definition keys, and the reader is dot-sourced.
+$bnc = @()
+$bAst = [System.Management.Automation.Language.Parser]::ParseInput($buildText, $buildPath, [ref]$null, [ref]$null)
+if (Get-Assignment $bAst 'AllTests') { $bnc += 'Build-Tests.ps1 assigns $AllTests' }
+foreach ($h in @($bAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] -and @($n.KeyValuePairs | Where-Object { [string]$_.Item1.Extent.Text -cmatch '^(Name|Type|Source|ExtraSources|Makefile|Output|Includes)$' }).Count -ge 2 }, $true))) {
+    $bnc += "Build-Tests.ps1 line $($h.Extent.StartLineNumber): build-definition hashtable literal"
+}
+if (-not $bAst.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot -and $n.Extent.Text -match 'AvbTestRegistry\.ps1' }, $true)) { $bnc += 'Build-Tests.ps1 does not dot-source tools/lib/AvbTestRegistry.ps1' }
+Write-Check 'build-no-catalogue-static' $bnc
 
 # Existing entry points keep their parameters (AC-04).  Implementation text is not asserted: #486 replaces the catalogues,
 # and #132 requires the local-to-CI dispatch to be removed.
@@ -446,7 +504,11 @@ if ($selfCheck -and $script:failed -eq 0) {
             $p | Add-Member -NotePropertyName workflow -NotePropertyValue '.github/workflows/registry-completeness.yml'; return [string]$p.id } },
         @{ Name = 'second-catalogue'; Expect = @('registry-schema'); Mutate = {
             param($r)   # a parallel top-level collection beside programs[]
-            $r | Add-Member -NotePropertyName dispatchPathPolicy -NotePropertyValue ([pscustomobject]@{ dispatchScripts = @('tools/test/Run-Tests.ps1') }); return 'dispatchPathPolicy' } }
+            $r | Add-Member -NotePropertyName dispatchPathPolicy -NotePropertyValue ([pscustomobject]@{ dispatchScripts = @('tools/test/Run-Tests.ps1') }); return 'dispatchPathPolicy' } },
+        @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
+            param($r)   # an effective build parameter of the first build target with include paths changes
+            $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
+            $t.properties.Includes = "$($t.properties.Includes) -I mutated"; return "build target '$($t.id)'" } }
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
@@ -578,8 +640,11 @@ if ($selfCheck) {
 if ($BaselineRef) {
     try {
         $sha = (Invoke-GitText @('rev-parse', '--verify', '--quiet', "$BaselineRef^{commit}")).Trim()
-        $B0 = New-AvbRegistryBaseline (Invoke-GitText @('show', "${sha}:tools/build/Build-Tests.ps1")) (Invoke-GitText @('show', "${sha}:tools/test/Run-Tests-CI.ps1")) "baseline $sha"
-        Write-Host "baseline $BaselineRef = $sha (tools/build/Build-Tests.ps1 and tools/test/Run-Tests-CI.ps1 as committed)"
+        $bt0 = Invoke-GitText @('show', "${sha}:tools/build/Build-Tests.ps1")
+        # A revision whose Build-Tests.ps1 builds from the registry (#486) has its build definitions in its tests/Registry.json.
+        $reg0 = if ($bt0 -notmatch '(?m)^\s*\$AllTests\s*=') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
+        $B0 = New-AvbRegistryBaseline $bt0 (Invoke-GitText @('show', "${sha}:tools/test/Run-Tests-CI.ps1")) "baseline $sha" $reg0 "tests/Registry.json at $sha"
+        Write-Host "baseline $BaselineRef = $sha (tools/test/Run-Tests-CI.ps1 as committed; build targets: $($B0.TargetsSource))"
         $pr = Invoke-BaselinePreservation $R $B0
         foreach ($d in $pr.Deltas) { Write-Host "  DELTA $d" }
         Write-Check 'baseline-preserved' @($pr.Problems)
