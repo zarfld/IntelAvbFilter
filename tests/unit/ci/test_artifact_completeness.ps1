@@ -308,6 +308,83 @@ try {
     if ($out9 -match '\[BUILD-SELECTION\]|Machine lock held|Locating Visual Studio') { $why9 += 'the selection or the build went on' }
     if ($why9.Count) { $why9 += "output: $((@($r9.Lines) | Select-Object -Last 6) -join ' | ')" }
     tc_check 'TEST-COMPLETE-009-unknown-build-prerequisite-is-refused-before-the-build' ($why9.Count -eq 0) ($why9 -join '; ')
+
+    # 010: -BuildDiagnosticTools builds the diagnostic tools (#486 AC-01: no build definition outside the registry).  The
+    #      registry marks them (properties.DiagnosticTool = true) - the two tools the switch has always meant
+    #      (intel_avb_diagnostics, device_interface_test) - and the switch adds them to the selection, each target once:
+    #      with -TestName the named target plus the tools, without a selection every target (the tools included) once,
+    #      without the switch no tool beyond the selection.  A DiagnosticTool value other than true is refused.
+    $why10 = @()
+    $canon10 = Read-AvbTestRegistry
+    $tools10 = @(foreach ($p in @($canon10.Registry.programs)) { if ([string]$p.kind -ceq 'executable') { foreach ($t in @($p.build.targets)) { if ($t.properties.PSObject.Properties['DiagnosticTool'] -and $t.properties.DiagnosticTool -eq $true) { [string]$t.id } } } })
+    foreach ($meant in 'intel_avb_diagnostics', 'device_interface_test') { if ($tools10 -cnotcontains $meant) { $why10 += "the registry does not mark '$meant' as a diagnostic tool (properties.DiagnosticTool = true)" } }
+    $all10 = @(foreach ($p in @($canon10.Registry.programs)) { if ([string]$p.kind -ceq 'executable') { foreach ($t in @($p.build.targets)) { [string]$t.id } } })
+    $why10 += Test-Selection (Invoke-BuildTests @('-TestName', 'test_magic_numbers', '-BuildDiagnosticTools', '-ListOnly')) (@('test_magic_numbers') + @($tools10 | Where-Object { $_ -cne 'test_magic_numbers' })) '-TestName with the switch'
+    $why10 += Test-Selection (Invoke-BuildTests @('-BuildDiagnosticTools', '-ListOnly')) $all10 'the switch without a selection'
+    $why10 += Test-Selection (Invoke-BuildTests @('-TestName', 'test_magic_numbers', '-ListOnly')) @('test_magic_numbers') '-TestName without the switch'
+    $badTool = Read-AvbTestRegistry
+    $tb = @(@($badTool.Registry.programs | Where-Object { [string]$_.kind -ceq 'executable' })[0].build.targets)[0]
+    $tb.properties | Add-Member -NotePropertyName DiagnosticTool -NotePropertyValue 'yes' -Force
+    $r10 = Invoke-BuildTests @('-RegistryPath', (Write-IsolatedRegistry $badTool.Registry), '-BuildDiagnosticTools', '-ListOnly')
+    if ($r10.Exit -ne 1 -or (@($r10.Lines) -join "`n") -notmatch [regex]::Escape("build target '$($tb.id)': DiagnosticTool must be true")) { $why10 += "DiagnosticTool 'yes' not refused: exit $($r10.Exit) | $((@($r10.Lines) | Select-Object -Last 4) -join ' | ')" }
+    tc_check 'TEST-COMPLETE-010-diagnostic-tools-switch-selects-the-registry-diagnostic-tools-once' ($why10.Count -eq 0) ($why10 -join '; ')
+
+    # 011: the switch builds a diagnostic tool from its registry definition, once per call, and the manifest records the
+    #      artifact that is in the output directory when the whole build ends.  Isolated checkout as in 008 (normal
+    #      shell, the way the switch is documented and called, e.g. .vscode/tasks.json): the registry gives the tool a
+    #      build property the binary reveals (Includes /DVARIANT=3: exit code 3) and names another target with -TestName.
+    $why11 = @()
+    $iso11 = Join-Path ([System.IO.Path]::GetTempPath()) ("avb-diagtools-isolated-{0}-{1}" -f $PID, [guid]::NewGuid().ToString('N'))
+    $script:IsolatedRegistries += $iso11
+    foreach ($rel in 'tools\build\Build-Tests.ps1', 'tools\vs_compile.ps1', 'tools\lib\NativeExit.ps1', 'tools\lib\SourceDigest.ps1',
+                     'tools\lib\AvbTestRegistry.ps1', 'tools\lib\HilLock.ps1') {
+        New-Item -ItemType Directory -Path (Split-Path (Join-Path $iso11 $rel) -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $rel) -Destination (Join-Path $iso11 $rel)
+    }
+    foreach ($src in 'tests\diagnostic\intel_avb_diagnostics.c', 'tests\iso\iso_other.c') {
+        New-Item -ItemType Directory -Path (Split-Path (Join-Path $iso11 $src) -Parent) -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $iso11 $src) -Encoding ASCII -Value @('#ifndef VARIANT', '#define VARIANT 0', '#endif', 'int main(void) { return VARIANT; }')
+    }
+    $prog11 = New-IsoProgram 'iso_other' 1 ''
+    $diag11 = New-IsoProgram 'intel_avb_diagnostics' 2 ''
+    $diag11.build.targets[0].properties['Source'] = 'tests/diagnostic/intel_avb_diagnostics.c'
+    $diag11.build.targets[0].properties['Includes'] = '/DVARIANT=3'
+    $diag11.build.targets[0].properties['DiagnosticTool'] = $true
+    $diag11.artifact.classification = 'Diagnostic: TEST-COMPLETE-011 isolated diagnostic tool'
+    $diag11.invocations = @()
+    $model11 = [ordered]@{ schemaVersion = 1; suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }); programs = @($prog11, $diag11) }
+    New-Item -ItemType Directory -Path (Join-Path $iso11 'tests') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $iso11 'tests\Registry.json'), (ConvertTo-Json -InputObject $model11 -Depth 40), (New-Object System.Text.UTF8Encoding($false)))
+    $read11 = Read-AvbTestRegistry -Path (Join-Path $iso11 'tests\Registry.json')
+    if (@(Get-ProblemList $read11).Count) { $why11 += "setup: the isolated registry is not valid: $((Get-ProblemList $read11) -join '; ')" }
+    else {
+        $ErrorActionPreference = 'Continue'
+        try {
+            $lines11 = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $iso11 'tools\build\Build-Tests.ps1') -Configuration Debug -TestName iso_other -BuildDiagnosticTools -ShowDetails 2>&1 | ForEach-Object { [string]$_ })
+            $exit11 = $LASTEXITCODE
+        } finally { $ErrorActionPreference = 'Stop' }
+        $out11 = Join-Path $iso11 'build\tools\avb_test\x64\Debug'
+        $exe11 = Join-Path $out11 'intel_avb_diagnostics.exe'
+        $diagBuilds = @($lines11 | Where-Object { $_ -match '^Building: intel_avb_diagnostics$|Building intel_avb_diagnostics\.exe' }).Count
+        if ($exit11 -ne 0) { $why11 += "exit $exit11 (expected 0)" }
+        if ($diagBuilds -ne 1) { $why11 += "intel_avb_diagnostics built $diagBuilds time(s) in one call (expected 1)" }
+        if (@($lines11 | Where-Object { $_ -match 'Command: cl .*/DVARIANT=3 .*tests/diagnostic/intel_avb_diagnostics\.c' }).Count -ne 1) { $why11 += 'no compiler command from the registry definition (Includes /DVARIANT=3) for the tool' }
+        if (-not (Test-Path -LiteralPath $exe11)) { $why11 += "no artifact $exe11" }
+        else {
+            $ErrorActionPreference = 'Continue'; & $exe11 | Out-Null; $code11 = $LASTEXITCODE; $ErrorActionPreference = 'Stop'
+            if ($code11 -ne 3) { $why11 += "the final artifact returns $code11, not 3: it was not built from the registry definition" }
+        }
+        $man11 = Join-Path $out11 'test-build-manifest.json'
+        if (-not (Test-Path -LiteralPath $man11)) { $why11 += 'no manifest written' }
+        else {
+            $e11 = @((Get-Content -LiteralPath $man11 -Raw | ConvertFrom-Json).entries | Where-Object { $_.name -ceq 'intel_avb_diagnostics' })
+            if ($e11.Count -ne 1 -or [string]$e11[0].status -cne 'built') { $why11 += "manifest entry intel_avb_diagnostics: $(if ($e11.Count) { "status $($e11[0].status) ($($e11[0].reason))" } else { 'missing' }) (expected built)" }
+            elseif ((Test-Path -LiteralPath $exe11) -and [string]$e11[0].sha256 -cne (Get-FileHash -LiteralPath $exe11 -Algorithm SHA256).Hash) { $why11 += "manifest SHA256 $($e11[0].sha256) is not the artifact's after the build ($((Get-FileHash -LiteralPath $exe11 -Algorithm SHA256).Hash))" }
+        }
+        if (@($lines11 | Where-Object { $_ -match '=> Checking System Capabilities' }).Count -ne 1) { $why11 += 'the system capability checks of the switch did not run' }
+        if ($why11.Count) { $why11 += "output: $((@($lines11) | Where-Object { $_ -match 'Building|Command:|FAIL|ERROR|SKIP|BLOCKED|Visual Studio|intel_avb_diagnostics' }) -join ' | ')" }
+    }
+    tc_check 'TEST-COMPLETE-011-diagnostic-tool-is-built-once-from-its-registry-definition-and-recorded' ($why11.Count -eq 0) ($why11 -join '; ')
 } finally {
     foreach ($p in $IsolatedRegistries) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
 }

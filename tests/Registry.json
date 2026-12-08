@@ -979,7 +979,35 @@
               "Source": "tests/diagnostic/intel_avb_diagnostics.c",
               "Output": "intel_avb_diagnostics.exe",
               "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen",
-              "Description": "Intel AVB Comprehensive Diagnostics"
+              "Description": "Intel AVB Comprehensive Diagnostics",
+              "DiagnosticTool": true
+            }
+          }
+        ]
+      },
+      "invocations": []
+    },
+    {
+      "id": "device_interface_test",
+      "kind": "executable",
+      "artifact": {
+        "id": "device_interface_test",
+        "fileName": "device_interface_test.exe",
+        "buildTargetId": "device_interface_test",
+        "classification": "Diagnostic: opens \\\\.\\IntelAvbFilter name variants with CreateFileA (closed again, no IOCTL) and reads registry keys with KEY_READ; prints its findings - manual triage only"
+      },
+      "build": {
+        "targets": [
+          {
+            "id": "device_interface_test",
+            "properties": {
+              "Name": "device_interface_test",
+              "Type": "cl",
+              "Source": "tools/diagnostics/debug_device_interface.c",
+              "Output": "device_interface_test.exe",
+              "Libs": "advapi32.lib",
+              "Description": "Device interface debug tool (device name variants, filter registry keys)",
+              "DiagnosticTool": true
             }
           }
         ]

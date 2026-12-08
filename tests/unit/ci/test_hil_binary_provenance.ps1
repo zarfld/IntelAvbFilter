@@ -489,6 +489,25 @@ if ($fnMissing -eq '') {
     tc_check 'TEST-HILPROV-073-registry-build-definition-change-after-build-blocks-the-old-artifact' ($why73.Count -eq 0) ($why73 -join '; ')
     tc_check 'TEST-HILPROV-074-registry-reader-change-after-build-blocks-the-old-artifact' ($why74.Count -eq 0) ($why74 -join '; ')
     tc_check 'TEST-HILPROV-075-rebuild-after-reader-change-runs-the-fresh-artifact-and-blocks-the-old-one' ($why75.Count -eq 0) ($why75 -join '; ')
+
+    # STATIC (reads tests/Registry.json and tools/lib/SourceDigest.ps1, builds nothing): every file a registry build
+    # definition compiles (Source, ExtraSources, Makefile) lies under a build-input root or a submodule, so editing it
+    # after a build invalidates the artifact (073..075 prove the mechanism for one root).
+    $outside76 = @()
+    $inputRoots = @(@($AvbBuildInputRoots) + @($AvbBuildInputSubmodules) | ForEach-Object { ([string]$_).Replace('\', '/').TrimEnd('/') })
+    foreach ($p in @($RegistryRead.Registry.programs)) {
+        if ([string]$p.kind -cne 'executable') { continue }
+        foreach ($t in @($p.build.targets)) {
+            foreach ($k in 'Source', 'ExtraSources', 'Makefile') {
+                if (-not $t.properties.PSObject.Properties[$k]) { continue }
+                foreach ($f in @(([string]$t.properties.$k) -split '\s+' | Where-Object { $_ })) {
+                    $rel = $f.Replace('\', '/')
+                    if (-not @($inputRoots | Where-Object { $rel -ceq $_ -or $rel.StartsWith($_ + '/') }).Count) { $outside76 += "$($t.id) $k $f" }
+                }
+            }
+        }
+    }
+    tc_check 'TEST-HILPROV-076-static-every-registry-build-source-is-a-build-input' ($outside76.Count -eq 0) ("outside the build-input roots ($($inputRoots -join ', ')): $($outside76 -join '; ')")
 }
 
 # ---------------------------------------------------------------------------------------------------------

@@ -12,9 +12,11 @@
 # The build definitions are tests/Registry.json (under tests) read through tools/lib/AvbTestRegistry.ps1 (#486): the
 # reader decides what Build-Tests.ps1 compiles, so it is a build input like the build script itself
 # (tests/unit/ci/test_hil_binary_provenance.ps1 TEST-HILPROV-073..075).  Libraries that only lock, report exit codes or
-# compute this digest do not shape a compiler command and are not inputs.
+# compute this digest do not shape a compiler command and are not inputs.  tools/diagnostics holds the source of a
+# registry diagnostic tool (device_interface_test); TEST-HILPROV-076 checks that every registry build source lies under
+# a root.
 
-$AvbBuildInputRoots      = @('include', 'src', 'devices', 'tests', 'tools/build/Build-Tests.ps1', 'tools/vs_compile.ps1', 'tools/lib/AvbTestRegistry.ps1')
+$AvbBuildInputRoots      = @('include', 'src', 'devices', 'tests', 'tools/build/Build-Tests.ps1', 'tools/vs_compile.ps1', 'tools/lib/AvbTestRegistry.ps1', 'tools/diagnostics')
 $AvbBuildInputSubmodules = @('external/intel_avb', 'intel-ethernet-regs')
 
 # File names are read with core.quotepath=on: git then prints every path holding a byte outside printable ASCII as a

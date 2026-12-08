@@ -57,7 +57,7 @@ param(
     [switch]$ShowDetails,
     
     [Parameter(Mandatory=$false)]
-    [switch]$BuildDiagnosticTools,  # Moved from Run-Tests.ps1 -CompileDiagnostics (separation of concerns)
+    [switch]$BuildDiagnosticTools,  # Also build the registry's diagnostic tools (DiagnosticTool = true) and check system capabilities (was Run-Tests.ps1 -CompileDiagnostics)
 
     # When set, a missing IntelAvbFilter.sys artifact is a hard CI failure rather
     # than a warning.  Pass this flag from the HIL build step so that the SHA256
@@ -155,6 +155,7 @@ if ($SelectionProblems.Count -eq 0) {
                 $h[$prop.Name] = $v
             }
             if ([string]$h['Name'] -cne [string]$t.id) { $SelectionProblems += "build target '$($t.id)': properties.Name '$($h['Name'])' differs from the target id" }
+            if ($h.ContainsKey('DiagnosticTool') -and -not ($h['DiagnosticTool'] -is [bool] -and $h['DiagnosticTool'])) { $SelectionProblems += "build target '$($t.id)': DiagnosticTool must be true (or absent), not '$($h['DiagnosticTool'])'" }
             foreach ($req in @($h['Prerequisites'])) {
                 if ($null -eq $req) { continue }
                 if ($req -isnot [string] -or -not $BuildPrerequisiteChecks.Contains($req)) { $SelectionProblems += "build target '$($t.id)': unknown prerequisite '$req' (known: $(@($BuildPrerequisiteChecks.Keys) -join ', '))" }
@@ -201,6 +202,14 @@ if ($SelectionProblems.Count -eq 0) {
         $TestsToBuild = @($RegistryBuildTargets)
         $SelectionLabel = "all $($TestsToBuild.Count) build target(s)"
     }
+    # -BuildDiagnosticTools adds the diagnostic tools (registry build definitions with DiagnosticTool = true) to the
+    # selection; a tool already selected is not added again, so every artifact is built once per call.
+    if ($BuildDiagnosticTools -and -not $TestNameMissing) {
+        $selected = @{}; foreach ($t in $TestsToBuild) { $selected[[string]$t['Name']] = $true }
+        $added = @($RegistryBuildTargets | Where-Object { $_['DiagnosticTool'] -eq $true -and -not $selected.ContainsKey([string]$_['Name']) })
+        $TestsToBuild = @($TestsToBuild) + $added
+        $SelectionLabel += " + $($added.Count) diagnostic tool(s) (-BuildDiagnosticTools)"
+    }
 }
 if ($SelectionProblems.Count -gt 0) {
     Write-Host "[BLOCKED] Build-Tests: $($SelectionProblems.Count) problem(s) with the test registry $($RegistryRead.Path) or the selection; nothing was built:" -ForegroundColor Red
@@ -223,7 +232,7 @@ if ($ListOnly) {
 Write-Host "Intel AVB Filter - Build Tests" -ForegroundColor Cyan
 Write-Host "==============================" -ForegroundColor Cyan
 Write-Host "Configuration: $Configuration" -ForegroundColor Yellow
-if ($Suite) {
+if ($Suite -or $BuildDiagnosticTools) {
     Write-Host "Test: $SelectionLabel" -ForegroundColor Yellow
 } elseif ($TestName) {
     Write-Host "Test: $TestName (single)" -ForegroundColor Yellow
@@ -247,81 +256,12 @@ try {   # body not re-indented; the finally block at the end of this file releas
 # Separation of Concerns: BUILD logic belongs in Build-Tests.ps1
 # =============================================================================
 if ($BuildDiagnosticTools) {
-    Write-Host "=> Compiling Diagnostic Tools" -ForegroundColor Cyan
-    
-    # Check for Visual Studio compiler
-    $ClPath = (Get-Command cl.exe -ErrorAction SilentlyContinue)
-    if (-not $ClPath) {
-        Write-Host "   [INFO] Visual Studio compiler (cl.exe) not found in PATH" -ForegroundColor Yellow
-        Write-Host "   Attempting to load Visual Studio environment..." -ForegroundColor Yellow
-        
-        # Try to load VS environment
-        $VsPath = 'C:\Program Files\Microsoft Visual Studio\2022\Community'
-        $DevShellDll = Join-Path $VsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
-        
-        if (Test-Path $DevShellDll) {
-            try {
-                Import-Module $DevShellDll -ErrorAction Stop
-                Enter-VsDevShell -VsInstallPath $VsPath -SkipAutomaticLocation -ErrorAction Stop
-                Write-Host "   [OK] Visual Studio environment loaded" -ForegroundColor Green
-            } catch {
-                Write-Host "   [FAIL] Failed to load Visual Studio environment: $_" -ForegroundColor Red
-                exit 1
-            }
-        } else {
-            Write-Host "   [FAIL] Visual Studio not found at: $VsPath" -ForegroundColor Red
-            Write-Host "   Please install Visual Studio 2022 Community or update the path in this script." -ForegroundColor Yellow
-            exit 1
-        }
-        
-        # Verify cl.exe is now available
-        $ClPath = (Get-Command cl.exe -ErrorAction SilentlyContinue)
-        if (-not $ClPath) {
-            Write-Host "   [FAIL] cl.exe still not found after loading VS environment" -ForegroundColor Red
-            exit 1
-        }
-    }
-    
-    # Compile intel_avb_diagnostics.c
-    $DiagSource = Join-Path $RepoRoot "tests\diagnostic\intel_avb_diagnostics.c"
-    if (Test-Path $DiagSource) {
-        Write-Host "   Building intel_avb_diagnostics.exe..." -ForegroundColor Yellow
-        $Platform = "x64"
-        $DiagOutputDir = Join-Path $RepoRoot "build\tools\avb_test\$Platform\$Configuration"
-        if (-not (Test-Path $DiagOutputDir)) {
-            New-Item -ItemType Directory -Path $DiagOutputDir -Force | Out-Null
-        }
-        $DiagExe = Join-Path $DiagOutputDir "intel_avb_diagnostics.exe"
-        & cl.exe $DiagSource /Fe:$DiagExe /TC /link advapi32.lib setupapi.lib cfgmgr32.lib iphlpapi.lib
-        if (Test-Path $DiagExe) {
-            Write-Host "   [OK] intel_avb_diagnostics.exe compiled to $DiagOutputDir" -ForegroundColor Green
-        } else {
-            Write-Host "   [FAIL] intel_avb_diagnostics.exe compilation failed" -ForegroundColor Red
-        }
-    } else {
-        Write-Host "   [SKIP] intel_avb_diagnostics.c not found at $DiagSource" -ForegroundColor Yellow
-    }
-    
-    # Compile debug_device_interface.c
-    $DevSource = Join-Path $RepoRoot "debug_device_interface.c"
-    if (Test-Path $DevSource) {
-        Write-Host "   Building debug_device_interface.exe..." -ForegroundColor Yellow
-        $Platform = "x64"
-        $DevOutputDir = Join-Path $RepoRoot "build\tools\avb_test\$Platform\$Configuration"
-        if (-not (Test-Path $DevOutputDir)) {
-            New-Item -ItemType Directory -Path $DevOutputDir -Force | Out-Null
-        }
-        $DevExe = Join-Path $DevOutputDir "device_interface_test.exe"
-        & cl.exe $DevSource /Fe:$DevExe /link advapi32.lib
-        if (Test-Path $DevExe) {
-            Write-Host "   [OK] device_interface_test.exe compiled to $DevOutputDir" -ForegroundColor Green
-        } else {
-            Write-Host "   [FAIL] device_interface_test.exe compilation failed" -ForegroundColor Red
-        }
-    } else {
-        Write-Host "   [SKIP] debug_device_interface.c not found at $DevSource" -ForegroundColor Yellow
-    }
-    
+    # The diagnostic tools themselves are registry build targets (DiagnosticTool = true): the switch added them to the
+    # selection above and the build loop below builds them like every target - one definition, once per call, recorded
+    # in the manifest (#486 AC-01; the former compile commands of this block are in
+    # tools/archive/deprecated/registry-migration-486/Build-Tests.ps1.pre-migration).
+    Write-Host "=> Diagnostic tools: $(@($TestsToBuild | Where-Object { $_['DiagnosticTool'] -eq $true } | ForEach-Object { $_['Name'] }) -join ', ') (built with the selected targets)" -ForegroundColor Cyan
+
     # Check system capabilities
     Write-Host ""
     Write-Host "=> Checking System Capabilities" -ForegroundColor Cyan
