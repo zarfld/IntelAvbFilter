@@ -1206,6 +1206,9 @@ NOTE: Called at PASSIVE_LEVEL and the filter is in paused state
          * This is the drain point that closes the use-after-free race window. */
         DEBUGP(DL_ERROR, "!!! [#328] FilterDetach: IoReleaseRemoveLockAndWait ENTER instance=%p ctx=%p\n",
                pFilter, avbCtx);
+#if AVB_DBG_PHC_HOLD
+        AvbDbgPhcTeardownEnter(avbCtx);     /* #505 r4: hold control state and marker at the drain entry */
+#endif
         IoReleaseRemoveLockAndWait(&avbCtx->ioctl_remove_lock, avbCtx);
         DEBUGP(DL_ERROR, "!!! [#328] FilterDetach: IoReleaseRemoveLockAndWait RETURNED instance=%p\n",
                pFilter);

@@ -337,7 +337,12 @@ static int phc_set_read(void *ctx, avb_u32 offset, avb_u32 *value)
 
 static int phc_set_write(void *ctx, avb_u32 offset, avb_u32 value)
 {
+#if AVB_DBG_PHC_HOLD
+    /* #505 r8: the same MMIO write; bracketed only while the PHC_OFFSET_ADJUST record is being taken on this thread */
+    return AvbDbgPhcTracedMmioWrite((device_t *)ctx, offset, value);
+#else
     return ndis_platform_ops.mmio_write((device_t *)ctx, offset, value);
+#endif
 }
 
 /**
