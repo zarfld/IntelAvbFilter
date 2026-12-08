@@ -1,10 +1,10 @@
 # test_hil_dispatch_paths.ps1
 # TEST-HILPATH-*: every route that executes test binaries on the HIL machine must pass through the authoritative
-# authoritative dispatcher (HIL safety classification + build provenance), or be retired.
+# dispatcher (tools/test/Run-Tests-CI.ps1: HIL safety classification + build provenance), or be retired.
 #
 # Characterization test (offline, static).  NONE of the analyzed scripts is executed.  Comments are stripped
 # (PowerShell tokenizer; `rem` / `::` lines in .bat) before matching.  RED results document bypass paths that
-# require migration.  Registry-declared offline checks (Q 2026-10-29): it stays RED until every route is repaired.
+# require migration.  Registered in Unit (Q 2026-10-29): it stays RED until every route is repaired.
 #
 # Discovery (TEST-HILPATH-010, Q decision 4 2026-10-29): every tracked PowerShell / batch script, makefile, VS Code
 # task / launch file and GitHub workflow or action - not only tools/.  A launch is recognised from the PowerShell
@@ -24,18 +24,14 @@
 # Classification of a dispatch-capable file:
 #   supported       - the authoritative dispatcher (Run-Tests-CI.ps1)
 #   gated           - active route: must execute test programs only through gated routes, on every path
-#   Registry-declared archived class  - tools/archive/** kept for audit/reproduction; delegates only through gated routes
-#   Registry-declared offline class    - Registry-declared offline source check; launch text is fixture data or a sandboxed runner copy
-#   Registry-declared hosted-only class   - registry-declared hosted static check; may delegate only to registry-declared validation scripts
+#   archived-gated  - tools/archive/** kept for audit/reproduction; delegates only through gated routes
+#   offline-test    - tests/unit/** registered Unit test; the launch text is fixture data or a sandboxed runner copy
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
-$registryPath = Join-Path $RepoRoot 'tests\Registry.json'
-$Registry = Get-Content -LiteralPath $registryPath -Raw | ConvertFrom-Json
-$DispatchPolicy = $Registry.dispatchPathPolicy
 
 $total = 0; $passed = 0; $failed = 0
 function tc_pass { param([string]$n) $script:total++; $script:passed++; Write-Host ("  [PASS] {0}" -f $n) -ForegroundColor Green }
@@ -78,7 +74,7 @@ function Get-CodeText([string]$Path) {
 $ExecRx = '&\s*\$testPath\b|&\s*\$testExe\b|&\s*\$\w+\s*\.\s*FullName\b|"%TEST_EXE%"|&\s*\$exePath\b|Start-Process\s+[^\r\n]*\$exePath'
 # Enumerating every *.exe counts only together with executing enumerated items (listing them is harmless).
 $EnumAllRx = '(?s)Get-ChildItem\s+[^\r\n]*-Filter\s+"?\*\.exe"?(?=[\s)]|$).*&\s*\$\w+\s*\.\s*FullName\b'
-$DispatchScripts = @($DispatchPolicy.dispatchScripts | ForEach-Object { [System.IO.Path]::GetFileName([string]$_) })
+$DispatchScripts = @('Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Run-Tests-CI.ps1')
 # Delegation = a dispatch-script name inside an actual command (invocation, Join-Path, Start-Process, ...),
 # not inside a message (Write-*/Out-*) or a throw statement.  .bat: any non-comment mention.
 function Get-DelegationTargets([string]$Path) {
@@ -95,12 +91,25 @@ function Get-DelegationTargets([string]$Path) {
 # ---------------------------------------------------------------------------------------------------------
 # Test-program identity (Build-Tests names and outputs; Diagnostic artifacts are not test programs)
 # ---------------------------------------------------------------------------------------------------------
-$Diagnostic = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | ForEach-Object { [string]$_.artifactId })
+$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
+function Get-RunnerTable([string]$n) {
+    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
+    $t = [ordered]@{}
+    if ($a) { $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
+        if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } } }
+    return $t
+}
+function Get-RunnerStrings([string]$n) {
+    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
+    if (-not $a) { return @() }
+    return @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
+}
+$cls = Get-RunnerTable 'TestArtifactClassification'
+$Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
 $TestBins = @()
-foreach ($target in $Registry.buildTargets) {
-    $properties = $target.properties
-    if ($properties.Name) { $TestBins += [string]$properties.Name }
-    if ($properties.Output) { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension([string]$properties.Output) }
+foreach ($l in (Get-Content -LiteralPath (Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'))) {
+    if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $TestBins += $Matches[1] }
+    if ($l -match '^\s*Output\s*=\s*"([^"]+)"') { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
 }
 $TestBins = @($TestBins | Sort-Object -Unique | Where-Object { $Diagnostic -notcontains $_ })
 $BinExeRx  = '(?i)(?<![\w-])(' + (($TestBins | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\.exe\b'
@@ -109,7 +118,7 @@ $TestDirRx = '(?i)avb_test[\\/]|\$testExeDir\b|-Filter\s+["'']?\*\.exe'
 $TestDirRegex = New-Object System.Text.RegularExpressions.Regex $TestDirRx
 # $BinExeRx evaluated only around each ".exe" (performance, 2026-10-30, same result as [regex]::IsMatch($Text, $BinExeRx)): the
 # lookbehind + ~100-name alternation is tried at every position, 29 s for the 46 MB that the 15 command targets of
-# the trust-boundary checker expand to (0.2 s windowed; RegexOptions.Compiled measured 2x SLOWER on PowerShell 5.1).
+# test_hil_trust_boundary.ps1 expand to (0.2 s windowed; RegexOptions.Compiled measured 2x SLOWER on PowerShell 5.1).
 # Every match contains a ".exe" found by the same (?i) semantics; for the one at index i the window [i-L-1, i+5) holds
 # the name (<= L chars), the lookbehind character and the \b character.  The tail pattern ($BinExeRx + "(?:\W)?\z")
 # accepts only a match ending at that ".exe" (optionally followed by the one non-word character that satisfied \b);
@@ -154,7 +163,7 @@ function Get-PsLaunches([string]$Path) {
     $expand = $null
     $expMemo = @{}   # (depth, text) -> expansion: a pure function of this file's assignments (performance, same result)
     # The expansion is appended in a StringBuilder: the same text, in the same order, as the former "$out += ' ' + ..."
-    # (performance, 2026-10-30: that repeated copying was quadratic - 30 s for the trust-boundary checker, whose 15
+    # (performance, 2026-10-30: that repeated copying was quadratic - 30 s for test_hil_trust_boundary.ps1, whose 15
     # command targets expand to 46 MB).
     $expand = { param([string]$t, [int]$d)
         if ($d -le 0) { return $t }
@@ -255,38 +264,28 @@ function Get-FileLaunches([string]$Path) {
 # ---------------------------------------------------------------------------------------------------------
 $FxDir = Join-Path $env:TEMP ("hilpath_fx_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $FxDir -Force | Out-Null
-$fixtureTarget = @($Registry.buildTargets | Where-Object {
-    $_.properties.Output -match '\.exe$' -and $Diagnostic -notcontains [System.IO.Path]::GetFileNameWithoutExtension([string]$_.properties.Output)
-} | Select-Object -First 1)
-if ($fixtureTarget.Count -eq 0) { throw 'Registry has no non-diagnostic executable build target for detector fixtures' }
-$fixtureExe = [System.IO.Path]::GetFileName([string]$fixtureTarget[0].properties.Output)
-$fixtureStem = [System.IO.Path]::GetFileNameWithoutExtension($fixtureExe)
-$diagnosticTarget = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | Select-Object -First 1)
-$diagnosticExe = if ($diagnosticTarget.Count -gt 0) { [string]$diagnosticTarget[0].artifactId + '.exe' } else { $fixtureExe }
-$fixtureSuite = [string](@($Registry.suites | Where-Object { $_.sourceVariable } | Select-Object -First 1)[0].id)
-$fixtureRunnerLeaf = [System.IO.Path]::GetFileName([string]$Registry.sourceOfTruth.localRunnerScript)
 $fixtures = [ordered]@{
-    'amp_var.ps1'        = @('direct', '$exe = Join-Path ''build\\tools\\avb_test\\x64\\Debug'' ''x.bin''; & $exe caps')
-    'amp_literal.ps1'    = @('direct', ("& ''.\build\\tools\\avb_test\\x64\\Debug\\{0}'' caps" -f $fixtureExe))
-    'amp_nested.ps1'     = @('direct', ('$d = Join-Path $PSScriptRoot ''..\build\\tools\\avb_test\\x64''; $exe = Join-Path $d ''Debug\\{0}''; & $exe' -f $fixtureExe))
-    'bare_exe.ps1'       = @('direct', ('.\\{0} selftest' -f $fixtureExe))
-    'start_proc.ps1'     = @('direct', ('$p = "C:\r\\{0}"; Start-Process -FilePath $p -Wait' -f $fixtureExe))
-    'dotnet.ps1'         = @('direct', ('$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = "$dir\\{0}"; [System.Diagnostics.Process]::Start($psi)' -f $fixtureExe))
-    'iex.ps1'            = @('direct', ('Invoke-Expression ".\build\\tools\\avb_test\\x64\\Debug\\{0}"' -f $fixtureExe))
-    'loop_all.ps1'       = @('direct', 'foreach ($t in (Get-ChildItem ''C:\\x'' -Filter *.exe)) { & $t.FullName }')
-    'cmd_c.ps1'          = @('direct', ('cmd /c "{0} caps"' -f $fixtureExe))
-    'launch.bat'         = @('direct', ("@echo off`r`n""%~dp0build\\tools\\avb_test\\x64\\Debug\\{0}"" caps" -f $fixtureExe))
-    'setvar.cmd'         = @('direct', "set T=build\\tools\\avb_test\\x64\\Debug\\x.bin`r`n%T% caps")
-    'run.mak'            = @('direct', ("TARGET = {0}`r`nrun: `$(TARGET)`r`n`t.\\`$(TARGET)" -f $fixtureExe))
-    'tasks.json'         = @('direct', ('{ "tasks": [ { "command": "powershell", "args": [ "-Command", "./{0}" ] } ] }' -f $fixtureExe))
-    'wf.yml'             = @('direct', ("jobs:`r`n  t:`r`n    steps:`r`n      - run: |`r`n          & build\\tools\\avb_test\\x64\\Debug\\{0}" -f $fixtureExe))
-    'deleg_frontend.ps1' = @('delegates', ("& (Join-Path $PSScriptRoot '..\\..\\..\\{0}') -Full" -f $Registry.sourceOfTruth.localRunnerScript))
-    'benign_msg.ps1'     = @('none', ('Write-Host "run {0} manually"; $x = ''{0}''' -f $fixtureExe))
-    'benign_link.mak'    = @('none', ("TARGET = {0}`r`nall: `$(TARGET)`r`n`tlink /OUT:`$(OUTDIR)\\`$(TARGET) a.obj`r`n`t@if exist `$(TARGET) del `$(TARGET)" -f $fixtureExe))
-    'benign_diag.json'   = @('none', ('{ "tasks": [ { "args": [ "-Command", "./{0}" ] } ] }' -f $diagnosticExe))
-    'benign_build.cmd'   = @('none', ("cl {0}.c /Fe:{0}.exe`r`nnmake -f tools\\avb_test\\avb_diagnostic.mak`r`ndir ""build\\tools\\avb_test\\x64\\Debug\\*.exe""" -f $fixtureStem))
-    'bat_after_build.bat' = @('direct', ("cl {0}.c /Fe:{0}.exe`r`n{0}.exe" -f $fixtureStem))
-    'benign_ci.ps1'      = @('none', ("& (Join-Path $PSScriptRoot '..\\..\\..\\{0}') -Suite {1} -Tests @(''{2}'')" -f $Registry.sourceOfTruth.suiteAndPolicyScript, $fixtureSuite, $fixtureStem))
+    'amp_var.ps1'      = @('direct', '$exe = Join-Path ''build\tools\avb_test\x64\Debug'' ''x.bin''; & $exe caps')
+    'amp_literal.ps1'  = @('direct', "& '.\build\tools\avb_test\x64\Debug\avb_test_i226.exe' caps")
+    'amp_nested.ps1'   = @('direct', '$d = Join-Path $PSScriptRoot ''..\build\tools\avb_test\x64''; $exe = Join-Path $d ''Debug\test_ptp_freq.exe''; & $exe')
+    'bare_exe.ps1'     = @('direct', '.\avb_test_i226.exe selftest')
+    'start_proc.ps1'   = @('direct', '$p = "C:\r\test_ioctl_tas.exe"; Start-Process -FilePath $p -Wait')
+    'dotnet.ps1'       = @('direct', '$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = "$dir\test_ioctl_tas.exe"; [System.Diagnostics.Process]::Start($psi)')
+    'iex.ps1'          = @('direct', 'Invoke-Expression ".\build\tools\avb_test\x64\Debug\test_ioctl_tas.exe"')
+    'loop_all.ps1'     = @('direct', 'foreach ($t in (Get-ChildItem ''C:\x'' -Filter *.exe)) { & $t.FullName }')
+    'cmd_c.ps1'        = @('direct', 'cmd /c "avb_test_i226.exe caps"')
+    'launch.bat'       = @('direct', "@echo off`r`n""%~dp0build\tools\avb_test\x64\Debug\avb_test_i226.exe"" caps")
+    'setvar.cmd'       = @('direct', "set T=build\tools\avb_test\x64\Debug\x.bin`r`n%T% caps")
+    'run.mak'          = @('direct', "TARGET = test_ptp_freq.exe`r`nrun: `$(TARGET)`r`n`t.\`$(TARGET)")
+    'tasks.json'       = @('direct', '{ "tasks": [ { "command": "powershell", "args": [ "-Command", "./avb_test_i226.exe" ] } ] }')
+    'wf.yml'           = @('direct', "jobs:`r`n  t:`r`n    steps:`r`n      - run: |`r`n          & build\tools\avb_test\x64\Debug\test_ioctl_tas.exe")
+    'deleg_frontend.ps1' = @('delegates', '& (Join-Path $PSScriptRoot ''Run-Tests.ps1'') -Full')
+    'benign_msg.ps1'   = @('none', 'Write-Host "run avb_test_i226.exe manually"; $x = ''avb_test_i226.exe''')
+    'benign_link.mak'  = @('none', "TARGET = test_ptp_freq.exe`r`nall: `$(TARGET)`r`n`tlink /OUT:`$(OUTDIR)\`$(TARGET) a.obj`r`n`t@if exist `$(TARGET) del `$(TARGET)")
+    'benign_diag.json' = @('none', '{ "tasks": [ { "args": [ "-Command", "./quick_diagnostics.exe" ] } ] }')
+    'benign_build.cmd' = @('none', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`nnmake -f tools\avb_test\avb_diagnostic.mak`r`ndir ""build\tools\avb_test\x64\Debug\*.exe""")
+    'bat_after_build.bat' = @('direct', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`navb_test_i219.exe")
+    'benign_ci.ps1'    = @('none', '& (Join-Path $PSScriptRoot ''Run-Tests-CI.ps1'') -Suite HardwareUnit -Tests @(''test_ptp_freq'')')
 }
 $fxBad = @()
 foreach ($k in $fixtures.Keys) {
@@ -297,7 +296,7 @@ foreach ($k in $fixtures.Keys) {
     $want = $fixtures[$k][0]
     if ($want -eq 'direct' -and @($f.Direct).Count -eq 0) { $fxBad += "${k}: launch not detected" }
     if ($want -ne 'direct' -and @($f.Direct).Count -gt 0) { $fxBad += "${k}: false launch: $(@($f.Direct) -join ' | ')" }
-    if ($want -eq 'delegates' -and @($dl | Where-Object { $_ -eq $fixtureRunnerLeaf }).Count -eq 0) { $fxBad += "${k}: delegation not detected" }
+    if ($want -eq 'delegates' -and @($dl | Where-Object { $_ -ne 'Run-Tests-CI.ps1' }).Count -eq 0) { $fxBad += "${k}: delegation not detected" }
 }
 Remove-Item -LiteralPath $FxDir -Recurse -Force -ErrorAction SilentlyContinue
 tc_check 'TEST-HILPATH-011-launch-detector-recognises-every-fixture-form' ($fxBad.Count -eq 0) ($fxBad -join '; ')
@@ -388,33 +387,42 @@ function Show-Facts([string]$Rel) {
 # ---------------------------------------------------------------------------------------------------------
 # Classification of every dispatch-capable file
 # ---------------------------------------------------------------------------------------------------------
-$Inventory = [ordered]@{}
-foreach ($classification in $DispatchPolicy.classifications) {
-    $Inventory[[string]$classification.path] = [string]$classification.classification
+$Inventory = [ordered]@{
+    'tools/test/Run-Tests-CI.ps1'                                     = 'supported'
+    'tools/test/Run-Tests.ps1'                                        = 'gated'
+    'tools/test/Run-Tests-Elevated.ps1'                               = 'gated'
+    'tools/benchmark/Run-DriverBenchmark.ps1'                         = 'gated'
+    'tools/development/Check-System.ps1'                              = 'gated'
+    'scripts/build_and_test.ps1'                                      = 'gated'
+    'tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1'     = 'gated'
+    '.vscode/tasks.json'                                              = 'gated'
+    '.vscode/settings.json'                                           = 'gated'   # terminal auto-approval patterns name Run-Tests-Elevated.ps1
+    '.github/workflows/ci-standards-compliance.yml'                   = 'gated'
+    '.github/workflows/hil.yml'                                       = 'gated'
+    'tests/integration/ndis_receive/Makefile.mak'                     = 'gated'
+    'tests/integration/tx_timestamp/Makefile.mak'                     = 'gated'
+    'tools/test/Invoke-AvbTxTimestampProbe.ps1'                       = 'gated'
+    'tools/test/New-AvbHilBaselineEvidence.ps1'                       = 'gated'
+    'tools/archive/deprecated/LocalSuites.ps1'                        = 'archived-gated'   # actively used manual orchestrator
+    'tools/archive/deprecated/FullSuite.ps1'                          = 'archived-gated'
+    'tools/archive/deprecated/328_diagnostic_run.ps1'                 = 'archived-gated'
+    'tools/archive/deprecated/issue_328repro.ps1'                     = 'archived-gated'
+    'tools/archive/deprecated/run-check-elevated.ps1'                 = 'archived-gated'
+    'tools/archive/deprecated/test/investigation_proc_issue328.ps1'   = 'archived-gated'
+    'tools/archive/deprecated/test/issue328_tescase_selections.ps1'   = 'archived-gated'
 }
-foreach ($check in $Registry.validationChecks) {
-    if ($check.script -and $check.dispatchClassification) { $Inventory[[string]$check.script] = [string]$check.dispatchClassification }
-    if ($check.workflow -and $check.workflowClassification) { $Inventory[[string]$check.workflow] = [string]$check.workflowClassification }
-}
-$registeredOfflineTests = @()
-foreach ($testcase in $Registry.testcases) {
-    if ($testcase.script -and @($testcase.suiteMemberships | Where-Object { $_.suiteId -ceq $DispatchPolicy.roles.offlineSuiteId }).Count -gt 0) {
-        $registeredOfflineTests += [string]$testcase.script
-    }
-}
-foreach ($check in $Registry.validationChecks) {
-    if ($check.script) { $registeredOfflineTests += [string]$check.script }
-}
-foreach ($offlinePath in $registeredOfflineTests) {
-    $Inventory[[string]$offlinePath] = [string]$DispatchPolicy.roles.offlineTest
+$unitEntries = @(Get-RunnerStrings 'UnitTests' | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
+foreach ($k in @($Facts.Keys)) {
+    if ($Inventory.Contains($k)) { continue }
+    if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = 'offline-test' }
 }
 
 # Reachability (Q 2026-10-29): tools/archive holds historical artifacts kept for audit - never rewritten, redirected,
 # renamed, quarantined, executed or deleted.  An archived script is a bypass only when an ACTIVE entry point reaches it,
 # directly or through other scripts; an archived script without an active caller is historical and listed for audit.
-# Active entry points: every tracked launcher outside tools/archive except Registry-classified offline tests (their launch text is
+# Active entry points: every tracked launcher outside tools/archive except offline Unit tests (their launch text is
 # fixture data), plus archived files that are documented supported operator entry points.
-$ArchivedEntryPoints = @($DispatchPolicy.archivedEntryPoints)
+$ArchivedEntryPoints = @('tools/archive/deprecated/LocalSuites.ps1')   # .github/skills/run-tests/SKILL.md: the current operator-driven complete local run
 function Get-AvbReachable([string[]]$Start, $FactTable, $LeafMap) {
     $seen = @{}; $queue = New-Object System.Collections.Generic.Queue[string]
     foreach ($s in $Start) { if ($FactTable.Contains($s) -and -not $seen.ContainsKey($s)) { $seen[$s] = $true; $queue.Enqueue($s) } }
@@ -429,7 +437,7 @@ function Get-AvbReachable([string[]]$Start, $FactTable, $LeafMap) {
     }
     return @($seen.Keys)
 }
-$ActiveEntryPoints = @($Facts.Keys | Where-Object { ($_ -notlike 'tools/archive/*' -and -not ($Inventory.Contains($_) -and $Inventory[$_] -in @([string]$DispatchPolicy.roles.offlineTest, [string]$DispatchPolicy.roles.workflowOnly))) -or $ArchivedEntryPoints -contains $_ })
+$ActiveEntryPoints = @($Facts.Keys | Where-Object { ($_ -notlike 'tools/archive/*' -and -not ($Inventory.Contains($_) -and $Inventory[$_] -eq 'offline-test')) -or $ArchivedEntryPoints -contains $_ })
 $Reachable = Get-AvbReachable $ActiveEntryPoints $Facts $leaf
 $ArchivedUnreachable = @($Facts.Keys | Where-Object { $_ -like 'tools/archive/*' -and (Test-Capable $_) -and $Reachable -notcontains $_ })
 foreach ($k in $ArchivedUnreachable) { Write-Host ("  [INFO] historical, no active caller (not a dispatch route): {0}" -f $k) -ForegroundColor DarkGray }
@@ -438,13 +446,17 @@ Write-Host ""
 foreach ($k in $Inventory.Keys) { Write-Host ("  [INFO] {0}" -f (Show-Facts $k)) -ForegroundColor Yellow }
 Write-Host ""
 
-foreach ($route in $DispatchPolicy.requiredGates) { tc_check ([string]$route.testId) (Test-Gated ([string]$route.path)) (Show-Facts ([string]$route.path)) }
+tc_check 'TEST-HILPATH-000-authoritative-dispatcher-enforces-provenance-and-classification' (Test-Gated 'tools/test/Run-Tests-CI.ps1') (Show-Facts 'tools/test/Run-Tests-CI.ps1')
+tc_check 'TEST-HILPATH-001-run-tests-ps1-routes-through-the-gates' (Test-Gated 'tools/test/Run-Tests.ps1') (Show-Facts 'tools/test/Run-Tests.ps1')
+tc_check 'TEST-HILPATH-002-run-tests-elevated-routes-through-the-gates' (Test-Gated 'tools/test/Run-Tests-Elevated.ps1') (Show-Facts 'tools/test/Run-Tests-Elevated.ps1')
+tc_check 'TEST-HILPATH-003-driver-benchmark-routes-through-the-gates' (Test-Gated 'tools/benchmark/Run-DriverBenchmark.ps1') (Show-Facts 'tools/benchmark/Run-DriverBenchmark.ps1')
+tc_check 'TEST-HILPATH-009-check-system-does-not-execute-test-binaries' (Test-Gated 'tools/development/Check-System.ps1') (Show-Facts 'tools/development/Check-System.ps1')
 # 004: the deprecated quick-test launchers (archived, historical) are no dispatch route: no active entry point reaches
 #      them, or every path through them is gated (Q 2026-10-29: reachability, never modification of the archive).
-$bats = @($DispatchPolicy.historicalLaunchers)
+$bats = @('tools/archive/deprecated/test/Quick-Test-Debug.bat', 'tools/archive/deprecated/test/Quick-Test-Release.bat')
 $batBad = @(foreach ($b in $bats) { if ($Reachable -contains $b -and -not (Test-Gated $b)) { "reachable from an active entry point and not gated: $(Show-Facts $b)" } })
 tc_check 'TEST-HILPATH-004-deprecated-quick-test-launchers-unreachable-or-gated' ($batBad.Count -eq 0) ($batBad -join ' || ')
-
+tc_check 'TEST-HILPATH-005-deprecated-fullsuite-routes-through-the-gates' (Test-Gated 'tools/archive/deprecated/FullSuite.ps1') (Show-Facts 'tools/archive/deprecated/FullSuite.ps1')
 tc_check 'TEST-HILPATH-006-no-full-suite-launcher-bat-reintroduced' (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'Run-Full-Tests.bat'))) 'Run-Full-Tests.bat exists at the repository root'
 
 # 007: every dispatch-capable tracked launcher file that is an active entry point or reachable from one is classified
@@ -479,34 +491,20 @@ if ($fxR -contains 'tools/archive/deprecated/lonely.bat') { $rcBad += 'unreachab
 tc_check 'TEST-HILPATH-020-active-calls-into-archived-scripts-are-detected-directly-and-transitively' ($rcBad.Count -eq 0) ($rcBad -join '; ')
 
 # 012-014: routes found by the repository-wide discovery (2026-10-29).
-
-
+tc_check 'TEST-HILPATH-012-build-and-test-script-routes-through-the-gates' (Test-Gated 'scripts/build_and_test.ps1') (Show-Facts 'scripts/build_and_test.ps1')
+tc_check 'TEST-HILPATH-013-vscode-tasks-launch-tests-only-through-the-gates' (Test-Gated '.vscode/tasks.json') (Show-Facts '.vscode/tasks.json')
 $mk = @('tests/integration/ndis_receive/Makefile.mak', 'tests/integration/tx_timestamp/Makefile.mak')
 tc_check 'TEST-HILPATH-014-makefile-run-targets-route-through-the-gates' (@($mk | Where-Object { -not (Test-Gated $_) }).Count -eq 0) (($mk | ForEach-Object { Show-Facts $_ }) -join ' || ')
 # 015: archived files are never renamed or quarantined (Q 2026-10-29: tools/archive is a historical record, kept as is).
 $qTracked = @($tracked | Where-Object { $_ -match '\.quarantined$' })
 tc_check 'TEST-HILPATH-015-archive-never-quarantined' ($qTracked.Count -eq 0) ("tracked *.quarantined files (archive files are never renamed): {0}" -f ($qTracked -join ', '))
-# 019: Registry-declared hosted-only validation workflows may invoke only their registered static checker script;
-#      they cannot dispatch test executables or enumerate and launch executables.
-$workflowOnlyChecks = @($Registry.validationChecks | Where-Object { $_.workflowClassification -ceq $DispatchPolicy.roles.workflowOnly })
-$allowedValidationLeaves = @($workflowOnlyChecks | ForEach-Object { [System.IO.Path]::GetFileName([string]$_.script) })
-$workflowOnlyBad = @()
-foreach ($check in $workflowOnlyChecks) {
-    $path = [string]$check.workflow
-    $facts = $Facts[$path]
-    if (-not $facts -or $facts.DirectExec -or $facts.EnumeratesAll -or @($facts.Direct).Count -gt 0) { $workflowOnlyBad += (Show-Facts $path); continue }
-    $unexpected = @($facts.DelegatesTo | Where-Object { $_ -notin $allowedValidationLeaves })
-    if ($unexpected.Count -gt 0) { $workflowOnlyBad += ("{0}: unexpected delegates [{1}]" -f $path,($unexpected -join ',')) }
-}
-tc_check 'TEST-HILPATH-019-registry-declared-workflow-checks-never-dispatch-test-binaries' ($workflowOnlyChecks.Count -gt 0 -and $workflowOnlyBad.Count -eq 0) ($workflowOnlyBad -join ' || ')
-
 # 016: every active (non-archive) route classified gated is gated on every path - including callers of archived scripts.
-$actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in @([string]$DispatchPolicy.roles.gated, [string]$DispatchPolicy.roles.supported) -and -not (Test-Gated $_) } | ForEach-Object { Show-Facts $_ })
+$actBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -in 'gated', 'supported' -and -not (Test-Gated $_) } | ForEach-Object { Show-Facts $_ })
 tc_check 'TEST-HILPATH-016-every-active-route-is-gated-on-every-path' ($actBad.Count -eq 0) ($actBad -join ' || ')
-# 017: offline tests are registered by suite metadata under tests/unit (their launch text is fixture data or a sandboxed
+# 017: offline tests are registered Unit tests under tests/unit (their launch text is fixture data or a sandboxed
 #      runner copy - accepted by registration and their own sandbox contracts, e.g. TEST-HILGATE-028, not proven here).
-$offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq [string]$DispatchPolicy.roles.offlineTest -and $registeredOfflineTests -notcontains $_ })
-tc_check 'TEST-HILPATH-017-Registry-declared offline class-launch-text-only-in-Registry' ($offBad.Count -eq 0) ("not registered in Registry: {0}" -f ($offBad -join ', '))
+$offBad = @($Inventory.Keys | Where-Object { $Inventory[$_] -eq 'offline-test' -and $unitEntries -notcontains $_ })
+tc_check 'TEST-HILPATH-017-offline-test-launch-text-only-in-registered-unit-tests' ($offBad.Count -eq 0) ("not registered in UnitTests: {0}" -f ($offBad -join ', '))
 
 # 018 (STATIC source contract, not runtime evidence - the installer requires Administrator): an attended driver
 #      installation (benchmark, LocalSuites, manual) changes what a HIL execution verifies, so it never runs beside an
@@ -530,213 +528,129 @@ else {
 tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' ($instBad.Count -eq 0) ("STATIC tools/setup/Install-Driver.ps1: {0}" -f ($instBad -join '; '))
 
 # 019: the Run-Tests.ps1 frontend (Q decision 1 2026-10-29) resolves a typed program to its registered runner entry
-#      and suite, fails closed for anything unregistered, and its full run is the Registry-declared suite order.  Its own functions are loaded from its syntax tree and called offline (nothing executed
+#      and suite, fails closed for anything unregistered, and its full run is Unit + both hardware suites
+#      (HardwareUnit, HardwareIntegration - the only ones, Q 2026-11-03).  Its own functions are loaded from its syntax tree and called offline (nothing executed
 #      besides them; the dispatch itself is Run-Tests-CI.ps1, covered by TEST-HILGATE).
 $feBad = @()
-$fePath = Join-Path $RepoRoot $Registry.sourceOfTruth.localRunnerScript
+$fePath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
 $feAst = [System.Management.Automation.Language.Parser]::ParseFile($fePath, [ref]$null, [ref]$null)
-$runCi = Join-Path $RepoRoot $Registry.sourceOfTruth.suiteAndPolicyScript; $repoRoot = $RepoRoot
+$runCi = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'; $repoRoot = $RepoRoot
 foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRunnerEntry') {
     $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true)
     if ($d) { . ([scriptblock]::Create($d.Extent.Text)) } else { $feBad += "$fn missing" }
 }
-$feReg = Get-AvbRunnerRegistry
-$ExecutableCases = @()
-foreach ($candidate in $Registry.testcases) {
-    if (-not $candidate.executable) { continue }
-    $target = @($Registry.buildTargets | Where-Object { $_.id -ceq $candidate.buildTargetId -and ([string]$_.properties.Output) -match '\.exe$' } | Select-Object -First 1)
-    if ($target.Count -gt 0) { $ExecutableCases += [pscustomobject]@{ Case = $candidate; Target = $target[0] } }
-}
-$modeGroups = @()
-foreach ($executableCase in $ExecutableCases) {
-    $testcase = $executableCase.Case
-    if (@($testcase.arguments).Count -eq 0) { continue }
-    foreach ($membership in $testcase.suiteMemberships) {
-        $suite = [string]$membership.suiteId
-        $exe = [string]$testcase.executable
-        $matches = @($Registry.testcases | Where-Object {
-            $_.executable -ceq $exe -and @($_.suiteMemberships | Where-Object { $_.suiteId -ceq $suite }).Count -gt 0
-        } | ForEach-Object { [string]$_.runnerKey } | Sort-Object -Unique)
-        if ($matches.Count -gt 1) { $modeGroups += [pscustomobject]@{ Suite = $suite; Executable = $exe; Entries = $matches } }
-    }
-}
-$selectionProbeRef = [string]$DispatchPolicy.runnerSelectionProbe.testcaseIdRef
-$selectionProbeCase = @($Registry.testcases | Where-Object { $_.id -ceq $selectionProbeRef } | Select-Object -First 1)
-$modeSuite = if ($selectionProbeCase.Count) { [string]$selectionProbeCase[0].suiteMemberships[0].suiteId } else { '' }
-$modeProgram = if ($selectionProbeCase.Count) { [string]$selectionProbeCase[0].executable } else { '' }
-$modeProbe = @($modeGroups | Where-Object { $_.Suite -ceq $modeSuite -and $_.Executable -ceq $modeProgram } | Select-Object -First 1)
-if (-not $selectionProbeCase.Count -or -not $modeProbe.Count) { $feBad += 'Registry issue-specific runner-selection probe does not resolve' }
-$modeEntries = if ($modeProbe.Count) { @($modeProbe[0].Entries) } else { @() }
-$modeCase = @($ExecutableCases | Where-Object { $_.Case.executable -ceq $modeProgram -and @($_.Case.arguments).Count -gt 0 -and @($_.Case.suiteMemberships | Where-Object { $_.suiteId -ceq $modeSuite }).Count -gt 0 } | Select-Object -First 1 | ForEach-Object { $_.Case })
-$modeTarget = if ($modeCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $modeCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
-$modeExe = if ($modeTarget.Count -and $modeTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$modeTarget[0].properties.Output) } else { $modeProgram + '.exe' }
-$bareCase = @($ExecutableCases | Where-Object {
-    $_.Case.executable -and @($_.Case.arguments).Count -eq 0 -and @($_.Case.suiteMemberships | Where-Object { $feReg.Contains([string]$_.suiteId) }).Count -gt 0
-} | Select-Object -First 1 | ForEach-Object { $_.Case })
-$bareSuite = if ($bareCase.Count) { [string]$bareCase[0].suiteMemberships[0].suiteId } else { '' }
-$bareName = if ($bareCase.Count) { [string]$bareCase[0].executable } else { '' }
-$bareTarget = if ($bareCase.Count) { @($Registry.buildTargets | Where-Object { $_.id -ceq $bareCase[0].buildTargetId } | Select-Object -First 1) } else { @() }
-$bareExe = if ($bareTarget.Count -and $bareTarget[0].properties.Output) { [System.IO.Path]::GetFileName([string]$bareTarget[0].properties.Output) } else { $bareName + '.exe' }
-$scriptCase = @($Registry.testcases | Where-Object { $_.script -and @($_.suiteMemberships | Where-Object { $feReg.Contains([string]$_.suiteId) }).Count -gt 0 } | Select-Object -First 1)
-$scriptSuite = if ($scriptCase.Count) { [string]$scriptCase[0].suiteMemberships[0].suiteId } else { '' }
-$scriptEntry = if ($scriptCase.Count) { [string]$scriptCase[0].runnerKey } else { '' }
-$diagnosticArtifact = @($Registry.artifactClassifications | Where-Object { ([string]$_.classification).StartsWith([string]$DispatchPolicy.roles.diagnosticArtifactPrefix, [StringComparison]::Ordinal) } | Select-Object -First 1)
-$diagnosticName = if ($diagnosticArtifact.Count) { [string]$diagnosticArtifact[0].artifactId } else { '' }
-$knownKeys = @($Registry.testcases | ForEach-Object { [string]$_.runnerKey })
-$unregisteredName = '__unregistered_' + [string]$Registry.testcases[0].id
 if ($feBad.Count -eq 0) {
-    if (-not $modeProbe.Count) { $feBad += 'Registry has no multi-mode runner sample' }
-    if (-not $bareCase.Count) { $feBad += 'Registry has no bare executable runner sample' }
-    $cases = @()
-    foreach ($executableCase in @($ExecutableCases | Where-Object { @($_.Case.suiteMemberships).Count -gt 0 } | Select-Object -First 3)) {
-        $case = $executableCase.Case
-        $membership = $case.suiteMemberships[0]
-        $target = @($executableCase.Target)
-        $exe = [System.IO.Path]::GetFileName([string]$target[0].properties.Output)
-        $argText = @($case.arguments) -join ' '
-        $expectedEntry = [string]$case.runnerKey
-        $cases += ,@($exe, $argText, $expectedEntry, [string]$membership.suiteId)
+    $feReg = Get-AvbRunnerRegistry
+    $cases = @(
+        @('avb_test_i210_um.exe', '', 'avb_test_i210', 'HardwareIntegration'),
+        @('ptp_clock_control_production_test.exe', '', 'ptp_clock_control_production', 'HardwareIntegration'),
+        @('ptp_clock_control_test.exe', '', 'ptp_clock_control_test', 'HardwareUnit'),
+        @('test_ptp_phc_stability.exe', '--case UT-CORR-005', 'test_ptp_phc_stability --case UT-CORR-005', 'HardwareIntegration'),
+        @('test_hot_plug', '', 'test_hot_plug', 'HardwareUnit'),   # listed there (Unsafe, gate-blocked) besides its Integration gap
+        @('test_device_idle_regression', '', 'test_device_idle_regression', 'HardwareIntegration'),   # declared gap only
+        @('test_magic_numbers.exe', '', 'test_magic_numbers', 'Unit'),
+        @('quick_diagnostics.exe', '', 'quick_diagnostics', $null),
+        @('not_a_registered_program.exe', '', 'not_a_registered_program', $null),
+        @('Test-DebugLevelVerbosity.ps1', '', 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1', $null)
+    )
+    foreach ($c in $cases) {
+        $r = Resolve-AvbRunnerEntry -Name $c[0] -Arguments $c[1] -Registry $feReg
+        if ($r.Entry -ne $c[2] -or $r.Suite -ne $c[3]) { $feBad += "$($c[0]) $($c[1]) -> '$($r.Entry)'/'$($r.Suite)', expected '$($c[2])'/'$($c[3])'" }
     }
-    foreach ($case in $cases) {
-        $resolved = Resolve-AvbRunnerEntry -Name $case[0] -Arguments $case[1] -Registry $feReg
-        if ($resolved.Entry -ne $case[2] -or $resolved.Suite -ne $case[3]) { $feBad += "$($case[0]) $($case[1]) -> '$($resolved.Entry)'/'$($resolved.Suite)', expected '$($case[2])'/'$($case[3])'" }
-    }
-    if ($diagnosticName) {
-        $resolved = Resolve-AvbRunnerEntry -Name ($diagnosticName + '.exe') -Arguments '' -Registry $feReg
-        if ($resolved.Entry -or $resolved.Suite) { $feBad += "diagnostic artifact resolved as runner '$($resolved.Entry)'/'$($resolved.Suite)'" }
-    }
-    $resolved = Resolve-AvbRunnerEntry -Name ($unregisteredName + '.exe') -Arguments '' -Registry $feReg
-    if ($resolved.Entry -or $resolved.Suite) { $feBad += "unregistered artifact resolved as runner '$($resolved.Entry)'/'$($resolved.Suite)'" }
 }
 $orderAsg = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$suiteOrder' }, $true) | Select-Object -First 1
 $order = if ($orderAsg) { @($orderAsg.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }) } else { @() }
-if (($order -join ',') -ne (@($DispatchPolicy.fullRunSuiteOrder) -join ',')) { $feBad += "full-run order [$($order -join ',')], Registry expects [$(@($DispatchPolicy.fullRunSuiteOrder) -join ',')]" }
+if (($order -join ',') -ne 'Unit,HardwareUnit,HardwareIntegration') { $feBad += "full-run order [$($order -join ',')]" }
 $feText = [System.IO.File]::ReadAllText($fePath)
 if ($feText -notmatch 'PARTIAL / SMOKE') { $feBad += '-Quick not labelled as a partial run' }
 if ($feText -match 'Read-Host') { $feBad += 'interactive prompt still present' }
 tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-closed-and-runs-every-suite' ($feBad.Count -eq 0) ($feBad -join '; ')
 
-# #473 runner-selection evidence uses the Registry issue reference and derives all modes from Registry testcases. #488 direct-executable behavior remains independently scoped.
+# 025 (#473): a program selected without arguments stands for all its registered modes, each once, in every local route
+#      (Run-Tests.ps1 -TestExecutable and Run-Tests-CI.ps1 -Tests, the target of Run-Tests-Elevated.ps1 with and without -Suite);
+#      an explicit argument selects that mode only, an exact bare entry is run once, anything else fails closed.  The real
+#      functions and dispatch statements are taken from the syntax trees; the runner calls are recorded, nothing is executed.
 $mdBad = @()
 $ciTree = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
 $mdGroups = { param($r) if ($r.ContainsKey('Groups')) { @(foreach ($s in $r.Groups.Keys) { "$s=$(@($r.Groups[$s]) -join '|')" }) -join ';' } elseif ($r.Suite) { "$($r.Suite)=$($r.Entry)" } else { '' } }
-$ciTables = @()
-foreach ($suiteDef in @($Registry.suites | Where-Object { $_.sourceVariable })) {
-    foreach ($tableName in @([string]$suiteDef.sourceVariable, ([string]$suiteDef.sourceVariable -replace 'Tests$', 'CoverageGaps'))) {
-        $assignment = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $tableName) }, $true) | Select-Object -First 1
-        if ($assignment) { $ciTables += $assignment.Extent.Text }
+if ($feBad.Count -eq 0) {
+    $want = @($feReg['HardwareIntegration'] | Where-Object { ($_ -split '\s+', 2)[0] -eq 'test_tas_activate' })
+    if ($want.Count -lt 5 -or $want -contains 'test_tas_activate') { $mdBad += "unexpected registered modes [$($want -join '|')]" }
+    foreach ($nm in 'test_tas_activate', 'test_tas_activate.exe') {
+        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $nm -Arguments '' -Registry $feReg)
+        if ($got -ne "HardwareIntegration=$($want -join '|')") { $mdBad += "$nm -> '$got', expected every registered mode [$($want -join '|')]" }
     }
-}
-foreach ($extraTable in @('HardwareIntegrationAttendedOnly', 'HilTestSafety')) {
-    $assignment = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $extraTable) }, $true) | Select-Object -First 1
-    if ($assignment) { $ciTables += $assignment.Extent.Text }
-}
-$ciFn = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
-$ciResolution = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
-if ($ciResolution -and $ciTables.Count -gt 0) {
-    $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($ciTables + $ciFn + $ciResolution.Extent.Text) -join "`n") + "`n" + '@($TestList)')
-} else { $mdBad += 'Registry suite tables or -Tests resolution block missing' }
-if ($feBad.Count -eq 0 -and $modeProbe.Count -gt 0) {
-    $suite = $modeSuite; $program = $modeProgram; $exe = $modeExe
-    $modeArgs = @($modeEntries | Where-Object { $_ -match ('^' + [regex]::Escape($program) + '\s+') } | ForEach-Object { ($_ -split '\s+', 2)[1] })
-    $want = @($modeEntries)
-    foreach ($selector in $program, $exe) {
-        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $selector -Arguments '' -Registry $feReg)
-        if ($got -ne "$suite=$($want -join '|')") { $mdBad += "$selector -> '$got', expected registered modes [$($want -join '|')]" }
+    foreach ($m in $want) { $a = ($m -split '\s+', 2)[1]; $got = & $mdGroups (Resolve-AvbRunnerEntry -Name 'test_tas_activate' -Arguments $a -Registry $feReg); if ($got -ne "HardwareIntegration=$m") { $mdBad += "explicit $a -> '$got'" } }
+    foreach ($x in 'test_tas_query_clean', 'test_tas_isolated_arm') { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $x -Arguments '' -Registry $feReg); if ($got -ne "HardwareIntegration=$x") { $mdBad += "exact bare entry $x -> '$got'" } }
+    $syn = [ordered]@{ HardwareUnit = @('foo --a'); HardwareIntegration = @('foo --a', 'foo --b x', 'foo_extra --c', 'bar', 'bar --z'); Unit = @(); Integration = @() }
+    $synCases = [ordered]@{ 'foo' = 'HardwareUnit=foo --a;HardwareIntegration=foo --b x'; 'foo_extra' = 'HardwareIntegration=foo_extra --c'; 'foo_ext' = ''; 'fo' = ''; 'bar' = 'HardwareIntegration=bar'; 'nothing' = '' }
+    foreach ($k in $synCases.Keys) { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $k -Arguments '' -Registry $syn); if ($got -ne $synCases[$k]) { $mdBad += "synthetic $k -> '$got', expected '$($synCases[$k])'" } }
+    $got = & $mdGroups (Resolve-AvbRunnerEntry -Name 'foo' -Arguments '--c' -Registry $syn); if ($got -ne '') { $mdBad += "unregistered explicit mode -> '$got'" }
+    # the front end's own dispatch statement
+    $disp = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestExecutable' -and $x.Extent.Text -match 'Invoke-AvbDispatch' }, $true) | Select-Object -First 1
+    if (-not $disp) { $mdBad += 'Run-Tests.ps1: no dispatch statement' }
+    else {
+        $run = [scriptblock]::Create('param($TestExecutable, $TestArgs, $runnerRegistry, $ReportDir) $rec = New-Object System.Collections.ArrayList' + "`n" +
+            'function Invoke-AvbDispatch { param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir) [void]$rec.Add("$Suite=$($Entries -join ''|'')") }' + "`n" +
+            'function Add-AvbUnregistered([string]$Entry) { [void]$rec.Add("UNREGISTERED=$Entry") }' + "`n" + 'function Write-Step { }; function Write-Info { }' + "`n" +
+            'if ($TestExecutable) ' + $disp.Clauses[0].Item2.Extent.Text + "`n" + '$rec')
+        $o = @(& $run 'test_tas_activate.exe' '' $feReg 'C:\r') -join ';'
+        if ($o -ne "HardwareIntegration=$($want -join '|')") { $mdBad += "front-end dispatch of the bare program: '$o'" }
+        $o = @(& $run 'test_tas_activate.exe' '--hold' $feReg 'C:\r') -join ';'
+        if ($o -ne 'HardwareIntegration=test_tas_activate --hold') { $mdBad += "front-end dispatch of --hold: '$o'" }
+        $o = @(& $run 'not_a_registered_program.exe' '' $feReg 'C:\r') -join ';'
+        if ($o -ne 'UNREGISTERED=not_a_registered_program') { $mdBad += "front-end dispatch of an unregistered program: '$o'" }
     }
-    foreach ($arg in $modeArgs) {
-        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $program -Arguments $arg -Registry $feReg)
-        if ($got -ne "$suite=$program $arg") { $mdBad += "explicit mode $arg -> '$got'" }
-    }
-    $syntheticA = '__probe_' + [string]$Registry.testcases[0].id
-    $syntheticB = '__probe_' + [string]$Registry.testcases[1].id
-    $syntheticC = '__probe_' + [string]$Registry.testcases[2].id
-    $syn = [ordered]@{}
-    $syn[$modeSuite] = @("$syntheticA --a", "$syntheticA --b x", "$syntheticB --c", "$syntheticC", "$syntheticC --z")
-    $synCases = @(
-        @($syntheticA, "$modeSuite=$syntheticA --a;$modeSuite=$syntheticA --b x"),
-        @($syntheticB, "$modeSuite=$syntheticB --c"),
-        @($syntheticC, "$modeSuite=$syntheticC;$modeSuite=$syntheticC --z"),
-        @(($syntheticA + '_suffix'), '')
-    )
-    foreach ($case in $synCases) {
-        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $case[0] -Arguments '' -Registry $syn)
-        if ($got -ne $case[1]) { $mdBad += "synthetic selector $($case[0]) -> '$got', expected '$($case[1])'" }
-    }
-    $modeEntry = if ($modeArgs.Count) { "$program $($modeArgs[0])" } else { $program }
-    $duplicateCases = @(
-        ,@('program then mode', @($program, $modeEntry), $want),
-        ,@('mode then program', @($modeEntry, $program), $want),
-        ,@('program twice', @($program, $exe), $want),
-        ,@('mode twice with executable suffix', @($modeEntry, ($exe + ' ' + $modeArgs[0])), @($modeEntry))
-    )
-    foreach ($case in $duplicateCases) {
-        $got = @(& $ciRun $suite $case[1])
-        if ((@($got | Sort-Object) -join '|') -ne (@($case[2] | Sort-Object) -join '|')) { $mdBad += "$($case[0]): [$($got -join '|')], expected [$($case[2] -join '|')]" }
-    }
-    $got = & $ciRun $suite @($modeEntry, $program)
-    if ($got.Count -gt 0 -and $got[0] -ne $modeEntry) { $mdBad += "first selector position changed: [$($got -join '|')]" }
-    $ciAst = $ciTree
-    $tables = @()
-    foreach ($suiteDef in @($Registry.suites | Where-Object { $_.sourceVariable })) {
-        foreach ($tableName in @([string]$suiteDef.sourceVariable, ([string]$suiteDef.sourceVariable -replace 'Tests$', 'CoverageGaps'))) {
-            $assignment = $ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $tableName) }, $true) | Select-Object -First 1
-            if ($assignment) { $tables += $assignment.Extent.Text }
-        }
-    }
-    foreach ($extraTable in @('HardwareIntegrationAttendedOnly', 'HilTestSafety')) {
-        $assignment = $ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $extraTable) }, $true) | Select-Object -First 1
-        if ($assignment) { $tables += $assignment.Extent.Text }
-    }
-    $fnText = @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
-    $tl = $ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
-    if (-not $tl -or $tables.Count -eq 0) { $mdBad += 'Registry suite tables or -Tests resolution block missing' }
+    # Run-Tests-CI.ps1 -Suite S -Tests <program>: its own list resolution with its own tables
+    $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
+    $tables = @(foreach ($n in 'UnitTests', 'IntegrationTests', 'HardwareUnitTests', 'HardwareIntegrationTests', 'HardwareIntegrationAttendedOnly', 'HardwareUnitCoverageGaps', 'HardwareIntegrationCoverageGaps', 'HilTestSafety') {
+        $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
+        if ($a) { $a.Extent.Text } else { $mdBad += "Run-Tests-CI.ps1: table $n missing" } })
+    $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
+    if (-not $tl) { $mdBad += 'Run-Tests-CI.ps1: no -Tests resolution statement' }
     else {
         $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($tables + $fnText + $tl.Extent.Text) -join "`n") + "`n" + '@($TestList)')
-        foreach ($suiteDef in @($Registry.suites | Where-Object { $_.sourceVariable -and $feReg.ContainsKey([string]$_.id) })) {
-            $suiteId = [string]$suiteDef.id
-            $sample = @($Registry.testcases | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -ceq $suiteId }).Count -gt 0 } | Select-Object -First 1)
-            if (-not $sample.Count) { continue }
-            $output = @(& $ciRun $suiteId @([string]$sample[0].runnerKey))
-            if ($output.Count -eq 0) { $mdBad += "$suiteId selector from Registry did not resolve" }
-        }
-        foreach ($case in @(@($scriptSuite, @($scriptEntry), $scriptEntry), @($bareSuite, @($bareName), $bareName))) {
-            if ($case[0] -and $case[1].Count -gt 0) {
-                $output = @(& $ciRun $case[0] $case[1])
-                if (@($output | Where-Object { $_ -eq $case[2] }).Count -eq 0) { $mdBad += "$($case[0]) selector [$($case[1] -join ',')] did not preserve [$($case[2])]" }
-            }
-        }
-        $duplicateScript = @(& $ciRun $scriptSuite @($scriptEntry, $scriptEntry))
-        if ($scriptEntry -and (@($duplicateScript | Where-Object { $_ -eq $scriptEntry }).Count -ne 1)) { $mdBad += 'script selection did not deduplicate its Registry entry' }
-        }
+        $ciCases = @(
+            @('HardwareIntegration', @('test_tas_activate'), ($want -join '|')),
+            @('HardwareIntegration', @('test_tas_activate.exe'), ($want -join '|')),
+            @('HardwareIntegration', @('test_tas_activate --hold'), 'test_tas_activate --hold'),
+            @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate'), ((@('test_tas_activate --hold') + @($want | Where-Object { $_ -ne 'test_tas_activate --hold' })) -join '|')),
+            @('HardwareIntegration', @('test_tas_query_clean'), 'test_tas_query_clean'),
+            @('HardwareIntegration', @('not_a_registered_program'), 'not_a_registered_program'),
+            @('Unit', @('test_tas_activate'), 'test_tas_activate'),
+            @('Unit', @('ps1:tests/unit/ci/test_local_suites.ps1'), 'ps1:tests/unit/ci/test_local_suites.ps1'))
+        foreach ($c in $ciCases) { $o = @(& $ciRun $c[0] $c[1]); if ((@($o | Sort-Object) -join '|') -ne (@($c[2] -split '\|' | Sort-Object) -join '|')) { $mdBad += "Run-Tests-CI -Suite $($c[0]) -Tests $($c[1] -join ',') -> [$($o -join '|')], expected [$($c[2])]" } }
+        # PR #518 review: an entry is dispatched once whichever selector supplied it, in both orders; the first mention keeps its place.
+        $onceCases = [ordered]@{
+            'program, then mode'            = @('HardwareIntegration', @('test_tas_activate', 'test_tas_activate --hold'), ($want -join '|'))
+            'mode, then program'            = @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate'), ($want -join '|'))
+            'program twice'                 = @('HardwareIntegration', @('test_tas_activate', 'test_tas_activate.exe'), ($want -join '|'))
+            'mode between two programs'     = @('HardwareIntegration', @('test_tas_activate', 'test_tas_activate --hold', 'test_tas_activate'), ($want -join '|'))
+            'mode twice, one with .exe'     = @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate.exe --hold'), 'test_tas_activate --hold')
+            'mode with other spacing'       = @('HardwareIntegration', @('test_tas_activate', ' test_tas_activate   --hold '), ($want -join '|'))
+            'script entry twice'            = @('Unit', @('ps1:tests/unit/ci/test_local_suites.ps1', 'ps1:tests/unit/ci/test_local_suites.ps1'), 'ps1:tests/unit/ci/test_local_suites.ps1')
+            'different modes stay'          = @('HardwareIntegration', @('test_tas_activate --hold', 'test_tas_activate --pass'), 'test_tas_activate --hold|test_tas_activate --pass') }
+        foreach ($k in $onceCases.Keys) { $c = $onceCases[$k]; $o = @(& $ciRun $c[0] $c[1]); if ((@($o | Sort-Object) -join '|') -ne (@($c[2] -split '\|' | Sort-Object) -join '|')) { $mdBad += "once per mode, ${k}: [$($o -join '|')], expected [$($c[2])]" } }
+        $o = @(& $ciRun 'HardwareIntegration' @('test_tas_activate --pass', 'test_tas_activate')); if ($o[0] -ne 'test_tas_activate --pass') { $mdBad += "the first mention does not keep its place: [$($o -join '|')]" }
+        if (@(& $ciRun 'HardwareUnit' @()).Count -lt 10) { $mdBad += 'an empty -Tests no longer selects the suite list' }
+    }
 }
 tc_check 'TEST-HILPATH-025-a-program-without-arguments-runs-all-its-registered-modes-once' ($mdBad.Count -eq 0) ($mdBad -join '; ')
 
-# 026: compare embedded command-line case modes with the Registry-derived multi-mode runner.
+# 026 STATIC (#487/#473): the cases contained in test_tas_activate.exe (tests/ioctl/tas_activate_cases.h) and its registered runner
+#      entries are the same set - a mode cannot be added to only one of them.  That the program runs them is TC-MOCK-064 and
+#      the hardware run, not this check.
 $ccBad = @()
-if ($modeCase.Count -gt 0 -and $modeTarget.Count -gt 0 -and $modeTarget[0].properties.Source) {
-    $sourcePath = Join-Path $RepoRoot ([string]$modeTarget[0].properties.Source -replace '/', '\\')
-    if (Test-Path -LiteralPath $sourcePath) {
-        $source = [System.IO.File]::ReadAllText($sourcePath)
-        $include = [regex]::Match($source, '(?m)^\s*#\s*include\s*["<]([^">]*cases\.h)[">]')
-        if ($include.Success) {
-            $caseHeaderPath = Join-Path (Split-Path -Parent $sourcePath) ($include.Groups[1].Value -replace '/', '\\')
-            if (-not (Test-Path -LiteralPath $caseHeaderPath)) { $caseHeaderPath = Join-Path $RepoRoot ($include.Groups[1].Value -replace '/', '\\') }
-            if (Test-Path -LiteralPath $caseHeaderPath) {
-                $header = [System.IO.File]::ReadAllText($caseHeaderPath)
-                $table = [regex]::Match($header, '(?s)\w+\s*\[\]\s*=\s*\{(.*?)\r?\n\};')
-                $caseArgs = @([regex]::Matches($table.Groups[1].Value, '\{\s*"(--[a-z0-9-]+)"\s*,') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
-                $registeredArgs = @($modeArgs | Sort-Object)
-                if ($caseArgs.Count -eq 0 -or ($caseArgs -join '|') -ne ($registeredArgs -join '|')) { $ccBad += "embedded modes [$($caseArgs -join '|')], Registry modes [$($registeredArgs -join '|')]" }
-            } else { $ccBad += 'embedded command-line case header referenced by the runner source is missing' }
-        } else { $ccBad += 'multi-mode runner source does not include a cases header' }
-    } else { $ccBad += 'Registry build source for the selected runner is missing' }
-}
-tc_check 'TEST-HILPATH-026-STATIC-embedded-runner-modes-equal-their-registered-entries' ($ccBad.Count -eq 0) ($ccBad -join '; ')
+$caseHdr = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\ioctl\tas_activate_cases.h'))
+$caseTable = [regex]::Match($caseHdr, '(?s)g_tas_act_cases\[\]\s*=\s*\{(.*?)\r?\n\};')
+$caseArgs = @([regex]::Matches($caseTable.Groups[1].Value, '\{\s*"(--[a-z-]+)"\s*,') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+$regArgs = @(@(if ($feBad.Count -eq 0) { $feReg['HardwareIntegration'] | Where-Object { $_ -match '^test_tas_activate\s' } | ForEach-Object { ($_ -split '\s+', 2)[1] } }) | Sort-Object)
+if ($caseArgs.Count -eq 0 -or ($caseArgs -join '|') -ne ($regArgs -join '|')) { $ccBad += "contained [$($caseArgs -join '|')], registered [$($regArgs -join '|')]" }
+tc_check 'TEST-HILPATH-026-STATIC-contained-cases-of-test-tas-activate-equal-its-registered-entries' ($ccBad.Count -eq 0) ($ccBad -join '; ')
 
 # --- #458 (comment 7008463710, Q 2026-11-19): earlier failures never stop later independent tests at any layer ---------
 # Maintainer decision #458 comment 7010425296 (2026-11-19) narrows 7008463710 into two rules, both covered here:
-#   (1) admission/promotion unchanged: a failed required test job prevents deploy-staging, and automated HIL
+#   (1) admission/promotion unchanged: a failed required Unit or Integration job prevents deploy-staging, and automated HIL
 #       starts only after 'CI - Standards Compliance & Quality Gates' concludes success (TEST-HILPATH-023);
 #   (2) inside an admitted run every independent test and suite executes after earlier failures (TEST-HILPATH-021; the
 #       runner and LocalSuites/FullSuite behaviour: TEST-HILGATE-040/104/109/110, TEST-LOCALSUITES-033/034).
@@ -760,29 +674,26 @@ function Get-YamlJobNeeds([string]$Block) {
 #     master #447 hil.yml runs ONE job 'hil' as a [Debug, Release] matrix: its two suite step definitions expanded across
 #     the two configurations are four executions (not four textual steps), and fail-fast: false keeps a failing leg from
 #     cancelling its sibling.  The hosted test matrices never cancel their sibling legs either.
-$HardwareSuites = @($Registry.suites | Where-Object { ([string]$_.id).StartsWith([string]$DispatchPolicy.roles.hardwareSuitePrefix, [StringComparison]::Ordinal) } | ForEach-Object { [string]$_.id })
 function Get-AvbHilContinuationViolations([string]$HilText) {
     $bad = @()
     $hil = Get-YamlJobBlock $HilText 'hil'
-    if ($null -eq $hil) { return @("hil.yml: hardware job missing") }
+    if ($null -eq $hil) { return @("hil.yml: job 'hil' missing") }
     if ($hil -notmatch '(?m)^      fail-fast:\s*false\s*$') { $bad += 'hil: matrix fail-fast is not false (a failing leg cancels its sibling)' }
     $cfg = [regex]::Match($hil, '(?m)^        configuration:\s*\[([^\]\r\n]*)\]\s*$')
     $cfgs = @(if ($cfg.Success) { $cfg.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') } | Where-Object { $_ } })
     foreach ($c in 'Debug', 'Release') { if ($cfgs -cnotcontains $c) { $bad += "hil: matrix configuration $c missing (found [$($cfgs -join ', ')])" } }
     if ($hil -notmatch '(?m)^      HIL_CONFIGURATION:\s*\$\{\{\s*matrix\.configuration\s*\}\}\s*$') { $bad += 'hil: HIL_CONFIGURATION is not bound to matrix.configuration' }
+    # Steps are split at their '- name:' lines (a step block may end in blank lines).
     $steps = @([regex]::Split($hil, '(?m)^      - name:') | Select-Object -Skip 1)
-    if (@($steps | Where-Object { $_ -match '(?m)^        id:\s*deploy\s*$' }).Count -ne 1) { $bad += "hil: no single deployment step" }
-    foreach ($suite in $HardwareSuites) {
-        $suiteRx = [regex]::Escape($suite)
-        $def = @($steps | Where-Object { $_ -match ("-Suite " + $suiteRx + "\b") })
+    if (@($steps | Where-Object { $_ -match '(?m)^        id:\s*deploy\s*$' }).Count -ne 1) { $bad += "hil: no single step with id 'deploy'" }
+    foreach ($suite in 'HardwareUnit', 'HardwareIntegration') {
+        $def = @($steps | Where-Object { $_ -match "-Suite $suite\b" })
         if ($def.Count -ne 1) { $bad += "hil: expected one $suite step definition, found $($def.Count)"; continue }
-        if ($def[0] -notmatch '(?m)^        if:\s*\$\{\{\s*!cancelled\(\)\s*&&\s*steps\.deploy\.outcome\s*==\s*''success''\s*\}\}\s*$') { $bad += "hil: the $suite step does not continue after an earlier failure following successful deployment" }
-        if ($def[0] -notmatch '-Configuration \$env:HIL_CONFIGURATION\b') { $bad += "hil: the $suite step does not use its matrix configuration" }
+        if ($def[0] -notmatch '(?m)^        if:\s*\$\{\{\s*!cancelled\(\)\s*&&\s*steps\.deploy\.outcome\s*==\s*''success''\s*\}\}\s*$') { $bad += "hil: the $suite step does not run after an earlier failure following a successful deployment" }
+        if ($def[0] -notmatch '-Configuration \$env:HIL_CONFIGURATION\b') { $bad += "hil: the $suite step does not run the leg's own configuration" }
     }
-    $suiteRx = (($HardwareSuites | ForEach-Object { [regex]::Escape($_) }) -join '|')
-    $exec = @($steps | Where-Object { $_ -match ("-Suite (" + $suiteRx + ")\b") }).Count * $cfgs.Count
-    $expected = $HardwareSuites.Count * $cfgs.Count
-    if ($exec -ne $expected) { $bad += "hil: expected $expected hardware suite executions, found $exec" }
+    $exec = @($steps | Where-Object { $_ -match '-Suite Hardware(Unit|Integration)\b' }).Count * $cfgs.Count
+    if ($exec -ne 4) { $bad += "hil: expected 4 hardware suite executions (2 suites x 2 configurations), found $exec" }
     return $bad
 }
 $ciText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot '.github\workflows\ci-standards-compliance.yml'))
@@ -801,7 +712,7 @@ tc_check 'TEST-HILPATH-021-STATIC-admitted-hil-run-and-test-matrices-continue-af
 #     hil-acceptance require workflow_run.conclusion == 'success', 'hil' and hil-acceptance also the authorization, and
 #     no status function lets 'hil' run past a failed or skipped authorize.  hil-gate only reports: it must still run
 #     (always()) for failed runs and never require a successful upstream.  The trust-boundary assertions in
-#     the trust-boundary checker (REAL-008, FX-023) are retained unchanged.
+#     tests/unit/ci/test_hil_trust_boundary.ps1 (REAL-008, FX-023) are retained unchanged.
 function Get-AvbHilAdmissionViolations([string]$HilText, [string]$CiText) {
     $bad = @()
     $dep = Get-YamlJobBlock $CiText 'deploy-staging'
@@ -860,6 +771,9 @@ $controls = @(
     @{ n = 'configuration Debug missing';           k = 'C'; j = 'hil';       p = 'configuration: \[Debug, Release\]';                 t = 'configuration: [Release]';    e = 'matrix configuration Debug missing' }
     @{ n = 'fail-fast true cancels the sibling';    k = 'C'; j = 'hil';       p = 'fail-fast: false';                                  t = 'fail-fast: true';             e = 'fail-fast is not false' }
     @{ n = 'fail-fast absent (default cancels)';    k = 'C'; j = 'hil';       p = '^      fail-fast: false\s*\r?\n';                   t = '';                            e = 'fail-fast is not false' }
+    @{ n = 'Integration without !cancelled()';      k = 'C'; j = 'hil';       p = "(- name: Run HardwareIntegration\r?\n\s+if: )$ifOk"; t = $null;                        e = 'HardwareIntegration step does not run after an earlier failure' }
+    @{ n = 'Unit without the deployment condition'; k = 'C'; j = 'hil';       p = "(- name: Run HardwareUnit\r?\n\s+if: )$ifOk";        t = $null;                        e = 'HardwareUnit step does not run after an earlier failure' }
+    @{ n = 'Integration step removed';              k = 'C'; j = 'hil';       p = '(?s)^      - name: Run HardwareIntegration\r?\n.*?(?=^      - name:)'; t = '';      e = 'expected one HardwareIntegration step definition, found 0' }
     @{ n = 'hil without the CI conclusion guard';   k = 'A'; j = 'hil';       p = "github\.event\.workflow_run\.conclusion == 'success' && "; t = '';                     e = "hil.yml hil: does not require workflow_run.conclusion" }
     @{ n = 'hil without the authorization guard';   k = 'A'; j = 'hil';       p = " && needs\.authorize\.outputs\.authorized == 'true'"; t = '';                          e = "hil.yml hil: does not require needs.authorize.outputs.authorized" }
     @{ n = 'hil runs past a failed authorize';      k = 'A'; j = 'hil';       p = '^    if: ';                                          t = '    if: always() && ';       e = 'hil.yml hil: condition overrides the status of authorize' }
@@ -870,18 +784,13 @@ $controls = @(
     @{ n = 'staging without unit-tests';            k = 'S'; j = 'deploy-staging'; p = '^\s+unit-tests,\r?\n';                          t = '';                            e = 'deploy-staging does not need unit-tests' }
     @{ n = 'staging past failed needs';             k = 'S'; j = 'deploy-staging'; p = '^    if: \|\r?\n';                               t = "    if: |`r`n      always() &&`r`n"; e = 'deploy-staging condition overrides the status check' }
 )
-foreach ($suite in $HardwareSuites) {
-    $suiteRx = [regex]::Escape($suite)
-    $controls += @{ n = "$suite without continuation condition"; k = 'C'; j = 'hil'; p = "(- name: Run $suiteRx\r?\n\s+if: )$ifOk"; t = $null; e = "the $suite step does not continue after an earlier failure" }
-    $controls += @{ n = "$suite step removed"; k = 'C'; j = 'hil'; p = "(?s)^      - name: Run $suiteRx\r?\n.*?(?=^      - name:)"; t = ''; e = "expected one $suite step definition, found 0" }
-}
 foreach ($c in $controls) {
     $src = if ($c.k -eq 'S') { $ciText } else { $hilText }
     $to = $c.t
     if ($null -eq $to) {
-        # keep the step header, replace only its condition: the hardware suite loses its deployment condition
+        # keep the step header, replace only its condition: Integration loses !cancelled(), Unit loses the deployment
         $to = $null; $m = [regex]::Match((Get-YamlJobBlock $src $c.j), $c.p)
-        if ($m.Success) { $to = $m.Groups[1].Value + '${{ !cancelled() }}' }
+        if ($m.Success) { $to = $m.Groups[1].Value + $(if ($c.n -like 'Integration*') { "`${{ steps.deploy.outcome == 'success' }}" } else { '${{ !cancelled() }}' }) }
     }
     $mut = if ($null -ne $to) { New-AvbJobMutation $src $c.j $c.p $to } else { $null }
     if ($null -eq $mut -or $mut -eq $src) { $ncBad += "$($c.n): fixture did not apply to the real workflow text"; continue }
@@ -896,7 +805,7 @@ tc_check 'TEST-HILPATH-024-negative-controls-reject-missing-configurations-sibli
 
 # 022 STATIC: Run-Tests.ps1 (needs elevation, so it is not executed offline) records a failed precondition check or a
 #     missing/empty test directory and still dispatches every suite; the only exit before dispatch is the elevation check.
-$rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot $Registry.sourceOfTruth.localRunnerScript), [ref]$null, [ref]$null)
+$rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), [ref]$null, [ref]$null)
 $dispatchAt = $rtAst.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$ReportDir' }, $true)
 $earlyExits = @(if ($dispatchAt) { $rtAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.ExitStatementAst] -and $x.Extent.StartOffset -lt $dispatchAt.Extent.StartOffset }, $true) })
 $rtBad = @()
