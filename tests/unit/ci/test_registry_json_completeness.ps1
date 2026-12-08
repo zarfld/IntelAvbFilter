@@ -2,7 +2,9 @@
 # Verifies: #486 (REQ-F-TEST-REGISTRY-001)
 # Architecture: #552 (ADR-TEST-REGISTRY-001), #132 (ADR-TEST-001, execution entry-point clarification).
 #
-# Offline, static characterization.  It executes no build recipe, test binary or HIL step, and it migrates no consumer:
+# Offline, static characterization.  It executes no build recipe, test binary or HIL step.  The registry is read and
+# validated (closed schema, identities, references) only through the shared reader tools/lib/AvbTestRegistry.ps1 (#486
+# comment 7447283608, reader contract); this test is its first consumer.  No runtime consumer is migrated:
 # tools/build/Build-Tests.ps1 and tools/test/Run-Tests-CI.ps1 remain the authorities their callers read today.  The
 # expected data is taken independently from the syntax trees of those two scripts (never from the registry itself):
 # every Build-Tests target with every property and its order; every runner suite entry with its exact spelling, program,
@@ -19,8 +21,10 @@
 #
 # -RegistryPath checks another file (fixture runs).  Without it, the registry under tests/ is checked and then mutated in
 # memory into one fixture per defect class; each fixture must fail exactly its own check with a diagnostic that names the
-# mutated record.  A green run is characterization evidence only: no consumer reads the registry yet, so it proves no
-# registry migration, no HIL behaviour and no #486 acceptance (#486 comment 7447767986, Finding 7).
+# mutated record.  A green run is characterization evidence only: no build or runner consumer reads the registry yet, so
+# it proves no registry migration, no HIL behaviour and no #486 acceptance (#486 comment 7447767986, Finding 7).
+# In the same mode, reader-contract checks the shared reader itself on a synthetic registry: the model it returns must
+# equal an independently parsed model in every property, value, array order and argument boundary.
 #
 # -BaselineRef <git revision> adds the preservation check (baseline-preserved): the same baseline is built from
 # Build-Tests.ps1 and Run-Tests-CI.ps1 as committed at that revision (git object store, not the working tree), and every
@@ -34,7 +38,8 @@ param([string]$RegistryPath, [string]$BaselineRef)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
-$defaultRegistry = Join-Path $root 'tests\Registry.json'
+. (Join-Path $root 'tools\lib\AvbTestRegistry.ps1')
+$defaultRegistry = Get-AvbTestRegistryPath
 if (-not $RegistryPath) { $RegistryPath = $defaultRegistry }
 $selfCheck = ([System.IO.Path]::GetFullPath($RegistryPath) -eq [System.IO.Path]::GetFullPath($defaultRegistry))
 $buildPath = Join-Path $root 'tools\build\Build-Tests.ps1'
@@ -178,89 +183,21 @@ $B = New-AvbRegistryBaseline $buildText $ciText 'working tree'
 foreach ($def in @(Get-RunnerKeyFunctions ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)) 'working tree')) { . ([scriptblock]::Create($def)) }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Checks over one registry object.  Returns ordered check id -> problems.
+# Checks over one registry object.  $Validation is the shared reader's validation of that object (Read-AvbTestRegistry
+# or Test-AvbTestRegistry): its closed-schema and identity/reference findings are reported unchanged as registry-schema
+# and registry-identities.  Returns ordered check id -> problems.
 # ---------------------------------------------------------------------------------------------------------------------
-$Schema = @{
-    root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom')
-    executable = @('id', 'kind', 'artifact', 'build', 'invocations'); script = @('id', 'kind', 'script', 'invocations')
-    artifact = @('id', 'fileName', 'buildTargetId', 'classification'); build = @('targets'); target = @('id', 'properties')
-    invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
-    membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
-    info = @('setId', 'order'); traceability = @('issueRefs')
-}
-$Dispositions = @('scheduled', 'coverage-gap', 'attended-only')
 $DispatcherLeaves = @('Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Run-Tests-CI.ps1')   # entry points, never registered test scripts (#132)
 
-function Invoke-RegistryChecks($R) {
+function Invoke-RegistryChecks($R, $Validation) {
     $res = [ordered]@{}
     foreach ($id in 'registry-schema', 'registry-identities', 'registry-dispatch-paths', 'build-targets-parity', 'artifact-classification-parity',
                     'invocations-complete', 'invocation-arguments', 'suite-membership-parity', 'execution-policy-parity', 'informational-parity',
                     'traceability-parity', 'suite-declarations-parity') { $res[$id] = New-Object System.Collections.Generic.List[string] }
-    # --- closed schema ---------------------------------------------------------------------------------------------
-    function Test-Keys($o, [string]$kind, [string]$where, [string[]]$required) {
-        if ($o -isnot [System.Management.Automation.PSCustomObject]) { $res['registry-schema'].Add("${where}: not an object"); return }
-        foreach ($n in $o.PSObject.Properties.Name) { if ($Schema[$kind] -cnotcontains $n) { $res['registry-schema'].Add("${where}: property '$n' not allowed in a $kind record") } }
-        foreach ($n in $required) { if (-not (Test-Has $o $n)) { $res['registry-schema'].Add("${where}: required property '$n' missing") } }
-    }
-    Test-Keys $R 'root' 'root' @('schemaVersion', 'suites', 'programs')
-    if ((Get-P $R 'schemaVersion') -ne 1) { $res['registry-schema'].Add("root: schemaVersion must be 1") }
+    # --- closed schema, identities and references: the shared reader's validation -----------------------------------
+    foreach ($id in 'registry-schema', 'registry-identities') { foreach ($m in @($Validation[$id])) { if ($null -ne $m) { $res[$id].Add($m) } } }
     $suites = @(Get-P $R 'suites' | Where-Object { $null -ne $_ }); $programs = @(Get-P $R 'programs' | Where-Object { $null -ne $_ })
-    foreach ($s in $suites) { Test-Keys $s 'suite' "suite '$(Get-P $s 'id')'" @('id', 'defaultTimeoutSeconds') }
-    $invs = @()
-    foreach ($p in $programs) {
-        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
-        if ($kind -notin @('executable', 'script')) { $res['registry-schema'].Add("program '$pid_': kind '$kind' is neither executable nor script"); continue }
-        Test-Keys $p $kind "program '$pid_'" $Schema[$kind]
-        if ($kind -eq 'executable') {
-            $art = Get-P $p 'artifact'; if ($null -ne $art) { Test-Keys $art 'artifact' "program '$pid_' artifact" $Schema['artifact'] }
-            $bld = Get-P $p 'build'; Test-Keys $bld 'build' "program '$pid_' build" @('targets')
-            foreach ($t in @(Get-P $bld 'targets')) { Test-Keys $t 'target' "program '$pid_' target" @('id', 'properties') }
-        }
-        foreach ($v in @(Get-P $p 'invocations')) {
-            $w = "invocation '$(Get-P $v 'id')'"
-            Test-Keys $v 'invocation' $w $Schema['invocation']
-            foreach ($m in @(Get-P $v 'suiteMemberships')) { Test-Keys $m 'membership' "$w membership" @('suiteId', 'disposition', 'order') }
-            Test-Keys (Get-P $v 'executionPolicy') 'policy' "$w executionPolicy" $Schema['policy']
-            foreach ($m in @(Get-P $v 'informationalMemberships')) { Test-Keys $m 'info' "$w informational membership" $Schema['info'] }
-            Test-Keys (Get-P $v 'traceability') 'traceability' "$w traceability" $Schema['traceability']
-            $invs += [pscustomobject]@{ Program = $p; Inv = $v }
-        }
-    }
-    # --- identities and references ----------------------------------------------------------------------------------
-    $suiteIds = @($suites | ForEach-Object { [string](Get-P $_ 'id') })
-    foreach ($spec in @(@('suite id', $suiteIds), @('program id', @($programs | ForEach-Object { [string](Get-P $_ 'id') })),
-                        @('invocation id', @($invs | ForEach-Object { [string](Get-P $_.Inv 'id') })), @('runnerKey', @($invs | ForEach-Object { [string](Get-P $_.Inv 'runnerKey') })),
-                        @('build target id', @($programs | ForEach-Object { @(Get-P (Get-P $_ 'build') 'targets') } | Where-Object { $_ } | ForEach-Object { [string](Get-P $_ 'id') })),
-                        @('artifact id', @($programs | ForEach-Object { Get-P $_ 'artifact' } | Where-Object { $_ } | ForEach-Object { [string](Get-P $_ 'id') })),
-                        @('artifact fileName', @($programs | ForEach-Object { Get-P $_ 'artifact' } | Where-Object { $_ } | ForEach-Object { [string](Get-P $_ 'fileName') })))) {
-        foreach ($g in @($spec[1] | Group-Object | Where-Object { $_.Count -gt 1 })) { $res['registry-identities'].Add("duplicate $($spec[0]) '$($g.Name)'") }
-    }
-    foreach ($s in $suites) { foreach ($d in @(Get-P $s 'derivedFrom')) { if ($null -ne $d -and $suiteIds -cnotcontains [string]$d) { $res['registry-identities'].Add("suite '$(Get-P $s 'id')' derives from undefined suite '$d'") } } }
-    foreach ($x in $invs) {
-        $v = $x.Inv; $rk = [string](Get-P $v 'runnerKey')
-        if ([string](Get-P $v 'id') -cne $rk) { $res['registry-identities'].Add("invocation '$(Get-P $v 'id')': id differs from runnerKey '$rk'") }
-        $seen = @()
-        foreach ($m in @(Get-P $v 'suiteMemberships')) {
-            $sid = [string](Get-P $m 'suiteId'); $disp = [string](Get-P $m 'disposition')
-            if ($suiteIds -cnotcontains $sid) { $res['registry-identities'].Add("${rk}: membership in undefined suite '$sid'") }
-            if ($Dispositions -cnotcontains $disp) { $res['registry-identities'].Add("${rk}: unknown disposition '$disp' in suite '$sid'") }
-            if ($seen -ccontains $sid) { $res['registry-identities'].Add("${rk}: more than one membership in suite '$sid'") }; $seen += $sid
-            if ($disp -ne 'scheduled' -and -not [string](Get-P $m 'reason')) { $res['registry-identities'].Add("${rk}: $disp membership in '$sid' without a reason") }
-        }
-    }
-    $ordered = @{}
-    foreach ($x in $invs) { foreach ($m in @(Get-P $x.Inv 'suiteMemberships')) { $ok = "$(Get-P $m 'suiteId')|$(Get-P $m 'disposition')|$(Get-P $m 'order')"; if ($ordered.ContainsKey($ok)) { $res['registry-identities'].Add("order collision $ok between '$($ordered[$ok])' and '$(Get-P $x.Inv 'runnerKey')'") } else { $ordered[$ok] = [string](Get-P $x.Inv 'runnerKey') } } }
-    foreach ($p in $programs) {
-        if ([string](Get-P $p 'kind') -ne 'executable') { continue }
-        $art = Get-P $p 'artifact'; $targets = @(Get-P (Get-P $p 'build') 'targets')
-        $withOutput = @($targets | Where-Object { $_ -and (Test-Has (Get-P $_ 'properties') 'Output') })
-        if ($null -eq $art) { if ($withOutput.Count -gt 0) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': build target has an Output but the program has no artifact") }; continue }
-        $t = @($targets | Where-Object { $_ -and [string](Get-P $_ 'id') -ceq [string](Get-P $art 'buildTargetId') })
-        if ($t.Count -ne 1) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': artifact buildTargetId '$(Get-P $art 'buildTargetId')' is no target of this program"); continue }
-        $out = [string](Get-P (Get-P $t[0] 'properties') 'Output')
-        if ([string](Get-P $art 'fileName') -cne $out) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': artifact fileName '$(Get-P $art 'fileName')' differs from its target Output '$out'") }
-        if ([string](Get-P $art 'id') -cne [System.IO.Path]::GetFileNameWithoutExtension($out)) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': artifact id '$(Get-P $art 'id')' is not the Output stem") }
-    }
+    $invs = @(foreach ($p in $programs) { if (@('executable', 'script') -contains [string](Get-P $p 'kind')) { foreach ($v in @(Get-P $p 'invocations')) { [pscustomobject]@{ Program = $p; Inv = $v } } } })
     # --- admissible execution paths (rule of this test, not registry data) -------------------------------------------
     foreach ($p in $programs) {
         $pid_ = [string](Get-P $p 'id')
@@ -456,12 +393,12 @@ function Invoke-BaselinePreservation($R, $B0) {
 # ---------------------------------------------------------------------------------------------------------------------
 # Main: the registry under test
 # ---------------------------------------------------------------------------------------------------------------------
-if (-not (Test-Path -LiteralPath $RegistryPath)) { Write-Check 'registry-present' @("$RegistryPath not found"); Write-Host "Summary: $script:passed passed, $script:failed failed"; exit 1 }
-$raw = [System.IO.File]::ReadAllText($RegistryPath, [System.Text.Encoding]::UTF8)
-try { $R = $raw | ConvertFrom-Json; $parseError = $null } catch { $R = $null; $parseError = $_.Exception.Message }
-Write-Check 'registry-json-parses' @(if ($parseError) { $parseError })
-if ($parseError) { Write-Host "Summary: $script:passed passed, $script:failed failed"; exit 1 }
-$results = Invoke-RegistryChecks $R
+$read = Read-AvbTestRegistry -Path $RegistryPath
+if ($read.Problems['registry-present'].Count -gt 0) { Write-Check 'registry-present' @($read.Problems['registry-present']); Write-Host "Summary: $script:passed passed, $script:failed failed"; exit 1 }
+Write-Check 'registry-json-parses' @($read.Problems['registry-json-parses'])
+if ($null -eq $read.Registry) { Write-Host "Summary: $script:passed passed, $script:failed failed"; exit 1 }
+$R = $read.Registry
+$results = Invoke-RegistryChecks $R $read.Problems
 foreach ($id in $results.Keys) { Write-Check $id @($results[$id]) }
 
 # Existing entry points keep their parameters (AC-04).  Implementation text is not asserted: #486 replaces the catalogues,
@@ -513,9 +450,9 @@ if ($selfCheck -and $script:failed -eq 0) {
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
-        $copy = $raw | ConvertFrom-Json
+        $copy = (Read-AvbTestRegistry -Path $RegistryPath).Registry   # a fresh model from the shared reader, mutated in memory
         $named = & $f.Mutate $copy
-        $fr = Invoke-RegistryChecks $copy
+        $fr = Invoke-RegistryChecks $copy (Test-AvbTestRegistry $copy)
         $failing = @($fr.Keys | Where-Object { $fr[$_].Count -gt 0 })
         if ((@($failing | Sort-Object) -join ',') -cne (@($f.Expect | Sort-Object) -join ',')) { $fxBad += "$($f.Name): failing [$($failing -join ',')], expected [$($f.Expect -join ',')]" ; continue }
         foreach ($id in $f.Expect) { if (-not @($fr[$id] | Where-Object { $_.Contains($named) })) { $fxBad += "$($f.Name): $id does not name '$named'" } }
@@ -524,6 +461,115 @@ if ($selfCheck -and $script:failed -eq 0) {
     Write-Check 'fixtures-fail-exactly-their-check' $fxBad
 } elseif ($selfCheck) {
     Write-Host '[SKIP] TEST-REGISTRY-JSON-001-fixtures-fail-exactly-their-check (not run: the registry under test already fails)'
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Reader contract (#486 comment 7447283608): Read-AvbTestRegistry returns the file's model complete and unchanged
+# ---------------------------------------------------------------------------------------------------------------------
+# A valid synthetic registry with deliberately unsorted programs[], invocations[] and issueRefs, argument vectors of three,
+# one and no elements, object keys in another order than the schema, and a non-ASCII character (UTF-8 decoding) is
+# written to a temporary file and read through the reader.  The expected model is read independently with .NET's
+# JavaScriptSerializer.  Both are flattened into 'path = value' lines: object keys are compared as a set (their order is
+# no registry data), array elements by index with the array length, scalars with their JSON type.  Control mutations of
+# the reader's model must be reported by the comparison, a mere key reordering must not.
+function ConvertTo-ContractLines($Node, [string]$Path, $Out) {
+    if ($null -eq $Node) { $Out.Add("$Path = null"); return }
+    $keys = $null
+    if ($Node -is [System.Management.Automation.PSCustomObject]) { $keys = [string[]]@($Node.PSObject.Properties | ForEach-Object { $_.Name }) }
+    elseif ($Node -is [System.Collections.IDictionary]) { $keys = [string[]]@($Node.Keys) }
+    if ($null -ne $keys) {
+        [System.Array]::Sort($keys, [System.StringComparer]::Ordinal)
+        $Out.Add("$Path = {$($keys -join ',')}")
+        foreach ($k in $keys) {
+            # Plain assignments: an if-expression would pass the value through the pipeline, which unrolls a one-element
+            # array into its element and an empty array into $null, so neither argument boundary could be compared.
+            if ($Node -is [System.Collections.IDictionary]) { $v = $Node[$k] } else { $v = $Node.PSObject.Properties[$k].Value }
+            ConvertTo-ContractLines $v "$Path.$k" $Out
+        }
+        return
+    }
+    if ($Node -is [string]) { $Out.Add("$Path = string:$Node"); return }
+    if ($Node -is [bool]) { $Out.Add("$Path = bool:$Node"); return }
+    if ($Node -is [System.Collections.IList]) { $Out.Add("$Path = array[$($Node.Count)]"); for ($i = 0; $i -lt $Node.Count; $i++) { ConvertTo-ContractLines $Node[$i] "$Path[$i]" $Out }; return }
+    $Out.Add("$Path = number:$(([decimal]$Node).ToString([System.Globalization.CultureInfo]::InvariantCulture))")
+}
+function Compare-ContractModel($Expected, $Actual) {
+    $e = New-Object System.Collections.Generic.List[string]; ConvertTo-ContractLines $Expected '$' $e
+    $a = New-Object System.Collections.Generic.List[string]; ConvertTo-ContractLines $Actual '$' $a
+    $diff = @(); $n = [Math]::Max($e.Count, $a.Count)
+    for ($i = 0; $i -lt $n -and $diff.Count -lt 3; $i++) {
+        $x = if ($i -lt $e.Count) { $e[$i] } else { '<none>' }; $y = if ($i -lt $a.Count) { $a[$i] } else { '<none>' }
+        if ($x -cne $y) { $diff += "expected '$x', reader '$y'" }
+    }
+    return $diff
+}
+if ($selfCheck) {
+    $rc = @()
+    $sect = [string][char]0x00A7
+    $contractJson = @'
+{
+  "programs": [
+    { "kind": "script", "id": "tests/unit/ci/contract_zeta.ps1", "script": "tests/unit/ci/contract_zeta.ps1",
+      "invocations": [
+        { "runnerKey": "ps1:tests/unit/ci/contract_zeta.ps1", "id": "ps1:tests/unit/ci/contract_zeta.ps1", "arguments": [],
+          "suiteMemberships": [ { "order": 2, "suiteId": "ContractB", "disposition": "scheduled" } ],
+          "executionPolicy": { "perAdapterTimeout": null, "safetyClass": null, "fixedTimeoutSeconds": null },
+          "informationalMemberships": [], "traceability": { "issueRefs": [552, 132, 486] } } ] },
+    { "id": "contract_alpha", "kind": "executable",
+      "artifact": { "fileName": "contract_alpha.exe", "id": "contract_alpha", "classification": null, "buildTargetId": "contract_alpha_target" },
+      "build": { "targets": [ { "properties": { "Standard": "IEEE 802.1Q SECT 8.6.8.4", "Name": "contract_alpha_target", "Output": "contract_alpha.exe", "Enabled": true, "Libs": ["b.lib", "a.lib"] }, "id": "contract_alpha_target" } ] },
+      "invocations": [
+        { "id": "contract_alpha --case TC-B --verbose", "runnerKey": "contract_alpha --case TC-B --verbose", "arguments": ["--case", "TC-B", "--verbose"],
+          "suiteMemberships": [ { "suiteId": "ContractB", "disposition": "scheduled", "order": 1 },
+                                { "suiteId": "ContractA", "disposition": "coverage-gap", "order": 1, "reason": "UNVERIFIED synthetic gap", "spelling": "contract_alpha.exe --case TC-B --verbose" } ],
+          "executionPolicy": { "safetyClass": "ReadOnly", "fixedTimeoutSeconds": null, "perAdapterTimeout": { "Seconds": 1610 } },
+          "informationalMemberships": [ { "setId": "ContractInfo", "order": 1 } ], "traceability": { "issueRefs": [486] } },
+        { "id": "contract_alpha --solo", "runnerKey": "contract_alpha --solo", "arguments": ["--solo"],
+          "suiteMemberships": [ { "suiteId": "ContractA", "disposition": "scheduled", "order": 1 } ],
+          "executionPolicy": { "safetyClass": "Unsafe", "fixedTimeoutSeconds": 300, "perAdapterTimeout": null },
+          "informationalMemberships": [], "traceability": { "issueRefs": [] } } ] }
+  ],
+  "suites": [ { "id": "ContractB", "defaultTimeoutSeconds": 60 }, { "defaultTimeoutSeconds": 900, "id": "ContractA" }, { "id": "ContractAll", "defaultTimeoutSeconds": 60, "derivedFrom": ["ContractB", "ContractA"] } ],
+  "schemaVersion": 1
+}
+'@
+    $contractJson = $contractJson.Replace('SECT', $sect)
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("avb-registry-contract-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllText($tmp, $contractJson, (New-Object System.Text.UTF8Encoding($false)))
+        Add-Type -AssemblyName System.Web.Extensions
+        $jss = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $expected = $jss.DeserializeObject([System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($tmp)))
+        $got = Read-AvbTestRegistry -Path $tmp
+        foreach ($id in $got.Problems.Keys) { foreach ($m in $got.Problems[$id]) { $rc += "valid contract fixture: $id $m" } }
+        if ($null -eq $got.Registry) { $rc += 'valid contract fixture: the reader returned no model' }
+        else {
+            $rc += @(Compare-ContractModel $expected $got.Registry | ForEach-Object { "reader model differs: $_" })
+            # Controls: the comparison sees each defect class in the reader's model, and ignores a key reordering.
+            $controls = @(
+                @{ Name = 'programs[] order'; Mutate = { param($r) $r.programs = @($r.programs[1], $r.programs[0]) } },
+                @{ Name = 'invocations[] order'; Mutate = { param($r) $p = $r.programs[1]; $p.invocations = @($p.invocations[1], $p.invocations[0]) } },
+                @{ Name = 'issueRefs order'; Mutate = { param($r) $t = $r.programs[0].invocations[0].traceability; $t.issueRefs = @($t.issueRefs[2], $t.issueRefs[1], $t.issueRefs[0]) } },
+                @{ Name = 'argument boundaries'; Mutate = { param($r) $v = $r.programs[1].invocations[0]; $v.arguments = @('--case TC-B', '--verbose') } },
+                @{ Name = 'one-element array as scalar'; Mutate = { param($r) $r.programs[1].invocations[1].arguments = '--solo' } },
+                @{ Name = 'empty array as null'; Mutate = { param($r) $r.programs[1].invocations[1].traceability.issueRefs = $null } },
+                @{ Name = 'missing property'; Mutate = { param($r) $r.programs[1].invocations[0].suiteMemberships[1].PSObject.Properties.Remove('reason') } },
+                @{ Name = 'changed value'; Mutate = { param($r) $r.programs[1].invocations[0].executionPolicy.perAdapterTimeout.Seconds = 1611 } }
+            )
+            foreach ($c in $controls) {
+                $m = (Read-AvbTestRegistry -Path $tmp).Registry; & $c.Mutate $m
+                if (@(Compare-ContractModel $expected $m).Count -eq 0) { $rc += "control '$($c.Name)': the comparison did not report the mutated model" }
+            }
+            $m = (Read-AvbTestRegistry -Path $tmp).Registry
+            $reordered = New-Object psobject
+            $rootProps = @($m.PSObject.Properties | ForEach-Object { $_ }); [System.Array]::Reverse($rootProps)
+            foreach ($p in $rootProps) { $reordered | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+            $keyDiff = @(Compare-ContractModel $expected $reordered)
+            if ($keyDiff.Count -gt 0) { $rc += "control 'key order': a reordering of object keys was reported: $($keyDiff[0])" }
+        }
+    } catch { $rc += "reader contract not evaluated: $($_.Exception.Message)" }
+    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
+    Write-Check 'reader-contract' $rc
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
