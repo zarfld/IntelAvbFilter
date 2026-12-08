@@ -116,6 +116,27 @@ $RegistryRead = if ($RegistryPath) { Read-AvbTestRegistry -Path $RegistryPath } 
 $SelectionProblems = @(foreach ($id in $RegistryRead.Problems.Keys) { foreach ($m in $RegistryRead.Problems[$id]) { "${id}: $m" } })
 # Toolchain paths discovered by this script that registry build values reference as ${Name}.
 $BuildTemplateValues = @{ WdkKmDir = $WdkKmDir }
+# Build prerequisites (#486 AC-02 "disabled prerequisites"): a build target declares the toolchain components it needs in
+# its registry build definition (properties.Prerequisites, ids of this table); how a component is found is toolchain logic
+# and stays here.  A check returns Met; an unmet one also the disabled reason (manifest) and the diagnostic printed after
+# the target name; a met one may print a diagnostic.  Evaluated for the selected targets before the build loop (below).
+$BuildPrerequisiteChecks = [ordered]@{
+    'wdk-km-headers' = {
+        if ($WdkKmInclude) { @{ Met = $true; Info = "WDK km path resolved to: $WdkKmInclude" } }
+        else { @{ Met = $false; Reason = "prerequisite missing: WDK km headers not found under $WdkKitsInclude"; Info = "skipped (WDK km headers not found under $WdkKitsInclude)" } }
+    }
+    'npcap-sdk' = {
+        $NpcapSdk = 'C:\npcap-sdk-1.16'
+        if (Test-Path $NpcapSdk) { @{ Met = $true; Info = $null } }
+        else { @{ Met = $false; Reason = "prerequisite missing: Npcap SDK not found at $NpcapSdk"; Info = "skipped (Npcap SDK not found at $NpcapSdk)" } }
+    }
+    'taef-sdk' = {
+        $taefStdHeader = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Testing\Development\inc\WexTestClass.h'
+        $taefEnvHeader = if ($env:TAEF_INCLUDE) { Join-Path $env:TAEF_INCLUDE 'WexTestClass.h' } else { $null }
+        if ((Test-Path $taefStdHeader) -or ($taefEnvHeader -and (Test-Path $taefEnvHeader))) { @{ Met = $true; Info = $null } }
+        else { @{ Met = $false; Reason = 'prerequisite missing: TAEF/WEX SDK not found (TAEF_INCLUDE / WDK Testing component)'; Info = 'skipped (TAEF/WEX SDK not found; set TAEF_INCLUDE env var or install WDK with TAEF Testing component)' } }
+    }
+}
 $RegistryBuildTargets = @()
 if ($SelectionProblems.Count -eq 0) {
     foreach ($p in @($RegistryRead.Registry.programs)) {
@@ -134,6 +155,10 @@ if ($SelectionProblems.Count -eq 0) {
                 $h[$prop.Name] = $v
             }
             if ([string]$h['Name'] -cne [string]$t.id) { $SelectionProblems += "build target '$($t.id)': properties.Name '$($h['Name'])' differs from the target id" }
+            foreach ($req in @($h['Prerequisites'])) {
+                if ($null -eq $req) { continue }
+                if ($req -isnot [string] -or -not $BuildPrerequisiteChecks.Contains($req)) { $SelectionProblems += "build target '$($t.id)': unknown prerequisite '$req' (known: $(@($BuildPrerequisiteChecks.Keys) -join ', '))" }
+            }
             $RegistryBuildTargets += , $h
         }
     }
@@ -467,7 +492,7 @@ if (-not (Test-Path $OutputDir)) {
 }
 
 # Resolve dynamic system-dependent paths in test definitions before building
-# 1. WDK km includes (test_register_constants) - find installed WDK version dynamically
+# 1. WDK km includes (prerequisite wdk-km-headers) - find installed WDK version dynamically
 $WdkKitsInclude = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
 $WdkKmInclude = $null
 if (Test-Path $WdkKitsInclude) {
@@ -477,35 +502,21 @@ if (Test-Path $WdkKitsInclude) {
         Select-Object -First 1 -ExpandProperty FullName
     if ($WdkKmInclude) { $WdkKmInclude = Join-Path $WdkKmInclude 'km' }
 }
-# 2. Patch TestsToBuild entries with discovered/missing paths
+# 2. Evaluate the prerequisites each selected target declares (properties.Prerequisites, $BuildPrerequisiteChecks): an
+#    unmet one disables the target for this run - SKIPPED below, `disabled` with the reason in the manifest.  The WDK km
+#    include path itself reaches the compiler through ${WdkKmDir} (the former name-bound -replace of a hard-coded 8.3 path
+#    matched nothing since edbfc80 put $WdkKmDir into the definition).
 foreach ($t in $TestsToBuild) {
-    if ($t.Name -eq 'test_register_constants') {
-        if ($WdkKmInclude) {
-            # Quote the path in case it contains spaces (e.g. "C:\Program Files (x86)\...")
-            $t.Includes = $t.Includes -replace [regex]::Escape('C:\PROGRA~2\WI3CF2~1\10\Include\100226~1.0\km'), "`"$WdkKmInclude`""
-            Write-Host "INFO: test_register_constants WDK km path resolved to: $WdkKmInclude" -ForegroundColor Cyan
+    foreach ($req in @($t['Prerequisites'])) {
+        if ($null -eq $req) { continue }
+        $check = & $BuildPrerequisiteChecks[$req]
+        if ($check.Met) {
+            if ($check.Info) { Write-Host "INFO: $($t.Name) $($check.Info)" -ForegroundColor Cyan }
         } else {
             $t.Disabled = $true
-            $t.DisabledReason = "prerequisite missing: WDK km headers not found under $WdkKitsInclude"
-            Write-Host "INFO: test_register_constants skipped (WDK km headers not found under $WdkKitsInclude)" -ForegroundColor Yellow
-        }
-    }
-    if ($t.Name -eq 'test_tx_timestamp_retrieval') {
-        $NpcapSdk = 'C:\npcap-sdk-1.16'
-        if (-not (Test-Path $NpcapSdk)) {
-            $t.Disabled = $true
-            $t.DisabledReason = "prerequisite missing: Npcap SDK not found at $NpcapSdk"
-            Write-Host "INFO: test_tx_timestamp_retrieval skipped (Npcap SDK not found at $NpcapSdk)" -ForegroundColor Yellow
-        }
-    }
-    if ($t.Name -eq 'taef_tests') {
-        $taefStdHeader = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Testing\Development\inc\WexTestClass.h'
-        $taefEnvHeader  = if ($env:TAEF_INCLUDE) { Join-Path $env:TAEF_INCLUDE 'WexTestClass.h' } else { $null }
-        $taefAvailable  = (Test-Path $taefStdHeader) -or ($taefEnvHeader -and (Test-Path $taefEnvHeader))
-        if (-not $taefAvailable) {
-            $t.Disabled = $true
-            $t.DisabledReason = 'prerequisite missing: TAEF/WEX SDK not found (TAEF_INCLUDE / WDK Testing component)'
-            Write-Host "INFO: taef_tests skipped (TAEF/WEX SDK not found; set TAEF_INCLUDE env var or install WDK with TAEF Testing component)" -ForegroundColor Yellow
+            $t.DisabledReason = $check.Reason
+            Write-Host "INFO: $($t.Name) $($check.Info)" -ForegroundColor Yellow
+            break   # the first unmet prerequisite names the reason
         }
     }
 }
@@ -628,7 +639,8 @@ foreach ($Test in $TestsToBuild) {
         # Execute nmake with Visual Studio Developer environment
         Push-Location $MakeDir
         try {
-            $isTaef = ($Test.Name -eq 'taef_tests')
+            # A target that declares the taef-sdk prerequisite gets the TAEF include/lib variables its makefile requires.
+            $isTaef = (@($Test['Prerequisites']) -contains 'taef-sdk')
 
             if ($isTaef) {
                 if (-not $env:TAEF_INCLUDE -or $env:TAEF_INCLUDE.Trim().Length -eq 0) {

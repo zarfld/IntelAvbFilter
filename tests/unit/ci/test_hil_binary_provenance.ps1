@@ -118,7 +118,8 @@ foreach ($cfg in 'Debug', 'Release') {
 }
 
 # ---------------------------------------------------------------------------------------------------------
-# Unit: real functions extracted by AST (never executes Build-Tests.ps1 or Run-Tests-CI.ps1)
+# Unit: real functions extracted by AST (never executes Build-Tests.ps1 or Run-Tests-CI.ps1 of this checkout; the
+# isolated-checkout cases TEST-HILPROV-073..075 run a byte copy of Build-Tests.ps1 in a throw-away repository)
 # ---------------------------------------------------------------------------------------------------------
 function Get-FunctionText([string]$Path, [string[]]$Names) {
     $a = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
@@ -372,6 +373,122 @@ if ($fnMissing -eq '') {
         ("ok={0}/{1}/{2}/{3} cp850==cp65001={4} edited:cp850==cp65001={5} content-edit-changes-digest:cp65001={6} cp850={7} {8}{9}" -f
          $gUtf.Ok, $gUtfEdit.Ok, $gOem.Ok, $gOemEdit.Ok, ($gOem.Digest -eq $gUtf.Digest), ($gOemEdit.Digest -eq $gUtfEdit.Digest),
          ($gUtfEdit.Digest -ne $gUtf.Digest), ($gOemEdit.Digest -ne $gOem.Digest), $gUtf.Error, $gOem.Error)
+
+    # #486: the build-input digest must cover every file that decides what Build-Tests.ps1 compiles.  The build
+    # definitions live in tests/Registry.json and reach the compiler only through the shared reader
+    # tools/lib/AvbTestRegistry.ps1, so a change of either one is a change of the build.
+    # Isolated checkout: a throw-away git repository holding byte copies of the real build entry point, its libraries and
+    # the real compiler wrapper (nested repositories stand in for the two submodules; nothing of this checkout is built or
+    # written).  The real Build-Tests.ps1 builds one tiny target and writes the manifest; the runner's real provenance
+    # path (Get-AvbSourceIdentity in local mode -> Read-AvbBuildManifest -> Get-AvbHilProvenanceDecision) then judges
+    # that artifact after exactly one build-effective input changed.  The executable returns VARIANT, so the rebuild shows
+    # that the change reached the compiled binary.  Build-Tests.ps1 takes the machine lock (tools/lib/HilLock.ps1) for
+    # its build unless an ancestor process (the runner) holds it.
+    $I = Join-Path $U 'iso_checkout'
+    foreach ($rel in 'tools\build\Build-Tests.ps1', 'tools\vs_compile.ps1', 'tools\lib\NativeExit.ps1', 'tools\lib\SourceDigest.ps1',
+                     'tools\lib\AvbTestRegistry.ps1', 'tools\lib\HilLock.ps1') {
+        New-Item -ItemType Directory -Path (Split-Path (Join-Path $I $rel) -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $rel) -Destination (Join-Path $I $rel)
+    }
+    New-Item -ItemType Directory -Path (Join-Path $I 'tests\iso') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $I 'tests\iso\iso_variant.c') -Encoding ASCII -Value @('#ifndef VARIANT', '#define VARIANT 0', '#endif', 'int main(void) { return VARIANT; }')
+    Set-Content -LiteralPath (Join-Path $I '.gitignore') -Encoding ASCII -Value @('build/', '*.obj', '*.pdb', '*.ilk', 'external/', 'intel-ethernet-regs/')
+    $isoRegistryTemplate = @'
+{
+  "schemaVersion": 1,
+  "suites": [ { "id": "Unit", "defaultTimeoutSeconds": 60 } ],
+  "programs": [
+    {
+      "id": "iso_variant", "kind": "executable",
+      "artifact": { "id": "iso_variant", "fileName": "iso_variant.exe", "buildTargetId": "iso_variant", "classification": null },
+      "build": { "targets": [ { "id": "iso_variant", "properties": { "Name": "iso_variant", "Type": "cl", "Source": "tests/iso/iso_variant.c", "Output": "iso_variant.exe", "Includes": "@INCLUDES@", "Description": "TEST-HILPROV-073 isolated build target" } } ] },
+      "invocations": [ { "id": "iso_variant", "runnerKey": "iso_variant", "arguments": [],
+                         "suiteMemberships": [ { "suiteId": "Unit", "disposition": "scheduled", "order": 1 } ],
+                         "executionPolicy": { "safetyClass": null, "fixedTimeoutSeconds": null, "perAdapterTimeout": null },
+                         "informationalMemberships": [], "traceability": { "issueRefs": [ 486 ] } } ]
+    }
+  ]
+}
+'@
+    function Write-IsoRegistry([string]$Includes) { Set-Content -LiteralPath (Join-Path $I 'tests\Registry.json') -Encoding ASCII -Value $isoRegistryTemplate.Replace('@INCLUDES@', $Includes) }
+    function Invoke-IsoGit([string]$Dir, [string[]]$GitArgs) {
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { & git -C $Dir -c user.email=t@t -c user.name=t -c core.autocrlf=false @GitArgs 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+    }
+    Write-IsoRegistry ''
+    foreach ($sm in 'external\intel_avb', 'intel-ethernet-regs') {
+        $smDir = Join-Path $I $sm; New-Item -ItemType Directory -Path $smDir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $smDir 'stand-in.txt') -Encoding ASCII -Value 'submodule stand-in'
+        Invoke-IsoGit $smDir @('init', '-q'); Invoke-IsoGit $smDir @('add', '-A'); Invoke-IsoGit $smDir @('commit', '-q', '-m', 'stand-in')
+    }
+    Invoke-IsoGit $I @('init', '-q'); Invoke-IsoGit $I @('add', '-A'); Invoke-IsoGit $I @('commit', '-q', '-m', 'isolated checkout')
+    $isoOut = Join-Path $I 'build\tools\avb_test\x64\Debug'
+    $isoExe = Join-Path $isoOut 'iso_variant.exe'; $isoMan = Join-Path $isoOut 'test-build-manifest.json'
+    function Invoke-IsoBuild {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            Reset-AvbExitCode
+            $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $I 'tools\build\Build-Tests.ps1') -Configuration Debug -TestName iso_variant 2>&1 | ForEach-Object { [string]$_ })
+            $code = Get-AvbExitCode
+        } finally { $ErrorActionPreference = $prevEap }
+        return @{ Exit = $code; Out = ($out -join "`n"); Seconds = $sw.Elapsed.TotalSeconds }
+    }
+    function Get-IsoExitCode([string]$Exe) { Reset-AvbExitCode; & $Exe | Out-Null; return (Get-AvbExitCode) }
+    function Get-IsoDecision([string]$Exe, [string]$Manifest) {
+        # The runner's identity of the isolated checkout, in local mode (outside GitHub Actions).
+        $saveRoot = $script:repoRoot; $saveSb = $script:IsSandbox; $saveGa = $env:GITHUB_ACTIONS
+        try {
+            $script:repoRoot = $I; $script:IsSandbox = $false; Remove-Item Env:GITHUB_ACTIONS -ErrorAction SilentlyContinue
+            $src = Get-AvbSourceIdentity
+        } finally { $script:repoRoot = $saveRoot; $script:IsSandbox = $saveSb; $env:GITHUB_ACTIONS = $saveGa }
+        return (Get-AvbHilProvenanceDecision -ArtifactPath $Exe -Manifest (Read-AvbBuildManifest -Path $Manifest -Configuration 'Debug') -Source $src)
+    }
+    function Show-D($d) { return ("{0} '{1}'" -f $d.Action, $d.Reason) }
+    $why73 = @(); $why74 = @(); $why75 = @()
+    $b1 = Invoke-IsoBuild
+    if ($b1.Exit -ne 0 -or -not (Test-Path -LiteralPath $isoExe) -or -not (Test-Path -LiteralPath $isoMan)) {
+        $why73 = $why74 = $why75 = @("baseline build in the isolated checkout: exit $($b1.Exit), artifact $(Test-Path -LiteralPath $isoExe), manifest $(Test-Path -LiteralPath $isoMan) | $((($b1.Out -split "`n") | Select-Object -Last 12) -join ' | ')")
+    } else {
+        $old = Join-Path $U 'iso_old_artifact'; New-Item -ItemType Directory -Path $old -Force | Out-Null
+        Copy-Item -LiteralPath $isoExe, $isoMan -Destination $old
+        $oldExe = Join-Path $old 'iso_variant.exe'; $oldMan = Join-Path $old 'test-build-manifest.json'
+        $v0 = Get-IsoExitCode $oldExe
+        $d0 = Get-IsoDecision $oldExe $oldMan
+        # Control: the registry build definition (tests/ digest root).
+        Write-IsoRegistry '/DVARIANT=2'; $dReg = Get-IsoDecision $oldExe $oldMan
+        Write-IsoRegistry '';            $dRegBack = Get-IsoDecision $oldExe $oldMan
+        if ($v0 -ne 0 -or $d0.Action -ne 'Run') { $why73 += "baseline: exit code $v0 (expected 0), decision $(Show-D $d0) (expected Run)" }
+        if ($dReg.Action -ne 'Block' -or $dReg.Reason -notmatch 'build inputs changed after') { $why73 += "registry Includes edited after the build: $(Show-D $dReg) (expected Block: build inputs changed)" }
+        if ($dRegBack.Action -ne 'Run') { $why73 += "registry edit reverted: $(Show-D $dRegBack) (expected Run)" }
+        # The one build-effective change under test: the reader hands the build a different definition.
+        $readerPath = Join-Path $I 'tools\lib\AvbTestRegistry.ps1'
+        $readerText = [System.IO.File]::ReadAllText($readerPath)
+        $anchor = '    $result.Registry = $model'
+        $inject = '; foreach ($p in @($model.programs)) { foreach ($t in @($p.build.targets)) { $t.properties.Includes = ([string]$t.properties.Includes + '' /DVARIANT=1'').Trim() } }   # TEST-HILPROV-074'
+        if ($readerText.IndexOf($anchor) -lt 0 -or $readerText.IndexOf($anchor) -ne $readerText.LastIndexOf($anchor)) {
+            $why74 += "reader anchor '$anchor' not found exactly once in tools/lib/AvbTestRegistry.ps1 (test needs repair)"
+        } else {
+            [System.IO.File]::WriteAllText($readerPath, $readerText.Replace($anchor, $anchor + $inject), (New-Object System.Text.UTF8Encoding($false)))
+            $dReader = Get-IsoDecision $oldExe $oldMan
+            if ($dReader.Action -ne 'Block' -or $dReader.Reason -notmatch 'build inputs changed after') { $why74 += "tools/lib/AvbTestRegistry.ps1 edited after the build: $(Show-D $dReader) (expected Block: build inputs changed)" }
+            $b2 = Invoke-IsoBuild
+            if ($b2.Exit -ne 0 -or -not (Test-Path -LiteralPath $isoExe)) {
+                $why75 += "rebuild after the reader change: exit $($b2.Exit) | $((($b2.Out -split "`n") | Select-Object -Last 12) -join ' | ')"
+            } else {
+                $v1 = Get-IsoExitCode $isoExe
+                $dNew = Get-IsoDecision $isoExe $isoMan
+                $dOld = Get-IsoDecision $oldExe $isoMan
+                if ($v1 -ne 1) { $why75 += "fresh artifact exit code $v1 (expected 1: the reader change reaches the compiled binary)" }
+                if ($dNew.Action -ne 'Run') { $why75 += "fresh artifact: $(Show-D $dNew) (expected Run)" }
+                if ($dOld.Action -ne 'Block' -or $dOld.Reason -notmatch 'SHA256 mismatch') { $why75 += "old artifact against the fresh manifest: $(Show-D $dOld) (expected Block: SHA256 mismatch)" }
+            }
+            Write-Host ("  [INFO] isolated checkout: baseline build {0:N1} s, rebuild {1:N1} s" -f $b1.Seconds, $(if ($b2) { $b2.Seconds } else { 0 })) -ForegroundColor DarkGray
+        }
+    }
+    tc_check 'TEST-HILPROV-073-registry-build-definition-change-after-build-blocks-the-old-artifact' ($why73.Count -eq 0) ($why73 -join '; ')
+    tc_check 'TEST-HILPROV-074-registry-reader-change-after-build-blocks-the-old-artifact' ($why74.Count -eq 0) ($why74 -join '; ')
+    tc_check 'TEST-HILPROV-075-rebuild-after-reader-change-runs-the-fresh-artifact-and-blocks-the-old-one' ($why75.Count -eq 0) ($why75 -join '; ')
 }
 
 # ---------------------------------------------------------------------------------------------------------

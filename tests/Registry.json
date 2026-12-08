@@ -430,7 +430,10 @@
               "CompileOnly": true,
               "Includes": "-I intel-ethernet-regs/gen -I include -I \"${WdkKmDir}\"",
               "CompilerFlags": "/c /kernel /WX /D_AMD64_ /DAMD64",
-              "Description": "Verification: Register Constants + Event ID SSOT (TEST-REGS-003, closes #289)"
+              "Description": "Verification: Register Constants + Event ID SSOT (TEST-REGS-003, closes #289)",
+              "Prerequisites": [
+                "wdk-km-headers"
+              ]
             }
           }
         ]
@@ -3147,7 +3150,10 @@
               "Output": "test_tx_timestamp_retrieval.exe",
               "Includes": "-I include -I external/intel_avb/lib -I intel-ethernet-regs/gen -I \"C:\\npcap-sdk-1.16\\Include\"",
               "Libs": "ws2_32.lib wpcap.lib packet.lib /LIBPATH:\"C:\\npcap-sdk-1.16\\Lib\\x64\"",
-              "Description": "Integration: TX Timestamp Retrieval IOCTL with Npcap Packet Injection (Verifies #35 REQ-F-IOCTL-TS-001)"
+              "Description": "Integration: TX Timestamp Retrieval IOCTL with Npcap Packet Injection (Verifies #35 REQ-F-IOCTL-TS-001)",
+              "Prerequisites": [
+                "npcap-sdk"
+              ]
             }
           }
         ]
@@ -4036,7 +4042,10 @@
               "Name": "taef_tests",
               "Type": "nmake",
               "Makefile": "tests/taef/Makefile.mak",
-              "Description": "TAEF Test Suite (nmake)"
+              "Description": "TAEF Test Suite (nmake)",
+              "Prerequisites": [
+                "taef-sdk"
+              ]
             }
           }
         ]

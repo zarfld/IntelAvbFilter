@@ -218,8 +218,98 @@ try {
     }
     if ($why7.Count) { $why7 += "output: $((@($r7.Lines) | Select-Object -Last 6) -join ' | ')" }
     tc_check 'TEST-COMPLETE-007-invalid-registry-is-refused-before-any-compiler-call' ($why7.Count -eq 0) ($why7 -join '; ')
+
+    # 008: which toolchain component a build target needs is build definition (#486 AC-02 "disabled prerequisites"): the
+    #      target declares it in its registry build definition (properties.Prerequisites) and Build-Tests.ps1 evaluates
+    #      the declaration whatever the target is called; how a component is found stays in the script.
+    #      Isolated checkout: byte copies of the build entry point and its libraries in a temporary directory (its build
+    #      output and manifest stay there).  ProgramFiles(x86) of the build process names an empty directory and
+    #      TAEF_INCLUDE is unset, so the WDK km headers and the TAEF SDK are missing; the Npcap SDK location is fixed in the
+    #      script (C:\npcap-sdk-1.16), so its expected outcome follows this machine.  Three targets with new names declare
+    #      one prerequisite each; one target carries the name of a former name-bound check and declares none.  Every
+    #      source is missing, so no compiler runs: a skipped target is disabled, an enabled one fails before the compiler.
+    $why8 = @()
+    $iso8 = Join-Path ([System.IO.Path]::GetTempPath()) ("avb-prereq-isolated-{0}-{1}" -f $PID, [guid]::NewGuid().ToString('N'))
+    $script:IsolatedRegistries += $iso8
+    foreach ($rel in 'tools\build\Build-Tests.ps1', 'tools\vs_compile.ps1', 'tools\lib\NativeExit.ps1', 'tools\lib\SourceDigest.ps1',
+                     'tools\lib\AvbTestRegistry.ps1', 'tools\lib\HilLock.ps1') {
+        New-Item -ItemType Directory -Path (Split-Path (Join-Path $iso8 $rel) -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $rel) -Destination (Join-Path $iso8 $rel)
+    }
+    function New-IsoProgram([string]$Id, [int]$Order, [string]$Prerequisite) {
+        $props = [ordered]@{ Name = $Id; Type = 'cl'; Source = "tests/iso/$Id.c"; Output = "$Id.exe"; Description = 'TEST-COMPLETE-008 isolated build target' }
+        if ($Prerequisite) { $props['Prerequisites'] = @($Prerequisite) }
+        return [ordered]@{ id = $Id; kind = 'executable'; artifact = [ordered]@{ id = $Id; fileName = "$Id.exe"; buildTargetId = $Id; classification = $null }
+            build = [ordered]@{ targets = @([ordered]@{ id = $Id; properties = $props }) }
+            invocations = @([ordered]@{ id = $Id; runnerKey = $Id; arguments = @(); suiteMemberships = @([ordered]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = $Order })
+                executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }) }
+    }
+    $model8 = [ordered]@{ schemaVersion = 1; suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 })
+        programs = @((New-IsoProgram 'iso_tool_km' 1 'wdk-km-headers'), (New-IsoProgram 'iso_tool_taef' 2 'taef-sdk'), (New-IsoProgram 'iso_tool_pcap' 3 'npcap-sdk'), (New-IsoProgram 'test_register_constants' 4 '')) }
+    New-Item -ItemType Directory -Path (Join-Path $iso8 'tests') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $iso8 'tests\Registry.json'), (ConvertTo-Json -InputObject $model8 -Depth 40), (New-Object System.Text.UTF8Encoding($false)))
+    $read8 = Read-AvbTestRegistry -Path (Join-Path $iso8 'tests\Registry.json')
+    $fakePf86 = Join-Path $iso8 'empty-program-files-x86'; New-Item -ItemType Directory -Path $fakePf86 -Force | Out-Null
+    $fakeKits = Join-Path $fakePf86 'Windows Kits\10\Include'
+    $npcapSdk = 'C:\npcap-sdk-1.16'; $npcapPresent = Test-Path $npcapSdk
+    if (@(Get-ProblemList $read8).Count) { $why8 += "setup: the isolated registry is not valid: $((Get-ProblemList $read8) -join '; ')" }
+    else {
+        $savePf86 = ${env:ProgramFiles(x86)}; $saveTaef = $env:TAEF_INCLUDE
+        try {
+            ${env:ProgramFiles(x86)} = $fakePf86; Remove-Item Env:TAEF_INCLUDE -ErrorAction SilentlyContinue
+            $ErrorActionPreference = 'Continue'
+            $lines8 = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $iso8 'tools\build\Build-Tests.ps1') -Configuration Debug 2>&1 | ForEach-Object { [string]$_ })
+            $exit8 = $LASTEXITCODE
+        } finally { ${env:ProgramFiles(x86)} = $savePf86; $env:TAEF_INCLUDE = $saveTaef; $ErrorActionPreference = 'Stop' }
+        $manifest8 = Join-Path $iso8 'build\tools\avb_test\x64\Debug\test-build-manifest.json'
+        $entries8 = @{}
+        if (Test-Path -LiteralPath $manifest8) { foreach ($e in @((Get-Content -LiteralPath $manifest8 -Raw | ConvertFrom-Json).entries)) { $entries8[[string]$e.name] = $e } }
+        else { $why8 += "no manifest written ($manifest8)" }
+        $reasonKm = "prerequisite missing: WDK km headers not found under $fakeKits"
+        $reasonTaef = 'prerequisite missing: TAEF/WEX SDK not found (TAEF_INCLUDE / WDK Testing component)'
+        $reasonPcap = "prerequisite missing: Npcap SDK not found at $npcapSdk"
+        # name -> expected skip line ($null: none) and manifest (enabled, prerequisites, status, reason pattern)
+        $expect8 = [ordered]@{
+            'iso_tool_km'   = @{ Info = "INFO: iso_tool_km skipped (WDK km headers not found under $fakeKits)"; Enabled = $false; Prereq = $reasonKm; Status = 'disabled'; Reason = [regex]::Escape($reasonKm) }
+            'iso_tool_taef' = @{ Info = 'INFO: iso_tool_taef skipped (TAEF/WEX SDK not found; set TAEF_INCLUDE env var or install WDK with TAEF Testing component)'; Enabled = $false; Prereq = $reasonTaef; Status = 'disabled'; Reason = [regex]::Escape($reasonTaef) }
+            'iso_tool_pcap' = $(if ($npcapPresent) { @{ Info = $null; Enabled = $true; Prereq = ''; Status = 'failed'; Reason = '^source file not found: .*\(compiler not invoked\)$' } }
+                                else { @{ Info = "INFO: iso_tool_pcap skipped (Npcap SDK not found at $npcapSdk)"; Enabled = $false; Prereq = $reasonPcap; Status = 'disabled'; Reason = [regex]::Escape($reasonPcap) } })
+            'test_register_constants' = @{ Info = $null; Enabled = $true; Prereq = ''; Status = 'failed'; Reason = '^source file not found: .*\(compiler not invoked\)$' }
+        }
+        foreach ($n in $expect8.Keys) {
+            $x = $expect8[$n]
+            $infoLines = @($lines8 | Where-Object { $_ -like "INFO: $n *" })
+            if ($x.Info) { if (@($infoLines | Where-Object { $_ -ceq $x.Info }).Count -ne 1) { $why8 += "${n}: skip diagnostic '$($x.Info)' not printed once (INFO lines: [$($infoLines -join ' | ')])" } }
+            elseif ($infoLines.Count) { $why8 += "${n}: unexpected prerequisite diagnostic [$($infoLines -join ' | ')]" }
+            if (-not $entries8.ContainsKey($n)) { $why8 += "${n}: no manifest entry"; continue }
+            $e = $entries8[$n]
+            if ($e.enabled -ne $x.Enabled -or [string]$e.prerequisites -cne $x.Prereq -or [string]$e.status -cne $x.Status -or [string]$e.reason -cnotmatch $x.Reason) {
+                $why8 += "${n}: manifest enabled=$($e.enabled) prerequisites='$($e.prerequisites)' status=$($e.status) reason='$($e.reason)' (expected enabled=$($x.Enabled) prerequisites='$($x.Prereq)' status=$($x.Status) reason ~ $($x.Reason))"
+            }
+        }
+        $skipped8 = @($lines8 | Where-Object { $_ -match 'SKIPPED: Test is disabled \(needs repair\)' }).Count
+        $disabled8 = @($expect8.Values | Where-Object { -not $_.Enabled }).Count
+        if ($skipped8 -ne $disabled8) { $why8 += "build loop printed $skipped8 'SKIPPED: Test is disabled' lines, expected $disabled8" }
+        if ($exit8 -ne 1) { $why8 += "exit $exit8, expected 1 (the enabled targets fail on their missing sources)" }
+        if ($why8.Count) { $why8 += "output: $((@($lines8) | Where-Object { $_ -match 'INFO:|SKIPPED|FAILED|ERROR|BLOCKED' }) -join ' | ')" }
+    }
+    tc_check 'TEST-COMPLETE-008-declared-build-prerequisite-is-evaluated-whatever-the-target-name' ($why8.Count -eq 0) ($why8 -join '; ')
+
+    # 009: a prerequisite the build script cannot evaluate is a registry finding, refused before the lock and the compiler.
+    $why9 = @()
+    $unk = Read-AvbTestRegistry
+    $t9 = @(@($unk.Registry.programs | Where-Object { [string]$_.kind -ceq 'executable' })[0].build.targets)[0]
+    $t9.properties | Add-Member -NotePropertyName Prerequisites -NotePropertyValue @('no-such-component') -Force
+    $r9 = Invoke-BuildTests @('-RegistryPath', (Write-IsolatedRegistry $unk.Registry), '-ListOnly')
+    $out9 = @($r9.Lines) -join "`n"
+    if ($r9.Exit -ne 1) { $why9 += "exit $($r9.Exit), expected 1" }
+    if ($out9 -notmatch '\[BLOCKED\] Build-Tests:') { $why9 += 'no [BLOCKED] Build-Tests line' }
+    if ($out9 -notmatch [regex]::Escape("build target '$($t9.id)': unknown prerequisite 'no-such-component'")) { $why9 += "the finding (unknown prerequisite of '$($t9.id)') is not reported" }
+    if ($out9 -match '\[BUILD-SELECTION\]|Machine lock held|Locating Visual Studio') { $why9 += 'the selection or the build went on' }
+    if ($why9.Count) { $why9 += "output: $((@($r9.Lines) | Select-Object -Last 6) -join ' | ')" }
+    tc_check 'TEST-COMPLETE-009-unknown-build-prerequisite-is-refused-before-the-build' ($why9.Count -eq 0) ($why9 -join '; ')
 } finally {
-    foreach ($p in $IsolatedRegistries) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    foreach ($p in $IsolatedRegistries) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ""

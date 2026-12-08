@@ -9,8 +9,12 @@
 # Inputs (relative to the repository root): tracked AND untracked-not-ignored files under $AvbBuildInputRoots, plus
 # each submodule's HEAD and its tracked/untracked-not-ignored files.  File contents are hashed with `git hash-object`
 # (the same clean/line-ending filters git applies), so the digest does not depend on checkout line endings.
+# The build definitions are tests/Registry.json (under tests) read through tools/lib/AvbTestRegistry.ps1 (#486): the
+# reader decides what Build-Tests.ps1 compiles, so it is a build input like the build script itself
+# (tests/unit/ci/test_hil_binary_provenance.ps1 TEST-HILPROV-073..075).  Libraries that only lock, report exit codes or
+# compute this digest do not shape a compiler command and are not inputs.
 
-$AvbBuildInputRoots      = @('include', 'src', 'devices', 'tests', 'tools/build/Build-Tests.ps1', 'tools/vs_compile.ps1')
+$AvbBuildInputRoots      = @('include', 'src', 'devices', 'tests', 'tools/build/Build-Tests.ps1', 'tools/vs_compile.ps1', 'tools/lib/AvbTestRegistry.ps1')
 $AvbBuildInputSubmodules = @('external/intel_avb', 'intel-ethernet-regs')
 
 # File names are read with core.quotepath=on: git then prints every path holding a byte outside printable ASCII as a
