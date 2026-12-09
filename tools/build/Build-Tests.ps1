@@ -20,7 +20,10 @@
     the programs the suite schedules, each once.  Not together with -TestName.
 
 .PARAMETER RegistryPath
-    Optional: the test registry to read (default: tests/Registry.json).  For offline tests with an isolated registry.
+    Optional, only together with -ListOnly: the test registry to read (default: tests/Registry.json).  For offline
+    selection tests with an isolated registry.  A real build reads only tests/Registry.json of this checkout - the file
+    the manifest's build-input digest attests - so -RegistryPath without -ListOnly is refused before the machine lock and
+    any compiler call (PR #551 review r4854548051).
 
 .PARAMETER ListOnly
     Print the resolved build selection and exit 0: no machine lock, no compiler, no manifest.
@@ -69,7 +72,7 @@ param(
     [Parameter(Mandatory=$false)]
     [string]$Suite,
 
-    # Registry file to read instead of tests/Registry.json (offline tests).
+    # Registry file to read instead of tests/Registry.json; only with -ListOnly (offline selection tests).
     [Parameter(Mandatory=$false)]
     [string]$RegistryPath,
 
@@ -112,6 +115,13 @@ if ($WdkKmDir) {
 # registry, an unresolvable value or an invalid selection stops the run here - before the machine lock, the diagnostic
 # tools, any compiler and the manifest.
 . (Join-Path $PSScriptRoot '..\lib\AvbTestRegistry.ps1')
+# The manifest attests the canonical checkout (revision, dirty flag, build-input digest of the tracked tests/Registry.json);
+# a build from another registry file would produce artifacts that record does not describe.  -RegistryPath is therefore
+# a selection-listing input only.
+if ($RegistryPath -and -not $ListOnly) {
+    Write-Host "[BLOCKED] Build-Tests: -RegistryPath '$RegistryPath' is accepted with -ListOnly only; a real build reads tests/Registry.json of this checkout, the registry its manifest attests.  Nothing was built." -ForegroundColor Red
+    exit 1
+}
 $RegistryRead = if ($RegistryPath) { Read-AvbTestRegistry -Path $RegistryPath } else { Read-AvbTestRegistry }
 $SelectionProblems = @(foreach ($id in $RegistryRead.Problems.Keys) { foreach ($m in $RegistryRead.Problems[$id]) { "${id}: $m" } })
 # Toolchain paths discovered by this script that registry build values reference as ${Name}.

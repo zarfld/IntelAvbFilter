@@ -152,6 +152,26 @@ function Write-IsolatedRegistry($Model) {
     $script:IsolatedRegistries += $p
     return $p
 }
+# Isolated checkout for a real build call: byte copies of the build entry point and its libraries in a temporary directory
+# and the given model as its canonical tests/Registry.json (its build output and manifest stay there).  A real build reads
+# only that registry; an external registry file (-RegistryPath) is accepted with -ListOnly only (PR #551 review r4854548051).
+function New-IsolatedBuildCheckout([string]$Name, $Model) {
+    $iso = Join-Path ([System.IO.Path]::GetTempPath()) ("{0}-{1}-{2}" -f $Name, $PID, [guid]::NewGuid().ToString('N'))
+    $script:IsolatedRegistries += $iso
+    foreach ($rel in 'tools\build\Build-Tests.ps1', 'tools\vs_compile.ps1', 'tools\lib\NativeExit.ps1', 'tools\lib\SourceDigest.ps1',
+                     'tools\lib\AvbTestRegistry.ps1', 'tools\lib\HilLock.ps1') {
+        New-Item -ItemType Directory -Path (Split-Path (Join-Path $iso $rel) -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $rel) -Destination (Join-Path $iso $rel)
+    }
+    New-Item -ItemType Directory -Path (Join-Path $iso 'tests') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $iso 'tests\Registry.json'), (ConvertTo-Json -InputObject $Model -Depth 40), (New-Object System.Text.UTF8Encoding($false)))
+    return $iso
+}
+function Invoke-IsolatedBuild([string]$Checkout, [string[]]$BuildArgs) {
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $Checkout 'tools\build\Build-Tests.ps1') @BuildArgs 2>&1 | ForEach-Object { [string]$_ })
+    return [pscustomobject]@{ Args = ($BuildArgs -join ' '); Exit = $LASTEXITCODE; Lines = $lines }
+}
 $IsolatedRegistries = @()
 try {
     # Isolated registry: program X's scheduled memberships move from suite A to suite B.  B is the first plain suite in
@@ -204,13 +224,14 @@ try {
     tc_check 'TEST-COMPLETE-006-every-declared-suite-and-the-full-build-select-each-scheduled-target-once' ($why6.Count -eq 0 -and $why5.Count -eq 0) ($(if ($why5.Count) { 'not evaluated: 005 failed' } else { $why6 -join '; ' }))
 
     # 007: an invalid registry is refused before the machine lock, the toolchain and any compiler call, with the finding.
-    #      The nonexistent -TestName keeps a script that ignores the registry from building anything.
+    #      The nonexistent -TestName keeps a script that ignores the registry from building anything.  A real build call:
+    #      the invalid registry is the canonical tests/Registry.json of an isolated checkout.
     $why7 = @()
     $bad = Read-AvbTestRegistry
     $v0 = @(@($bad.Registry.programs | Where-Object { [string]$_.kind -ceq 'executable' })[0].invocations)[0]
     $v0.suiteMemberships = @(@($v0.suiteMemberships) + [pscustomobject]@{ suiteId = 'UndeclaredSuite'; disposition = 'scheduled'; order = 1 })
-    $badPath = Write-IsolatedRegistry $bad.Registry
-    $r7 = Invoke-BuildTests @('-RegistryPath', $badPath, '-TestName', 'registry-guard-not-a-build-target')
+    $iso7 = New-IsolatedBuildCheckout 'avb-invalid-registry' $bad.Registry
+    $r7 = Invoke-IsolatedBuild $iso7 @('-TestName', 'registry-guard-not-a-build-target')
     $out7 = @($r7.Lines) -join "`n"
     if ($r7.Exit -ne 1) { $why7 += "exit $($r7.Exit), expected 1" }
     if ($out7 -notmatch '\[BLOCKED\] Build-Tests:') { $why7 += 'no [BLOCKED] Build-Tests line' }
@@ -387,6 +408,43 @@ try {
         if ($why11.Count) { $why11 += "output: $((@($lines11) | Where-Object { $_ -match 'Building|Command:|FAIL|ERROR|SKIP|BLOCKED|Visual Studio|intel_avb_diagnostics' }) -join ' | ')" }
     }
     tc_check 'TEST-COMPLETE-011-diagnostic-tool-is-built-once-from-its-registry-definition-and-recorded' ($why11.Count -eq 0) ($why11 -join '; ')
+
+    # 012 (PR #551 review r4854548051): the build manifest attests the canonical checkout (its build-input digest); an external
+    #      registry file must not drive a real build.  Isolated checkout whose canonical registry builds iso_variant with
+    #      Includes /DVARIANT=4 (the binary returns 4); an external registry file differs only in /DVARIANT=5.
+    #      (b) the real build from the canonical registry: exit 0, the artifact returns 4, its manifest entry is built with
+    #          the artifact's SHA-256;
+    #      (a) the same call with -RegistryPath <external file>: refused before the machine lock, the toolchain and the
+    #          compiler, naming -ListOnly; the artifact and the manifest of (b) are unchanged.
+    $why12 = @()
+    $p12 = New-IsoProgram 'iso_variant' 1 ''
+    $p12.build.targets[0].properties['Includes'] = '/DVARIANT=4'
+    $m12 = [ordered]@{ schemaVersion = 1; suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }); programs = @($p12) }
+    $iso12 = New-IsolatedBuildCheckout 'avb-registrypath' $m12
+    New-Item -ItemType Directory -Path (Join-Path $iso12 'tests\iso') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $iso12 'tests\iso\iso_variant.c') -Encoding ASCII -Value @('#ifndef VARIANT', '#define VARIANT 0', '#endif', 'int main(void) { return VARIANT; }')
+    $p12.build.targets[0].properties['Includes'] = '/DVARIANT=5'
+    $ext12 = Write-IsolatedRegistry $m12
+    $exe12 = Join-Path $iso12 'build\tools\avb_test\x64\Debug\iso_variant.exe'
+    $man12 = Join-Path $iso12 'build\tools\avb_test\x64\Debug\test-build-manifest.json'
+    $run12 = { if (Test-Path -LiteralPath $exe12) { $ErrorActionPreference = 'Continue'; & $exe12 | Out-Null; $LASTEXITCODE } else { '<none>' } }
+    $hash12 = { param($f) if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash } else { '<none>' } }
+    $rb = Invoke-IsolatedBuild $iso12 @('-Configuration', 'Debug', '-TestName', 'iso_variant')
+    $codeB = & $run12; $exeB = & $hash12 $exe12; $manB = & $hash12 $man12
+    if ($rb.Exit -ne 0) { $why12 += "(b) canonical build exit $($rb.Exit) (expected 0): $((@($rb.Lines) | Where-Object { $_ -match 'FAIL|ERROR|BLOCKED' }) -join ' | ')" }
+    if ([string]$codeB -ne '4') { $why12 += "(b) the artifact returns $codeB, not 4 (canonical /DVARIANT=4)" }
+    $eB = @(if (Test-Path -LiteralPath $man12) { (Get-Content -LiteralPath $man12 -Raw | ConvertFrom-Json).entries | Where-Object { $_.name -ceq 'iso_variant' } })
+    if ($eB.Count -ne 1 -or [string]$eB[0].status -cne 'built' -or [string]$eB[0].sha256 -cne $exeB) { $why12 += "(b) manifest entry iso_variant: $(if ($eB.Count) { "status $($eB[0].status), sha256 $($eB[0].sha256)" } else { 'missing' }) (expected built, $exeB)" }
+    $ra = Invoke-IsolatedBuild $iso12 @('-RegistryPath', $ext12, '-Configuration', 'Debug', '-TestName', 'iso_variant')
+    $outA = @($ra.Lines) -join "`n"
+    if ($ra.Exit -ne 1) { $why12 += "(a) -RegistryPath real build exit $($ra.Exit), expected 1" }
+    if ($outA -notmatch '\[BLOCKED\] Build-Tests:[^\r\n]*-RegistryPath[^\r\n]*-ListOnly') { $why12 += '(a) no [BLOCKED] Build-Tests line naming -RegistryPath and -ListOnly' }
+    foreach ($late in 'Machine lock held', 'Locating Visual Studio', 'Building: ') { if ($outA -match [regex]::Escape($late)) { $why12 += "(a) reached '$late' before refusing" } }
+    $codeA = & $run12
+    if ((& $hash12 $exe12) -cne $exeB -or [string]$codeA -ne '4') { $why12 += "(a) the artifact changed (returns $codeA; SHA-256 $(& $hash12 $exe12), was $exeB)" }
+    if ((& $hash12 $man12) -cne $manB) { $why12 += '(a) the manifest changed' }
+    if ($why12.Count) { $why12 += "(a) output: $((@($ra.Lines) | Where-Object { $_ -match 'Building|Command:|FAIL|ERROR|BLOCKED|MANIFEST' } | Select-Object -First 8) -join ' | ')" }
+    tc_check 'TEST-COMPLETE-012-real-build-reads-only-the-canonical-registry-external-registry-is-list-only' ($why12.Count -eq 0) ($why12 -join '; ')
 } finally {
     foreach ($p in $IsolatedRegistries) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
 }
