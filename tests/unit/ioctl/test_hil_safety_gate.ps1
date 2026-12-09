@@ -42,34 +42,24 @@ function Get-RunnerList([string]$name) {
 }
 $hwLists = [ordered]@{}
 # The only hardware suites (Q 2026-11-03): HardwareUnit and HardwareIntegration.
-foreach ($n in 'HardwareUnitTests', 'HardwareIntegrationTests') { $hwLists[$n] = Get-RunnerList $n }
+# Suite entries from tests/Registry.json through the shared reader and its suite selection (#486, ADR #552), keyed by the
+# former list names the checks below use as labels.
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$SuiteRegistryRead = Read-AvbTestRegistry
+$suiteRegProblems = @(foreach ($k in @($SuiteRegistryRead.Problems.Keys)) { foreach ($m in @($SuiteRegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($suiteRegProblems.Count) { Write-Host "[FAIL] TEST-HILGATE: test registry $($SuiteRegistryRead.Path) is invalid: $($suiteRegProblems -join '; ')" -ForegroundColor Red; exit 1 }
+$SuiteSel = [ordered]@{}
+foreach ($s in 'HardwareUnit', 'HardwareIntegration') { $SuiteSel[$s] = Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite $s; $hwLists["${s}Tests"] = @($SuiteSel[$s].Scheduled) }
 $hwEntries = @($hwLists.Values | ForEach-Object { $_ } | Sort-Object -Unique)
 # Attended-only HardwareIntegration entries (decision A 2026-10-21; moved from the former HardwareMutation lane
-# 2026-11-03): executed outside GitHub Actions, a failing NOT EXECUTED blocker under it.  Keys from the AST.
-$attendedOnly = @()
-$aoAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                        $x.Left.VariablePath.UserPath -eq 'HardwareIntegrationAttendedOnly' }, $true) | Select-Object -First 1
-if ($null -ne $aoAst) { $aoHt = $aoAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true); $attendedOnly = @($aoHt.KeyValuePairs | ForEach-Object { $_.Item1.Value }) }
+# 2026-11-03): executed outside GitHub Actions, a failing NOT EXECUTED blocker under it.  Registry attended-only memberships.
+$attendedOnly = @($SuiteSel['HardwareIntegration'].AttendedOnly.Keys)
 $hwEntries = @(@($hwEntries) + @($attendedOnly) | Sort-Object -Unique)
 
-# Declared automatic-HIL coverage gaps: suite -> ordered entry -> reason (keys and values from the AST).
-function Get-RunnerGapTable([string]$name) {
-    $as = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq $name }, $true) | Select-Object -First 1
-    $t = [ordered]@{}
-    if ($null -eq $as) { return $null }
-    $h = $as.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    foreach ($kv in $h.KeyValuePairs) {
-        $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)
-        $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' }
-    }
-    return $t
-}
+# Declared automatic-HIL coverage gaps: suite -> ordered entry -> reason (registry coverage-gap memberships).
 $autoSuites = [ordered]@{ HardwareUnit = 'HardwareUnitTests'; HardwareIntegration = 'HardwareIntegrationTests' }
 $gapTables = [ordered]@{}
-foreach ($s in $autoSuites.Keys) { $gapTables[$s] = Get-RunnerGapTable "${s}CoverageGaps" }
+foreach ($s in $autoSuites.Keys) { $gapTables[$s] = $SuiteSel[$s].CoverageGaps }
 $gapEntries = @($gapTables.Values | Where-Object { $null -ne $_ } | ForEach-Object { @($_.Keys) } | Sort-Object -Unique)
 
 $registry = @{}
@@ -459,7 +449,7 @@ $tsnNotRun = @(foreach ($k in @($registry.Keys)) {
 })
 tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-without-hold' ($tsnNotRun.Count -eq 0) ("SETUP_TAS/FP/PTM in source but not dispatched: {0}" -f ($tsnNotRun -join ', '))
 # 095: this test's own per-test timeout (Q 2026-10-29: test-specific, measured budget, no issue-level requirement; 750 s
-#      since #458 round 2: 484 s standalone + 48 %)
+#      since #458 round 2: 484 s standalone + 48 %; 1200 s since Q 2026-12-09, #486: per-runner registry validation)
 #      is selected for this entry only - every other Unit entry keeps the suite timeout and the global Unit default
 #      stays 60 s.  Offline: the runner's table and its Get-AvbTestTimeoutSeconds, from its syntax tree.
 #      Q 2026-11-20 (#493 / PR #494): test_ci_driver_deploy.ps1 receives 180 s; a larger suite timeout is never lowered;
@@ -477,19 +467,19 @@ else {
         # #493 / PR #494: the deployment-orchestration test's own measured budget, and a larger suite timeout never lowered.
         'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_ci_driver_deploy.ps1" -SuiteSeconds 60' + "`n" +
         'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_ci_driver_deploy.ps1" -SuiteSeconds 300' + "`n" +
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 900'))
+        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 1500'))
     $toVals = @(& $toCheck)
-    if ($toVals.Count -ne 5 -or [int]$toVals[0] -ne 750) { $toBad += "test_hil_safety_gate.ps1 selects $($toVals[0]) s, expected 750 s" }
+    if ($toVals.Count -ne 5 -or [int]$toVals[0] -ne 1200) { $toBad += "test_hil_safety_gate.ps1 selects $($toVals[0]) s, expected 1200 s" }
     if ($toVals.Count -ne 5 -or [int]$toVals[1] -ne 60) { $toBad += "another Unit entry selects $($toVals[1]) s, expected the 60 s suite timeout" }
     if ($toVals.Count -ne 5 -or [int]$toVals[2] -ne 180) { $toBad += "test_ci_driver_deploy.ps1 selects $($toVals[2]) s with the 60 s Unit default, expected 180 s" }
     if ($toVals.Count -ne 5 -or [int]$toVals[3] -ne 300) { $toBad += "a 300 s suite timeout was lowered to $($toVals[3]) s for test_ci_driver_deploy.ps1" }
-    if ($toVals.Count -ne 5 -or [int]$toVals[4] -ne 900) { $toBad += "a 900 s suite timeout was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
+    if ($toVals.Count -ne 5 -or [int]$toVals[4] -ne 1500) { $toBad += "a 1500 s suite timeout (above its 1200 s) was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
     # Every other budget is unchanged and nothing is added or removed silently: snapshots of BOTH tables
     # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).  #458 / PR #542 review
     # r4775645368: the five test_tas_isolated_arm entries moved from the fixed table to the per-adapter table (TEST-HILGATE-098).
     $toWant = [ordered]@{
         'test_atdecc_aen_protocol' = 420
-        'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 750; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
+        'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1200; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
     }
     $toHave = [ordered]@{}
     foreach ($kv in @($toAsg.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs)) { $toHave[[string]$kv.Item1.Value] = $kv.Item2.Extent.Text }
@@ -687,7 +677,7 @@ $o
     $hwant = [ordered]@{ '1' = 1610; '2' = 3220; '3' = 4830; '8' = 12880; '0' = 1610; '-1' = 1610 }
     foreach ($n in $hwant.Keys) { if ([int]$pa["hc@$n"] -ne [int]$hwant[$n]) { $paBad += "test_tas_activate --phc-hold-control with $n enumerated adapter(s) under a 600 s suite: $($pa["hc@$n"]) s, expected $($hwant[$n]) s" } }
     if ([int]$pa['atdecc@9'] -ne 420) { $paBad += "test_atdecc_aen_protocol depends on the adapter count ($($pa['atdecc@9']) s)" }
-    if ([int]$pa['gate@9'] -ne 750) { $paBad += "test_hil_safety_gate.ps1 depends on the adapter count ($($pa['gate@9']) s)" }
+    if ([int]$pa['gate@9'] -ne 1200) { $paBad += "test_hil_safety_gate.ps1 depends on the adapter count ($($pa['gate@9']) s)" }
     if ([int]$pa['other@9'] -ne 300) { $paBad += "an unlisted entry depends on the adapter count ($($pa['other@9']) s)" }
     $runnerText = [System.IO.File]::ReadAllText($RunCIPath)
     if ($runnerText -notmatch '\$enumeratedAdapters\s*=\s*if\s*\(\s*\$script:HilBaseline\s+-and\s+\$script:HilBaseline\.ClockOk\s*\)\s*\{\s*@\(\$script:HilBaseline\.Clock\)\.Count\s*\}\s*else\s*\{\s*-1\s*\}' -or
@@ -744,6 +734,11 @@ Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $Tree 'too
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $Tree 'tools\lib\SourceDigest.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $Tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $Tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (D1)
+# Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
+# valid registry, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1')
+New-Item -ItemType Directory -Path (Join-Path $Tree 'tests') -Force | Out-Null
+Copy-Item (Join-Path $RepoRoot 'tests\Registry.json') (Join-Path $Tree 'tests\Registry.json')
 @'
 function Get-AvbLifecycleSnapshot { return $null }
 function Write-LifecycleDiff { param($Before, $After, $Label) return $false }
@@ -1037,8 +1032,8 @@ New-Item -ItemType Directory -Path (Split-Path $repoPs) -Force | Out-Null
 Set-Content -LiteralPath $repoPs -Value "Add-Content -LiteralPath '$($RanLog.Replace("'", "''"))' -Value 'RAN repo-script'; exit 0" -Encoding UTF8
 $rG3 = Invoke-Sandbox 'runG3' @('intel_avb_diagnostics', ('ps1:' + $repoPs.Replace('\', '/')), $tRo) -Suite 'Unit'
 $g3Bad = @()
-if ($rG3.Out -notmatch '\[BLOCKED\] TC-SAFETY-GATE-001: intel_avb_diagnostics: not registered in the UnitTests / IntegrationTests lists') { $g3Bad += 'unregistered binary not refused by the registration rule' }
-if ($rG3.Out -notmatch '\[BLOCKED\] TC-SAFETY-GATE-001: ps1:\S*test_sbfake_unregistered_repo\.ps1: not registered in the UnitTests / IntegrationTests lists') { $g3Bad += 'unregistered repository script not refused by the registration rule' }
+if ($rG3.Out -notmatch '\[BLOCKED\] TC-SAFETY-GATE-001: intel_avb_diagnostics: not registered in a hardware-independent suite of tests/Registry\.json') { $g3Bad += 'unregistered binary not refused by the registration rule' }
+if ($rG3.Out -notmatch '\[BLOCKED\] TC-SAFETY-GATE-001: ps1:\S*test_sbfake_unregistered_repo\.ps1: not registered in a hardware-independent suite of tests/Registry\.json') { $g3Bad += 'unregistered repository script not refused by the registration rule' }
 if (@($rG3.Ran | Where-Object { $_ -match 'repo-script' }).Count -ne 0) { $g3Bad += 'repository script executed' }
 if ((Get-RanCount $rG3 '^RAN test_sbfake_ro ') -ne 1) { $g3Bad += 'external fixture no longer runs in Unit' }
 if ($rG3.Exit -ne 1) { $g3Bad += "exit $($rG3.Exit)" }

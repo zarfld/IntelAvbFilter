@@ -2,11 +2,16 @@
 # Implements: #486 (REQ-F-TEST-REGISTRY-001), reader contract of #486 comment 7447283608.
 # Architecture: #552 (ADR-TEST-REGISTRY-001: one shared reader for every registry consumer), #132.
 #
-# Dot-source this file.  It defines functions only (no script-level variables), so it can be loaded into any consumer.
+# Dot-source this file.  It defines functions only, so it can be loaded into any consumer; its one piece of state is the
+# process-wide validation cache of Read-AvbTestRegistry ($global:AvbTestRegistryValidationCache: SHA-256 of a registry
+# text -> its findings).  Validation is a pure function of the text and the slowest part of a read; the file is still
+# read and parsed on every call, so every caller receives its own model and may change it without affecting another.
 #
 #   Get-AvbTestRegistryPath          the canonical registry file of this checkout (tests/Registry.json)
 #   Read-AvbTestRegistry [-Path]     loads, parses and validates one registry file
 #   Test-AvbTestRegistry $Registry   validates one parsed registry model (for example a fixture mutated in memory)
+#   Get-AvbTestSuiteSelection        one suite of a valid model: its entries in run order, coverage gaps, attended-only
+#                                    entries and the argument vector of every registered entry
 #
 # The model is the parsed JSON exactly as written: every program, invocation, suite and property, the order of every
 # array and every argument boundary.  The reader never repairs, omits, defaults, sorts or merges data, and it carries no
@@ -37,14 +42,32 @@ function Read-AvbTestRegistry {
     $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
     try { $model = $text | ConvertFrom-Json } catch { $problems['registry-json-parses'].Add($_.Exception.Message); return $result }
     $result.Registry = $model
-    $validation = Test-AvbTestRegistry $model
-    foreach ($id in $validation.Keys) { foreach ($m in $validation[$id]) { $problems[$id].Add($m) } }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $key = [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))) } finally { $sha.Dispose() }
+    if (-not (Test-Path -LiteralPath 'variable:global:AvbTestRegistryValidationCache')) { $global:AvbTestRegistryValidationCache = @{} }
+    if (-not $global:AvbTestRegistryValidationCache.ContainsKey($key)) {
+        $validation = Test-AvbTestRegistry $model
+        $global:AvbTestRegistryValidationCache[$key] = @{ 'registry-schema' = [string[]]@($validation['registry-schema']); 'registry-identities' = [string[]]@($validation['registry-identities']) }
+    }
+    $cached = $global:AvbTestRegistryValidationCache[$key]
+    foreach ($id in 'registry-schema', 'registry-identities') { foreach ($m in $cached[$id]) { $problems[$id].Add($m) } }
     return $result
 }
 
 # Validates one parsed registry model.  Returns an ordered map: registry-schema, registry-identities -> finding lists.
+#
+# Runtime (#486): every runner process validates the registry before its first test.  One traversal reads every record
+# property once, inline (a PowerShell function call costs about 0.1 ms and the registry has more than a thousand records),
+# and collects the findings of each rule group in its own list; the lists are joined in the rule order below, so every
+# finding keeps its position.  Each inline read keeps the semantics of the helper Get-P exactly:
+#   $q = $null; if ($o -is [...PSCustomObject]) { $q = $o.PSObject.Properties['n'] }    the property, if any
+#   $x = if ($null -ne $q) { $q.Value } else { $null }    is Get-P $o 'n' (one array level unrolled, $null when missing)
+#   @(if ($null -ne $q) { $q.Value } else { $null })      is @(Get-P $o 'n')
+# The closed-schema checks of all records are queued in traversal order and evaluated in one loop.  Duplicates are counted
+# with the comparison Group-Object uses (current culture, case-insensitive) and reported in order of first appearance under
+# the first spelling, as Group-Object names its groups.
 function Test-AvbTestRegistry($Registry) {
-    $res = [ordered]@{ 'registry-schema' = (New-Object System.Collections.Generic.List[string]); 'registry-identities' = (New-Object System.Collections.Generic.List[string]) }
+    $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
         root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom')
         executable = @('id', 'kind', 'artifact', 'build', 'invocations'); script = @('id', 'kind', 'script', 'invocations')
@@ -58,71 +81,176 @@ function Test-AvbTestRegistry($Registry) {
         if ($null -eq $Object -or $Object -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         $p = $Object.PSObject.Properties[$Name]; if ($null -eq $p) { return $null }; return $p.Value
     }
-    function Test-Has($Object, [string]$Name) { return ($Object -is [System.Management.Automation.PSCustomObject] -and $null -ne $Object.PSObject.Properties[$Name]) }
-    # --- closed schema ---------------------------------------------------------------------------------------------
-    function Test-Keys($o, [string]$kind, [string]$where, [string[]]$required) {
-        if ($o -isnot [System.Management.Automation.PSCustomObject]) { $res['registry-schema'].Add("${where}: not an object"); return }
-        foreach ($n in $o.PSObject.Properties.Name) { if ($schema[$kind] -cnotcontains $n) { $res['registry-schema'].Add("${where}: property '$n' not allowed in a $kind record") } }
-        foreach ($n in $required) { if (-not (Test-Has $o $n)) { $res['registry-schema'].Add("${where}: required property '$n' missing") } }
-    }
-    Test-Keys $Registry 'root' 'root' @('schemaVersion', 'suites', 'programs')
-    if ((Get-P $Registry 'schemaVersion') -ne 1) { $res['registry-schema'].Add("root: schemaVersion must be 1") }
+    $pso = [System.Management.Automation.PSCustomObject]
+    # Queue entries: @(record, kind, where, required properties) for a record check, or the text of another schema finding.
+    $queue = [System.Collections.Generic.List[object]]::new()
+    $queue.Add([object[]]@($Registry, 'root', 'root', [string[]]@('schemaVersion', 'suites', 'programs')))
+    if ((Get-P $Registry 'schemaVersion') -ne 1) { $queue.Add('root: schemaVersion must be 1') }
     $suites = @(Get-P $Registry 'suites' | Where-Object { $null -ne $_ }); $programs = @(Get-P $Registry 'programs' | Where-Object { $null -ne $_ })
-    foreach ($s in $suites) { Test-Keys $s 'suite' "suite '$(Get-P $s 'id')'" @('id', 'defaultTimeoutSeconds') }
-    $invs = @()
+    foreach ($s in $suites) { $queue.Add([object[]]@($s, 'suite', "suite '$(Get-P $s 'id')'", [string[]]@('id', 'defaultTimeoutSeconds'))) }
+    $suiteIds = @($suites | ForEach-Object { [string](Get-P $_ 'id') })
+    $ids = [ordered]@{}
+    foreach ($n in 'program id', 'invocation id', 'runnerKey', 'build target id', 'artifact id', 'artifact fileName') { $ids[$n] = [System.Collections.Generic.List[string]]::new() }
+    $memberFindings = [System.Collections.Generic.List[string]]::new(); $collisionFindings = [System.Collections.Generic.List[string]]::new()
+    $artifactFindings = [System.Collections.Generic.List[string]]::new(); $ordered = @{}
     foreach ($p in $programs) {
-        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
-        if ($kind -notin @('executable', 'script')) { $res['registry-schema'].Add("program '$pid_': kind '$kind' is neither executable nor script"); continue }
-        Test-Keys $p $kind "program '$pid_'" $schema[$kind]
-        if ($kind -eq 'executable') {
-            $art = Get-P $p 'artifact'; if ($null -ne $art) { Test-Keys $art 'artifact' "program '$pid_' artifact" $schema['artifact'] }
-            $bld = Get-P $p 'build'; Test-Keys $bld 'build' "program '$pid_' build" @('targets')
-            foreach ($t in @(Get-P $bld 'targets')) { Test-Keys $t 'target' "program '$pid_' target" @('id', 'properties') }
+        $isObj = $p -is $pso
+        $pr = $null; if ($isObj) { $pr = $p.PSObject.Properties }
+        $q = $null; if ($isObj) { $q = $pr['id'] }; $pidv = if ($null -ne $q) { $q.Value } else { $null }; $pid_ = [string]$pidv
+        $ids['program id'].Add($pid_)
+        $q = $null; if ($isObj) { $q = $pr['kind'] }; $x = if ($null -ne $q) { $q.Value } else { $null }; $kind = [string]$x
+        $qa = $null; if ($isObj) { $qa = $pr['artifact'] }; $art = if ($null -ne $qa) { $qa.Value } else { $null }
+        $q = $null; if ($isObj) { $q = $pr['build'] }; $bld = if ($null -ne $q) { $q.Value } else { $null }
+        $kindBad = $kind -notin @('executable', 'script')
+        if ($kindBad) { $queue.Add("program '$pid_': kind '$kind' is neither executable nor script") }
+        else {
+            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]$schema[$kind]))
+            if ($kind -eq 'executable') {
+                if ($null -ne $art) { $queue.Add([object[]]@($art, 'artifact', "program '$pid_' artifact", [string[]]$schema['artifact'])) }
+                $queue.Add([object[]]@($bld, 'build', "program '$pid_' build", [string[]]@('targets')))
+            }
         }
-        foreach ($v in @(Get-P $p 'invocations')) {
-            $w = "invocation '$(Get-P $v 'id')'"
-            Test-Keys $v 'invocation' $w $schema['invocation']
-            foreach ($m in @(Get-P $v 'suiteMemberships')) { Test-Keys $m 'membership' "$w membership" @('suiteId', 'disposition', 'order') }
-            Test-Keys (Get-P $v 'executionPolicy') 'policy' "$w executionPolicy" $schema['policy']
-            foreach ($m in @(Get-P $v 'informationalMemberships')) { Test-Keys $m 'info' "$w informational membership" $schema['info'] }
-            Test-Keys (Get-P $v 'traceability') 'traceability' "$w traceability" $schema['traceability']
-            $invs += [pscustomobject]@{ Program = $p; Inv = $v }
+        $isExe = (-not $kindBad) -and $kind -eq 'executable'
+        # artifact checks need the artifact's buildTargetId before the targets are scanned
+        $aObj = $art -is $pso; $ar = $null; if ($aObj) { $ar = $art.PSObject.Properties }
+        $q = $null; if ($aObj) { $q = $ar['buildTargetId'] }; $btid = if ($null -ne $q) { $q.Value } else { $null }; $btids = [string]$btid
+        $withOutput = 0; $matchCount = 0; $match = $null
+        $q = $null; if ($bld -is $pso) { $q = $bld.PSObject.Properties['targets'] }
+        foreach ($t in @(if ($null -ne $q) { $q.Value } else { $null })) {
+            if ($isExe) { $queue.Add([object[]]@($t, 'target', "program '$pid_' target", [string[]]@('id', 'properties'))) }
+            if (-not $t) { continue }
+            $tObj = $t -is $pso; $tr = $null; if ($tObj) { $tr = $t.PSObject.Properties }
+            $qt = $null; if ($tObj) { $qt = $tr['id'] }; $x = if ($null -ne $qt) { $qt.Value } else { $null }; $tid = [string]$x
+            $ids['build target id'].Add($tid)
+            if ($isExe) {
+                $qt = $null; if ($tObj) { $qt = $tr['properties'] }; $props = if ($null -ne $qt) { $qt.Value } else { $null }
+                if ($props -is $pso -and $null -ne $props.PSObject.Properties['Output']) { $withOutput++ }
+                if ($tid -ceq $btids) { if ($matchCount -eq 0) { $match = $t }; $matchCount++ }
+            }
+        }
+        foreach ($a in @(if ($null -ne $qa) { $qa.Value } else { $null })) {
+            if (-not $a) { continue }
+            $q = $null; if ($a -is $pso) { $q = $a.PSObject.Properties['id'] }; $x = if ($null -ne $q) { $q.Value } else { $null }; $ids['artifact id'].Add([string]$x)
+            $q = $null; if ($a -is $pso) { $q = $a.PSObject.Properties['fileName'] }; $x = if ($null -ne $q) { $q.Value } else { $null }; $ids['artifact fileName'].Add([string]$x)
+        }
+        # artifact identity of every program whose kind is executable
+        if ($kind -ne 'executable') { }
+        elseif ($null -eq $art) { if ($withOutput -gt 0) { $artifactFindings.Add("program '$pidv': build target has an Output but the program has no artifact") } }
+        elseif ($matchCount -ne 1) { $artifactFindings.Add("program '$pidv': artifact buildTargetId '$btid' is no target of this program") }
+        else {
+            $q = $null; if ($match -is $pso) { $q = $match.PSObject.Properties['properties'] }; $props = if ($null -ne $q) { $q.Value } else { $null }
+            $q = $null; if ($props -is $pso) { $q = $props.PSObject.Properties['Output'] }; $x = if ($null -ne $q) { $q.Value } else { $null }; $out = [string]$x
+            $q = $null; if ($aObj) { $q = $ar['fileName'] }; $afn = if ($null -ne $q) { $q.Value } else { $null }
+            if ([string]$afn -cne $out) { $artifactFindings.Add("program '$pidv': artifact fileName '$afn' differs from its target Output '$out'") }
+            $q = $null; if ($aObj) { $q = $ar['id'] }; $aid = if ($null -ne $q) { $q.Value } else { $null }
+            if ([string]$aid -cne [System.IO.Path]::GetFileNameWithoutExtension($out)) { $artifactFindings.Add("program '$pidv': artifact id '$aid' is not the Output stem") }
+        }
+        if ($kindBad) { continue }
+        $q = $null; if ($isObj) { $q = $pr['invocations'] }
+        foreach ($v in @(if ($null -ne $q) { $q.Value } else { $null })) {
+            $vObj = $v -is $pso; $vr = $null; if ($vObj) { $vr = $v.PSObject.Properties }
+            $q = $null; if ($vObj) { $q = $vr['id'] }; $vid = if ($null -ne $q) { $q.Value } else { $null }
+            $q = $null; if ($vObj) { $q = $vr['runnerKey'] }; $rkv = if ($null -ne $q) { $q.Value } else { $null }; $rk = [string]$rkv
+            $ids['invocation id'].Add([string]$vid); $ids['runnerKey'].Add($rk)
+            $w = "invocation '$vid'"
+            $queue.Add([object[]]@($v, 'invocation', $w, [string[]]$schema['invocation']))
+            if ([string]$vid -cne $rk) { $memberFindings.Add("invocation '$vid': id differs from runnerKey '$rk'") }
+            $seen = @()
+            $q = $null; if ($vObj) { $q = $vr['suiteMemberships'] }
+            foreach ($m in @(if ($null -ne $q) { $q.Value } else { $null })) {
+                $queue.Add([object[]]@($m, 'membership', "$w membership", [string[]]@('suiteId', 'disposition', 'order')))
+                $mObj = $m -is $pso; $mr = $null; if ($mObj) { $mr = $m.PSObject.Properties }
+                $q = $null; if ($mObj) { $q = $mr['suiteId'] }; $msid = if ($null -ne $q) { $q.Value } else { $null }; $sid = [string]$msid
+                $q = $null; if ($mObj) { $q = $mr['disposition'] }; $mdisp = if ($null -ne $q) { $q.Value } else { $null }; $disp = [string]$mdisp
+                $q = $null; if ($mObj) { $q = $mr['order'] }; $mord = if ($null -ne $q) { $q.Value } else { $null }
+                $q = $null; if ($mObj) { $q = $mr['reason'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+                if ($suiteIds -cnotcontains $sid) { $memberFindings.Add("${rk}: membership in undefined suite '$sid'") }
+                if ($dispositions -cnotcontains $disp) { $memberFindings.Add("${rk}: unknown disposition '$disp' in suite '$sid'") }
+                if ($seen -ccontains $sid) { $memberFindings.Add("${rk}: more than one membership in suite '$sid'") }; $seen += $sid
+                if ($disp -ne 'scheduled' -and -not [string]$x) { $memberFindings.Add("${rk}: $disp membership in '$sid' without a reason") }
+                $ok = "$msid|$mdisp|$mord"
+                if ($ordered.ContainsKey($ok)) { $collisionFindings.Add("order collision $ok between '$($ordered[$ok])' and '$rkv'") } else { $ordered[$ok] = $rk }
+            }
+            $q = $null; if ($vObj) { $q = $vr['executionPolicy'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            $queue.Add([object[]]@($x, 'policy', "$w executionPolicy", [string[]]$schema['policy']))
+            $q = $null; if ($vObj) { $q = $vr['informationalMemberships'] }
+            foreach ($m in @(if ($null -ne $q) { $q.Value } else { $null })) { $queue.Add([object[]]@($m, 'info', "$w informational membership", [string[]]$schema['info'])) }
+            $q = $null; if ($vObj) { $q = $vr['traceability'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            $queue.Add([object[]]@($x, 'traceability', "$w traceability", [string[]]$schema['traceability']))
         }
     }
-    # --- identities and references ----------------------------------------------------------------------------------
-    $suiteIds = @($suites | ForEach-Object { [string](Get-P $_ 'id') })
-    foreach ($spec in @(@('suite id', $suiteIds), @('program id', @($programs | ForEach-Object { [string](Get-P $_ 'id') })),
-                        @('invocation id', @($invs | ForEach-Object { [string](Get-P $_.Inv 'id') })), @('runnerKey', @($invs | ForEach-Object { [string](Get-P $_.Inv 'runnerKey') })),
-                        @('build target id', @($programs | ForEach-Object { @(Get-P (Get-P $_ 'build') 'targets') } | Where-Object { $_ } | ForEach-Object { [string](Get-P $_ 'id') })),
-                        @('artifact id', @($programs | ForEach-Object { Get-P $_ 'artifact' } | Where-Object { $_ } | ForEach-Object { [string](Get-P $_ 'id') })),
-                        @('artifact fileName', @($programs | ForEach-Object { Get-P $_ 'artifact' } | Where-Object { $_ } | ForEach-Object { [string](Get-P $_ 'fileName') })))) {
-        foreach ($g in @($spec[1] | Group-Object | Where-Object { $_.Count -gt 1 })) { $res['registry-identities'].Add("duplicate $($spec[0]) '$($g.Name)'") }
+    # --- closed schema ---------------------------------------------------------------------------------------------
+    foreach ($c in $queue) {
+        if ($c -is [string]) { $res['registry-schema'].Add($c); continue }
+        $o = $c[0]; $ck = $c[1]; $where = $c[2]
+        if ($o -isnot $pso) { $res['registry-schema'].Add("${where}: not an object"); continue }
+        $allowed = $schema[$ck]; $or = $o.PSObject.Properties
+        foreach ($n in $or.Name) { if ($allowed -cnotcontains $n) { $res['registry-schema'].Add("${where}: property '$n' not allowed in a $ck record") } }
+        foreach ($n in $c[3]) { if ($null -eq $or[$n]) { $res['registry-schema'].Add("${where}: required property '$n' missing") } }
+    }
+    # --- identities and references, in rule order ------------------------------------------------------------------
+    $groupComparer = [System.StringComparer]::Create([System.Globalization.CultureInfo]::CurrentCulture, $true)
+    foreach ($spec in @(@('suite id', $suiteIds), @('program id', $ids['program id']), @('invocation id', $ids['invocation id']), @('runnerKey', $ids['runnerKey']),
+                        @('build target id', $ids['build target id']), @('artifact id', $ids['artifact id']), @('artifact fileName', $ids['artifact fileName']))) {
+        $count = [System.Collections.Generic.Dictionary[string,int]]::new($groupComparer); $firstSeen = [System.Collections.Generic.List[string]]::new()
+        foreach ($id in $spec[1]) { if ($count.ContainsKey($id)) { $count[$id]++ } else { $count[$id] = 1; $firstSeen.Add($id) } }
+        foreach ($id in $firstSeen) { if ($count[$id] -gt 1) { $res['registry-identities'].Add("duplicate $($spec[0]) '$id'") } }
     }
     foreach ($s in $suites) { foreach ($d in @(Get-P $s 'derivedFrom')) { if ($null -ne $d -and $suiteIds -cnotcontains [string]$d) { $res['registry-identities'].Add("suite '$(Get-P $s 'id')' derives from undefined suite '$d'") } } }
-    foreach ($x in $invs) {
-        $v = $x.Inv; $rk = [string](Get-P $v 'runnerKey')
-        if ([string](Get-P $v 'id') -cne $rk) { $res['registry-identities'].Add("invocation '$(Get-P $v 'id')': id differs from runnerKey '$rk'") }
-        $seen = @()
-        foreach ($m in @(Get-P $v 'suiteMemberships')) {
-            $sid = [string](Get-P $m 'suiteId'); $disp = [string](Get-P $m 'disposition')
-            if ($suiteIds -cnotcontains $sid) { $res['registry-identities'].Add("${rk}: membership in undefined suite '$sid'") }
-            if ($dispositions -cnotcontains $disp) { $res['registry-identities'].Add("${rk}: unknown disposition '$disp' in suite '$sid'") }
-            if ($seen -ccontains $sid) { $res['registry-identities'].Add("${rk}: more than one membership in suite '$sid'") }; $seen += $sid
-            if ($disp -ne 'scheduled' -and -not [string](Get-P $m 'reason')) { $res['registry-identities'].Add("${rk}: $disp membership in '$sid' without a reason") }
+    foreach ($list in $memberFindings, $collisionFindings, $artifactFindings) { foreach ($f in $list) { $res['registry-identities'].Add($f) } }
+    return $res
+}
+
+# The selection of one suite from a VALID parsed model (Read-AvbTestRegistry without problems; the caller refuses an
+# invalid one).  A suite with derivedFrom is the concatenation of the suites it derives from, in that order.  Within one
+# suite every membership disposition is ordered by its own order value.  An entry is written as the runner names it: the
+# membership's spelling when there is one, else the invocation's runnerKey.  Pure query of registry data: no test name,
+# suite or disposition of its own.
+#   Known         $false when the model declares no suite with this id (everything else is then empty)
+#   Scheduled     entries with disposition scheduled, in run order
+#   CoverageGaps  ordered map entry -> reason (disposition coverage-gap)
+#   AttendedOnly  ordered map entry -> reason (disposition attended-only)
+#   Index         every registered invocation of the model by entry text (runnerKey and every spelling):
+#                 @{ RunnerKey; Kind (executable | script); Program (program id); Script (repository-relative script path, scripts
+#                 only); Arguments (string[], the argument vector exactly as registered) }
+# Runtime (#486): one pass over the programs builds the index and, per part of the suite, the membership rows of each
+# disposition in registry order; each disposition is then sorted by order (Sort-Object, as before).
+function Get-AvbTestSuiteSelection {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Suite)
+    $suites = @($Registry.suites | Where-Object { $null -ne $_ })
+    $result = [pscustomobject]@{ Suite = $Suite; Known = $false; Scheduled = @(); CoverageGaps = [ordered]@{}; AttendedOnly = [ordered]@{}; Index = @{} }
+    $record = @($suites | Where-Object { [string]$_.id -ceq $Suite })
+    $parts = @()
+    if ($record.Count -eq 1) { $parts = @(if ($record[0].PSObject.Properties['derivedFrom'] -and $null -ne $record[0].derivedFrom) { @($record[0].derivedFrom | ForEach-Object { [string]$_ }) } else { $Suite }) }
+    # rows[part] = scheduled, coverage-gap and attended-only rows of that part
+    $rows = @(foreach ($part in $parts) { ,@([System.Collections.Generic.List[object]]::new(), [System.Collections.Generic.List[object]]::new(), [System.Collections.Generic.List[object]]::new()) })
+    $index = $result.Index
+    foreach ($p in @($Registry.programs)) {
+        foreach ($v in @($p.invocations)) {
+            if (-not ($null -ne $v)) { continue }
+            $info = @{ RunnerKey = [string]$v.runnerKey; Kind = [string]$p.kind; Program = [string]$p.id; Script = $(if ([string]$p.kind -ceq 'script') { [string]$p.script } else { $null })
+                       Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } }) }
+            $index[[string]$v.runnerKey] = $info
+            foreach ($m in @($v.suiteMemberships)) {
+                if (-not ($null -ne $m)) { continue }
+                if ($m.PSObject.Properties['spelling'] -and [string]$m.spelling) { $index[[string]$m.spelling] = $info }
+                for ($i = 0; $i -lt $parts.Count; $i++) {
+                    if ([string]$m.suiteId -cne $parts[$i]) { continue }
+                    $row = [pscustomobject]@{ Disposition = [string]$m.disposition; Order = [long]$m.order; Reason = $(if ($m.PSObject.Properties['reason']) { [string]$m.reason } else { '' })
+                                              Entry = $(if ($m.PSObject.Properties['spelling'] -and [string]$m.spelling) { [string]$m.spelling } else { [string]$v.runnerKey }) }
+                    if ($row.Disposition -ceq 'scheduled') { $rows[$i][0].Add($row) } elseif ($row.Disposition -ceq 'coverage-gap') { $rows[$i][1].Add($row) } elseif ($row.Disposition -ceq 'attended-only') { $rows[$i][2].Add($row) }
+                }
+            }
         }
     }
-    $ordered = @{}
-    foreach ($x in $invs) { foreach ($m in @(Get-P $x.Inv 'suiteMemberships')) { $ok = "$(Get-P $m 'suiteId')|$(Get-P $m 'disposition')|$(Get-P $m 'order')"; if ($ordered.ContainsKey($ok)) { $res['registry-identities'].Add("order collision $ok between '$($ordered[$ok])' and '$(Get-P $x.Inv 'runnerKey')'") } else { $ordered[$ok] = [string](Get-P $x.Inv 'runnerKey') } } }
-    foreach ($p in $programs) {
-        if ([string](Get-P $p 'kind') -ne 'executable') { continue }
-        $art = Get-P $p 'artifact'; $targets = @(Get-P (Get-P $p 'build') 'targets')
-        $withOutput = @($targets | Where-Object { $_ -and (Test-Has (Get-P $_ 'properties') 'Output') })
-        if ($null -eq $art) { if ($withOutput.Count -gt 0) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': build target has an Output but the program has no artifact") }; continue }
-        $t = @($targets | Where-Object { $_ -and [string](Get-P $_ 'id') -ceq [string](Get-P $art 'buildTargetId') })
-        if ($t.Count -ne 1) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': artifact buildTargetId '$(Get-P $art 'buildTargetId')' is no target of this program"); continue }
-        $out = [string](Get-P (Get-P $t[0] 'properties') 'Output')
-        if ([string](Get-P $art 'fileName') -cne $out) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': artifact fileName '$(Get-P $art 'fileName')' differs from its target Output '$out'") }
-        if ([string](Get-P $art 'id') -cne [System.IO.Path]::GetFileNameWithoutExtension($out)) { $res['registry-identities'].Add("program '$(Get-P $p 'id')': artifact id '$(Get-P $art 'id')' is not the Output stem") }
+    if ($record.Count -ne 1) { return $result }
+    $result.Known = $true
+    $scheduled = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        foreach ($r in @($rows[$i][0] | Sort-Object Order)) { $scheduled.Add($r.Entry) }
+        foreach ($r in @($rows[$i][1] | Sort-Object Order)) { $result.CoverageGaps[$r.Entry] = $r.Reason }
+        foreach ($r in @($rows[$i][2] | Sort-Object Order)) { $result.AttendedOnly[$r.Entry] = $r.Reason }
     }
-    return $res
+    $result.Scheduled = [string[]]$scheduled.ToArray()
+    return $result
 }

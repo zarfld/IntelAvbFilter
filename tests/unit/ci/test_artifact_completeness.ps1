@@ -26,25 +26,27 @@ Write-Host "TEST-COMPLETE: build targets / test scripts vs runner registry and c
 
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
 function Get-Assign([string]$n) { $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1 }
-function Get-Strings([string]$n) { $a = Get-Assign $n; if (-not $a) { return @() }; @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }) }
-function Get-Keys([string]$n) { $a = Get-Assign $n; if (-not $a) { return $null }; $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true); if (-not $h) { return @() }; @($h.KeyValuePairs | ForEach-Object { $_.Item1.Value }) }
 function Get-Table([string]$n) { $a = Get-Assign $n; $t = [ordered]@{}; if (-not $a) { return $null }; $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
     if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } }; return $t }
 
-# Runner entries (executables: first token without .exe; ps1 tests: repository-relative path).
-$listNames = 'UnitTests', 'IntegrationTests', 'HardwareUnitTests', 'HardwareIntegrationTests', 'HardwareMutationTests', 'HardwareMandatoryTests'
-$gapNames  = 'HardwareUnitCoverageGaps', 'HardwareIntegrationCoverageGaps', 'HardwareMandatoryCoverageGaps', 'HardwareMutationAttendedOnly'
-$entries = @(); foreach ($n in $listNames) { $entries += Get-Strings $n }; foreach ($n in $gapNames) { $k = Get-Keys $n; if ($k) { $entries += $k } }
-$exeEntries = @($entries | Where-Object { $_ -notmatch '^ps1:' } | ForEach-Object { ($_ -split '\s+')[0] -replace '\.exe$', '' } | Sort-Object -Unique)
-$ps1Entries = @($entries | Where-Object { $_ -match '^ps1:' } | ForEach-Object { ($_.Substring(4) -replace '\\', '/').ToLowerInvariant() } | Sort-Object -Unique)
-
-# Build targets: Name + Output (the runner's key), from the registry build definitions Build-Tests.ps1 builds
-# (#486, ADR #552).  An invalid registry fails this test: no target list can be trusted.
+# The test registry, read once through the shared reader (#486, ADR #552).  An invalid registry fails this test: no
+# entry or target list can be trusted.
 . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
 function Get-ProblemList($Read) { @(foreach ($k in @($Read.Problems.Keys)) { foreach ($m in @($Read.Problems[$k])) { "${k}: $m" } }) }
 $RegistryRead = Read-AvbTestRegistry
 $regProblems = @(Get-ProblemList $RegistryRead)
 if ($regProblems.Count) { Write-Host "[FAIL] TEST-COMPLETE: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
+
+# Runner entries (executables: first token without .exe; ps1 tests: repository-relative path): every entry of every
+# registry suite - scheduled, coverage gap or attended-only - as the runner's suite selection returns it.
+$entries = @(foreach ($s in @($RegistryRead.Registry.suites)) {
+    $sel = Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite ([string]$s.id)
+    @($sel.Scheduled) + @($sel.CoverageGaps.Keys) + @($sel.AttendedOnly.Keys) })
+$exeEntries = @($entries | Where-Object { $_ -notmatch '^ps1:' } | ForEach-Object { ($_ -split '\s+')[0] -replace '\.exe$', '' } | Sort-Object -Unique)
+$ps1Entries = @($entries | Where-Object { $_ -match '^ps1:' } | ForEach-Object { ($_.Substring(4) -replace '\\', '/').ToLowerInvariant() } | Sort-Object -Unique)
+
+# Build targets: Name + Output (the runner's key), from the registry build definitions Build-Tests.ps1 builds
+# (#486, ADR #552).
 $targets = @()
 foreach ($p in @($RegistryRead.Registry.programs)) {
     if ([string]$p.kind -cne 'executable') { continue }

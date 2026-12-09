@@ -534,25 +534,24 @@ tc_check 'TEST-LOCALSUITES-025-STATIC-fullsuite-runs-the-suites-and-the-per-prog
 #     FullSuite.ps1, every non-empty one by Run-Tests.ps1 -Full, and the documentation-only $HardwareDependentTests are
 #     all inside a dispatched suite (removing the *.exe loop drops no registered test) ---
 $rcAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-# List/table literals only: the runner's counters ($totalTests = 0, $failedTests ...) share the name suffix.
-$regVars = @($rcAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Parent -is [System.Management.Automation.Language.NamedBlockAst] -and
-                              $x.Left.Extent.Text -match '^\$(\w+?)(Tests|CoverageGaps|AttendedOnly)$' -and $x.Right.Extent.Text -match '^(\[ordered\])?@[\(\{]' }, $true))
+# Suites and their registered entries (scheduled, coverage gap, attended-only): tests/Registry.json through the shared
+# reader and its suite selection (#486, ADR #552).  A derived suite (All) is no suite of its own.
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$suiteRegRead = Read-AvbTestRegistry
+$suiteRegProblems = @(foreach ($k in @($suiteRegRead.Problems.Keys)) { foreach ($m in @($suiteRegRead.Problems[$k])) { "${k}: $m" } })
 $entryKey = { param([string]$e) (($e.Trim() -split '\s+')[0]) -replace '(?i)\.exe$', '' }
 $regSuites = [ordered]@{}
-foreach ($v in $regVars) {
-    $null = $v.Left.Extent.Text -match '^\$(\w+?)(Tests|CoverageGaps|AttendedOnly)$'; $s = $Matches[1]
-    if ($s -eq 'HardwareDependent') { continue }
-    $h = $v.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    $vals = if ($h) { @($h.KeyValuePairs | ForEach-Object { $_.Item1.Value }) } else { & $valuesOf $v }
-    if (-not $regSuites.Contains($s)) { $regSuites[$s] = @() }
-    $regSuites[$s] += @($vals)
+foreach ($s in @(if ($suiteRegRead.Registry) { $suiteRegRead.Registry.suites })) {
+    if ($s.PSObject.Properties['derivedFrom'] -and $null -ne $s.derivedFrom) { continue }
+    $sel = Get-AvbTestSuiteSelection -Registry $suiteRegRead.Registry -Suite ([string]$s.id)
+    $regSuites[[string]$s.id] = @(@($sel.Scheduled) + @($sel.CoverageGaps.Keys) + @($sel.AttendedOnly.Keys))
 }
 $fsSuites = @(if ($fsHw.Count -eq 1) { & $valuesOf $fsHw[0] }) + @(if ($fsOff.Count -eq 1) { & $valuesOf $fsOff[0] })
 $rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), [ref]$null, [ref]$null)
 $rtOrder = @(& $listOf $rtAst '$suiteOrder' | ForEach-Object { & $valuesOf $_ })
 $dispatched = @($regSuites.Values | ForEach-Object { $_ } | ForEach-Object { & $entryKey $_ } | Sort-Object -Unique)
 $hwDep = @(& $listOf $rcAst '$HardwareDependentTests' | ForEach-Object { & $valuesOf $_ } | ForEach-Object { & $entryKey $_ })
-$enBad = @()
+$enBad = @(if ($suiteRegProblems.Count) { "test registry $($suiteRegRead.Path) is invalid: $($suiteRegProblems -join '; ')" })
 foreach ($s in $regSuites.Keys) {
     if ($fsSuites -notcontains $s) { $enBad += "FullSuite does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
     if (@($regSuites[$s]).Count -gt 0 -and $rtOrder -notcontains $s) { $enBad += "Run-Tests.ps1 -Full does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
@@ -597,14 +596,8 @@ tc_check 'TEST-LOCALSUITES-028-STATIC-only-hardwareunit-and-hardwareintegration-
 
 # --- 029 (STATIC): every former HardwareMandatory / HardwareMutation entry is dispatched by HardwareUnit or
 #     HardwareIntegration with identical arguments, and no entry is dispatched twice (investigations/hil-suite-migration-2026-11-03.md) ---
-$rcAst2 = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
 $keyOf = { param([string]$e) $p = $e.Trim() -split '\s+', 2; (($p[0] -replace '(?i)\.exe$', '') + $(if ($p.Count -gt 1) { ' ' + $p[1] } else { '' })) }
-$entriesOf = { param([string]$var)
-    $a = @(& $listOf $rcAst2 $var)
-    if ($a.Count -eq 0) { return @() }
-    $h = $a[0].Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    if ($h) { @($h.KeyValuePairs | ForEach-Object { & $keyOf $_.Item1.Value }) } else { @(& $valuesOf $a[0] | ForEach-Object { & $keyOf $_ }) } }
-$hwDispatch = @(& $entriesOf '$HardwareUnitTests') + @(& $entriesOf '$HardwareIntegrationTests') + @(& $entriesOf '$HardwareIntegrationAttendedOnly')
+$hwDispatch = @(foreach ($s in 'HardwareUnit', 'HardwareIntegration') { $x = Get-AvbTestSuiteSelection -Registry $suiteRegRead.Registry -Suite $s; @($x.Scheduled) + @($x.AttendedOnly.Keys) | ForEach-Object { & $keyOf $_ } })
 $migBad = @()
 $dups = @($hwDispatch | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { "$($_.Name) x$($_.Count)" })
 if ($dups.Count -gt 0) { $migBad += "dispatched more than once: $($dups -join ', ')" }

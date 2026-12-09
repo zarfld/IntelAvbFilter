@@ -8738,7 +8738,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": 750,
+            "fixedTimeoutSeconds": 1200,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -9272,6 +9272,36 @@
               "suiteId": "Unit",
               "disposition": "scheduled",
               "order": 40
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/ci/test_runner_registry_selection.ps1",
+      "kind": "script",
+      "script": "tests/unit/ci/test_runner_registry_selection.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/unit/ci/test_runner_registry_selection.ps1",
+          "runnerKey": "ps1:tests/unit/ci/test_runner_registry_selection.ps1",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "Unit",
+              "disposition": "scheduled",
+              "order": 41
             }
           ],
           "executionPolicy": {

@@ -83,6 +83,11 @@ Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $tree 'too
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $tree 'tools\lib\SourceDigest.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (Run-Tests-CI dot-sources it)
+# Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
+# valid registry, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $tree 'tools\lib\AvbTestRegistry.ps1')
+New-Item -ItemType Directory -Path (Join-Path $tree 'tests') -Force | Out-Null
+Copy-Item (Join-Path $RepoRoot 'tests\Registry.json') (Join-Path $tree 'tests\Registry.json')
 @'
 function Get-AvbLifecycleSnapshot { return $null }
 function Write-LifecycleDiff { param($Before, $After, $Label) return $false }

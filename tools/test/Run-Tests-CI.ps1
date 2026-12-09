@@ -17,7 +17,9 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Debug",
 
-    # Suite selects the built-in test list.
+    # Suite selects one suite declared in tests/Registry.json (suites[]; read through tools/lib/AvbTestRegistry.ps1, #486,
+    # ADR #552).  A suite the registry does not declare, or a registry with any reader finding, stops the run before the
+    # first test starts.  The registry currently declares:
     # "Unit"              = fast hardware-independent unit tests (GitHub-hosted CI)
     # "Integration"       = hardware-independent integration tests (GitHub-hosted CI; currently empty)
     # "All"               = Unit + Integration combined
@@ -30,7 +32,6 @@ param(
     # SAFETY NOTE: test_s3_sleep_wake (TC-S3-002) sends the machine into S3 sleep via SetSuspendState (Unsafe); it is a
     # required test reported NOT EXECUTED with its blocker until an unattended wake facility exists.
     [Parameter(Mandatory=$false)]
-    [ValidateSet("Unit", "Integration", "All", "HardwareUnit", "HardwareIntegration")]
     [string]$Suite = "Unit",
 
     # Override the test list entirely (names without .exe extension).
@@ -286,57 +287,55 @@ function Invoke-DriverHealthCheck {
 . (Join-Path $PSScriptRoot '..\lib\PhcRestoration.ps1') # pure PHC/QPC restoration evaluator (D1 no-mutation verification)
 
 # ===========================
-# Built-in hardware-independent test lists
+# Suite selection: tests/Registry.json through the shared reader (#486, ADR #552)
 # ===========================
-$UnitTests = @(
-    # Pure static/logic tests -- no driver device, no hardware, run fine on CI.
-    "test_register_constants",
-    "test_magic_numbers",
-    "test_scripts_consolidate",
-    "test_hal_unit",
-    "test_hal_errors",
-    "test_ioctl_abi",          # IOCTL ABI stability: code uniqueness + struct sizes (TEST-ABI-001, #265)
-    "test_i210_device_ops",    # production I210 frequency ops + init contract vs datasheet 8.15.11 (offline, fake register file; #3 #149 #326 #343)
-    "ps1:tests/unit/ioctl/test_i210_timinca_ownership.ps1",  # TEST-TIMINCA-OWN-001..007: single I210 writer + other adapters unchanged
-    "test_verdict_contract",   # status/capability/payload -> verdict contract + raw NTSTATUS capture (offline, no driver)
-    "test_tx_corr_verdict",    # TC-CORR-TX-RX-001 per-sample verdict: provenance / no-timestamp / NOT_IMPLEMENTED (#35, #199)
-    "ps1:tests/unit/ioctl/test_known_device_table.ps1",  # TEST-DEVTABLE-001..003: hw_state device table vs intel_pci_ids.h (#18)
-    "ps1:tests/unit/ioctl/test_requirement_outcomes.ps1", # TEST-COVERAGE-VERDICT-001..007: requirement outcome classification (needs python)
-    "test_tas_restore_contract", # TAS restore contract mock (#9 / #206): DISARM_TAS status classification (offline, no driver)
-    "test_exit_code_propagation", # TC-EXITCODE-MOCK (#328 P0): mock exit-code propagation (offline, no driver; was built but never run - TEST-COMPLETE-001)
+# The suites, their entries in run order with their registered spelling and argument vector, the declared coverage gaps
+# and the attended-only entries are registry data (suiteMemberships: scheduled / coverage-gap / attended-only, each with
+# its order and, for the last two, its reason).  This runner keeps no suite list of its own.  Its lists up to 4edc941 are
+# historical evidence in tools/archive/deprecated/registry-migration-486/Run-Tests-CI.ps1.pre-migration; the preservation
+# reference of their effective selection is tests/unit/ci/fixtures/runner-suites-pre-migration.json.
+# Policy stays here: the safety classes ($HilTestSafety), the timeouts ($HilTestTimeoutSeconds, $HilTestTimeoutPerAdapter,
+# the suite defaults below) and the artifact classifications ($TestArtifactClassification).
+. (Join-Path $PSScriptRoot '..\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$registryProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($registryProblems.Count -gt 0) {
+    Write-Host "[FAIL] the test registry $($RegistryRead.Path) is invalid ($($registryProblems.Count) finding(s)) --- no test executed" -ForegroundColor Red
+    foreach ($m in $registryProblems) { Write-Host "       $m" -ForegroundColor Red }
+    exit 1
+}
+$SuiteSelection = Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite $Suite
+if (-not $SuiteSelection.Known) {
+    Write-Host "[FAIL] -Suite '$Suite' is not declared in the test registry $($RegistryRead.Path) (declared: $((@($RegistryRead.Registry.suites) | ForEach-Object { $_.id }) -join ', ')) --- no test executed" -ForegroundColor Red
+    exit 1
+}
+# Entries scheduled in a hardware-independent suite of the registry: the only entries that may run outside a Hardware*
+# suite (the former UnitTests / IntegrationTests lists).
+$NonHardwareSuiteEntries = @(@(foreach ($s in @($RegistryRead.Registry.suites)) { if ([string]$s.id -notlike 'Hardware*') { @((Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite ([string]$s.id)).Scheduled) } }) | Select-Object -Unique)
 
-    # PowerShell logic tests (suffix .ps1, run via powershell.exe not compiled .exe)
-    "ps1:tests/unit/ioctl/test_parse_results_aggregation.ps1",  # TEST-PROV-L06 aggregation invariants
-    "ps1:tests/unit/ioctl/test_junit_verdict_normalization.ps1", # TEST-VERDICT-001..011: verdict contract in converter/parser/runner (sandboxed, no driver)
-    "ps1:tests/unit/ioctl/test_no_interactive_waits.ps1",       # TEST-NOWAIT-001: no system("pause") in CI/HIL
-    "ps1:tests/unit/build/test_build_tests_syspaths.ps1",       # TEST-BUILD-SYSPATHS-001: sysPaths type-safety regression
-    "ps1:tests/unit/ioctl/test_health_sentinel.ps1",            # TEST-SENTINEL-001..006: #328 behavioral health sentinel
-    "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1",            # TEST-HILGATE-001..031: HIL safety gate + state integrity (sandboxed, no driver; #343)
-    "ps1:tests/unit/ci/test_hil_binary_provenance.ps1",         # TEST-HILPROV: build manifest + dispatch provenance gate (sandboxed, no driver; #328 F23)
-    "ps1:tests/unit/ci/test_runner_results_json.ps1",           # TEST-RESULTSJSON: machine-readable runner results (sandboxed, no driver)
-    "ps1:tests/unit/build/test_native_exit_codes.ps1",          # TEST-NATIVE-EXIT: exit codes survive nested script/native calls (FullSuite_20261021 blank codes)
-    "ps1:tests/unit/ci/test_hil_suite_safety.ps1",              # TEST-HILSUITE: automatic HIL suites cannot reach TSN configuration or nested execution (was never run by CI - TEST-COMPLETE-003)
-    "ps1:tests/unit/ci/test_hil_trust_boundary.ps1",            # TEST-HILTRUST: HIL workflow trust boundary, acceptance verdicts (was never run by CI - TEST-COMPLETE-003; needs python)
-    "ps1:tests/unit/ci/test_hil_safety_record.ps1",
-    "ps1:tests/unit/ci/test_phc_restoration_evaluator.ps1",    # TEST-PHCEVAL: pure PHC/QPC restoration evaluator (synthetic characterization; not hardware evidence)             # TEST-SAFETYREC: machine-wide HIL safety record, fail-closed, explicit verified clearing (offline)
-    "ps1:tests/unit/ci/test_artifact_completeness.ps1",         # TEST-COMPLETE: every build target / test script is a runner entry or classified (offline; RED until classified)
-    "ps1:tests/unit/ci/test_local_suites.ps1",                  # TEST-LOCALSUITES: local pre-commit HIL orchestration + DbgView reproduction contract (offline)
-    "ps1:tests/unit/ci/test_hil_baseline_evidence.ps1",         # TEST-HILBASE: baseline evidence producer, verdict rules, never writes the safety record (offline, synthetic; D3)
-    "ps1:tests/unit/ci/test_tx_timestamp_probe.ps1",            # TEST-TXPROBE: TC-CORR-TX-RX-001 phase-1 probe interpretation + non-destructive construction (offline; D4)
-    "ps1:tests/unit/ci/test_ci_driver_deploy.ps1",              # TEST-CIDEPLOY: staged package / unattended install / lock / crash evidence orchestration (offline)
-    "ps1:tests/unit/ci/test_agent_testing_guidance.ps1",        # TEST-AGENTGUIDE: agent testing-contract wiring, skill frontmatter, runner params in guidance (offline, static; not agent-behaviour evidence)
-    "ps1:tests/unit/ci/test_hil_dispatch_paths.ps1",            # TEST-HILPATH: every test-binary dispatch route passes the authoritative gates (offline, static; RED until the bypass routes are repaired - Q 2026-10-29)
-    "ps1:tests/unit/ci/test_codeql_driver_config.ps1",          # TEST-CODEQLCFG: pinned CodeQL driver config + inventory + workflow wiring (offline, static; not CodeQL resolution evidence)
-    "ps1:tests/unit/ioctl/test_preflight_sentinel.ps1",          # TEST-PREFLIGHT-001..005: preflight observational contract
-    "ps1:tests/unit/ioctl/test_identity_contract.ps1",           # TEST-IDENTITY-001..: HIL driver identity audit classification (offline; was never run by CI - TEST-COMPLETE-003)
-    "test_idle_verdict",                                          # TC-IDLE-UNIT-001..012: idle verdict truth table (#328)
-    "ps1:tests/unit/lifecycle/test_evaluate_idle_transition.ps1", # TEST-IDLEEVAL-001..018: #328 final-verdict evaluator
-    "ps1:tests/unit/ci/test_registry_json_completeness.ps1"       # TEST-REGISTRY-JSON-001: #486 tests/Registry.json vs the build and runner tables (offline, static)
-)
+# Command-line text of one argument vector for ProcessStartInfo.Arguments, so that the started program receives exactly
+# these arguments (the Windows CommandLineToArgvW / C runtime rules): an argument with white space, a double quote or no
+# characters is quoted, backslashes before a quote are doubled.  Arguments without such characters are passed unchanged.
+function ConvertTo-AvbArgumentText {
+    param([string[]]$Arguments)
+    $parts = foreach ($a in @($Arguments)) {
+        if ($a.Length -gt 0 -and $a -notmatch '[\s"]') { $a; continue }
+        $sb = New-Object System.Text.StringBuilder; [void]$sb.Append('"'); $bs = 0
+        foreach ($c in $a.ToCharArray()) {
+            if ($c -eq '\') { $bs++; continue }
+            if ($c -eq '"') { [void]$sb.Append('\', 2 * $bs + 1); $bs = 0; [void]$sb.Append('"'); continue }
+            if ($bs) { [void]$sb.Append('\', $bs); $bs = 0 }
+            [void]$sb.Append($c)
+        }
+        if ($bs) { [void]$sb.Append('\', 2 * $bs) }
+        [void]$sb.Append('"'); $sb.ToString()
+    }
+    return (@($parts) -join ' ')
+}
 
 # These tests open \\.\IntelAvbFilter or exercise hardware paths; they require
 # the driver to be installed and will always fail on a runner without the NIC.
-# NOT added to $UnitTests / $IntegrationTests -- documented here for visibility.
+# Documentation only (no suite membership; tests/Registry.json informationalMemberships HardwareDependentTests).
 $HardwareDependentTests = @(
     "test_cleanup_archive",        # checks build output structure against installed driver
     "test_ioctl_simple",           # opens \\.\IntelAvbFilter via CreateFile
@@ -370,11 +369,6 @@ $HardwareDependentTests = @(
     "test_registry_diagnostics"       # registry diagnostics -- driver service required
 )
 
-# All integration-level tests open the driver device or enumerate hardware.
-# None can pass on a CI runner without the driver installed.
-# Listed in $HardwareDependentTests below; $IntegrationTests is intentionally empty.
-$IntegrationTests = @()
-
 # Build targets (Build-Tests.ps1 Output name) and tests/unit test scripts that are deliberately NOT runner entries
 # (tests/unit/ci/test_artifact_completeness.ps1).  Value: 'Diagnostic: <justification>' | 'Supporting: <consumer ...>' |
 # 'Obsolete: <evidence ...>'.  Anything neither listed here nor a runner entry is Unknown and fails the gate.
@@ -394,247 +388,18 @@ $TestArtifactClassification = [ordered]@{
 # ===========================
 # Hardware suites (Q 2026-11-03): HardwareUnit and HardwareIntegration ONLY, both mandatory verification
 # ===========================
-# The former HardwareMandatory list (13 ReadOnly entries) and its coverage-gap table (test_minimal_ioctl,
-# ptp_clock_control_test, test_rx_timestamp, test_rx_timestamp_complete) were already HardwareUnit / HardwareIntegration
-# entries with identical arguments; the former HardwareMutation list was empty.  Migration matrix:
-# investigations/hil-suite-migration-2026-11-03.md (TEST-LOCALSUITES-029).  The former mandatory hard-failure rules
-# (missing binary, driver loss, SKIP_ONLY) apply to every hardware entry; the safety class stays in $HilTestSafety.
-#
-# Attended-only HardwareIntegration entries (decision A, Q 2026-10-21; moved from the former HardwareMutation lane
-# 2026-11-03): PHC epoch reset and frequency adjustment whose restoration is not hardware-verified yet (decision B).
-# Required tests, never accepted coverage: under GitHub Actions each is reported NOT EXECUTED with this blocker and
-# makes the run INCOMPLETE (nonpassing; TEST-HILSUITE-REAL-003 unchanged); outside it the entry is appended to the
-# HardwareIntegration run and executes.  Reasons must not end in a parenthesis.
-$HardwareIntegrationAttendedOnly = [ordered]@{
-    'test_ptp_phc_stability --case UT-CORR-005' = 'Mutating:Target: SET_TIMESTAMP 1 ms plus restore; UT-CORR-009 split into test_ptp_phc_lifecycle 2026-10-22, TEST-HILSUITE-REAL-003; attended runs only until UT-CORR-005 is hardware-verified, decision B'
-    'test_ptp_phc_stability --case UT-CORR-006' = 'Mutating:Target: ADJUST_FREQUENCY +1 ns plus restore; UT-CORR-009 split into test_ptp_phc_lifecycle 2026-10-22, TEST-HILSUITE-REAL-003; attended runs only until UT-CORR-006 is hardware-verified, decision B'
-}
-
-# ===========================
-# Hardware-dependent test lists (self-hosted runner only)
-# ===========================
-# Unit-level tests that require the driver device node (\\.\.\IntelAvbFilter) or Intel NIC.
-# Safe to run on an automated self-hosted runner -- none of these hibernate or sleep the PC.
-#
-# NOT EXECUTED yet, declared in $HardwareIntegrationCoverageGaps (every run reports them as required, NOT EXECUTED):
-#   test_s3_sleep_wake          -- TC-S3-002 calls SetSuspendState (host S3; no unattended wake / recovery facility yet).
-#   test_vv_corr_001_stability  -- VV-CORR-001 24-hour PHC stability monitor (no long-duration lane yet; #317 Track E).
-#   test_hot_plug               -- runs in $HardwareUnitTests; only its devcon disable/enable part (TC-PNP-003/004) is not
-#                                  executed (#262).  Unsafe in $HilTestSafety (#343).
-#   test_lifecycle_coverage runs in $HardwareUnitTests, including its own CM_Disable_DevNode / CM_Enable_DevNode cycle
-#   (LocalSuites_20261202_073326, Debug and Release), so it is no HardwareIntegration coverage gap (#458).
-#   The test_tas_activate (--hold, --pass, --fault), test_tas_query_clean (all modes) and test_tas_isolated_arm entries
-#   are registered in $HardwareIntegrationTests (#458): their only blocker was the Unsafe class.
-#   Unsafe entries are dispatched like every classified entry (#458), listed or named in -Tests, attended or under
-#   GitHub Actions; only the state-integrity halt (lock ownership, an unterminated timed-out tree, ...) blocks them.
-# Mutating and Mutating:Target entries are listed in $HardwareUnitCoverageGaps (automatic HIL coverage gaps).
-$HardwareUnitTests = @(
-    "test_cleanup_archive",        # checks build output against installed driver
-    "test_ioctl_simple",           # opens \\.\IntelAvbFilter via CreateFile
-    "test_ioctl_routing",          # IOCTL routing through the filter (ENUM/OPEN/READ_REGISTER/GET_CLOCK_CONFIG)
-    "test_ioctl_trace",            # DeviceIoControl trace IOCTLs
-    "test_minimal_ioctl.exe",
-    "test_clock_config.exe",
-    "test_clock_working",
-    "test_direct_clock",
-
-    "test_hal_performance",        # HAL timer/DMA performance -- needs NIC
-    "test_atdecc_event",           # ATDECC event subscription via driver IOCTL
-    "test_atdecc_aen_protocol",    # ATDECC AEN protocol -- driver IOCTL path
-    "test_ioctl_version",          # IOCTL_AVB_GET_VERSION to driver
-    "test_mdio_phy",
-    "test_dev_lifecycle",
-    "test_dev_lifecycle --init-contract",  # #313 amendment 2026-11-12: INIT_DEVICE / OPEN_ADAPTER on READY adapters, PHC/TIMINCA before and after, final state (#404)
-    "test_ts_event_sub",
-    "test_ptp_getset",
-    "test_power_management",       # open->PHC->close->200ms Sleep->reopen (no system sleep)
-    "test_tx_timestamp_provenance",  # Section L: pure logic + ABI static_assert (TEST-PROV-L01..L05); Section H: V1/V2 IOCTL
-                                     # ABI, FastIo canary, cross-handle isolation (TEST-PROV-H01..H05).  Listed once
-                                     # (duplicate dispatch removed 2026-11-03, TEST-LOCALSUITES-029); exit 2 = FAILED(SKIP_ONLY).
-    "test_ptp_freq",
-    "test_ptp_freq_complete",
-    "test_hw_ts_ctrl",
-    "test_rx_timestamp",
-    "test_rx_timestamp_complete",
-    "test_ioctl_target_time",       # IOCTL target time management -- (#199)
-    "test_ioctl_target_time --case TC-TARGET-015",  # #299 timer-0 target-time event on every adapter (characterization; no timer 1)
-    "test_ioctl_target_time --case TC-TARGET-V2-001",  # #515 V2 target-time QUERY/validation/access on every adapter (invalid ARM only)
-    "test_qav_cbs",
-    "test_ioctl_tas",
-    "test_ioctl_fp_ptm",
-    # Phase A: IOCTL functional tests (REQ #2-#13, previously missing from CI)
-    "test_tx_timestamp_retrieval", # TX timestamp retrieval -- REQ-F-IOCTL-TS-001 (#35)
-    "test_ioctl_phc_query",        # PHC query IOCTL -- REQ-F-PTP-PHC (#192)
-    "test_ioctl_offset",
-    "test_ioctl_phc_epoch",        # PHC epoch management -- (#196)
-    "test_ioctl_phc_monotonicity",  # PHC monotonicity check -- (#197)
-    "test_ioctl_xstamp",           # cross-timestamp (PTP/system correlation) -- (#198)
-    "test_ioctl_xstamp_v2",        # V2 ABI + HIL reachability (#340)
-    "test_ioctl_abi",              # IOCTL ABI backward-compatibility (listed once since 2026-11-03)
-    "test_ioctl_access_control",    # IOCTL access control enforcement -- (#341)
-    "test_ioctl_buffer_fuzz",       # IOCTL buffer fuzzing -- (#342)
-    "test_tsn_ioctl_handlers",
-    "ptp_clock_control_test",
-    "test_ptp_crosstimestamp",     # cross-domain timestamp correlation -- VV-CORR-003 (listed once since 2026-11-03)
-    "test_ioctl_phc_crosstimestamp_v2",  # PHC cross-timestamp V2 ABI (#340)
-    # test_tsn_ioctl_handlers removed (#328 F23): its build entry is Disabled (KM placeholder); a stale binary
-    # of it ran here as ReadOnly and issued SETUP_TAS/FP/PTM.  The UM test test_tsn_ioctl_handlers_um stays
-    # classified Mutating (not exact-target-aware; dispatched with its own adapter selection since 2026-11-03).
-    # Phase B: PHC/QPC coherence + VV coverage (added 2026-03-29)
-    "test_zero_polling_overhead",  # interrupt-driven delivery, zero-poll -- #310
-    "test_lifecycle_coverage",
-    # Phase C: Additional unit tests registered 2026-04-01 (built but previously absent from CI)
-    "test_hw_state",               # hardware state enum/OID query -- REQ-F-HWCTX-001 (#18)
-    "test_statistics_counters",    # IOCTL statistics counters -- REQ-NF-DIAG-001 (#270)
-    "test_event_log",
-    "test_build_sign",             # build & code-signing verification -- (#243)
-    "test_compat_win11",           # Windows 11 compatibility smoke -- (#256)
-    "test_win7_stub",              # OS compat Win10+ assertion -- (#258)
-    "test_eee_lpi",
-    "test_pfc_pause",
-    "test_srp_interface",
-    "test_vlan_tag",                # VLAN tag handling -- (#343)
-    "test_vlan_pcp_tc_mapping",     # VLAN PCP to TC mapping -- (#344)
-    "test_security_validation",
-    "test_ioctl_launch_time",
-    "test_avtp_tu_bit_events",     # AVTP TU-bit change events -- (#175)
-    "test_ptp_event_latency",      # PTP event ring-buffer latency -- (#177)
-    "test_event_latency_4ch",      # 4-channel multi-observer event latency -- (#179)
-    "test_event_nf_zero_polling",  # NF CPU-overhead budget quantification -- (#241, TEST-EVENT-NF-002)
-    "test_event_nf_latency",       # NF IOCTL-path latency P99 under adversarial load -- (#245, TEST-EVENT-NF-001)
-    "test_gptp_phc_interface",
-    "test_send_ptp_debug",         # IOCTL_AVB_TEST_SEND_PTP diagnostic -- (#51)
-    "test_timestamp_latency",      # TX/RX timestamp latency <1us -- (#272)
-    "test_perf_regression",        # performance regression baseline -- (#225)
-    "test_ndis_fastpath_latency",  # NDIS IOCTL fast-path latency P99<10us -- (#286)
-    "test_hot_plug",
-    "test_error_recovery",
-    "test_multi_adapter_phc_sync",  # multi-adapter PHC sync/independence -- (#208)
-    # Phase G: built test programs formerly in no list (TEST-COMPLETE-001, 2026-10-29); classes in $HilTestSafety
-    "device_open_test",            # 4-flag CreateFile matrix on \\.\IntelAvbFilter; exit -1 on failure
-    "test_extended_diag",          # read-only diagnostic IOCTLs; exit 1 on failure
-    "avb_diagnostic_test_um",      # read-only diagnostic IOCTLs; exit 1 on failure
-    "avb_diagnostic",              # nmake: program generated by avb_diagnostic.mak, device open; exit 2 on failure
-    "avb_hw_state_test",           # nmake: program generated by avb_hw_state_test.mak, device open; exit 2 on failure
-    "avb_hw_state_test_um",        # INIT_DEVICE + hw-state queries
-    "avb_comprehensive_test",      # INIT_DEVICE + read-only IOCTLs; exit 2..5 per failed stage
-    "hardware_investigation",      # nmake: raw WRITE_REGISTER investigation
-    "critical_prerequisites",      # nmake: raw WRITE_REGISTER (TAS prerequisites)
-    "enhanced_tas_investigation",  # nmake: raw WRITE_REGISTER (TAS enable patterns)
-    "diagnose_ptp"                 # raw WRITE_REGISTER (PTP bring-up)
-)
-
-# Integration-level tests that require the driver device node or Intel NIC.
-# Safe to run on an automated self-hosted runner.
-$HardwareIntegrationTests = @(
-    "ssot_register_validation_test",
-    "test_tsn_ioctl_handlers_um",
-    "tsn_ioctl_test",                 # same source as test_tsn_ioctl_handlers_um, built by tsn_ioctl_test.mak
-
-    "test_all_adapters",              # enumerates all Intel AVB adapters
-    "test_multidev_adapter_enum",     # multi-device adapter enumeration
-    "test_device_register_access",    # direct device register read/write
-    "test_ndis_send_path",            # NDIS send path -- needs NIC
-    "test_ndis_receive_path",         # NDIS receive path -- needs NIC
-    "test_hw_state_machine",
-    "test_lazy_initialization",       # lazy init via driver device open
-    "test_registry_diagnostics",      # registry diagnostics -- driver service required
-    "test_ptp_corr_extended",
-    # Phase B: extended cross-domain / correlation tests (added 2026-03-29)
-    "test_vv_corr_003_crossdomain",   # cross-domain V&V validation -- VV-CORR-003
-    # Phase C: Additional integration tests registered 2026-04-01 (built but previously absent from CI)
-    "test_ptp_001",                   # TEST-PTP-001 HW timestamp correlation for gPTP -- (#238 #149)
-    "test_ptp_corr",                  # PTP HW correlation IT-CORR-001..004 -- (#199)
-    "test_ptp_phc_stability",         # UT-CORR-007/008 TX-PHC correlation (#149 #317); no args -> UT-CORR-009 reinstall unreachable
-    "ptp_clock_control_production",
-    "ptp_ioctl_latency_test",
-    "hw_timestamping_control",
-    "rx_timestamping",
-    "tsauxc_toggle_test",
-    "test_gptp_daemon_coexist",
-    "avb_test_i219",
-    "avb_test_portability",
-    "avb_test_i217",
-    "avb_test_i225",
-    "avb_test_i226_um"
-    # Phase D/E/F (avb_test_i219, avb_test_portability, avb_test_i217/i225/i226_um): see $HardwareIntegrationCoverageGaps
-    "test_hardware_detection",        # HW capability detection & register access safety -- (#44 #45, #287 #288)
-    # Phase G: built test programs formerly in no list (TEST-COMPLETE-001, 2026-10-29); classes in $HilTestSafety
-    "avb_capability_validation",      # nmake: capability reporting vs device; exit = validation failures
-    "avb_device_separation",          # nmake: per-device separation; exit 1 on failure
-    "avb_test_i226",                  # avb_test_um.c (default command); SETUP_TAS/FP/PTM-capable
-    "avb_test_i210",                  # avb_test_um.c as avb_test_i210_um.exe
-    "avb_test_project",               # nmake: avb_test_um.c as avb_test_i210.exe
-    "tsn_hardware_activation",        # nmake: SETUP_TAS/FP activation
-    "comprehensive_ioctl_test",       # every IOCTL incl. SETUP_TAS/FP/PTM
-    "avb_i226_test",                  # nmake: SETUP_TAS/FP + WRITE_REGISTER
-    "avb_multi_adapter",              # nmake: WRITE_REGISTER + INIT_DEVICE per adapter
-    "avb_i226_advanced",              # nmake: WRITE_REGISTER + INIT_DEVICE
-    "chatgpt5_i226_tas",              # nmake: raw TAS register programming
-    "corrected_i226_tas",             # nmake: raw TAS register programming
-    "avb_test_i210_device",           # device_specific/i210: register reads through the shared enumerator
-    "avb_test_i350",                  # device_specific/i350: WRITE_REGISTER, SET_HW_TIMESTAMPING, INIT_DEVICE
-    "test_dev_lifecycle --init-retry-fault",  # #313 UT-DEV-LIFECYCLE-002 / #412: Debug-only initialization fault, owned NIC
-                                              # cycles, testcase-owned setup, cleanup and final state. Unsafe in $HilTestSafety;
-                                              # class-only dispatch policy is #458, not decided here
-    "test_dev_lifecycle --init-concurrent",   # #313 UT-DEV-INIT-CONCURRENT: overlap by the #412 HOLD, owned NIC cycles, bounded
-                                              # workers, testcase-owned setup, cleanup and final state. Unsafe in $HilTestSafety
-    # #458 (Q 2026-11-19): exceptions apply at testcase level only; these standalone cases need neither interaction nor a
-    # long-duration lane, so they run automatically like every other entry (were program-level coverage gaps).  Each owns
-    # its setup, restoration and final-state report; a failure is recorded, never a reason to withhold it.
-    "test_ptp_phc_lifecycle",                 # UT-CORR-009: driver reinstall by process creation, restoration verified by the test
-    "test_control_device_lifecycle",          # TC-LCY-328: service stop/restart cycles, recovery verified by the test
-    "test_tas_activate --fault-versioned",    # #482 TEST-TASACT-FAULT-001 F1/F2 on 0x80C (Debug fault injection; Release: not sent),
-                                              # each case with its own pre-state, observer and owned NIC-cycle cleanup. Unsafe
-    "test_tas_activate --phc-hold-control",   # #505 TC-TASACT-HOLDCTL-001: Debug-only PHC reseed hold control on every PHC adapter
-                                              # (Release: every line INCONCLUSIVE). Unsafe (shared source; no NIC cycle in this mode)
-    "test_tas_activate --metadata-events",    # #357 TC-TASACT-META-001/-002 (#352 R1 L9/L10, F1): PHC events, SETUP/DISARM and a held-reseed race. Unsafe
-    "test_tas_activate --failure-retrieval",  # #379 TC-TASAPI-014: a failed 0x80C ACTIVATE (Debug fault injection; Release: not sent) and the
-                                              # lookup of its #352 record on four kinds of instance; owned NIC-cycle cleanup. Unsafe
-    "test_tas_activate --success-retrieval"   # #460 TC-TASAPI-020: a successful 0x80C ACTIVATE and the lookup of its #352 record; owned
-                                              # NIC-cycle cleanup. Unsafe
-    # #458: formerly HardwareIntegration coverage-gap rows whose only blocker was the Unsafe class. Each mode owns its
-    # setup, its NIC-cycle cleanup and its restoration report; a failure is recorded, never a reason to withhold it.
-    "test_tas_activate --hold",               # #369 TEST-TAS-API-004: HOLD on the versioned 0x80C request on every TAS adapter
-    "test_tas_activate --pass",               # #370 TEST-TAS-API-005: a header-valid PASS must complete STATUS_NOT_IMPLEMENTED (#363)
-    "test_tas_activate --fault",              # D-C (#362/#482): the withdrawn 80-byte function-71 request must be refused, nothing changed
-    "test_tas_query_clean",                   # #366 TEST-TAS-API-001: TAS_QUERY_HW on every TAS adapter
-    "test_tas_query_clean --tiers-unbound",   # #367 TEST-TAS-API-002: unbound handle, non-TAS adapters, support tiers
-    "test_tas_query_clean --invalid",         # #368 TEST-TAS-API-003: invalid 0x80C requests change nothing; function-71 phase
-    "test_tas_query_clean --restore",         # #377 TEST-TAS-API-012: reported restoration across the NIC cycle
-    "test_tas_query_clean --link-speed",      # #472 TEST-TAS-API-021: link_speed_mbps against GetIfEntry2 (K8)
-    "test_tas_query_clean --hw-verified",     # #381 TEST-TAS-API-016: HARDWARE_VERIFIED never returned
-    # #328 isolated SETUP_TAS investigation modes, restored only by their own NIC cycle; listed last (ordering only)
-    "test_tas_isolated_arm",
-    "test_tas_isolated_arm --armed-period-ms 200",
-    "test_tas_isolated_arm --stall-probe 64",
-    "test_tas_isolated_arm --stall-probe 512",
-    "test_tas_isolated_arm --stall-probe 1400"
-)
-
-# ===========================
-# Declared execution blockers of the hardware suites (failing, never accepted coverage)
-# ===========================
-# HardwareUnit and HardwareIntegration run unattended on every trusted master push (.github/workflows/hil.yml, after CI
-# and its deploy-staging succeeded).  Every registered hardware test is required (Q 2026-11-03).  An entry here is a
-# required test that cannot execute yet, with its specific blocker; the runner reports it as a FAILING
-# TC-HIL-COVERAGE-GAP-001 case and the run is INCOMPLETE - never PASSED, never a permanent substitute for execution.
-# The fix is to remove the blocker (prerequisites, targeting, restoration, infrastructure), not the entry.
-# The former HardwareMandatory gap table is gone: its four entries are plain HardwareUnit entries (Q 2026-11-03).
+# Their entries are tests/Registry.json memberships (see "Suite selection" above).  Every registered hardware test is
+# required: missing binary = FAILED(BUILD), driver lost mid-suite = FAILED(INFRA), exit 2 SKIP_ONLY = FAILED(SKIP_ONLY).
+# Unsafe entries are dispatched like every classified entry (#458), listed or named in -Tests, attended or under GitHub
+# Actions; only the state-integrity halt (lock ownership, an unterminated timed-out tree, ...) blocks them.
+# coverage-gap membership: a required test that cannot execute yet, with its specific blocker as the reason; the runner
+#   reports it as a FAILING TC-HIL-COVERAGE-GAP-001 case and the run is INCOMPLETE - never PASSED, never a permanent
+#   substitute for execution.  The fix is to remove the blocker, not the entry.  A gap row whose entry is also scheduled
+#   in the same suite is not reported (Get-AvbHilEffectiveGaps).
+# attended-only membership (decision A, Q 2026-10-21): a required test that is never accepted coverage; under GitHub
+#   Actions it is reported NOT EXECUTED with its reason and makes the run INCOMPLETE; outside it the entry is appended to
+#   the run of its suite and executes.
 # Reasons must not end in a parenthesis (the JUnit converter strips a trailing "(...)" from case names).
-$HardwareUnitCoverageGaps = [ordered]@{
-}
-$HardwareIntegrationCoverageGaps = [ordered]@{
-    # Formerly only commented out of every list (silently absent); declared so every run reports them NOT EXECUTED.
-    'test_vv_corr_001_stability'    = 'ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-21 - VV-CORR-001 requires a 24-hour run, default --hours 24; no long-duration HIL lane exists and shortening the run would change its acceptance criterion; #317 Track E'
-    'test_s3_sleep_wake'            = 'Unsafe: TC-S3-002 calls SetSuspendState, host S3 transition; no unattended wake facility such as an RTC wake timer or remote power control, and no recovery path if the host does not resume'
-    'test_hot_plug'                 = 'Unsafe: only its NIC disable/enable part is not executed - TC-PNP-003 and TC-PNP-004 need the external device-manager tool, which is not in PATH on the HIL host, and the test reports that as SKIP; the entry itself runs in HardwareUnit, where TC-PNP-001, TC-PNP-002 and TC-PNP-005 execute, LocalSuites_20261202_073326; #262; this gap closes when the disable/enable part executes with bounded recovery and a final-state check of the testcase itself; the NIC may carry the host network connection, which is not a reason to withhold it, per #463'
-    # Built test programs formerly in no list (TEST-COMPLETE-001, 2026-10-29): not runnable by this runner yet.
-    'test_device_idle_regression'   = 'ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-29 - TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window and never triggers one itself, so unattended it can only end INCONCLUSIVE; needs an attended lane or an automated idle trigger, final verdict by Evaluate-IdleTransition.ps1, #328'
-    'taef_tests'                    = 'Mutating: SET_TIMESTAMP and INIT_DEVICE, not target-aware; AvbTaefTests.dll is a TAEF module that needs the te.exe host, which this runner does not provide, and it is built only when the TAEF SDK is present'
-    'integration_suite'             = 'Mutating: SET_TIMESTAMP and INIT_DEVICE, not target-aware; tests/integration/Makefile.mak links AvbIntegrationTests.exe into build\tests\integration, outside the runner test directory, and Build-Tests declares no Output for it'
-    'target_time_test'              = 'Mutating: SET_TARGET_TIME, not target-aware; build target Disabled because the source predates the 64-bit AVB_CLOCK_CONFIG.systim and must be updated before it can run'
-}
 
 # ===========================
 # HIL safety registry (#343) --- enforced by the runner before every Hardware* test
@@ -656,7 +421,7 @@ $HardwareIntegrationCoverageGaps = [ordered]@{
 # machine lock not owned by this execution now, a live competing operation now (a still-running survivor of a timed-out
 # tree, an earlier runner still running), and the run-level not-elevated halt.  Earlier results of this or another suite,
 # the machine safety record and missing baseline evidence are reported, never a veto.
-# The table is checked against the suite lists and the sources by tests/unit/ioctl/test_hil_safety_gate.ps1.
+# The table is checked against the registry suites and the sources by tests/unit/ioctl/test_hil_safety_gate.ps1.
 # Init entries run unattended too (Q 2026-11-03: INIT_DEVICE is a valid prerequisite; the 2026-10-21 temporary policy
 # exclusion for GitHub Actions is removed).  INIT_DEVICE re-initializes the targeted adapter's PTP block (I226:
 # SYSTIM := 1, TIMINCA rewritten; I219: TIMINCA rewritten), unbound-handle callers hit whichever adapter the previous
@@ -850,22 +615,15 @@ function Expand-AvbBareProgram {
     }
     return $out
 }
+# -Tests expands against the entries registered for this suite: a Hardware* suite's own memberships (scheduled, coverage
+# gap, attended-only), for any other suite every entry scheduled in a hardware-independent suite.
 if ($Tests.Count -gt 0) {
-    $TestList = @(Expand-AvbBareProgram -Names $Tests -Classified @($HilTestSafety.Keys) -Registered $(switch ($Suite) {
-        'HardwareUnit'        { @($HardwareUnitTests) + @($HardwareUnitCoverageGaps.Keys) }
-        'HardwareIntegration' { @($HardwareIntegrationTests) + @($HardwareIntegrationCoverageGaps.Keys) + @($HardwareIntegrationAttendedOnly.Keys) }
-        default               { @($UnitTests) + @($IntegrationTests) }
-    }))
+    $TestList = @(Expand-AvbBareProgram -Names $Tests -Classified @($HilTestSafety.Keys) -Registered $(if ($Suite -like 'Hardware*') {
+        @($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) } else { @($NonHardwareSuiteEntries) }))
     # $IsMandatorySuite is determined solely by $Suite, even when -Tests overrides the list (the behavioral sentinel
     # test injects a custom list while exercising the hardware-suite control flow).
 } else {
-    $TestList = switch ($Suite) {
-        "Unit"                  { $UnitTests }
-        "Integration"           { $IntegrationTests }
-        "All"                   { $UnitTests + $IntegrationTests }
-        "HardwareUnit"          { $HardwareUnitTests }
-        "HardwareIntegration"   { $HardwareIntegrationTests }
-    }
+    $TestList = @($SuiteSelection.Scheduled)
 }
 # Every hardware suite is mandatory verification (Q 2026-11-03): binary missing = FAILED(BUILD), driver loss =
 # FAILED(INFRA), exit 2 SKIP_ONLY = FAILED(SKIP_ONLY).  Determined by Suite alone - not by whether -Tests was used.
@@ -907,8 +665,11 @@ $HilTestTimeoutSeconds = [ordered]@{
     # test).  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095).  No issue-level requirement fixes
     # this value; the testing contract requires every unattended process to be bounded.  #458 round 2 (2026-11-19) added
     # sandbox runs (orchestration continuation, live operations, ownership per item): 484 s standalone + 48 % = 716 s
-    # -> 750 s.
-    'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 750
+    # -> 750 s.  Q 2026-12-09 (#486, ADR #552): 1200 s.  Every runner invocation now reads and validates tests/Registry.json before
+    # its first test (fail-closed); measured on the HIL host: 666 s standalone at 4edc941, 858 s with the registry migration,
+    # and with the optimized reader FAILED(TIMEOUT) at 750.5 s through the runner (all 120 checks printed, summary cut off).
+    # The registry (tests/Registry.json executionPolicy.fixedTimeoutSeconds) carries the same value.
+    'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1200
     # Offline deployment-orchestration contract (#493 / PR #494).  Its gate-passing cases run the real orchestrator,
     # whose crash-evidence collection reads the real System log (4.7-5.0 s per call measured); the recovery cases add
     # about 20 child processes.  Registered run of 5839435 (default 60 s): FAILED(TIMEOUT) after 60.4 s at case 056.
@@ -2148,7 +1909,7 @@ function Add-HilBlocked {
         -Line ("[BLOCKED] TC-SAFETY-GATE-001: {0}: {1} --- not executed{2}" -f $Entry, $Reason, $tgt)
 }
 
-# A declared automatic-HIL coverage gap ($Hardware*CoverageGaps): a REQUIRED test that is not executed because its
+# A declared automatic-HIL coverage gap (registry coverage-gap membership): a REQUIRED test that is not executed because its
 # fixture/restoration or infrastructure is missing.  Never a skip, never green: BLOCKED (JUnit failure) and the run is
 # INCOMPLETE (Get-AvbRunOverall).  P0 full HIL coverage, 2026-10-21.
 # Gap rows that still apply to this run: a listed entry (spelling normalized) is executed or gate-blocked with its own
@@ -2802,19 +2563,12 @@ if ($IsHardwareSuite) {
 # Declared automatic-HIL coverage gaps of this suite (not with an explicit -Tests list).
 $coverageGapTests = 0
 if ($IsHardwareSuite -and $Tests.Count -eq 0) {
-    $gapTable = $null
-    if ($Suite -eq 'HardwareUnit')            { $gapTable = $HardwareUnitCoverageGaps }
-    elseif ($Suite -eq 'HardwareIntegration') { $gapTable = $HardwareIntegrationCoverageGaps }
-    if ($null -ne $gapTable) {
-        $effGaps = Get-AvbHilEffectiveGaps -GapTable $gapTable -TestList $TestList
-        foreach ($g in @($effGaps.Keys)) { Add-HilCoverageGap -Entry $g -Reason $effGaps[$g] }
-    }
-    # Attended-only HardwareIntegration entries: failing NOT EXECUTED blocker under GitHub Actions, executed outside it.
-    if ($Suite -eq 'HardwareIntegration') {
-        foreach ($g in @($HardwareIntegrationAttendedOnly.Keys)) {
-            if ($UnderGitHubActions) { Add-HilCoverageGap -Entry $g -Reason $HardwareIntegrationAttendedOnly[$g] }
-            else { $TestList = @($TestList) + @($g) }
-        }
+    $effGaps = Get-AvbHilEffectiveGaps -GapTable $SuiteSelection.CoverageGaps -TestList $TestList
+    foreach ($g in @($effGaps.Keys)) { Add-HilCoverageGap -Entry $g -Reason $effGaps[$g] }
+    # Attended-only entries: failing NOT EXECUTED blocker under GitHub Actions, executed outside it.
+    foreach ($g in @($SuiteSelection.AttendedOnly.Keys)) {
+        if ($UnderGitHubActions) { Add-HilCoverageGap -Entry $g -Reason $SuiteSelection.AttendedOnly[$g] }
+        else { $TestList = @($TestList) + @($g) }
     }
 }
 
@@ -2842,10 +2596,15 @@ foreach ($WorkItem in $WorkItems) {
     #
     # PowerShell-native tests use the prefix "ps1:" followed by a repo-relative path.
     # These are run via powershell.exe directly (not compiled .exe binaries).
+    # A registered entry (tests/Registry.json) carries its own argument vector and, for a script, its script path; the
+    # argument boundaries reach the started program unchanged (ConvertTo-AvbArgumentText).  An entry the registry does not
+    # know (an operator -Tests name, a sandbox fixture) is split as before: the first word is the program, the rest is
+    # passed as written; a ps1: entry is a script path without arguments.
+    $regInv = $SuiteSelection.Index[$TestName]
     $isPsTest = $TestName.StartsWith("ps1:")
     $psScriptPath = $null
     if ($isPsTest) {
-        $rawPsPath = $TestName.Substring(4).Replace('/', '\')
+        $rawPsPath = $(if ($regInv -and $regInv.Kind -ceq 'script') { $regInv.Script } else { $TestName.Substring(4) }).Replace('/', '\')
         # Use absolute path directly if provided; otherwise resolve relative to repo root
         $psScriptPath = if ([System.IO.Path]::IsPathRooted($rawPsPath)) {
             $rawPsPath
@@ -2853,12 +2612,12 @@ foreach ($WorkItem in $WorkItems) {
             Join-Path $repoRoot $rawPsPath
         }
         $binName = [System.IO.Path]::GetFileNameWithoutExtension($psScriptPath)
-        $testArgs = ''
+        $testArgs = if ($regInv -and $regInv.Kind -ceq 'script') { ConvertTo-AvbArgumentText $regInv.Arguments } else { '' }
         $exeName  = "$binName.ps1"
     } else {
         $parts   = $TestName -split '\s+', 2
         $binName = $parts[0]
-        $testArgs = if ($parts.Count -gt 1) { $parts[1] } else { '' }
+        $testArgs = if ($regInv -and $regInv.Kind -ceq 'executable') { ConvertTo-AvbArgumentText $regInv.Arguments } elseif ($parts.Count -gt 1) { $parts[1] } else { '' }
         $exeName = Resolve-AvbHilArtifactName -BinName $binName -Manifest $BuildManifest
     }
     $exePath = if ($isPsTest) { $psScriptPath } else { Join-Path $testExeDir $exeName }
@@ -2875,16 +2634,16 @@ foreach ($WorkItem in $WorkItems) {
     # item FAILED(INFRA) / SKIPPED(INFRA) without execution).
 
     # A known hardware entry never runs outside a Hardware* suite: there is no baseline or gate there.
-    if (-not $IsHardwareSuite -and $HilTestSafety.ContainsKey((ConvertTo-AvbHilEntryKey $TestName)) -and (($UnitTests + $IntegrationTests) -notcontains $TestName)) {
+    if (-not $IsHardwareSuite -and $HilTestSafety.ContainsKey((ConvertTo-AvbHilEntryKey $TestName)) -and (@($NonHardwareSuiteEntries) -notcontains $TestName)) {
         Add-HilBlocked -Entry $TestName -Display $exeName -Stem $itemStem -Reason 'hardware test requested outside a Hardware* suite (no adapter baseline or safety gate)'
         continue
     }
     # Nor does an unregistered one (TEST-HILGATE-094): an unclassified binary (stale or unreviewed build output, a
     # diagnostic tool) or repository script may need hardware and has no gate here.  External ps1 fixtures of the
     # sandboxed runner tests are not repository tests.
-    if (-not $IsHardwareSuite -and (($UnitTests + $IntegrationTests) -notcontains $TestName) -and
+    if (-not $IsHardwareSuite -and (@($NonHardwareSuiteEntries) -notcontains $TestName) -and
         (-not $isPsTest -or ([System.IO.Path]::GetFullPath($psScriptPath)).StartsWith($repoRoot.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase))) {
-        Add-HilBlocked -Entry $TestName -Display $exeName -Stem $itemStem -Reason 'not registered in the UnitTests / IntegrationTests lists (review and register it, or run it in a Hardware* suite)'
+        Add-HilBlocked -Entry $TestName -Display $exeName -Stem $itemStem -Reason 'not registered in a hardware-independent suite of tests/Registry.json (review and register it, or run it in a Hardware* suite)'
         continue
     }
     if ($IsSandbox -and -not (Test-HilSandboxFake $TestName)) {
@@ -2958,7 +2717,7 @@ foreach ($WorkItem in $WorkItems) {
     if ($isPsTest) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName  = 'powershell.exe'
-        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$psScriptPath`""
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$psScriptPath`"$(if ($testArgs) { " $testArgs" })"
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError  = $true
         $psi.UseShellExecute = $false

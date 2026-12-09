@@ -55,9 +55,20 @@ function Get-RunnerList([string]$name) {
     if ($null -eq $as) { return @() }
     return @($as.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
 }
+# Suite entries: tests/Registry.json through the shared reader and its suite selection (#486, ADR #552), per declared
+# suite (a derived suite such as All adds nothing); the documentation-only $HardwareDependentTests from the runner.
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$SuiteRegistryRead = Read-AvbTestRegistry
+$suiteRegProblems = @(foreach ($k in @($SuiteRegistryRead.Problems.Keys)) { foreach ($m in @($SuiteRegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($suiteRegProblems.Count) { Write-Host "[FAIL] TEST-HILPROV: test registry $($SuiteRegistryRead.Path) is invalid: $($suiteRegProblems -join '; ')" -ForegroundColor Red; exit 1 }
+$suiteLists = [ordered]@{ HardwareDependentTests = @(Get-RunnerList 'HardwareDependentTests') }
+foreach ($s in @($SuiteRegistryRead.Registry.suites)) {
+    if ($s.PSObject.Properties['derivedFrom'] -and $null -ne $s.derivedFrom) { continue }
+    $suiteLists[[string]$s.id] = @((Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite ([string]$s.id)).Scheduled)
+}
 $suiteEntries = @{}
-foreach ($n in 'UnitTests', 'HardwareDependentTests', 'IntegrationTests', 'HardwareMandatoryTests', 'HardwareMutationTests', 'HardwareUnitTests', 'HardwareIntegrationTests') {
-    foreach ($e in (Get-RunnerList $n)) {
+foreach ($n in $suiteLists.Keys) {
+    foreach ($e in $suiteLists[$n]) {
         if ($e.StartsWith('ps1:')) { continue }
         $bin = ($e -split '\s+', 2)[0] -replace '\.exe$', ''
         if (-not $suiteEntries.ContainsKey($bin)) { $suiteEntries[$bin] = @() }
@@ -102,8 +113,8 @@ tc_check 'TEST-HILPROV-011-tsn-placeholder-never-readonly-class-no-hazard-hold-u
      ($registry['test_tsn_ioctl_handlers_um'] -eq 'Mutating')) `
     ("registry: test_tsn_ioctl_handlers={0}; test_tsn_ioctl_handlers_um={1}; hazard-hold table in the runner: {2}" -f $(if ($registry.ContainsKey('test_tsn_ioctl_handlers')) { $registry['test_tsn_ioctl_handlers'] } else { '<absent>' }), $registry['test_tsn_ioctl_handlers_um'], $(if ($hhLine.Success) { "present (line text '$($hhLine.Value.Trim())')" } else { 'absent' }))
 $self = 'ps1:tests/unit/ci/test_hil_binary_provenance.ps1'
-tc_check 'TEST-HILPROV-012-registered-in-hosted-unit-suite' (((Get-RunnerList 'UnitTests') -contains $self) -and (Test-Path -LiteralPath (Join-Path $RepoRoot 'tests\unit\ci\test_hil_binary_provenance.ps1'))) `
-    "$self not listed in `$UnitTests"
+tc_check 'TEST-HILPROV-012-registered-in-hosted-unit-suite' ((@((Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite 'Unit').Scheduled) -contains $self) -and (Test-Path -LiteralPath (Join-Path $RepoRoot 'tests\unit\ci\test_hil_binary_provenance.ps1'))) `
+    "$self not scheduled in the Unit suite of tests/Registry.json"
 
 # Informational only (machine state, not a verdict): disabled-entry binaries present in local build output
 foreach ($cfg in 'Debug', 'Release') {
@@ -528,6 +539,11 @@ Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $Tree 'too
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $Tree 'tools\lib\SourceDigest.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $Tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $Tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (Run-Tests-CI dot-sources it)
+# Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
+# valid registry, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1')
+New-Item -ItemType Directory -Path (Join-Path $Tree 'tests') -Force | Out-Null
+Copy-Item (Join-Path $RepoRoot 'tests\Registry.json') (Join-Path $Tree 'tests\Registry.json')
 @'
 function Get-AvbLifecycleSnapshot { return $null }
 function Write-LifecycleDiff { param($Before, $After, $Label) return $false }

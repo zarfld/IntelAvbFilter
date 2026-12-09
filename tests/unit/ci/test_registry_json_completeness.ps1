@@ -6,10 +6,14 @@
 # validated (closed schema, identities, references) only through the shared reader tools/lib/AvbTestRegistry.ps1 (#486
 # comment 7447283608, reader contract); this test is its first consumer.  tools/build/Build-Tests.ps1 builds from the
 # registry through the same reader (#486 build migration); tools/test/Run-Tests-CI.ps1 remains the authority for test
-# execution.  The expected data is taken independently, never from the registry itself: the build targets from
+# execution, and Run-Tests-CI.ps1 selects its suite entries from it through the same reader (#486 suite migration).
+# The expected data is taken independently, never from the registry itself: the build targets from
 # tests/unit/ci/fixtures/build-targets-pre-migration.json - the $AllTests catalogue of Build-Tests.ps1 at 68e74d5, the
 # last revision that kept one, extracted once from its git blob - as a preservation reference (every target and property
-# unchanged and in order, additions reported as DELTA lines); from the syntax tree of Run-Tests-CI.ps1 every runner
+# unchanged and in order, additions reported as DELTA lines); the suite entries likewise from
+# tests/unit/ci/fixtures/runner-suites-pre-migration.json - the suite lists of Run-Tests-CI.ps1 at 4edc941, the last
+# revision that kept them, extracted once from its git blob - as a preservation reference (every membership unchanged,
+# additions reported as DELTA lines); from the syntax tree of Run-Tests-CI.ps1 every runner
 # suite entry with its exact spelling, program, argument vector, suite, disposition (scheduled / coverage-gap / attended-only) and position; coverage-gap and
 # attended-only reasons; safety class; fixed and per-adapter timeouts; artifact classifications; the informational
 # hardware list; suite default timeouts and the All derivation; and the issue references written in the trailing comment
@@ -109,21 +113,61 @@ $GapTables  = [ordered]@{ HardwareUnit = 'HardwareUnitCoverageGaps'; HardwareInt
 $AttTables  = [ordered]@{ HardwareIntegration = 'HardwareIntegrationAttendedOnly' }
 $InfoSets   = [ordered]@{ HardwareDependentTests = 'HardwareDependentTests' }
 
+# Suite reference after the #486 suite migration, as table entries (Key as written, Value = reason or $null, Line 0, Refs):
+# from the runner-suite fixture (tables{}: the lists of the last runner that kept them, with the issue references of each
+# entry line) or from the registry of an earlier revision (programs[]: its suite selection through the shared reader, with
+# its traceability references).  All = the suites the All suite derives from.
+function ConvertTo-AvbSuiteReference($Doc, [string]$Origin) {
+    $t = @{}; $all = $null
+    if (Test-Has $Doc 'tables') {
+        foreach ($q in @($Doc.tables.PSObject.Properties)) {
+            $t[$q.Name] = @(foreach ($e in @($q.Value)) { if ($null -ne $e) {
+                [pscustomobject]@{ Key = [string](Get-P $e 'entry'); Value = $(if (Test-Has $e 'reason') { [string](Get-P $e 'reason') } else { $null }); Line = 0
+                                   Refs = @(@(Get-P $e 'issueRefs') | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ }) } } })
+        }
+        $a = @(@($Doc.suites) | Where-Object { [string](Get-P $_ 'id') -ceq 'All' }) | Select-Object -First 1
+        if ($a) { $all = @(foreach ($ln in @(Get-P $a 'derivedFromLists')) { @($SuiteLists.Keys | Where-Object { $SuiteLists[$_] -eq [string]$ln }) }) }
+    } elseif (Test-Has $Doc 'programs') {
+        $refs = @{}
+        foreach ($pr in @($Doc.programs)) { foreach ($v in @(Get-P $pr 'invocations')) { if ($null -eq $v) { continue }
+            $r = @(@(Get-P (Get-P $v 'traceability') 'issueRefs') | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+            $refs[[string](Get-P $v 'runnerKey')] = $r
+            foreach ($m in @(Get-P $v 'suiteMemberships')) { if ($m -and [string](Get-P $m 'spelling')) { $refs[[string](Get-P $m 'spelling')] = $r } } } }
+        $row = { param([string]$e, $reason) [pscustomobject]@{ Key = $e; Value = $reason; Line = 0; Refs = @(if ($refs.ContainsKey($e)) { $refs[$e] }) } }
+        foreach ($sid in $SuiteLists.Keys) { $sel = Get-AvbTestSuiteSelection -Registry $Doc -Suite $sid; $t[$SuiteLists[$sid]] = @(foreach ($e in @($sel.Scheduled)) { & $row $e $null }) }
+        foreach ($pair in @(@($GapTables, 'CoverageGaps'), @($AttTables, 'AttendedOnly'))) {
+            foreach ($sid in $pair[0].Keys) { $map = (Get-AvbTestSuiteSelection -Registry $Doc -Suite $sid).($pair[1]); $t[$pair[0][$sid]] = @(foreach ($e in @($map.Keys)) { & $row $e $map[$e] }) }
+        }
+        $a = @(@($Doc.suites) | Where-Object { [string](Get-P $_ 'id') -ceq 'All' }) | Select-Object -First 1
+        if ($a) { $all = @(@(Get-P $a 'derivedFrom') | ForEach-Object { [string]$_ }) }
+    } else { throw "$Origin holds neither tables{} nor programs[]" }
+    return @{ Tables = $t; All = $all }
+}
+
 # Baseline of one version of the two scripts, from their texts.  Both are passed as UTF-8 text (the repository encoding):
 # Build-Tests.ps1 has no BOM, so Windows PowerShell's own ParseFile / Get-Content would decode its non-ASCII text (e.g. the
 # section sign in Standard) as ANSI.  $Origin names the version in diagnostics.
-function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$Origin, [string]$TargetsText, [string]$TargetsOrigin) {
+function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$Origin, [string]$TargetsText, [string]$TargetsOrigin, [string]$SuitesText, [string]$SuitesOrigin) {
     $ciTokens = $null
     $ba = [System.Management.Automation.Language.Parser]::ParseInput($BuildText, "Build-Tests.ps1 ($Origin)", [ref]$null, [ref]$null)
     $ca = [System.Management.Automation.Language.Parser]::ParseInput($CiText, "Run-Tests-CI.ps1 ($Origin)", [ref]$ciTokens, [ref]$null)
     foreach ($def in @(Get-RunnerKeyFunctions $ca $Origin)) { . ([scriptblock]::Create($def)) }   # this version's own entry-key rule
+    # Suite lists: the runner's own while it keeps them (exact parity).  After the #486 suite migration Run-Tests-CI.ps1
+    # selects from the registry and keeps none; the reference is then $SuitesText - the runner-suite fixture (working tree)
+    # or the registry of an earlier revision (-BaselineRef) - a preservation reference (additions are deltas).
+    $suiteRef = $null
+    if (-not (Get-Assignment $ca 'UnitTests')) {
+        if (-not $SuitesText) { throw "Run-Tests-CI.ps1 ($Origin) keeps no suite lists and no suite reference was given" }
+        $suiteRef = ConvertTo-AvbSuiteReference (ConvertFrom-Json $SuitesText) $SuitesOrigin
+    }
     # Ordered entries of a list or hashtable table: Key (as written), Value, Line.
     function Get-TableEntries([string]$Name) {
+        if ($null -ne $suiteRef -and $suiteRef.Tables.ContainsKey($Name)) { return @($suiteRef.Tables[$Name]) }
         $a = Get-Assignment $ca $Name
         if (-not $a) { throw "Run-Tests-CI.ps1 ($Origin) has no `$$Name table" }
         $h = $a.Right.Find({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)
-        if ($h) { return @(foreach ($kv in $h.KeyValuePairs) { [pscustomobject]@{ Key = [string]$kv.Item1.Value; Value = (Get-AstValue $kv.Item2); Line = $kv.Item1.Extent.StartLineNumber } }) }
-        return @($a.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [pscustomobject]@{ Key = [string]$_.Value; Value = $null; Line = $_.Extent.StartLineNumber } })
+        if ($h) { return @(foreach ($kv in $h.KeyValuePairs) { [pscustomobject]@{ Key = [string]$kv.Item1.Value; Value = (Get-AstValue $kv.Item2); Line = $kv.Item1.Extent.StartLineNumber; Refs = @() } }) }
+        return @($a.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [pscustomobject]@{ Key = [string]$_.Value; Value = $null; Line = $_.Extent.StartLineNumber; Refs = @() } })
     }
     # Issue references (#N) in the trailing comment of an entry's line.  Comment lines above an entry are not attributed.
     $commentByLine = @{}
@@ -133,15 +177,15 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
         return @([regex]::Matches($commentByLine[$Line], '#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
     }
     $B = @{ Members = @{}; Spelled = @{}; Safety = @{}; Fixed = @{}; PerAdapter = @{}; Info = @{}; Refs = @{}; Keys = [ordered]@{} }
-    function Add-BaselineKey([string]$Key, [int]$Line) {
+    function Add-BaselineKey([string]$Key, [int]$Line, [int[]]$Refs = @()) {
         if (-not $B.Keys.Contains($Key)) { $B.Keys[$Key] = $true; $B.Refs[$Key] = @() }
-        $B.Refs[$Key] = @(@($B.Refs[$Key]) + @(Get-LineRefs $Line) | Sort-Object -Unique)
+        $B.Refs[$Key] = @(@($B.Refs[$Key]) + @(Get-LineRefs $Line) + @($Refs) | Sort-Object -Unique)
     }
     function Add-BaselineMember([string]$Key, [string]$Text) { if (-not $B.Members.ContainsKey($Key)) { $B.Members[$Key] = @() }; $B.Members[$Key] += $Text }
     foreach ($sid in $SuiteLists.Keys) {
         $i = 0
         foreach ($e in (Get-TableEntries $SuiteLists[$sid])) {
-            $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line
+            $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line $e.Refs
             $B.Spelled[$k] = $e.Key
             Add-BaselineMember $k ("{0}|scheduled|{1}|{2}|" -f $sid, $i, $(if ($e.Key -cne $k) { $e.Key } else { '' }))
         }
@@ -150,17 +194,17 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
         foreach ($sid in $pair[0].Keys) {
             $i = 0
             foreach ($e in (Get-TableEntries $pair[0][$sid])) {
-                $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line
+                $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line $e.Refs
                 Add-BaselineMember $k ("{0}|{1}|{2}|{3}|{4}" -f $sid, $pair[1], $i, $(if ($e.Key -cne $k) { $e.Key } else { '' }), [string]$e.Value)
             }
         }
     }
-    foreach ($e in (Get-TableEntries 'HilTestSafety'))            { Add-BaselineKey $e.Key $e.Line; $B.Safety[$e.Key] = [string]$e.Value }
-    foreach ($e in (Get-TableEntries 'HilTestTimeoutSeconds'))    { Add-BaselineKey $e.Key $e.Line; $B.Fixed[$e.Key] = [int]$e.Value }
-    foreach ($e in (Get-TableEntries 'HilTestTimeoutPerAdapter')) { Add-BaselineKey $e.Key $e.Line; $B.PerAdapter[$e.Key] = (@($e.Value.Keys | Sort-Object | ForEach-Object { "$_=$($e.Value[$_])" }) -join ';') }
+    foreach ($e in (Get-TableEntries 'HilTestSafety'))            { Add-BaselineKey $e.Key $e.Line $e.Refs; $B.Safety[$e.Key] = [string]$e.Value }
+    foreach ($e in (Get-TableEntries 'HilTestTimeoutSeconds'))    { Add-BaselineKey $e.Key $e.Line $e.Refs; $B.Fixed[$e.Key] = [int]$e.Value }
+    foreach ($e in (Get-TableEntries 'HilTestTimeoutPerAdapter')) { Add-BaselineKey $e.Key $e.Line $e.Refs; $B.PerAdapter[$e.Key] = (@($e.Value.Keys | Sort-Object | ForEach-Object { "$_=$($e.Value[$_])" }) -join ';') }
     foreach ($set in $InfoSets.Keys) {
         $i = 0
-        foreach ($e in (Get-TableEntries $InfoSets[$set])) { $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line; if (-not $B.Info.ContainsKey($k)) { $B.Info[$k] = @() }; $B.Info[$k] += "$set|$i" }
+        foreach ($e in (Get-TableEntries $InfoSets[$set])) { $i++; $k = ConvertTo-AvbHilEntryKey $e.Key; Add-BaselineKey $k $e.Line $e.Refs; if (-not $B.Info.ContainsKey($k)) { $B.Info[$k] = @() }; $B.Info[$k] += "$set|$i" }
     }
     $B.Classification = [ordered]@{}; foreach ($e in (Get-TableEntries 'TestArtifactClassification')) { $B.Classification[$e.Key] = [string]$e.Value }
     # Build targets, every authored property, in their order.  A Build-Tests.ps1 that still keeps its $AllTests catalogue
@@ -190,6 +234,8 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
     $allMatch = [regex]::Match($CiText, '"All"\s*\{\s*\$(\w+)\s*\+\s*\$(\w+)\s*\}')
     $B.AllDerivedFrom = @()
     if ($allMatch.Success) { foreach ($g in 1, 2) { $v = $allMatch.Groups[$g].Value; $B.AllDerivedFrom += @($SuiteLists.Keys | Where-Object { $SuiteLists[$_] -eq $v }) } }
+    elseif ($null -ne $suiteRef -and $null -ne $suiteRef.All) { $B.AllDerivedFrom = @($suiteRef.All) }
+    $B.SuitesExact = ($null -eq $suiteRef); $B.SuitesSource = $(if ($null -eq $suiteRef) { "Run-Tests-CI.ps1 suite lists ($Origin)" } else { $SuitesOrigin })
     return $B
 }
 
@@ -201,7 +247,17 @@ $targetsFixture = Join-Path $PSScriptRoot 'fixtures\build-targets-pre-migration.
 $fixtureText = if (Test-Path -LiteralPath $targetsFixture) { [System.IO.File]::ReadAllText($targetsFixture, [System.Text.Encoding]::UTF8) } else { '' }
 $fixtureOrigin = 'tests/unit/ci/fixtures/build-targets-pre-migration.json'
 if ($fixtureText) { $fx = ConvertFrom-Json $fixtureText; $fixtureOrigin += " (Build-Tests.ps1 $($fx.source.revision.Substring(0, 7)), blob $($fx.source.gitBlob.Substring(0, 8)))" }
-$B = New-AvbRegistryBaseline $buildText $ciText 'working tree' $fixtureText $fixtureOrigin
+# Suite preservation reference after the #486 suite migration: the effective suite lists of Run-Tests-CI.ps1 at 4edc941
+# (last revision with them), extracted once from the git blob named in the file; never regenerated.
+$suitesFixture = Join-Path $PSScriptRoot 'fixtures\runner-suites-pre-migration.json'
+$suitesText = if (Test-Path -LiteralPath $suitesFixture) { [System.IO.File]::ReadAllText($suitesFixture, [System.Text.Encoding]::UTF8) } else { '' }
+$suitesOrigin = 'tests/unit/ci/fixtures/runner-suites-pre-migration.json'
+if ($suitesText) { $sx = ConvertFrom-Json $suitesText; $suitesOrigin += " (Run-Tests-CI.ps1 $($sx.source.revision.Substring(0, 7)), blob $($sx.source.gitBlob.Substring(0, 8)))" }
+$B = New-AvbRegistryBaseline $buildText $ciText 'working tree' $fixtureText $fixtureOrigin $suitesText $suitesOrigin
+Write-Host "suite reference: $($B.SuitesSource), $(if ($B.SuitesExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
+# Run-Tests-CI.ps1 passes registered argument vectors with their boundaries (ConvertTo-AvbArgumentText, #486): any argument
+# text is passable then.  Without that function the runner passes the text after the program unquoted.
+$RunnerQuotesArguments = $null -ne ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)).Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertTo-AvbArgumentText' }, $true)
 Write-Host "build-target reference: $($B.TargetsSource), $($B.Targets.Count) target(s), $(if ($B.TargetsExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
 # The checks below use the working tree's runner functions (Get-HilBinName).
 foreach ($def in @(Get-RunnerKeyFunctions ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)) 'working tree')) { . ([scriptblock]::Create($def)) }
@@ -301,7 +357,9 @@ function Invoke-RegistryChecks($R, $Validation) {
     # --- invocations: completeness, arguments, memberships, policies, informational sets, issue references -----------
     $byKey = @{}; foreach ($x in $invs) { $byKey[[string](Get-P $x.Inv 'runnerKey')] = $x }
     foreach ($k in $B.Keys.Keys) { if (-not $byKey.ContainsKey($k)) { $res['invocations-complete'].Add("runner entry '$k' has no invocation record") } }
-    foreach ($k in $byKey.Keys) { if (-not $B.Keys.Contains($k)) { $res['invocations-complete'].Add("invocation '$k' is in no runner table") } }
+    $script:SuiteDeltas = @()
+    foreach ($k in $byKey.Keys) { if (-not $B.Keys.Contains($k)) {
+        if ($B.SuitesExact) { $res['invocations-complete'].Add("invocation '$k' is in no runner table") } else { $script:SuiteDeltas += "invocation '$k' added" } } }
     foreach ($k in @($byKey.Keys | Where-Object { $B.Keys.Contains($_) })) {
         $x = $byKey[$k]; $v = $x.Inv
         $spell = if ($B.Spelled.ContainsKey($k)) { $B.Spelled[$k] } else { $k }
@@ -309,10 +367,15 @@ function Invoke-RegistryChecks($R, $Validation) {
         if ($act.Count -ne $exp.Count -or (@($act | ForEach-Object { "[$_]" }) -join '') -cne (@($exp | ForEach-Object { "[$_]" }) -join '')) {
             $res['invocation-arguments'].Add("${k}: arguments $(@($act | ForEach-Object { "[$_]" }) -join '') differ from the runner's $(@($exp | ForEach-Object { "[$_]" }) -join '')")
         }
-        foreach ($a in $act) { if (-not [string]$a -or [string]$a -match '[\s"]') { $res['invocation-arguments'].Add("${k}: argument '$a' cannot be passed by the runner's command line") } }
+        if (-not $RunnerQuotesArguments) { foreach ($a in $act) { if (-not [string]$a -or [string]$a -match '[\s"]') { $res['invocation-arguments'].Add("${k}: argument '$a' cannot be passed by the runner's command line") } } }
         $actM = @(foreach ($m in @(Get-P $v 'suiteMemberships')) { if ($m) { "{0}|{1}|{2}|{3}|{4}" -f (Get-P $m 'suiteId'), (Get-P $m 'disposition'), (Get-P $m 'order'), (Get-P $m 'spelling'), (Get-P $m 'reason') } })
         $expM = @(if ($B.Members.ContainsKey($k)) { $B.Members[$k] })
-        if ((@($actM | Sort-Object) -join "`n") -cne (@($expM | Sort-Object) -join "`n")) { $res['suite-membership-parity'].Add("${k}: memberships [$(@($actM | Sort-Object) -join '; ')] differ from the runner's [$(@($expM | Sort-Object) -join '; ')]") }
+        if (-not $B.SuitesExact) {
+            # Preservation: every reference membership unchanged; an added membership is a delta.
+            $lost = @($expM | Where-Object { $actM -cnotcontains $_ }); $added = @($actM | Where-Object { $expM -cnotcontains $_ })
+            if ($lost.Count) { $res['suite-membership-parity'].Add("${k}: memberships [$(@($actM | Sort-Object) -join '; ')] lost or changed [$($lost -join '; ')] (reference: $($B.SuitesSource))") }
+            foreach ($m in $added) { $script:SuiteDeltas += "${k}: membership $m added" }
+        } elseif ((@($actM | Sort-Object) -join "`n") -cne (@($expM | Sort-Object) -join "`n")) { $res['suite-membership-parity'].Add("${k}: memberships [$(@($actM | Sort-Object) -join '; ')] differ from the runner's [$(@($expM | Sort-Object) -join '; ')]") }
         $pol = Get-P $v 'executionPolicy'
         $es = if ($B.Safety.ContainsKey($k)) { $B.Safety[$k] } else { $null }
         if ([string](Get-P $pol 'safetyClass') -cne [string]$es -or ($null -eq $es) -ne ($null -eq (Get-P $pol 'safetyClass'))) { $res['execution-policy-parity'].Add("${k}: safety class '$(Get-P $pol 'safetyClass')' differs from the runner's '$es'") }
@@ -445,6 +508,7 @@ $R = $read.Registry
 $results = Invoke-RegistryChecks $R $read.Problems
 foreach ($id in $results.Keys) { Write-Check $id @($results[$id]) }
 foreach ($d in $script:BuildTargetDeltas) { Write-Host "  DELTA $d (against $($B.TargetsSource))" }
+foreach ($d in $script:SuiteDeltas) { Write-Host "  DELTA $d (against $($B.SuitesSource))" }
 
 # Build-Tests.ps1 keeps no build-target catalogue of its own (#486, ADR #552): it takes its build definitions from the
 # registry through the shared reader.  STATIC source check (the selection itself is exercised through the real build
@@ -491,8 +555,9 @@ if ($selfCheck -and $script:failed -eq 0) {
             $last = @($r.programs | ForEach-Object { @($_.invocations) } | ForEach-Object { @($_.suiteMemberships) } | Where-Object { $_.suiteId -eq 'HardwareUnit' -and $_.disposition -eq 'scheduled' } | ForEach-Object { [int]$_.order } | Measure-Object -Maximum).Maximum
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -eq 'HardwareIntegration' -and $_.disposition -eq 'scheduled' }).Count -eq 1 -and @($_.suiteMemberships).Count -eq 1 })[0]
             $v.suiteMemberships[0].suiteId = 'HardwareUnit'; $v.suiteMemberships[0].order = $last + 1; return [string]$v.runnerKey } },
-        @{ Name = 'dispatcher-as-test-script'; Expect = @('registry-dispatch-paths', 'invocations-complete'); Mutate = {
-            param($r)   # register the local entry point as a Unit test script (both the path rule and the runner tables reject it)
+        # Against a suite preservation reference an added invocation is a delta, so only the path rule rejects it there.
+        @{ Name = 'dispatcher-as-test-script'; Expect = @(@('registry-dispatch-paths') + @(if ($B.SuitesExact) { 'invocations-complete' })); Mutate = {
+            param($r)   # register the local entry point as a Unit test script (the path rule and exact runner tables reject it)
             $k = 'ps1:tools/test/Run-Tests.ps1'
             $r.programs += ([pscustomobject]@{ id = 'tools/test/Run-Tests.ps1'; kind = 'script'; script = 'tools/test/Run-Tests.ps1'; invocations = @([pscustomobject]@{
                 id = $k; runnerKey = $k; arguments = @(); suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 100000 })
@@ -643,7 +708,10 @@ if ($BaselineRef) {
         $bt0 = Invoke-GitText @('show', "${sha}:tools/build/Build-Tests.ps1")
         # A revision whose Build-Tests.ps1 builds from the registry (#486) has its build definitions in its tests/Registry.json.
         $reg0 = if ($bt0 -notmatch '(?m)^\s*\$AllTests\s*=') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
-        $B0 = New-AvbRegistryBaseline $bt0 (Invoke-GitText @('show', "${sha}:tools/test/Run-Tests-CI.ps1")) "baseline $sha" $reg0 "tests/Registry.json at $sha"
+        $ci0 = Invoke-GitText @('show', "${sha}:tools/test/Run-Tests-CI.ps1")
+        # A revision whose Run-Tests-CI.ps1 selects from the registry (#486) has its suite entries in its tests/Registry.json.
+        $suites0 = if ($ci0 -notmatch '(?m)^\$UnitTests\s*=') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
+        $B0 = New-AvbRegistryBaseline $bt0 $ci0 "baseline $sha" $reg0 "tests/Registry.json at $sha" $suites0 "tests/Registry.json suites at $sha"
         Write-Host "baseline $BaselineRef = $sha (tools/test/Run-Tests-CI.ps1 as committed; build targets: $($B0.TargetsSource))"
         $pr = Invoke-BaselinePreservation $R $B0
         foreach ($d in $pr.Deltas) { Write-Host "  DELTA $d" }

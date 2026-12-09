@@ -99,11 +99,6 @@ function Get-RunnerTable([string]$n) {
         if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } } }
     return $t
 }
-function Get-RunnerStrings([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    if (-not $a) { return @() }
-    return @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
-}
 $cls = Get-RunnerTable 'TestArtifactClassification'
 $Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
 $TestBins = @()
@@ -420,7 +415,7 @@ $Inventory = [ordered]@{
     'tools/archive/deprecated/test/investigation_proc_issue328.ps1'   = 'archived-gated'
     'tools/archive/deprecated/test/issue328_tescase_selections.ps1'   = 'archived-gated'
 }
-$unitEntries = @(Get-RunnerStrings 'UnitTests' | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
+$unitEntries = @((Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite 'Unit').Scheduled | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
 foreach ($k in @($Facts.Keys)) {
     if ($Inventory.Contains($k)) { continue }
     if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = 'offline-test' }
@@ -612,7 +607,9 @@ if ($feBad.Count -eq 0) {
     }
     # Run-Tests-CI.ps1 -Suite S -Tests <program>: its own list resolution with its own tables
     $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
-    $tables = @(foreach ($n in 'UnitTests', 'IntegrationTests', 'HardwareUnitTests', 'HardwareIntegrationTests', 'HardwareIntegrationAttendedOnly', 'HardwareUnitCoverageGaps', 'HardwareIntegrationCoverageGaps', 'HilTestSafety') {
+    # The runner selects from tests/Registry.json through the shared reader (#486, ADR #552): that reader, then the runner's
+    # own registry and selection statements and its safety table.
+    $tables = @((". '{0}'" -f (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1').Replace("'", "''"))) + @(foreach ($n in 'RegistryRead', 'SuiteSelection', 'NonHardwareSuiteEntries', 'HilTestSafety') {
         $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
         if ($a) { $a.Extent.Text } else { $mdBad += "Run-Tests-CI.ps1: table $n missing" } })
     $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
