@@ -95,22 +95,24 @@ function ConvertTo-AvbEntryKey([string]$Entry) {
     return $b
 }
 
-# Runner registry (parsed from Run-Tests-CI.ps1, never executed): suite -> entries in its list, its declared coverage
-# gaps and (HardwareIntegration) its attended-only table.  Only two hardware suites exist (Q 2026-11-03).
+# Runner registry: suite -> the entry keys the dispatcher Run-Tests-CI.ps1 selects for it, from tests/Registry.json through
+# the shared reader and its suite selection (#486, ADR #552): scheduled entries, declared coverage gaps and attended-only
+# entries.  Suite preference order of this front end; only two hardware suites exist (Q 2026-11-03).  An invalid registry
+# resolves nothing: fail closed with the findings.  The registry is read once per process; the reader is loaded here
+# because this function is also extracted from this script and run on its own (Run-Tests-Elevated.ps1 budget, offline tests).
 function Get-AvbRunnerRegistry {
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
+    # The reader's functions are loaded into this function's scope whenever they are not visible here: an earlier caller
+    # may have cached the read result while its own dot-sourced functions went out of scope with it.
+    if (-not (Get-Command Get-AvbTestSuiteSelection -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+    if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) { $script:AvbTestRegistryRead = Read-AvbTestRegistry }
+    $read = $script:AvbTestRegistryRead
+    $regProblems = @(foreach ($k in @($read.Problems.Keys)) { foreach ($m in @($read.Problems[$k])) { "${k}: $m" } })
+    if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($read.Path) is invalid ($($regProblems.Count) problem(s)): $($regProblems -join '; ')" }
     $reg = [ordered]@{}
     foreach ($s in 'HardwareUnit', 'HardwareIntegration', 'Unit', 'Integration') {
-        $names = @("${s}Tests", "${s}CoverageGaps"); if ($s -eq 'HardwareIntegration') { $names += 'HardwareIntegrationAttendedOnly' }
-        $entries = @()
-        foreach ($n in $names) {
-            $a = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-            if (-not $a) { continue }
-            $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-            if ($h) { $entries += @($h.KeyValuePairs | ForEach-Object { $_.Item1.Value }) }
-            else { $entries += @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }) }
-        }
-        $reg[$s] = @($entries | ForEach-Object { ConvertTo-AvbEntryKey $_ } | Sort-Object -Unique)
+        $sel = Get-AvbTestSuiteSelection -Registry $read.Registry -Suite $s
+        if (-not $sel.Known) { throw "Run-Tests: suite '$s' is not declared in the test registry $($read.Path)" }
+        $reg[$s] = @(@($sel.Scheduled) + @($sel.CoverageGaps.Keys) + @($sel.AttendedOnly.Keys) | ForEach-Object { ConvertTo-AvbEntryKey $_ } | Sort-Object -Unique)
     }
     return $reg
 }
@@ -142,10 +144,20 @@ function Resolve-AvbRunnerEntry {
         $n = if ($f) { 'ps1:' + $f.FullName.Substring($repoRoot.Length + 1).Replace('\', '/') } else { "ps1:$n" }
     } elseif (-not $n.StartsWith('ps1:')) {
         $base = $n -replace '(?i)\.exe$', ''
-        $name = $null
-        foreach ($l in (Get-Content -LiteralPath (Join-Path $repoRoot 'tools\build\Build-Tests.ps1'))) {
-            if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $name = $Matches[1] }
-            elseif ($name -and $l -match '^\s*Output\s*=\s*"([^"]+)"' -and [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) -eq $base) { $base = $name; break }
+        # An output executable name (artifact.fileName) stands for its build target (artifact.buildTargetId), from
+        # tests/Registry.json.  An invalid registry resolves nothing: fail closed with the findings.  The registry is read
+        # once per process; the shared reader is loaded here because this function is also extracted from this script
+        # and run on its own (Run-Tests-Elevated.ps1 budget, offline tests).
+        if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) {
+            if (-not (Get-Command Read-AvbTestRegistry -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+            $script:AvbTestRegistryRead = Read-AvbTestRegistry
+        }
+        $reg = $script:AvbTestRegistryRead
+        $regProblems = @(foreach ($k in @($reg.Problems.Keys)) { foreach ($m in @($reg.Problems[$k])) { "${k}: $m" } })
+        if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($reg.Path) is invalid ($($regProblems.Count) problem(s)); '$Name' was not resolved: $($regProblems -join '; ')" }
+        foreach ($p in @($reg.Registry.programs)) {
+            if ([string]$p.kind -cne 'executable' -or $null -eq $p.artifact) { continue }
+            if ([System.IO.Path]::GetFileNameWithoutExtension([string]$p.artifact.fileName) -eq $base) { $base = [string]$p.artifact.buildTargetId; break }
         }
         $n = $base
     }

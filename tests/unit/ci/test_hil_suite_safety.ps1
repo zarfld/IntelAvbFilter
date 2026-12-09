@@ -313,17 +313,22 @@ $regAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language
 $ht = $regAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
 foreach ($kv in $ht.KeyValuePairs) { $registry[$kv.Item1.Value] = ($kv.Item2.Extent.Text.Trim() -replace "^'|'$", '') }
 
-$buildLines = Get-Content (Join-Path $RepoRoot 'tools\build\Build-Tests.ps1')
+# Build sources per build target from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILSUITE: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
 $buildMap = @{}
-for ($i = 0; $i -lt $buildLines.Count; $i++) {
-    if ($buildLines[$i] -match '^\s*Name\s*=\s*"([^"]+)"') {
-        $nm = $Matches[1]; $srcs = @()
-        for ($j = $i + 1; $j -lt [Math]::Min($i + 16, $buildLines.Count); $j++) {
-            if ($buildLines[$j] -match '^\s*Name\s*=') { break }
-            if ($buildLines[$j] -match '^\s*(Source|ExtraSources)\s*=\s*"([^"]+)"') { $srcs += ($Matches[2] -split '\s+') }
+foreach ($p in @($RegistryRead.Registry.programs)) {
+    if ([string]$p.kind -cne 'executable') { continue }
+    foreach ($t in @($p.build.targets)) {
+        $bp = $t.properties; $nm = [string]$bp.Name; $srcs = @()
+        # Source, ExtraSources and Makefile in the order the build definition declares them.
+        foreach ($prop in @($bp.PSObject.Properties)) {
+            if ($prop.Name -ceq 'Source' -or $prop.Name -ceq 'ExtraSources') { if ([string]$prop.Value) { $srcs += ([string]$prop.Value -split '\s+') } }
             # nmake target: the makefile (may generate the program text) + every C/C++ file it names (TEST-HILGATE-092).
-            if ($buildLines[$j] -match '^\s*Makefile\s*=\s*"([^"]+)"') {
-                $mk = $Matches[1]; $mkFull = Join-Path $RepoRoot ($mk -replace '/', '\')
+            elseif ($prop.Name -ceq 'Makefile' -and [string]$prop.Value) {
+                $mk = [string]$prop.Value; $mkFull = Join-Path $RepoRoot ($mk -replace '/', '\')
                 $srcs += $mk
                 if (Test-Path -LiteralPath $mkFull) {
                     foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($mkFull), '[\w.\\/-]+\.c(pp)?\b')) {

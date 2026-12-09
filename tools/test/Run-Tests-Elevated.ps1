@@ -144,13 +144,18 @@ function Get-AvbElevatedBudget {
     $asg = { param($ast, [string]$name) & $pick $ast "`$$name" { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq "`$$name" }.GetNewClosure() }
     $fun = { param($ast, [string]$name) & $pick $ast "function $name" { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name }.GetNewClosure() }
     $ifs = { param($ast, [string]$cond, [string]$needs) & $pick $ast "if ($cond)" { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq $cond -and $_.Extent.Text -match $needs }.GetNewClosure() }
-    $text = @('param([string]$Suite, [string[]]$Tests, [int]$AdapterCount)', '$script:IsSandbox = $false; $TestTimeoutSeconds = 0')
-    foreach ($n in 'UnitTests', 'IntegrationTests', 'HardwareUnitTests', 'HardwareIntegrationTests', 'HardwareIntegrationAttendedOnly', 'HardwareUnitCoverageGaps',
-                   'HardwareIntegrationCoverageGaps', 'HilTestSafety', 'HilTestTimeoutSeconds', 'HilTestTimeoutPerAdapter') { $text += (& $asg $ci $n) }
+    # The runner selects its suite entries from tests/Registry.json through the shared reader (#486, ADR #552): the reader of
+    # that checkout is loaded and the runner's own selection statements are taken from its syntax tree.
+    $lib = Join-Path (Split-Path (Split-Path $RunCiScript -Parent) -Parent) 'lib\AvbTestRegistry.ps1'
+    $text = @('param([string]$Suite, [string[]]$Tests, [int]$AdapterCount)', '$script:IsSandbox = $false; $TestTimeoutSeconds = 0', (". '{0}'" -f $lib.Replace("'", "''")))
+    foreach ($n in 'RegistryRead', 'SuiteSelection') { $text += (& $asg $ci $n) }
+    # The runner refuses an invalid registry or an undeclared suite before any test; so does the budget.
+    $text += 'if (@(foreach ($k in @($RegistryRead.Problems.Keys)) { @($RegistryRead.Problems[$k]) }).Count -gt 0 -or -not $SuiteSelection.Known) { throw "the test registry $($RegistryRead.Path) is invalid or does not declare suite ''$Suite''" }'
+    foreach ($n in 'NonHardwareSuiteEntries', 'HilTestSafety', 'HilTestTimeoutSeconds', 'HilTestTimeoutPerAdapter') { $text += (& $asg $ci $n) }
     foreach ($n in 'Expand-AvbBareProgram', 'Get-AvbTestTimeoutSeconds') { $text += (& $fun $ci $n) }
     $text += (& $ifs $ci '$Tests.Count -gt 0' '\$TestList'), (& $ifs $ci '$TestTimeoutSeconds -eq 0' 'switch')
-    # A whole HardwareIntegration suite also runs its attended-only entries; a Mutating:Target entry runs once per exact target.
-    $text += 'if ($Tests.Count -eq 0 -and $Suite -eq ''HardwareIntegration'') { $TestList = @($TestList) + @($HardwareIntegrationAttendedOnly.Keys) }'
+    # A whole hardware suite also runs its attended-only entries; a Mutating:Target entry runs once per exact target.
+    $text += 'if ($Tests.Count -eq 0 -and $Suite -like ''Hardware*'') { $TestList = @($TestList) + @($SuiteSelection.AttendedOnly.Keys) }'
     $text += 'foreach ($t in @($TestList)) { $s = Get-AvbTestTimeoutSeconds -Entry $t -SuiteSeconds $TestTimeoutSeconds -AdapterCount $AdapterCount'
     $text += '  $k = if ([string]$HilTestSafety[$t] -eq ''Mutating:Target'') { [Math]::Max(1, $AdapterCount) } else { 1 }; [pscustomobject]@{ Entry = $t; Seconds = $s; Items = $k } }'
     $items = [scriptblock]::Create($text -join "`n")

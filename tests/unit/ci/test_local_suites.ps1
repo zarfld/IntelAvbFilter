@@ -398,16 +398,20 @@ tc_check 'TEST-LOCALSUITES-024-elevated-whole-suite-runs-every-registered-entry-
 # Expected values are written out from the documented per-adapter budgets (n x 980 + n x (n-1) x 5 s and 1960 / 10 s) and the
 # HardwareIntegration suite default of 600 s (four bare entries: --phc-hold-control, --metadata-events, since #379
 # --failure-retrieval and since #460 --success-retrieval), plus the wrapper's own 300 s and 60 s per item.  Nothing is executed.
+# --metadata-events has its own per-adapter budget since Q 2026-12-09 (n x 1430 + n x (n-1) x 35 s); the two retrieval modes
+# keep the flat 600 s.
 $dlBad = @()
 try { Import-Functions $ElevPath @('Get-AvbElevatedBudget', 'Resolve-AvbElevatedDeadline', 'Get-AvbFilterAdapterBound') } catch { $dlBad += $_.Exception.Message }
 if ($dlBad.Count -eq 0) {
     $dlCi = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'; $dlFe = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
     $bud = { param([string]$Name, [string]$TArgs, [int]$N, [string]$S = '', [bool]$F = $false) Get-AvbElevatedBudget -RunCiScript $dlCi -FrontEndScript $dlFe -Suite $S -TestName $Name -TestArgs $TArgs -Full $F -AdapterCount $N }
     $hold = { param([int]$n) $m = [Math]::Max(1, $n); 980 * $m + 5 * $m * ($m - 1) }
+    $meta = { param([int]$n) $m = [Math]::Max(1, $n); 1430 * $m + 35 * $m * ($m - 1) }
     foreach ($n in -1, 0, 1, 3, 9) {
         $b = & $bud 'test_tas_activate' '--hold' $n $(if ($n -eq 3) { '' } else { 'HardwareIntegration' }); if ($b.Seconds -ne (& $hold $n) + 360) { $dlBad += "--hold with $n adapter(s): $($b.Seconds) s, expected $((& $hold $n) + 360) s" }
-        # #505 (PR #546 review r4791256362): three entries keep the flat 600 s; --phc-hold-control has 1610 s per PHC adapter
-        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 3 * 600 + 1610 * [Math]::Max(1, $n) + 8 * 60 + 300
+        # #505 (PR #546 review r4791256362): --phc-hold-control has 1610 s per PHC adapter; Q 2026-12-09: --metadata-events its own
+        # per-adapter budget, so two entries keep the flat 600 s
+        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 2 * 600 + (& $meta $n) + 1610 * [Math]::Max(1, $n) + 8 * 60 + 300
         foreach ($s in $(if ($n -eq 3) { '', 'HardwareIntegration' } else { 'HardwareIntegration' })) {
             $b = & $bud 'test_tas_activate' '' $n $s
             if ($b.Seconds -ne $all -or @($b.Entries).Count -ne 8) { $dlBad += "bare program (suite '$s') with $n adapter(s): $($b.Seconds) s for $(@($b.Entries).Count) entries, expected $all s for 8" }
@@ -530,38 +534,72 @@ elseif ($lsSuites.Count -ne 1 -or ((& $valuesOf $fsHw[0]) -join ',') -ne ((& $va
 elseif (((& $valuesOf $fsOff[0]) -join ',') -ne 'Unit,Integration') { $fsBad += "OfflineSuites '$((& $valuesOf $fsOff[0]) -join ',')'" }
 tc_check 'TEST-LOCALSUITES-025-STATIC-fullsuite-runs-the-suites-and-the-per-program-loop-through-the-gates-without-invalid-arguments' ($fsBad.Count -eq 0) ($fsBad -join ' ### ')
 
-# --- 026 (STATIC): complete enumeration - every suite that has a registry list in Run-Tests-CI.ps1 is dispatched by
+# --- 026 (STATIC): complete enumeration - each of the four mandatory suites is declared in the registry and dispatched by
 #     FullSuite.ps1, every non-empty one by Run-Tests.ps1 -Full, and the documentation-only $HardwareDependentTests are
-#     all inside a dispatched suite (removing the *.exe loop drops no registered test) ---
+#     all inside a mandatory suite (removing the *.exe loop drops no registered test).  Additional optional suites need no
+#     orchestration (PR #551 review r4854548189; 038) ---
 $rcAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-# List/table literals only: the runner's counters ($totalTests = 0, $failedTests ...) share the name suffix.
-$regVars = @($rcAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Parent -is [System.Management.Automation.Language.NamedBlockAst] -and
-                              $x.Left.Extent.Text -match '^\$(\w+?)(Tests|CoverageGaps|AttendedOnly)$' -and $x.Right.Extent.Text -match '^(\[ordered\])?@[\(\{]' }, $true))
+# Suites and their registered entries (scheduled, coverage gap, attended-only): tests/Registry.json through the shared
+# reader and its suite selection (#486, ADR #552).  A derived suite (All) is no suite of its own.
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$suiteRegRead = Read-AvbTestRegistry
+$suiteRegProblems = @(foreach ($k in @($suiteRegRead.Problems.Keys)) { foreach ($m in @($suiteRegRead.Problems[$k])) { "${k}: $m" } })
 $entryKey = { param([string]$e) (($e.Trim() -split '\s+')[0]) -replace '(?i)\.exe$', '' }
-$regSuites = [ordered]@{}
-foreach ($v in $regVars) {
-    $null = $v.Left.Extent.Text -match '^\$(\w+?)(Tests|CoverageGaps|AttendedOnly)$'; $s = $Matches[1]
-    if ($s -eq 'HardwareDependent') { continue }
-    $h = $v.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    $vals = if ($h) { @($h.KeyValuePairs | ForEach-Object { $_.Item1.Value }) } else { & $valuesOf $v }
-    if (-not $regSuites.Contains($s)) { $regSuites[$s] = @() }
-    $regSuites[$s] += @($vals)
-}
 $fsSuites = @(if ($fsHw.Count -eq 1) { & $valuesOf $fsHw[0] }) + @(if ($fsOff.Count -eq 1) { & $valuesOf $fsOff[0] })
 $rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), [ref]$null, [ref]$null)
 $rtOrder = @(& $listOf $rtAst '$suiteOrder' | ForEach-Object { & $valuesOf $_ })
-$dispatched = @($regSuites.Values | ForEach-Object { $_ } | ForEach-Object { & $entryKey $_ } | Sort-Object -Unique)
 $hwDep = @(& $listOf $rcAst '$HardwareDependentTests' | ForEach-Object { & $valuesOf $_ } | ForEach-Object { & $entryKey $_ })
-$enBad = @()
-foreach ($s in $regSuites.Keys) {
-    if ($fsSuites -notcontains $s) { $enBad += "FullSuite does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
-    if (@($regSuites[$s]).Count -gt 0 -and $rtOrder -notcontains $s) { $enBad += "Run-Tests.ps1 -Full does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
+# The enumeration rule over one registry model (026 on tests/Registry.json, 038 on fixtures of it).
+$enumerateSuites = {
+    param($Registry, [string[]]$Problems, [string]$Origin)
+    $regSuites = [ordered]@{}
+    foreach ($s in @(if ($Registry) { $Registry.suites })) {
+        if ($s.PSObject.Properties['derivedFrom'] -and $null -ne $s.derivedFrom) { continue }
+        $sel = Get-AvbTestSuiteSelection -Registry $Registry -Suite ([string]$s.id)
+        $regSuites[[string]$s.id] = @(@($sel.Scheduled) + @($sel.CoverageGaps.Keys) + @($sel.AttendedOnly.Keys))
+    }
+    $dispatched = @(foreach ($s in 'Unit', 'Integration', 'HardwareUnit', 'HardwareIntegration') { if ($regSuites.Contains($s)) { @($regSuites[$s]) } }) | ForEach-Object { & $entryKey $_ } | Sort-Object -Unique
+    $bad = @(if (@($Problems).Count) { "test registry $Origin is invalid: $($Problems -join '; ')" })
+    # The mandated orchestration (PR #551 review r4854548189): the four mandatory suites (Q 2026-11-03: Unit and Integration,
+    # the hardware suites HardwareUnit and HardwareIntegration) are declared, FullSuite dispatches each and Run-Tests.ps1 -Full
+    # each non-empty one, and every HardwareDependentTests entry is inside one of them.  An additional optional suite is
+    # registry data only: it needs no orchestration change and is never scheduled by FullSuite.
+    foreach ($s in 'Unit', 'Integration', 'HardwareUnit', 'HardwareIntegration') {
+        if (-not $regSuites.Contains($s)) { $bad += "mandatory suite '$s' is not declared in the test registry"; continue }
+        if ($fsSuites -notcontains $s) { $bad += "FullSuite does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
+        if (@($regSuites[$s]).Count -gt 0 -and $rtOrder -notcontains $s) { $bad += "Run-Tests.ps1 -Full does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
+    }
+    $orphan = @($hwDep | Where-Object { $dispatched -notcontains $_ })
+    if ($orphan.Count -gt 0) { $bad += "HardwareDependentTests outside every mandatory suite: $($orphan -join ', ')" }
+    return $bad
 }
-$orphan = @($hwDep | Where-Object { $dispatched -notcontains $_ })
-if ($orphan.Count -gt 0) { $enBad += "HardwareDependentTests outside every suite: $($orphan -join ', ')" }
-# Q 2026-11-03: exactly two hardware suites (HardwareUnit, HardwareIntegration) besides the offline Unit/Integration.
-if ((@($regSuites.Keys | Sort-Object) -join ',') -ne 'HardwareIntegration,HardwareUnit,Integration,Unit') { $enBad += "registry suites are '$((@($regSuites.Keys | Sort-Object)) -join ',')', expected exactly Unit, Integration, HardwareUnit, HardwareIntegration" }
-tc_check 'TEST-LOCALSUITES-026-STATIC-every-registered-suite-is-dispatched-no-registered-test-left-out' ($enBad.Count -eq 0) ($enBad -join ' ### ')
+$enBad = @(& $enumerateSuites $suiteRegRead.Registry $suiteRegProblems $suiteRegRead.Path)
+tc_check 'TEST-LOCALSUITES-026-STATIC-every-mandatory-suite-is-declared-and-dispatched-no-registered-test-left-out' ($enBad.Count -eq 0) ($enBad -join ' ### ')
+
+# --- 038 (PR #551 review r4854548189): the same rule on fixtures of tests/Registry.json (mutated in memory, as the registry
+#     checker's suite fixtures).  An additional optional suite (OptProbe, one already scheduled Unit invocation) needs no
+#     orchestration change; the four mandatory suites stay mandatory: removing HardwareIntegration is detected. ---
+$fx38 = {
+    param([scriptblock]$Mutate)
+    $m = (Read-AvbTestRegistry).Registry; & $Mutate $m
+    $p = Test-AvbTestRegistry $m
+    return @(& $enumerateSuites $m @(foreach ($k in @($p.Keys)) { foreach ($x in @($p[$k])) { "${k}: $x" } }) 'fixture')
+}
+$b38 = @()
+# The optional-suite fixture (also loaded by the FullSuite tree of 034).
+$optProbeFixture = {
+    param($r)
+    $r.suites += [pscustomobject]@{ id = 'OptProbe'; defaultTimeoutSeconds = 45 }
+    $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -eq 'Unit' -and $_.disposition -eq 'scheduled' }).Count -gt 0 })[0]
+    $v.suiteMemberships = @(@($v.suiteMemberships) + [pscustomobject]@{ suiteId = 'OptProbe'; disposition = 'scheduled'; order = 1 }) }
+$opt38 = @(& $fx38 $optProbeFixture)
+if ($opt38.Count) { $b38 += "optional suite OptProbe: $($opt38 -join '; ')" }
+$rem38 = @(& $fx38 {
+    param($r)
+    $r.suites = @($r.suites | Where-Object { $_.id -ne 'HardwareIntegration' })
+    foreach ($v in @($r.programs | ForEach-Object { @($_.invocations) })) { $v.suiteMemberships = @($v.suiteMemberships | Where-Object { $_.suiteId -ne 'HardwareIntegration' }) } })
+if (-not @($rem38 | Where-Object { $_ -match 'HardwareIntegration' }).Count) { $b38 += "removed mandatory suite HardwareIntegration not detected: [$($rem38 -join '; ')]" }
+tc_check 'TEST-LOCALSUITES-038-optional-suite-needs-no-orchestration-and-a-removed-mandatory-suite-is-detected' ($b38.Count -eq 0) ($b38 -join ' ### ')
 
 # --- 027: a program classified Diagnostic/Supporting/Obsolete ($TestArtifactClassification) requested through
 #     Run-Tests.ps1 is reported NOT_EXECUTED with its classification - not mislabelled as an inventory gap, never run ---
@@ -597,14 +635,8 @@ tc_check 'TEST-LOCALSUITES-028-STATIC-only-hardwareunit-and-hardwareintegration-
 
 # --- 029 (STATIC): every former HardwareMandatory / HardwareMutation entry is dispatched by HardwareUnit or
 #     HardwareIntegration with identical arguments, and no entry is dispatched twice (investigations/hil-suite-migration-2026-11-03.md) ---
-$rcAst2 = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
 $keyOf = { param([string]$e) $p = $e.Trim() -split '\s+', 2; (($p[0] -replace '(?i)\.exe$', '') + $(if ($p.Count -gt 1) { ' ' + $p[1] } else { '' })) }
-$entriesOf = { param([string]$var)
-    $a = @(& $listOf $rcAst2 $var)
-    if ($a.Count -eq 0) { return @() }
-    $h = $a[0].Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    if ($h) { @($h.KeyValuePairs | ForEach-Object { & $keyOf $_.Item1.Value }) } else { @(& $valuesOf $a[0] | ForEach-Object { & $keyOf $_ }) } }
-$hwDispatch = @(& $entriesOf '$HardwareUnitTests') + @(& $entriesOf '$HardwareIntegrationTests') + @(& $entriesOf '$HardwareIntegrationAttendedOnly')
+$hwDispatch = @(foreach ($s in 'HardwareUnit', 'HardwareIntegration') { $x = Get-AvbTestSuiteSelection -Registry $suiteRegRead.Registry -Suite $s; @($x.Scheduled) + @($x.AttendedOnly.Keys) | ForEach-Object { & $keyOf $_ } })
 $migBad = @()
 $dups = @($hwDispatch | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { "$($_.Name) x$($_.Count)" })
 if ($dups.Count -gt 0) { $migBad += "dispatched more than once: $($dups -join ', ')" }
@@ -731,6 +763,18 @@ tc_check 'TEST-LOCALSUITES-033-failed-first-configuration-never-stops-the-next-a
 #      Release suite or the per-program loop; the Debug hardware suites are NOT_EXECUTED with the reason; the per-program
 #      loop's failures are part of the summary; the run exits nonpassing.
 $ft = New-OrchTree 'fsTree' 'FullSuite.ps1'
+# PR #551 review r4854548189: the tree carries the optional-suite fixture (OptProbe) as its tests/Registry.json and the real
+# shared reader; its runner stubs read that registry and log the declared suites, so the call log proves which registry the
+# tree saw before it proves that FullSuite schedules the mandatory suites and leaves OptProbe out.
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $ft 'tools\lib\AvbTestRegistry.ps1')
+$fx34 = (Read-AvbTestRegistry).Registry; & $optProbeFixture $fx34
+New-Item -ItemType Directory -Path (Join-Path $ft 'tests') -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $ft 'tests\Registry.json'), (ConvertTo-Json -InputObject $fx34 -Depth 40), (New-Object System.Text.UTF8Encoding($false)))
+foreach ($stub in 'Run-Tests-CI.ps1', 'Run-Tests-Elevated.ps1') {
+    $sp = Join-Path $ft "tools\test\$stub"; $sl = @(Get-Content -LiteralPath $sp)
+    $probe = '. (Join-Path $PSScriptRoot ''..\lib\AvbTestRegistry.ps1''); $rr = Read-AvbTestRegistry; Add-Content -LiteralPath $env:ORCH_CALLS -Value (''REGISTRY '' + ((@($rr.Registry.suites) | ForEach-Object { $_.id }) -join '',''))'
+    (@($sl[0], $probe) + @($sl | Select-Object -Skip 1)) | Set-Content -LiteralPath $sp -Encoding ASCII
+}
 $rF = Invoke-OrchTree $ft ".\tools\archive\deprecated\FullSuite.ps1; exit `$LASTEXITCODE" @{ ORCH_FAIL_DRIVER = 'Debug'; ORCH_FAIL_SUITE = 'Release/HardwareUnit'; ORCH_FAIL_PROGRAM = 'test_dummy' }
 $fsBad = @()
 foreach ($want in 'RUNCI Debug Unit', 'RUNCI Debug Integration', 'RUNCI Release Unit', 'RUNCI Release Integration', 'ELEVATED-SUITE Release HardwareUnit',
@@ -740,6 +784,13 @@ if ($rF.Out -notmatch 'Debug\s+HardwareUnit[^\r\n]*NOT_EXECUTED: driver build ex
 if ($rF.Out -notmatch 'Release\s+HardwareUnit\s+exit 1') { $fsBad += 'failed Release HardwareUnit missing from the summary' }
 if ($rF.Out -notmatch 'program test_dummy[^\r\n]*exit 1') { $fsBad += 'per-program failure (test_dummy exit 1) missing from the summary' }
 if ($rF.Exit -ne 1) { $fsBad += "exit $($rF.Exit), expected 1" }
+$regLines = @($rF.Calls | Where-Object { $_ -like 'REGISTRY *' } | Select-Object -Unique)
+if ($regLines.Count -ne 1 -or ($regLines[0] -split '[ ,]') -notcontains 'OptProbe') { $fsBad += "the tree's runners did not read the OptProbe fixture (registry lines: [$($regLines -join ' | ')])" }
+else {
+    foreach ($cfg in 'Debug', 'Release') { foreach ($s in 'Unit', 'Integration') { if ($rF.Calls -notcontains "RUNCI $cfg $s") { $fsBad += "mandatory suite $s not scheduled for $cfg" } } }
+    foreach ($s in 'HardwareUnit', 'HardwareIntegration') { if ($rF.Calls -notcontains "ELEVATED-SUITE Release $s") { $fsBad += "mandatory suite $s not scheduled for Release" } }
+    if (@($rF.Calls | Where-Object { $_ -match '\bOptProbe\b' -and $_ -notlike 'REGISTRY *' }).Count) { $fsBad += 'FullSuite scheduled the optional suite OptProbe' }
+}
 tc_check 'TEST-LOCALSUITES-034-fullsuite-continues-after-failed-build-suite-and-program-failures-stay-in-the-summary' ($fsBad.Count -eq 0) (($fsBad -join ' ### ') + ' -- ' + (Format-Orch $rF))
 
 # 035 (#458, Q 2026-11-19): FullSuite's per-program loop skips only the identified exceptions, shows each reason (its case

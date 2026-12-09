@@ -99,17 +99,21 @@ function Get-RunnerTable([string]$n) {
         if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } } }
     return $t
 }
-function Get-RunnerStrings([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    if (-not $a) { return @() }
-    return @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
-}
 $cls = Get-RunnerTable 'TestArtifactClassification'
 $Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
 $TestBins = @()
-foreach ($l in (Get-Content -LiteralPath (Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'))) {
-    if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $TestBins += $Matches[1] }
-    if ($l -match '^\s*Output\s*=\s*"([^"]+)"') { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
+# Build target names and output names from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILPATH: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
+foreach ($p in @($RegistryRead.Registry.programs)) {
+    if ([string]$p.kind -cne 'executable') { continue }
+    foreach ($t in @($p.build.targets)) {
+        $TestBins += [string]$t.properties.Name
+        $o = $t.properties.PSObject.Properties['Output']
+        if ($o) { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension([string]$o.Value) }
+    }
 }
 $TestBins = @($TestBins | Sort-Object -Unique | Where-Object { $Diagnostic -notcontains $_ })
 $BinExeRx  = '(?i)(?<![\w-])(' + (($TestBins | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\.exe\b'
@@ -411,7 +415,7 @@ $Inventory = [ordered]@{
     'tools/archive/deprecated/test/investigation_proc_issue328.ps1'   = 'archived-gated'
     'tools/archive/deprecated/test/issue328_tescase_selections.ps1'   = 'archived-gated'
 }
-$unitEntries = @(Get-RunnerStrings 'UnitTests' | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
+$unitEntries = @((Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite 'Unit').Scheduled | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
 foreach ($k in @($Facts.Keys)) {
     if ($Inventory.Contains($k)) { continue }
     if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = 'offline-test' }
@@ -603,7 +607,9 @@ if ($feBad.Count -eq 0) {
     }
     # Run-Tests-CI.ps1 -Suite S -Tests <program>: its own list resolution with its own tables
     $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
-    $tables = @(foreach ($n in 'UnitTests', 'IntegrationTests', 'HardwareUnitTests', 'HardwareIntegrationTests', 'HardwareIntegrationAttendedOnly', 'HardwareUnitCoverageGaps', 'HardwareIntegrationCoverageGaps', 'HilTestSafety') {
+    # The runner selects from tests/Registry.json through the shared reader (#486, ADR #552): that reader, then the runner's
+    # own registry and selection statements and its safety table.
+    $tables = @((". '{0}'" -f (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1').Replace("'", "''"))) + @(foreach ($n in 'RegistryRead', 'SuiteSelection', 'NonHardwareSuiteEntries', 'HilTestSafety') {
         $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
         if ($a) { $a.Extent.Text } else { $mdBad += "Run-Tests-CI.ps1: table $n missing" } })
     $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
