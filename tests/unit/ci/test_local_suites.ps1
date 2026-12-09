@@ -601,8 +601,10 @@ $rem38 = @(& $fx38 {
 if (-not @($rem38 | Where-Object { $_ -match 'HardwareIntegration' }).Count) { $b38 += "removed mandatory suite HardwareIntegration not detected: [$($rem38 -join '; ')]" }
 tc_check 'TEST-LOCALSUITES-038-optional-suite-needs-no-orchestration-and-a-removed-mandatory-suite-is-detected' ($b38.Count -eq 0) ($b38 -join ' ### ')
 
-# --- 027: a program classified Diagnostic/Supporting/Obsolete ($TestArtifactClassification) requested through
-#     Run-Tests.ps1 is reported NOT_EXECUTED with its classification - not mislabelled as an inventory gap, never run ---
+# --- 027: a program classified Diagnostic/Supporting/Obsolete (artifact.classification in tests/Registry.json) requested
+#     through Run-Tests.ps1 is reported NOT_EXECUTED with its classification - not mislabelled as an inventory gap, never
+#     run.  The classification comes from the registry through the shared reader, never from Run-Tests-CI.ps1 (#486,
+#     ADR #552: a local entry point does not parse the CI runner) ---
 $rtSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'))
 $clsFn = $rtAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbArtifactClassification' }, $true)
 $clsBad = @()
@@ -612,6 +614,38 @@ if ($clsFn) {
     $cls = Get-AvbArtifactClassification
     foreach ($n in 'quick_diagnostics', 'intel_avb_diagnostics') { if (-not ($cls.Contains($n) -and [string]$cls[$n] -match '^Diagnostic:')) { $clsBad += "$n not classified Diagnostic" } }
     if ($rtSrc -notmatch "NOT_EXECUTED\(") { $clsBad += 'no NOT_EXECUTED(<classification>) status in Run-Tests.ps1' }
+    # The production function in an isolated fixture, in its own process under Set-StrictMode -Version Latest (no read
+    # cached by this script): the shared reader and a copy of tests/Registry.json in which only the classification of
+    # quick_diagnostics is changed; no Run-Tests-CI.ps1.  It must return exactly the changed value for that artifact id: a
+    # return to parsing the CI runner returns nothing, a hard-coded table returns the old value.
+    $fx27 = Join-Path $Tmp 'classification27'
+    foreach ($d in 'tools\lib', 'tools\test', 'tests') { New-Item -ItemType Directory -Path (Join-Path $fx27 $d) -Force | Out-Null }
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') -Destination (Join-Path $fx27 'tools\lib\AvbTestRegistry.ps1')
+    $want27 = "Diagnostic: TEST-LOCALSUITES-027 fixture value $([guid]::NewGuid().ToString('N'))"
+    $m27 = (Read-AvbTestRegistry).Registry
+    $a27 = @($m27.programs | Where-Object { $null -ne $_.PSObject.Properties['artifact'] -and $null -ne $_.artifact -and [string]$_.artifact.id -ceq 'quick_diagnostics' })
+    if ($a27.Count -ne 1) { $clsBad += "fixture: tests/Registry.json has $($a27.Count) artifacts with id quick_diagnostics, expected 1" }
+    else {
+        $a27[0].artifact.classification = $want27
+        [System.IO.File]::WriteAllText((Join-Path $fx27 'tests\Registry.json'), (ConvertTo-Json -InputObject $m27 -Depth 40), (New-Object System.Text.UTF8Encoding($false)))
+        $probe27 = Join-Path $fx27 'probe27.ps1'
+        $probeLines27 = @(
+            'Set-StrictMode -Version Latest'
+            "`$ErrorActionPreference = 'Stop'"
+            ("`$repoRoot = '{0}'" -f $fx27.Replace("'", "''"))
+            "`$runCi = Join-Path `$repoRoot 'tools\test\Run-Tests-CI.ps1'"
+            $clsFn.Extent.Text
+            "try { `$c = Get-AvbArtifactClassification; ""RUNCI-PRESENT=`$(Test-Path -LiteralPath `$runCi)""; ""COUNT=`$(`$c.Count)""; ""VALUE=`$([string]`$c['quick_diagnostics'])"" }"
+            "catch { ""ERROR=`$(`$_.Exception.Message)"" }"
+        )
+        [System.IO.File]::WriteAllText($probe27, ($probeLines27 -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+        $o27 = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe27 | ForEach-Object { [string]$_ })
+        $err27 = @($o27 | Where-Object { $_ -like 'ERROR=*' })
+        $val27 = @($o27 | Where-Object { $_ -like 'VALUE=*' } | ForEach-Object { $_.Substring(6) })
+        if ($err27.Count) { $clsBad += "isolated fixture (no CI runner, strict mode): $($err27 -join '; ')" }
+        elseif (@($o27 | Where-Object { $_ -ceq 'RUNCI-PRESENT=False' }).Count -ne 1) { $clsBad += "isolated fixture: Run-Tests-CI.ps1 is not absent [$($o27 -join ' | ')]" }
+        elseif ($val27.Count -ne 1 -or $val27[0] -cne $want27) { $clsBad += "isolated fixture (no CI runner, strict mode): quick_diagnostics -> '$($val27 -join '|')', expected the fixture value '$want27' [$($o27 -join ' | ')]" }
+    }
 } else { $clsBad += 'Get-AvbArtifactClassification missing in tools/test/Run-Tests.ps1' }
 tc_check 'TEST-LOCALSUITES-027-classified-non-test-program-is-not-executed-and-reported-with-its-classification' ($clsBad.Count -eq 0) ($clsBad -join ' ### ')
 

@@ -117,17 +117,29 @@ function Get-AvbRunnerRegistry {
     return $reg
 }
 
-# Build targets that are deliberately NOT runner entries ($TestArtifactClassification in Run-Tests-CI.ps1, parsed, never
-# executed): name -> 'Diagnostic: ...' | 'Supporting: ...' | 'Obsolete: ...'.
+# Build targets that are deliberately NOT runner entries, never executed: artifact id -> 'Diagnostic: ...' |
+# 'Supporting: ...' | 'Obsolete: ...', the artifact.classification of tests/Registry.json through the shared reader
+# (#486, ADR #552: a local entry point does not parse the CI runner).  An invalid registry resolves nothing: fail closed
+# with the findings.  The registry is read once per process; the reader is loaded here like in Get-AvbRunnerRegistry.
+# Registry contract (closed schema, checked by the reader): only an executable record has the property artifact, and its
+# value may be null; an artifact object always has the property classification, and its value may be null.  Both are read
+# through PSObject.Properties, so a caller under Set-StrictMode -Version Latest reads a script record or a null artifact
+# without error.
 function Get-AvbArtifactClassification {
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
-    $a = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$TestArtifactClassification' }, $true) | Select-Object -First 1
+    if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Command Read-AvbTestRegistry -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+        $script:AvbTestRegistryRead = Read-AvbTestRegistry
+    }
+    $read = $script:AvbTestRegistryRead
+    $regProblems = @(foreach ($k in @($read.Problems.Keys)) { foreach ($m in @($read.Problems[$k])) { "${k}: $m" } })
+    if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($read.Path) is invalid ($($regProblems.Count) problem(s)); no artifact classification was read: $($regProblems -join '; ')" }
     $cls = [ordered]@{}
-    if ($a) {
-        foreach ($kv in $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs) {
-            $s = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)
-            $cls[$kv.Item1.Value] = if ($s) { $s.Value } else { $kv.Item2.Extent.Text }
-        }
+    foreach ($p in @($read.Registry.programs)) {
+        $pa = $p.PSObject.Properties['artifact']
+        if ($null -eq $pa -or $null -eq $pa.Value) { continue }
+        $pc = $pa.Value.PSObject.Properties['classification']
+        if ($null -eq $pc -or $null -eq $pc.Value) { continue }
+        $cls[[string]$pa.Value.id] = [string]$pc.Value
     }
     return $cls
 }
@@ -513,7 +525,7 @@ function Add-AvbUnregistered([string]$Entry) {
     $c = (Get-AvbArtifactClassification)[(($Entry -split '\s+')[0])]
     if ($c) {
         $kind = ($c -split ':')[0].Trim().ToUpperInvariant()
-        Write-Failure "[NOT_EXECUTED] '$Entry' is classified '$c' (`$TestArtifactClassification in tools\test\Run-Tests-CI.ps1): not a test program, never executed by the runners"
+        Write-Failure "[NOT_EXECUTED] '$Entry' is classified '$c' (artifact.classification in tests\Registry.json): not a test program, never executed by the runners"
         $status = "NOT_EXECUTED($kind)"
     } else {
         Write-Failure "[BLOCKED] '$Entry' is not a registered runner entry (no suite list, coverage gap or attended-only table in tools\test\Run-Tests-CI.ps1) - inventory gap, not executed"
