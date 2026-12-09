@@ -35,7 +35,7 @@ Companion files in this directory:
 2. This contract.
 3. The executable contracts it names — they define *current* behaviour and the canonical vocabulary:
    - verdicts: [`docs/testing/test-verdict-contract.md`](../../../docs/testing/test-verdict-contract.md), `tests/common/avb_verdict.h`, `tools/lib/TestVerdict.ps1`, runner statuses `ConvertTo-AvbRunnerVerdict` and overall `Get-AvbRunOverall` in `tools/test/Run-Tests-CI.ps1`;
-   - suites, safety classes, coverage gaps: `$UnitTests` / `$Hardware*Tests`, `$HilTestSafety`, `$Hardware*CoverageGaps` in `tools/test/Run-Tests-CI.ps1` (no hazard-hold table: a hold blocks tests and hides the failure, Q 2026-11-22);
+   - suites, coverage gaps, safety classes, per-test timeouts and artifact classifications: `tests/Registry.json` is the maintained source (`suiteMemberships`, `executionPolicy`, `artifact.classification`), accessed only through the shared reader `tools/lib/AvbTestRegistry.ps1`. `tools/test/Run-Tests-CI.ps1` takes its suite selection and per-test policy from that reader and keeps no table of its own; `tools/test/Run-Tests-Elevated.ps1` still evaluates Run-Tests-CI.ps1 code for its deadline budget (#486 P5, open). No hazard-hold table: a hold blocks tests and hides the failure, Q 2026-11-22;
    - traceability syntax: current issue templates, CI validators and the `lifecycle-traceability` skill.
 4. Historical material (`reference.md`, dated analyses under `tools/test/*.md`, generated inventories) — never normative.
 
@@ -142,7 +142,7 @@ After (1) or (2), continue independent tests. After (3), preserve the failure ve
 
 ## F. Timeouts and unattended execution
 
-- Every unattended process is bounded (`Run-Tests-CI.ps1 -TestTimeoutSeconds` / per-entry `$HilTestTimeoutSeconds`; `Run-Tests-Elevated.ps1 -TimeoutSeconds`, default 1800).
+- Every unattended process is bounded (`Run-Tests-CI.ps1 -TestTimeoutSeconds` / per-entry `executionPolicy.fixedTimeoutSeconds` and `perAdapterTimeout` in `tests/Registry.json`, read through the shared reader; `Run-Tests-Elevated.ps1 -TimeoutSeconds`, default 1800).
 - No unbounded prompts (`system("pause")`, `getchar()`, `Read-Host`); guarded by `tests/unit/ioctl/test_no_interactive_waits.ps1` (TEST-NOWAIT-001).
 - A timeout is a recorded failure; verify process termination, outstanding I/O and device state before continuing.
 - An optional operator interruption after an ordinary failure defaults to **continue** after 30 s (`Read-AvbTimedChoice`). CI is fully unattended.

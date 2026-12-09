@@ -161,13 +161,21 @@ try {
     Write-IsoRegistry @($polA, $polB) @([ordered]@{ id = 'PolProbe'; defaultTimeoutSeconds = 45 })
     $r18 = Invoke-IsoRunner 'PolProbe' 'polprobe'
     $exp18 = "['--label', 'plain'] ['--label', 'two words']"
-    # The runner names the script, not the variant, in its timeout notes: they are matched in call order (plain, two words).
-    $to18 = @([regex]::Matches($r18.Out, 'probe_logger\.ps1 per-test timeout (\d+)s \(suite 45s\)') | ForEach-Object { $_.Groups[1].Value })
-    $fix18 = ($to18 -join ',') -ceq '83,97'
-    $per18 = @([regex]::Matches($r18.Out, 'probe_logger\.ps1 timeout budget per adapter')).Count -eq 1
+    # The runner names the script, not the variant, in its timeout notes; each note is bound to its item through the item
+    # banner '=> <program> <argument text>' that opens every item (Run-Tests-CI.ps1) - the notes of an item follow it before
+    # the next banner.  Expected per started variant, in run order: its own effective timeout, the per-adapter note only for
+    # 'plain'.
+    $blk18 = [ordered]@{}; $cur18 = $null
+    foreach ($ln in ($r18.Out -split "`r?`n")) {
+        if ($ln -match '^\s*=> probe_logger\.ps1 (.+?)\s*$') { $cur18 = $Matches[1]; $blk18[$cur18] = @(); continue }
+        if ($null -ne $cur18 -and $ln -match 'probe_logger\.ps1 (per-test timeout \d+s \(suite 45s\)|timeout budget per adapter)') { $blk18[$cur18] += $Matches[1] }
+    }
+    $got18 = (@($blk18.Keys | ForEach-Object { "[$_] $($blk18[$_] -join ' + ')" }) -join ' | ')
+    $want18 = '[--label plain] per-test timeout 83s (suite 45s) + timeout budget per adapter | [--label "two words"] per-test timeout 97s (suite 45s)'
+    $fix18 = $got18 -ceq $want18
     tc_check 'TEST-RUNNER-REGISTRY-018-per-test-timeouts-of-argument-variants-come-from-the-registry' `
-        (($r18.Exit -eq 0) -and ((Format-Calls $r18.Calls) -ceq $exp18) -and $fix18 -and $per18) `
-        ("exit {0}; calls {1} (expected {2}); per-test timeouts in call order 83,97: {3}; one per-adapter note: {4}; timeout lines: {5}" -f $r18.Exit, (Format-Calls $r18.Calls), $exp18, $fix18, $per18,
+        (($r18.Exit -eq 0) -and ((Format-Calls $r18.Calls) -ceq $exp18) -and $fix18) `
+        ("exit {0}; calls {1} (expected {2}); notes per item {3} (expected {4}); timeout lines: {5}" -f $r18.Exit, (Format-Calls $r18.Calls), $exp18, $got18, $want18,
          ((@($r18.Out -split "`n" | Where-Object { $_ -match '(?i)timeout' }) | ForEach-Object { $_.Trim() }) -join ' | '))
 
     # 019: the runner's policy tables are the registry's executionPolicy and nothing else (#486; #132: no mirrored table).
