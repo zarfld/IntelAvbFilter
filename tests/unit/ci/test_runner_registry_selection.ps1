@@ -53,9 +53,9 @@ try {
     $varB = [ordered]@{ id = "ps1:$script plain"; runnerKey = "ps1:$script plain"; arguments = @('--label', 'plain')
                         suiteMemberships = @([ordered]@{ suiteId = 'ProbeOrdered'; disposition = 'scheduled'; order = 1 })
                         executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }
-    function Write-IsoRegistry([object[]]$Invocations) {
+    function Write-IsoRegistry([object[]]$Invocations, [object[]]$ExtraSuites = @()) {
         $reg = [ordered]@{ schemaVersion = 1
-            suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'ProbeOrdered'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'ProbeSecond'; defaultTimeoutSeconds = 60 })
+            suites = @(@([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'ProbeOrdered'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'ProbeSecond'; defaultTimeoutSeconds = 60 }) + @($ExtraSuites))
             programs = @([ordered]@{ id = $script; kind = 'script'; script = $script; invocations = @($Invocations) }) }
         [System.IO.File]::WriteAllText((Join-Path $Tree 'tests\Registry.json'), (ConvertTo-Json -InputObject $reg -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -109,6 +109,30 @@ try {
     tc_check 'TEST-RUNNER-REGISTRY-004-invalid-registry-stops-before-the-first-test-with-the-finding' `
         (($r4.Exit -ne 0) -and $r4.Calls.Count -eq 0 -and $r4.Started -eq 0 -and $r4.Out -match "membership in undefined suite 'NoSuchSuite'") `
         ("exit {0}; calls {1}; started {2}; {3}" -f $r4.Exit, $r4.Calls.Count, $r4.Started, (Tail $r4.Out))
+    # --- 005-007: PR #551 review (r4854548332, r4854548396, r4854548458) ----------------------------------------------
+    # 005: arguments that are no array of strings (here null) are a reader finding: the run stops before the first test, so
+    # the script is never started without its registered mode.
+    $nul = [ordered]@{}; foreach ($k in $varB.Keys) { $nul[$k] = $varB[$k] }
+    $nul.arguments = $null
+    Write-IsoRegistry @($varA, $nul)
+    $r5 = Invoke-IsoRunner 'ProbeOrdered' 'nullargs'
+    tc_check 'TEST-RUNNER-REGISTRY-005-arguments-not-an-array-of-strings-stops-before-the-first-test' `
+        (($r5.Exit -ne 0) -and $r5.Calls.Count -eq 0 -and $r5.Started -eq 0 -and $r5.Out -match "invocation 'ps1:tests/probe/probe_logger\.ps1 plain'[^
+]*arguments") `
+        ("exit {0}; calls {1}; started {2}; {3}" -f $r5.Exit, (Format-Calls $r5.Calls), $r5.Started, (Tail $r5.Out))
+    # 006: -Suite is matched case-insensitively, as before the registry (ValidateSet, suite switch).
+    Write-IsoRegistry @($varA, $varB)
+    $r6 = Invoke-IsoRunner 'probeordered' 'casefold'
+    tc_check 'TEST-RUNNER-REGISTRY-006-suite-name-is-matched-case-insensitively' `
+        (($r6.Exit -eq 0) -and ((Format-Calls $r6.Calls) -ceq $exp1)) `
+        ("exit {0}; calls {1} (expected {2}); {3}" -f $r6.Exit, (Format-Calls $r6.Calls), $exp1, (Tail $r6.Out))
+    # 007: a derived suite whose parts overlap runs the shared invocation once, at its first position; the two variants of the
+    # one script stay two entries.
+    Write-IsoRegistry @($varA, $varB) @([ordered]@{ id = 'ProbeBoth'; defaultTimeoutSeconds = 60; derivedFrom = @('ProbeOrdered', 'ProbeSecond') })
+    $r7 = Invoke-IsoRunner 'ProbeBoth' 'derived'
+    tc_check 'TEST-RUNNER-REGISTRY-007-derived-suite-runs-an-overlapping-invocation-once-at-its-first-position' `
+        (($r7.Exit -eq 0) -and ((Format-Calls $r7.Calls) -ceq $exp1)) `
+        ("exit {0}; calls {1} (expected {2}); {3}" -f $r7.Exit, (Format-Calls $r7.Calls), $exp1, (Tail $r7.Out))
 } finally {
     Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

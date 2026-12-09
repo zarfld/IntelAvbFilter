@@ -154,6 +154,20 @@ function Test-AvbTestRegistry($Registry) {
             $ids['invocation id'].Add([string]$vid); $ids['runnerKey'].Add($rk)
             $w = "invocation '$vid'"
             $queue.Add([object[]]@($v, 'invocation', $w, [string[]]$schema['invocation']))
+            # arguments is the argument vector exactly as started: an array of strings, an empty one included (#486 AC-10; PR #551
+            # review r4854548332).  Null, a scalar or any element that is no string is a finding, never converted or dropped.  A
+            # plain assignment keeps the array as parsed (an if-expression would unroll a one-element or empty array).
+            $q = $null; if ($vObj) { $q = $vr['arguments'] }
+            if ($null -ne $q) {
+                $av = $q.Value
+                if ($null -eq $av) { $queue.Add("${w}: arguments must be an array of strings, not null") }
+                elseif ($av -isnot [System.Array]) { $queue.Add("${w}: arguments must be an array of strings, not a single $($av.GetType().Name)") }
+                else {
+                    for ($ai = 0; $ai -lt $av.Count; $ai++) {
+                        if ($av[$ai] -isnot [string]) { $queue.Add("${w}: arguments[$ai] must be a string, not $(if ($null -eq $av[$ai]) { 'null' } else { "a $($av[$ai].GetType().Name)" })") }
+                    }
+                }
+            }
             if ([string]$vid -cne $rk) { $memberFindings.Add("invocation '$vid': id differs from runnerKey '$rk'") }
             $seen = @()
             $q = $null; if ($vObj) { $q = $vr['suiteMemberships'] }
@@ -206,6 +220,7 @@ function Test-AvbTestRegistry($Registry) {
 # suite every membership disposition is ordered by its own order value.  An entry is written as the runner names it: the
 # membership's spelling when there is one, else the invocation's runnerKey.  Pure query of registry data: no test name,
 # suite or disposition of its own.
+#   Id            the declared spelling of the suite (-Suite is matched case-insensitively); $null when not declared
 #   Known         $false when the model declares no suite with this id (everything else is then empty)
 #   Scheduled     entries with disposition scheduled, in run order
 #   CoverageGaps  ordered map entry -> reason (disposition coverage-gap)
@@ -218,10 +233,16 @@ function Test-AvbTestRegistry($Registry) {
 function Get-AvbTestSuiteSelection {
     param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Suite)
     $suites = @($Registry.suites | Where-Object { $null -ne $_ })
-    $result = [pscustomobject]@{ Suite = $Suite; Known = $false; Scheduled = @(); CoverageGaps = [ordered]@{}; AttendedOnly = [ordered]@{}; Index = @{} }
-    $record = @($suites | Where-Object { [string]$_.id -ceq $Suite })
+    $result = [pscustomobject]@{ Suite = $Suite; Id = $null; Known = $false; Scheduled = @(); CoverageGaps = [ordered]@{}; AttendedOnly = [ordered]@{}; Index = @{} }
+    # The suite name is matched case-insensitively, as the runner's former ValidateSet and suite switch did (PR #551 review
+    # r4854548396); memberships are resolved under the declared spelling (Id).  A valid model declares no two ids that differ
+    # only in case (registry-identities).
+    $record = @($suites | Where-Object { [string]$_.id -eq $Suite })
     $parts = @()
-    if ($record.Count -eq 1) { $parts = @(if ($record[0].PSObject.Properties['derivedFrom'] -and $null -ne $record[0].derivedFrom) { @($record[0].derivedFrom | ForEach-Object { [string]$_ }) } else { $Suite }) }
+    if ($record.Count -eq 1) {
+        $result.Id = [string]$record[0].id
+        $parts = @(if ($record[0].PSObject.Properties['derivedFrom'] -and $null -ne $record[0].derivedFrom) { @($record[0].derivedFrom | ForEach-Object { [string]$_ }) } else { $result.Id })
+    }
     # rows[part] = scheduled, coverage-gap and attended-only rows of that part
     $rows = @(foreach ($part in $parts) { ,@([System.Collections.Generic.List[object]]::new(), [System.Collections.Generic.List[object]]::new(), [System.Collections.Generic.List[object]]::new()) })
     $index = $result.Index
@@ -236,7 +257,7 @@ function Get-AvbTestSuiteSelection {
                 if ($m.PSObject.Properties['spelling'] -and [string]$m.spelling) { $index[[string]$m.spelling] = $info }
                 for ($i = 0; $i -lt $parts.Count; $i++) {
                     if ([string]$m.suiteId -cne $parts[$i]) { continue }
-                    $row = [pscustomobject]@{ Disposition = [string]$m.disposition; Order = [long]$m.order; Reason = $(if ($m.PSObject.Properties['reason']) { [string]$m.reason } else { '' })
+                    $row = [pscustomobject]@{ Disposition = [string]$m.disposition; Order = [long]$m.order; Reason = $(if ($m.PSObject.Properties['reason']) { [string]$m.reason } else { '' }); RunnerKey = [string]$v.runnerKey
                                               Entry = $(if ($m.PSObject.Properties['spelling'] -and [string]$m.spelling) { [string]$m.spelling } else { [string]$v.runnerKey }) }
                     if ($row.Disposition -ceq 'scheduled') { $rows[$i][0].Add($row) } elseif ($row.Disposition -ceq 'coverage-gap') { $rows[$i][1].Add($row) } elseif ($row.Disposition -ceq 'attended-only') { $rows[$i][2].Add($row) }
                 }
@@ -245,11 +266,16 @@ function Get-AvbTestSuiteSelection {
     }
     if ($record.Count -ne 1) { return $result }
     $result.Known = $true
+    # A derived suite whose parts overlap selects each invocation once per disposition, at its first position and under that
+    # position's spelling (#486 Clause 3; PR #551 review r4854548458): identity is the invocation's runnerKey, so two
+    # spellings of one invocation are one entry and two variants of one executable stay two.
     $scheduled = [System.Collections.Generic.List[string]]::new()
+    $seen = @([System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal), [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal),
+              [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal))
     for ($i = 0; $i -lt $parts.Count; $i++) {
-        foreach ($r in @($rows[$i][0] | Sort-Object Order)) { $scheduled.Add($r.Entry) }
-        foreach ($r in @($rows[$i][1] | Sort-Object Order)) { $result.CoverageGaps[$r.Entry] = $r.Reason }
-        foreach ($r in @($rows[$i][2] | Sort-Object Order)) { $result.AttendedOnly[$r.Entry] = $r.Reason }
+        foreach ($r in @($rows[$i][0] | Sort-Object Order)) { if ($seen[0].Add($r.RunnerKey)) { $scheduled.Add($r.Entry) } }
+        foreach ($r in @($rows[$i][1] | Sort-Object Order)) { if ($seen[1].Add($r.RunnerKey)) { $result.CoverageGaps[$r.Entry] = $r.Reason } }
+        foreach ($r in @($rows[$i][2] | Sort-Object Order)) { if ($seen[2].Add($r.RunnerKey)) { $result.AttendedOnly[$r.Entry] = $r.Reason } }
     }
     $result.Scheduled = [string[]]$scheduled.ToArray()
     return $result

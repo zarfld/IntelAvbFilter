@@ -697,6 +697,60 @@ if ($selfCheck) {
     } catch { $rc += "reader contract not evaluated: $($_.Exception.Message)" }
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
     Write-Check 'reader-contract' $rc
+
+    # PR #551 review (r4854548332, r4854548396, r4854548458), on the same synthetic registry, every case from a fresh read:
+    # reader-arguments        arguments is an array of strings (an empty array included); missing, null, a scalar and any
+    #                         element that is no string are reader findings, so no consumer builds or starts from them.
+    # reader-suite-name-case  -Suite is matched case-insensitively (as the former ValidateSet and suite switch did), and the
+    #                         memberships are resolved under the declared spelling of the suite.
+    # reader-derived-once     a derived suite selects an invocation that belongs to several of its parts once, at its first
+    #                         position under that position's spelling; two variants of one executable stay two entries.
+    $ra = @(); $rs = @(); $rd = @()
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("avb-registry-contract-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllText($tmp, $contractJson, (New-Object System.Text.UTF8Encoding($false)))
+        $argCases = @(
+            @{ Name = 'missing'; Mutate = { param($v) $v.PSObject.Properties.Remove('arguments') } },
+            @{ Name = 'null'; Mutate = { param($v) $v.arguments = $null } },
+            @{ Name = 'scalar'; Mutate = { param($v) $v.arguments = '--solo' } },
+            @{ Name = 'null element'; Mutate = { param($v) $v.arguments = @('--solo', $null) } },
+            @{ Name = 'number element'; Mutate = { param($v) $v.arguments = @('--solo', 1) } },
+            @{ Name = 'object element'; Mutate = { param($v) $v.arguments = @([pscustomobject]@{ value = '--solo' }) } }
+        )
+        foreach ($c in $argCases) {
+            $m = (Read-AvbTestRegistry -Path $tmp).Registry; & $c.Mutate $m.programs[1].invocations[1]
+            $t = Test-AvbTestRegistry $m; $f = @(@($t['registry-schema']) + @($t['registry-identities']))
+            if (-not @($f | Where-Object { $_ -match "invocation 'contract_alpha --solo'" -and $_ -match 'arguments' })) {
+                $ra += "arguments $($c.Name): no reader finding names invocation 'contract_alpha --solo' and its arguments (findings: $(if ($f.Count) { $f -join ' | ' } else { 'none' }))"
+            }
+        }
+        $m = (Read-AvbTestRegistry -Path $tmp).Registry; $m.programs[1].invocations[1].arguments = @()
+        $t = Test-AvbTestRegistry $m; $f = @(@($t['registry-schema']) + @($t['registry-identities']))
+        if ($f.Count) { $ra += "arguments empty array: reported ($($f -join ' | ')); an empty vector is valid" }
+
+        $m = (Read-AvbTestRegistry -Path $tmp).Registry
+        foreach ($pair in @(@('ContractAll', 'contractall'), @('ContractAll', 'CONTRACTALL'), @('ContractB', 'contractb'))) {
+            $want = Get-AvbTestSuiteSelection -Registry $m -Suite $pair[0]; $got = Get-AvbTestSuiteSelection -Registry $m -Suite $pair[1]
+            if (-not $got.Known) { $rs += "-Suite '$($pair[1])': not declared (the registry declares '$($pair[0])')" }
+            elseif ((@($got.Scheduled) -join '|') -cne (@($want.Scheduled) -join '|') -or (@($got.CoverageGaps.Keys) -join '|') -cne (@($want.CoverageGaps.Keys) -join '|') -or
+                    (@($got.AttendedOnly.Keys) -join '|') -cne (@($want.AttendedOnly.Keys) -join '|')) {
+                $rs += "-Suite '$($pair[1])': '$(@($got.Scheduled) -join '|')' differs from '$($pair[0])': '$(@($want.Scheduled) -join '|')'"
+            }
+        }
+        if ((Get-AvbTestSuiteSelection -Registry $m -Suite 'ContractC').Known) { $rs += "-Suite 'ContractC' resolved although no suite of that name is declared" }
+
+        $m = (Read-AvbTestRegistry -Path $tmp).Registry; $solo = $m.programs[1].invocations[1]
+        $solo.suiteMemberships = @(@($solo.suiteMemberships) + @([pscustomobject]@{ suiteId = 'ContractB'; disposition = 'scheduled'; order = 3; spelling = 'contract_alpha.exe --solo' }))
+        $t = Test-AvbTestRegistry $m; $f = @(@($t['registry-schema']) + @($t['registry-identities']))
+        if ($f.Count) { $rd += "overlap fixture invalid: $($f -join ' | ')" }
+        $got = @((Get-AvbTestSuiteSelection -Registry $m -Suite 'ContractAll').Scheduled) -join '|'
+        $exp = 'contract_alpha --case TC-B --verbose|ps1:tests/unit/ci/contract_zeta.ps1|contract_alpha.exe --solo'
+        if ($got -cne $exp) { $rd += "ContractAll with contract_alpha --solo scheduled in ContractB and ContractA: '$got', expected '$exp'" }
+    } catch { $ra += "not evaluated: $($_.Exception.Message)" }
+    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
+    Write-Check 'reader-arguments' $ra
+    Write-Check 'reader-suite-name-case' $rs
+    Write-Check 'reader-derived-once' $rd
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
