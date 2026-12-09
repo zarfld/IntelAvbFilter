@@ -398,16 +398,20 @@ tc_check 'TEST-LOCALSUITES-024-elevated-whole-suite-runs-every-registered-entry-
 # Expected values are written out from the documented per-adapter budgets (n x 980 + n x (n-1) x 5 s and 1960 / 10 s) and the
 # HardwareIntegration suite default of 600 s (four bare entries: --phc-hold-control, --metadata-events, since #379
 # --failure-retrieval and since #460 --success-retrieval), plus the wrapper's own 300 s and 60 s per item.  Nothing is executed.
+# --metadata-events has its own per-adapter budget since Q 2026-12-09 (n x 1430 + n x (n-1) x 35 s); the two retrieval modes
+# keep the flat 600 s.
 $dlBad = @()
 try { Import-Functions $ElevPath @('Get-AvbElevatedBudget', 'Resolve-AvbElevatedDeadline', 'Get-AvbFilterAdapterBound') } catch { $dlBad += $_.Exception.Message }
 if ($dlBad.Count -eq 0) {
     $dlCi = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'; $dlFe = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
     $bud = { param([string]$Name, [string]$TArgs, [int]$N, [string]$S = '', [bool]$F = $false) Get-AvbElevatedBudget -RunCiScript $dlCi -FrontEndScript $dlFe -Suite $S -TestName $Name -TestArgs $TArgs -Full $F -AdapterCount $N }
     $hold = { param([int]$n) $m = [Math]::Max(1, $n); 980 * $m + 5 * $m * ($m - 1) }
+    $meta = { param([int]$n) $m = [Math]::Max(1, $n); 1430 * $m + 35 * $m * ($m - 1) }
     foreach ($n in -1, 0, 1, 3, 9) {
         $b = & $bud 'test_tas_activate' '--hold' $n $(if ($n -eq 3) { '' } else { 'HardwareIntegration' }); if ($b.Seconds -ne (& $hold $n) + 360) { $dlBad += "--hold with $n adapter(s): $($b.Seconds) s, expected $((& $hold $n) + 360) s" }
-        # #505 (PR #546 review r4791256362): three entries keep the flat 600 s; --phc-hold-control has 1610 s per PHC adapter
-        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 3 * 600 + 1610 * [Math]::Max(1, $n) + 8 * 60 + 300
+        # #505 (PR #546 review r4791256362): --phc-hold-control has 1610 s per PHC adapter; Q 2026-12-09: --metadata-events its own
+        # per-adapter budget, so two entries keep the flat 600 s
+        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 2 * 600 + (& $meta $n) + 1610 * [Math]::Max(1, $n) + 8 * 60 + 300
         foreach ($s in $(if ($n -eq 3) { '', 'HardwareIntegration' } else { 'HardwareIntegration' })) {
             $b = & $bud 'test_tas_activate' '' $n $s
             if ($b.Seconds -ne $all -or @($b.Entries).Count -ne 8) { $dlBad += "bare program (suite '$s') with $n adapter(s): $($b.Seconds) s for $(@($b.Entries).Count) entries, expected $all s for 8" }
