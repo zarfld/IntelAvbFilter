@@ -18,7 +18,8 @@
     register constants don't match datasheet values.
 
 .PARAMETER Configuration
-    Build configuration (Debug or Release). Default: Debug
+    Build configuration (Debug or Release). Default: the run context AVB_DRIVER_BUILD set by the
+    executor (validated the same way), else Debug.
 
 .EXAMPLE
     .\Test-REGS-003-RegisterConstantVerification.ps1
@@ -32,12 +33,26 @@ param(
     [string]$Configuration = 'Debug'
 )
 
+# Configuration in effect (#486, ADR #552): an explicit -Configuration, else the run context AVB_DRIVER_BUILD that the
+# executor (tools/test/Run-Tests-CI.ps1, tools/test/Run-Tests.ps1) sets for every test it starts, else Debug.  A value from
+# the environment is validated like the parameter (Debug | Release, case-insensitive as ValidateSet).
+$ConfigurationSource = 'parameter'
+if (-not $PSBoundParameters.ContainsKey('Configuration')) {
+    if ($env:AVB_DRIVER_BUILD) {
+        if (@('Debug', 'Release') -notcontains $env:AVB_DRIVER_BUILD) {
+            Write-Host "FAIL: AVB_DRIVER_BUILD '$($env:AVB_DRIVER_BUILD)' is not a build configuration (Debug | Release): correct the run context or pass -Configuration" -ForegroundColor Red
+            exit 1
+        }
+        $Configuration = $env:AVB_DRIVER_BUILD; $ConfigurationSource = 'run context AVB_DRIVER_BUILD'
+    } else { $ConfigurationSource = 'default (no AVB_DRIVER_BUILD)' }
+}
+
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 
 Write-Host "=== TEST-REGS-003: Register Constant Verification ===" -ForegroundColor Cyan
 Write-Host "Repository: $RepoRoot" -ForegroundColor Gray
-Write-Host "Configuration: $Configuration" -ForegroundColor Gray
+Write-Host "Configuration: $Configuration ($ConfigurationSource)" -ForegroundColor Gray
 Write-Host ""
 
 # Check if test_register_constants.obj was built successfully

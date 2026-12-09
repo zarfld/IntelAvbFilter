@@ -253,6 +253,10 @@ $repoRoot = Split-Path $toolsDir -Parent  # repository root
 $logsDir = Join-Path $repoRoot "logs"
 $testExeDir = Join-Path $repoRoot "build\tools\avb_test\x64\$Configuration"
 
+# Run context of every test this script starts (#486, ADR #552): the build configuration, the same variable
+# tools/test/Run-Tests-CI.ps1 sets.  Generic, never per test; a test that depends on the configuration reads it.
+$env:AVB_DRIVER_BUILD = $Configuration
+
 # Test execution tracking
 $script:totalTests = 0
 $script:passedTests = 0
