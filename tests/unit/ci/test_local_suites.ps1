@@ -535,10 +535,9 @@ elseif (((& $valuesOf $fsOff[0]) -join ',') -ne 'Unit,Integration') { $fsBad += 
 tc_check 'TEST-LOCALSUITES-025-STATIC-fullsuite-runs-the-suites-and-the-per-program-loop-through-the-gates-without-invalid-arguments' ($fsBad.Count -eq 0) ($fsBad -join ' ### ')
 
 # --- 026 (STATIC): complete enumeration - each of the four mandatory suites is declared in the registry and dispatched by
-#     FullSuite.ps1, every non-empty one by Run-Tests.ps1 -Full, and the documentation-only $HardwareDependentTests are
-#     all inside a mandatory suite (removing the *.exe loop drops no registered test).  Additional optional suites need no
+#     FullSuite.ps1, every non-empty one by Run-Tests.ps1 -Full, and the documentation-only HardwareDependentTests
+#     (registry informationalMemberships; the runner keeps no copy, #486) are all inside a mandatory suite (removing the *.exe loop drops no registered test).  Additional optional suites need no
 #     orchestration (PR #551 review r4854548189; 038) ---
-$rcAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
 # Suites and their registered entries (scheduled, coverage gap, attended-only): tests/Registry.json through the shared
 # reader and its suite selection (#486, ADR #552).  A derived suite (All) is no suite of its own.
 . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
@@ -548,7 +547,6 @@ $entryKey = { param([string]$e) (($e.Trim() -split '\s+')[0]) -replace '(?i)\.ex
 $fsSuites = @(if ($fsHw.Count -eq 1) { & $valuesOf $fsHw[0] }) + @(if ($fsOff.Count -eq 1) { & $valuesOf $fsOff[0] })
 $rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), [ref]$null, [ref]$null)
 $rtOrder = @(& $listOf $rtAst '$suiteOrder' | ForEach-Object { & $valuesOf $_ })
-$hwDep = @(& $listOf $rcAst '$HardwareDependentTests' | ForEach-Object { & $valuesOf $_ } | ForEach-Object { & $entryKey $_ })
 # The enumeration rule over one registry model (026 on tests/Registry.json, 038 on fixtures of it).
 $enumerateSuites = {
     param($Registry, [string[]]$Problems, [string]$Origin)
@@ -569,6 +567,9 @@ $enumerateSuites = {
         if ($fsSuites -notcontains $s) { $bad += "FullSuite does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
         if (@($regSuites[$s]).Count -gt 0 -and $rtOrder -notcontains $s) { $bad += "Run-Tests.ps1 -Full does not dispatch suite '$s' ($(@($regSuites[$s]).Count) registered entries)" }
     }
+    $hwDep = @(foreach ($p in @(if ($Registry) { $Registry.programs })) { foreach ($v in @($p.invocations)) { foreach ($m in @($v.informationalMemberships)) {
+        if ($null -ne $m -and [string]$m.setId -ceq 'HardwareDependentTests') { & $entryKey ([string]$v.runnerKey) } } } })
+    if ($hwDep.Count -eq 0) { $bad += "the test registry $Origin has no HardwareDependentTests informational membership" }
     $orphan = @($hwDep | Where-Object { $dispatched -notcontains $_ })
     if ($orphan.Count -gt 0) { $bad += "HardwareDependentTests outside every mandatory suite: $($orphan -join ', ')" }
     return $bad
@@ -578,7 +579,8 @@ tc_check 'TEST-LOCALSUITES-026-STATIC-every-mandatory-suite-is-declared-and-disp
 
 # --- 038 (PR #551 review r4854548189): the same rule on fixtures of tests/Registry.json (mutated in memory, as the registry
 #     checker's suite fixtures).  An additional optional suite (OptProbe, one already scheduled Unit invocation) needs no
-#     orchestration change; the four mandatory suites stay mandatory: removing HardwareIntegration is detected. ---
+#     orchestration change; the four mandatory suites stay mandatory: removing HardwareIntegration is detected.  A
+#     HardwareDependentTests entry outside every mandatory suite, and a registry without that set, are detected (#486). ---
 $fx38 = {
     param([scriptblock]$Mutate)
     $m = (Read-AvbTestRegistry).Registry; & $Mutate $m
@@ -599,6 +601,15 @@ $rem38 = @(& $fx38 {
     $r.suites = @($r.suites | Where-Object { $_.id -ne 'HardwareIntegration' })
     foreach ($v in @($r.programs | ForEach-Object { @($_.invocations) })) { $v.suiteMemberships = @($v.suiteMemberships | Where-Object { $_.suiteId -ne 'HardwareIntegration' }) } })
 if (-not @($rem38 | Where-Object { $_ -match 'HardwareIntegration' }).Count) { $b38 += "removed mandatory suite HardwareIntegration not detected: [$($rem38 -join '; ')]" }
+# The HardwareDependentTests set is registry data (informationalMemberships, #486): an entry of it moved out of every
+# mandatory suite is detected, and so is a registry without the set (never an empty list that passes).
+$hdt38 = @(& $fx38 {
+    param($r)
+    $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.informationalMemberships | Where-Object { $_.setId -eq 'HardwareDependentTests' }).Count -gt 0 })[0]
+    $v.suiteMemberships = @(); $script:hdtMoved38 = [string]$v.runnerKey })
+if (-not @($hdt38 | Where-Object { $_ -match 'HardwareDependentTests outside every mandatory suite' -and $_.Contains(($script:hdtMoved38 -split '\s+')[0]) }).Count) { $b38 += "HardwareDependentTests entry '$script:hdtMoved38' outside every mandatory suite not detected: [$($hdt38 -join '; ')]" }
+$none38 = @(& $fx38 { param($r) foreach ($v in @($r.programs | ForEach-Object { @($_.invocations) })) { $v.informationalMemberships = @() } })
+if (-not @($none38 | Where-Object { $_ -match 'no HardwareDependentTests' }).Count) { $b38 += "registry without HardwareDependentTests not detected: [$($none38 -join '; ')]" }
 tc_check 'TEST-LOCALSUITES-038-optional-suite-needs-no-orchestration-and-a-removed-mandatory-suite-is-detected' ($b38.Count -eq 0) ($b38 -join ' ### ')
 
 # --- 027: a program classified Diagnostic/Supporting/Obsolete (artifact.classification in tests/Registry.json) requested

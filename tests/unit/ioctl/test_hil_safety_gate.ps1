@@ -62,14 +62,10 @@ $gapTables = [ordered]@{}
 foreach ($s in $autoSuites.Keys) { $gapTables[$s] = $SuiteSel[$s].CoverageGaps }
 $gapEntries = @($gapTables.Values | Where-Object { $null -ne $_ } | ForEach-Object { @($_.Keys) } | Sort-Object -Unique)
 
-$registry = @{}
-$regAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq 'HilTestSafety' }, $true) | Select-Object -First 1
-if ($null -ne $regAst) {
-    $ht = $regAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    foreach ($kv in $ht.KeyValuePairs) { $registry[$kv.Item1.Value] = ($kv.Item2.Extent.Text.Trim() -replace "^'|'$", '') }
-}
+# Safety classes: executionPolicy.safetyClass through the shared reader - the table the runner applies (#486, ADR #552;
+# the runner keeps no table of its own).  The runner's own timeout statements below are evaluated against the same model.
+$registry = Get-AvbTestPolicyTable -Registry $SuiteRegistryRead.Registry -Table SafetyClass
+$RegistryRead = $SuiteRegistryRead
 $validClasses = @('ReadOnly', 'Init', 'Mutating', 'Mutating:Target', 'Unsafe', 'Unknown')
 
 # The suite lists are authoritative (Q 2026-10-22): an entry written as 'x.exe' is the test 'x' - the runner must
@@ -451,7 +447,8 @@ tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-w
 # 095: this test's own per-test timeout (Q 2026-10-29: test-specific, measured budget, no issue-level requirement; 750 s
 #      since #458 round 2: 484 s standalone + 48 %; 1200 s since Q 2026-12-09, #486: per-runner registry validation)
 #      is selected for this entry only - every other Unit entry keeps the suite timeout and the global Unit default
-#      stays 60 s.  Offline: the runner's table and its Get-AvbTestTimeoutSeconds, from its syntax tree.
+#      stays 60 s.  Offline: the runner's table statements (registry executionPolicy through the shared reader, #486) and
+#      its Get-AvbTestTimeoutSeconds, from its syntax tree.
 #      Q 2026-11-20 (#493 / PR #494): test_ci_driver_deploy.ps1 receives 180 s; a larger suite timeout is never lowered;
 #      every other table entry keeps its budget (explicit snapshot).
 $toBad = @()
@@ -484,8 +481,11 @@ else {
         'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240   # Q 2026-12-09, PR #551 CI timeout
         'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 120   # PR #551 review cases 008-016, measured 2026-12-09
     }
+    # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
+    # the shared reader; the runner keeps no literal table).
     $toHave = [ordered]@{}
-    foreach ($kv in @($toAsg.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs)) { $toHave[[string]$kv.Item1.Value] = $kv.Item2.Extent.Text }
+    $toEval = & ([scriptblock]::Create($toAsg.Right.Extent.Text))
+    foreach ($k in @($toEval.Keys)) { $toHave[[string]$k] = [string]$toEval[$k] }
     foreach ($k in $toWant.Keys) { if (-not $toHave.Contains($k)) { $toBad += "table entry '$k' missing" } elseif ([string]$toHave[$k] -ne [string]$toWant[$k]) { $toBad += "table entry '$k' = $($toHave[$k]) s, expected $($toWant[$k]) s" } }
     foreach ($k in $toHave.Keys) { if (-not $toWant.Contains($k)) { $toBad += "unexpected table entry '$k' = $($toHave[$k]) s" } }
     $paWant = [ordered]@{
@@ -504,9 +504,12 @@ else {
         'test_ts_event_sub' = '@{ Seconds = 90; MaxAdapters = 16 }'; 'test_atdecc_aen_protocol' = '@{ Seconds = 160; MaxAdapters = 8 }'
         'test_ptp_event_latency' = '@{ Seconds = 95; MaxAdapters = 8 }'; 'test_event_nf_zero_polling' = '@{ Seconds = 100; MaxAdapters = 8 }'
     }
+    # Compared as the sorted Key=Value set of each budget (the expected texts above evaluated the same way).
+    $paNorm = { param($m) (@(@($m.Keys) | Sort-Object | ForEach-Object { "$_=$([int]$m[$_])" }) -join '; ') }
+    foreach ($k in @($paWant.Keys)) { $paWant[$k] = & $paNorm (& ([scriptblock]::Create($paWant[$k]))) }
     $paHave = [ordered]@{}
-    $paTop = $paAsg.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    foreach ($kv in @($paTop.KeyValuePairs)) { $paHave[[string]$kv.Item1.Value] = (($kv.Item2.Extent.Text -replace '\s+', ' ').Trim()) }
+    $paEval = & ([scriptblock]::Create($paAsg.Right.Extent.Text))
+    foreach ($k in @($paEval.Keys)) { $paHave[[string]$k] = & $paNorm $paEval[$k] }
     foreach ($k in $paWant.Keys) { if (-not $paHave.Contains($k)) { $toBad += "per-adapter entry '$k' missing" } elseif ([string]$paHave[$k] -ne [string]$paWant[$k]) { $toBad += "per-adapter entry '$k' = $($paHave[$k]), expected $($paWant[$k])" } }
     foreach ($k in $paHave.Keys) { if (-not $paWant.Contains($k)) { $toBad += "unexpected per-adapter entry '$k' = $($paHave[$k])" } }
 }
@@ -629,7 +632,9 @@ $o['other@9'] = Get-AvbTestTimeoutSeconds -Entry 'test_ptp_freq_complete' -Suite
 $o
 '@))
     $pa = & $paCheck
-    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_activate --metadata-events|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the six test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505; --metadata-events: Q 2026-12-09), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
+    # The set of per-adapter entries (#486: the runner's table is executionPolicy in registry order; the runner only looks
+    # entries up, so the former source order of its literal table carried no meaning).
+    if (((@($pa.Keys -split '\|') | Sort-Object) -join '|') -cne ((@('test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_activate --metadata-events|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling' -split '\|') | Sort-Object) -join '|')) { $paBad += "per-adapter entries are '$($pa.Keys)', expected the six test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505; --metadata-events: Q 2026-12-09), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
     # #458 / PR #542 review r4775645368: test_tas_isolated_arm, 480 s per enumerated adapter, at most its own limit ids[N]; that
     # limit when nothing was observed; never a fixed one-adapter value, and never capped at the 600 s suite timeout for two adapters
     $alim = [int]$iaMax.Groups[1].Value
@@ -1805,8 +1810,6 @@ $tRoSlow = New-Fake 'test_sbfake_roslow' 'Start-Sleep -Seconds 6'
 $rTo4 = Invoke-Sandbox 'runTO4' @($tRoSlow, $tRoSlp) -Timeout 3 -AllSupportedEnabled -ExtraEnv @{ AVB_TEST_SANDBOX_TIMEOUTS = 'test_sbfake_roslow=30' }
 $toAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'HilTestTimeoutSeconds' }, $true) | Select-Object -First 1
-$atdecc = $null
-if ($toAst) { foreach ($kv in @($toAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs)) { if ($kv.Item1.Value -eq 'test_atdecc_aen_protocol') { $atdecc = $kv.Item2.Extent.Text } } }
 # Q 2026-12-09 (HIL run 48060678136, six I226-V: atdecc ended by its 420 s during adapter processing): the 420 s stays the lower
 # bound and the budget scales with the enumerated adapters (160 s each, at most MAX_ADAPTERS 8).  Productive resolution in
 # HardwareUnit: the runner's own suite default, tables and Get-AvbTestTimeoutSeconds from its syntax tree.  Without the scaling
@@ -1819,8 +1822,10 @@ $atDef = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.IfS
 if ($toAst -and $atPa -and $atFn -and $atDef) {
     $atRes = & ([scriptblock]::Create('$script:IsSandbox = $false; $Suite = ''HardwareUnit''; $TestTimeoutSeconds = 0' + "`n" + $atDef.Extent.Text + "`n" +
         '$HilTestTimeoutSeconds = ' + $toAst.Right.Extent.Text + "`n" + '$HilTestTimeoutPerAdapter = ' + $atPa.Right.Extent.Text + "`n" + $atFn.Extent.Text + "`n" +
-        '$r = @{ suite = $TestTimeoutSeconds }; foreach ($n in 1, 6, 8, 9) { $r["$n"] = Get-AvbTestTimeoutSeconds -Entry ''test_atdecc_aen_protocol'' -SuiteSeconds $TestTimeoutSeconds -AdapterCount $n }; $r'))
+        '$r = @{ suite = $TestTimeoutSeconds; table = $HilTestTimeoutSeconds[''test_atdecc_aen_protocol''] }; foreach ($n in 1, 6, 8, 9) { $r["$n"] = Get-AvbTestTimeoutSeconds -Entry ''test_atdecc_aen_protocol'' -SuiteSeconds $TestTimeoutSeconds -AdapterCount $n }; $r'))
 }
+# The runner's evaluated table (registry executionPolicy through the shared reader, #486) gives the 420 s.
+$atdecc = if ($atRes.ContainsKey('table')) { [string]$atRes['table'] } else { $null }
 $atWant = [ordered]@{ 'suite' = 300; '1' = 420; '6' = 960; '8' = 1280; '9' = 1280 }
 $atBad = @(foreach ($k in $atWant.Keys) { if ([string]$atRes[$k] -ne [string]$atWant[$k]) { "$k -> '$($atRes[$k])' (expected $($atWant[$k]))" } })
 tc_check 'TEST-HILGATE-073-per-test-timeout-applies-to-that-entry-only' `

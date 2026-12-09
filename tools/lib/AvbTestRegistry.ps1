@@ -282,3 +282,31 @@ function Get-AvbTestSuiteSelection {
     $result.Scheduled = [string[]]$scheduled.ToArray()
     return $result
 }
+
+# One execution-policy table of a VALID parsed model, keyed by the invocation's runnerKey, in registry order (#486, ADR
+# #552; #132: an executor keeps no per-test table of its own).  Pure query of registry data: no test name of its own.
+#   SafetyClass         hashtable    runnerKey -> executionPolicy.safetyClass          (invocations that declare one)
+#   FixedTimeout        ordered map  runnerKey -> executionPolicy.fixedTimeoutSeconds  (int)
+#   PerAdapterTimeout   ordered map  runnerKey -> ordered map of executionPolicy.perAdapterTimeout (Seconds, and
+#                                    PerOtherAdapterSeconds / MaxAdapters when declared; int values)
+function Get-AvbTestPolicyTable {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][ValidateSet('SafetyClass', 'FixedTimeout', 'PerAdapterTimeout')][string]$Table)
+    $t = if ($Table -ceq 'SafetyClass') { @{} } else { [ordered]@{} }
+    foreach ($p in @($Registry.programs)) {
+        foreach ($v in @($p.invocations)) {
+            if ($null -eq $v -or $null -eq $v.executionPolicy) { continue }
+            $pol = $v.executionPolicy
+            switch ($Table) {
+                'SafetyClass'  { if ($null -ne $pol.safetyClass) { $t[[string]$v.runnerKey] = [string]$pol.safetyClass } }
+                'FixedTimeout' { if ($null -ne $pol.fixedTimeoutSeconds) { $t[[string]$v.runnerKey] = [int]$pol.fixedTimeoutSeconds } }
+                'PerAdapterTimeout' {
+                    if ($null -ne $pol.perAdapterTimeout) {
+                        $m = [ordered]@{}; foreach ($q in @($pol.perAdapterTimeout.PSObject.Properties)) { $m[[string]$q.Name] = [int]$q.Value }
+                        $t[[string]$v.runnerKey] = $m
+                    }
+                }
+            }
+        }
+    }
+    return $t
+}

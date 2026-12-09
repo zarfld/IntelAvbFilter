@@ -5,7 +5,7 @@
 #   declared build targets (tests/Registry.json build definitions through tools/lib/AvbTestRegistry.ps1, the source
 #   Build-Tests.ps1 builds from; keyed by OUTPUT executable name - the runner resolves an entry to <testExeDir>\<entry>.exe)
 #   ->  runner registry / suite lists / coverage-gap tables (tools/test/Run-Tests-CI.ps1)
-#   ->  explicit classification of everything that is not a runner entry ($TestArtifactClassification).
+#   ->  explicit classification of everything that is not a runner entry (artifact.classification in tests/Registry.json).
 # Categories for a non-runner artifact: Diagnostic (utility, justified), Supporting (names its consumer), Obsolete
 # (evidence required before removal).  Anything else is Unknown and FAILS - an artifact must never disappear silently.
 # Executing every .exe because it exists is NOT the remedy: diagnostic tools may be deliberately disruptive.
@@ -25,9 +25,6 @@ Write-Host ""
 Write-Host "TEST-COMPLETE: build targets / test scripts vs runner registry and classification (offline)" -ForegroundColor Cyan
 
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
-function Get-Assign([string]$n) { $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1 }
-function Get-Table([string]$n) { $a = Get-Assign $n; $t = [ordered]@{}; if (-not $a) { return $null }; $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } }; return $t }
 
 # The test registry, read once through the shared reader (#486, ADR #552).  An invalid registry fails this test: no
 # entry or target list can be trusted.
@@ -57,10 +54,12 @@ foreach ($p in @($RegistryRead.Registry.programs)) {
 }
 $outs = @($targets | ForEach-Object { $_.Out })
 
-# 000: the classification table exists and uses the allowed categories with a justification.
-$cls = Get-Table 'TestArtifactClassification'
+# 000: the classifications exist and use the allowed categories with a justification.  They are registry data
+# (artifact.classification, keyed by artifact id) read through the shared reader (#486, ADR #552; no executor keeps a table).
+$cls = [ordered]@{}
+foreach ($p in @($RegistryRead.Registry.programs)) { $pa = $p.PSObject.Properties['artifact']; if ($null -eq $pa -or $null -eq $pa.Value -or $null -eq $pa.Value.classification) { continue }; $cls[[string]$pa.Value.id] = [string]$pa.Value.classification }
 $clsBad = @()
-if ($null -eq $cls) { $clsBad += '$TestArtifactClassification missing in tools/test/Run-Tests-CI.ps1' }
+if ($cls.Count -eq 0) { $clsBad += "no artifact.classification in the test registry $($RegistryRead.Path)" }
 else {
     foreach ($k in @($cls.Keys)) {
         $v = [string]$cls[$k]

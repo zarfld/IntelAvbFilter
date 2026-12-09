@@ -306,18 +306,16 @@ function Get-RunnerList([string]$name) {
     if ($null -eq $as) { return @() }
     return @($as.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
 }
-$registry = @{}
-$regAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq 'HilTestSafety' }, $true) | Select-Object -First 1
-$ht = $regAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-foreach ($kv in $ht.KeyValuePairs) { $registry[$kv.Item1.Value] = ($kv.Item2.Extent.Text.Trim() -replace "^'|'$", '') }
-
-# Build sources per build target from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
 . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
 $RegistryRead = Read-AvbTestRegistry
 $regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
 if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILSUITE: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
+# Safety classes: the registry's executionPolicy.safetyClass per invocation, through the shared reader - the table the runner
+# applies (#486, ADR #552; the runner keeps no table of its own).
+$registry = Get-AvbTestPolicyTable -Registry $RegistryRead.Registry -Table SafetyClass
+if ($registry.Count -eq 0) { Write-Host "[FAIL] TEST-HILSUITE: the test registry $($RegistryRead.Path) declares no safety class" -ForegroundColor Red; exit 1 }
+
+# Build sources per build target from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
 $buildMap = @{}
 foreach ($p in @($RegistryRead.Registry.programs)) {
     if ([string]$p.kind -cne 'executable') { continue }

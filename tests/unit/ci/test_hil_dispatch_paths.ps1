@@ -91,22 +91,17 @@ function Get-DelegationTargets([string]$Path) {
 # ---------------------------------------------------------------------------------------------------------
 # Test-program identity (Build-Tests names and outputs; Diagnostic artifacts are not test programs)
 # ---------------------------------------------------------------------------------------------------------
-$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-function Get-RunnerTable([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    $t = [ordered]@{}
-    if ($a) { $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-        if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } } }
-    return $t
-}
-$cls = Get-RunnerTable 'TestArtifactClassification'
-$Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
-$TestBins = @()
-# Build target names and output names from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
 . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
 $RegistryRead = Read-AvbTestRegistry
 $regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
 if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILPATH: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
+# Artifact classifications: artifact.classification in the registry, through the shared reader (#486, ADR #552; the runner
+# keeps no table of its own), keyed by artifact id.
+$cls = [ordered]@{}
+foreach ($p in @($RegistryRead.Registry.programs)) { $pa = $p.PSObject.Properties['artifact']; if ($null -eq $pa -or $null -eq $pa.Value -or $null -eq $pa.Value.classification) { continue }; $cls[[string]$pa.Value.id] = [string]$pa.Value.classification }
+$Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
+$TestBins = @()
+# Build target names and output names from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
 foreach ($p in @($RegistryRead.Registry.programs)) {
     if ([string]$p.kind -cne 'executable') { continue }
     foreach ($t in @($p.build.targets)) {

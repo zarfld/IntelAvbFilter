@@ -13,7 +13,12 @@
 # unchanged and in order, additions reported as DELTA lines); the suite entries likewise from
 # tests/unit/ci/fixtures/runner-suites-pre-migration.json - the suite lists of Run-Tests-CI.ps1 at 4edc941, the last
 # revision that kept them, extracted once from its git blob - as a preservation reference (every membership unchanged,
-# additions reported as DELTA lines); from the syntax tree of Run-Tests-CI.ps1 every runner
+# additions reported as DELTA lines); the per-test policy (safety classes, fixed and per-adapter timeouts, artifact
+# classifications, the informational hardware list, each entry's issue references) likewise from
+# tests/unit/ci/fixtures/runner-policy-pre-migration.json - the tables of Run-Tests-CI.ps1 at e21acaf, the last revision
+# that kept them, extracted once from its git blob - as a preservation reference (a changed or lost policy fails, an added
+# one is a DELTA line; the runner reads its policy from the registry through the shared reader since #486); and, for a
+# runner that still keeps lists or tables, from the syntax tree of Run-Tests-CI.ps1 every runner
 # suite entry with its exact spelling, program, argument vector, suite, disposition (scheduled / coverage-gap / attended-only) and position; coverage-gap and
 # attended-only reasons; safety class; fixed and per-adapter timeouts; artifact classifications; the informational
 # hardware list; suite default timeouts and the All derivation; and the issue references written in the trailing comment
@@ -144,10 +149,46 @@ function ConvertTo-AvbSuiteReference($Doc, [string]$Origin) {
     return @{ Tables = $t; All = $all }
 }
 
+# Per-test policy reference after the #486 policy migration, as table entries (Key as written, Value, Line 0, Refs): from the
+# runner-policy fixture (tables{}: the five tables of the last runner that kept them, with the issue references of each entry
+# line) or from the registry of an earlier revision (programs[]: executionPolicy, informationalMemberships and
+# artifact.classification, with its traceability references).
+$PolicyTables = @('HardwareDependentTests', 'TestArtifactClassification', 'HilTestSafety', 'HilTestTimeoutSeconds', 'HilTestTimeoutPerAdapter')
+function ConvertTo-AvbPolicyReference($Doc, [string]$Origin) {
+    $t = @{}
+    $toMap = { param($v) if ($v -is [System.Management.Automation.PSCustomObject]) { $m = [ordered]@{}; foreach ($x in @($v.PSObject.Properties)) { $m[$x.Name] = $x.Value }; return $m }; return $v }
+    if (Test-Has $Doc 'tables') {
+        foreach ($q in @($Doc.tables.PSObject.Properties)) {
+            $t[$q.Name] = @(foreach ($e in @($q.Value)) { if ($null -ne $e) {
+                [pscustomobject]@{ Key = [string](Get-P $e 'entry'); Value = $(if (Test-Has $e 'value') { & $toMap (Get-P $e 'value') } else { $null }); Line = 0
+                                   Refs = @(@(Get-P $e 'issueRefs') | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ }) } } })
+        }
+    } elseif (Test-Has $Doc 'programs') {
+        foreach ($n in $PolicyTables) { $t[$n] = @() }
+        $info = @()
+        foreach ($pr in @($Doc.programs)) {
+            $a = Get-P $pr 'artifact'
+            if ($a -and $null -ne (Get-P $a 'classification')) { $t['TestArtifactClassification'] += [pscustomobject]@{ Key = [string](Get-P $a 'id'); Value = [string](Get-P $a 'classification'); Line = 0; Refs = @() } }
+            foreach ($v in @(Get-P $pr 'invocations')) { if ($null -eq $v) { continue }
+                $k = [string](Get-P $v 'runnerKey')
+                $r = @(@(Get-P (Get-P $v 'traceability') 'issueRefs') | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+                $pol = Get-P $v 'executionPolicy'
+                if ($pol -and $null -ne (Get-P $pol 'safetyClass')) { $t['HilTestSafety'] += [pscustomobject]@{ Key = $k; Value = [string](Get-P $pol 'safetyClass'); Line = 0; Refs = $r } }
+                if ($pol -and $null -ne (Get-P $pol 'fixedTimeoutSeconds')) { $t['HilTestTimeoutSeconds'] += [pscustomobject]@{ Key = $k; Value = [int](Get-P $pol 'fixedTimeoutSeconds'); Line = 0; Refs = $r } }
+                if ($pol -and $null -ne (Get-P $pol 'perAdapterTimeout')) { $t['HilTestTimeoutPerAdapter'] += [pscustomobject]@{ Key = $k; Value = (& $toMap (Get-P $pol 'perAdapterTimeout')); Line = 0; Refs = $r } }
+                foreach ($m in @(Get-P $v 'informationalMemberships')) { if ($m -and [string](Get-P $m 'setId') -ceq 'HardwareDependentTests') { $info += [pscustomobject]@{ Order = [long](Get-P $m 'order'); Row = [pscustomobject]@{ Key = $k; Value = $null; Line = 0; Refs = $r } } } }
+            }
+        }
+        $t['HardwareDependentTests'] = @($info | Sort-Object Order | ForEach-Object { $_.Row })
+    } else { throw "$Origin holds neither tables{} nor programs[]" }
+    foreach ($n in $PolicyTables) { if (-not $t.ContainsKey($n)) { throw "$Origin holds no $n table" } }
+    return $t
+}
+
 # Baseline of one version of the two scripts, from their texts.  Both are passed as UTF-8 text (the repository encoding):
 # Build-Tests.ps1 has no BOM, so Windows PowerShell's own ParseFile / Get-Content would decode its non-ASCII text (e.g. the
 # section sign in Standard) as ANSI.  $Origin names the version in diagnostics.
-function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$Origin, [string]$TargetsText, [string]$TargetsOrigin, [string]$SuitesText, [string]$SuitesOrigin) {
+function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$Origin, [string]$TargetsText, [string]$TargetsOrigin, [string]$SuitesText, [string]$SuitesOrigin, [string]$PolicyText, [string]$PolicyOrigin) {
     $ciTokens = $null
     $ba = [System.Management.Automation.Language.Parser]::ParseInput($BuildText, "Build-Tests.ps1 ($Origin)", [ref]$null, [ref]$null)
     $ca = [System.Management.Automation.Language.Parser]::ParseInput($CiText, "Run-Tests-CI.ps1 ($Origin)", [ref]$ciTokens, [ref]$null)
@@ -160,9 +201,20 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
         if (-not $SuitesText) { throw "Run-Tests-CI.ps1 ($Origin) keeps no suite lists and no suite reference was given" }
         $suiteRef = ConvertTo-AvbSuiteReference (ConvertFrom-Json $SuitesText) $SuitesOrigin
     }
+    # Per-test policy tables: the runner's own while it keeps them as literals (exact parity).  After the #486 policy
+    # migration Run-Tests-CI.ps1 reads them from the registry through the shared reader and keeps none; the reference is then
+    # $PolicyText - the runner-policy fixture (working tree) or the registry of an earlier revision (-BaselineRef) - a
+    # preservation reference (an added policy is a delta; a changed or lost one is a finding).
+    $policyRef = $null
+    $sa = Get-Assignment $ca 'HilTestSafety'
+    if (-not $sa -or -not $sa.Right.Find({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)) {
+        if (-not $PolicyText) { throw "Run-Tests-CI.ps1 ($Origin) keeps no policy tables and no policy reference was given" }
+        $policyRef = ConvertTo-AvbPolicyReference (ConvertFrom-Json $PolicyText) $PolicyOrigin
+    }
     # Ordered entries of a list or hashtable table: Key (as written), Value, Line.
     function Get-TableEntries([string]$Name) {
         if ($null -ne $suiteRef -and $suiteRef.Tables.ContainsKey($Name)) { return @($suiteRef.Tables[$Name]) }
+        if ($null -ne $policyRef -and $policyRef.ContainsKey($Name)) { return @($policyRef[$Name]) }
         $a = Get-Assignment $ca $Name
         if (-not $a) { throw "Run-Tests-CI.ps1 ($Origin) has no `$$Name table" }
         $h = $a.Right.Find({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)
@@ -236,6 +288,7 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
     if ($allMatch.Success) { foreach ($g in 1, 2) { $v = $allMatch.Groups[$g].Value; $B.AllDerivedFrom += @($SuiteLists.Keys | Where-Object { $SuiteLists[$_] -eq $v }) } }
     elseif ($null -ne $suiteRef -and $null -ne $suiteRef.All) { $B.AllDerivedFrom = @($suiteRef.All) }
     $B.SuitesExact = ($null -eq $suiteRef); $B.SuitesSource = $(if ($null -eq $suiteRef) { "Run-Tests-CI.ps1 suite lists ($Origin)" } else { $SuitesOrigin })
+    $B.PolicyExact = ($null -eq $policyRef); $B.PolicySource = $(if ($null -eq $policyRef) { "Run-Tests-CI.ps1 policy tables ($Origin)" } else { $PolicyOrigin })
     return $B
 }
 
@@ -253,8 +306,15 @@ $suitesFixture = Join-Path $PSScriptRoot 'fixtures\runner-suites-pre-migration.j
 $suitesText = if (Test-Path -LiteralPath $suitesFixture) { [System.IO.File]::ReadAllText($suitesFixture, [System.Text.Encoding]::UTF8) } else { '' }
 $suitesOrigin = 'tests/unit/ci/fixtures/runner-suites-pre-migration.json'
 if ($suitesText) { $sx = ConvertFrom-Json $suitesText; $suitesOrigin += " (Run-Tests-CI.ps1 $($sx.source.revision.Substring(0, 7)), blob $($sx.source.gitBlob.Substring(0, 8)))" }
-$B = New-AvbRegistryBaseline $buildText $ciText 'working tree' $fixtureText $fixtureOrigin $suitesText $suitesOrigin
+# Policy preservation reference after the #486 policy migration: the per-test tables of Run-Tests-CI.ps1 at e21acaf (last
+# revision with them), extracted once from the git blob named in the file; never regenerated.
+$policyFixture = Join-Path $PSScriptRoot 'fixtures\runner-policy-pre-migration.json'
+$policyText = if (Test-Path -LiteralPath $policyFixture) { [System.IO.File]::ReadAllText($policyFixture, [System.Text.Encoding]::UTF8) } else { '' }
+$policyOrigin = 'tests/unit/ci/fixtures/runner-policy-pre-migration.json'
+if ($policyText) { $px = ConvertFrom-Json $policyText; $policyOrigin += " (Run-Tests-CI.ps1 $($px.source.revision.Substring(0, 7)), blob $($px.source.gitBlob.Substring(0, 8)))" }
+$B = New-AvbRegistryBaseline $buildText $ciText 'working tree' $fixtureText $fixtureOrigin $suitesText $suitesOrigin $policyText $policyOrigin
 Write-Host "suite reference: $($B.SuitesSource), $(if ($B.SuitesExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
+Write-Host "policy reference: $($B.PolicySource), $(if ($B.PolicyExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
 # Run-Tests-CI.ps1 passes registered argument vectors with their boundaries (ConvertTo-AvbArgumentText, #486): any argument
 # text is passable then.  Without that function the runner passes the text after the program unquoted.
 $RunnerQuotesArguments = $null -ne ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)).Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertTo-AvbArgumentText' }, $true)
@@ -353,7 +413,9 @@ function Invoke-RegistryChecks($R, $Validation) {
         if ($a.Count -ne 1) { $res['artifact-classification-parity'].Add("classified artifact '$k' has no artifact record") }
         elseif ([string](Get-P $a[0] 'classification') -cne $B.Classification[$k]) { $res['artifact-classification-parity'].Add("artifact '$k' classification differs") }
     }
-    foreach ($a in $arts) { if ($null -ne (Get-P $a 'classification') -and -not $B.Classification.Contains([string](Get-P $a 'id'))) { $res['artifact-classification-parity'].Add("artifact '$(Get-P $a 'id')' is classified, the runner table is not") } }
+    $script:PolicyDeltas = @()
+    foreach ($a in $arts) { if ($null -ne (Get-P $a 'classification') -and -not $B.Classification.Contains([string](Get-P $a 'id'))) {
+        if ($B.PolicyExact) { $res['artifact-classification-parity'].Add("artifact '$(Get-P $a 'id')' is classified, the runner table is not") } else { $script:PolicyDeltas += "artifact '$(Get-P $a 'id')': classification added" } } }
     # --- invocations: completeness, arguments, memberships, policies, informational sets, issue references -----------
     $byKey = @{}; foreach ($x in $invs) { $byKey[[string](Get-P $x.Inv 'runnerKey')] = $x }
     foreach ($k in $B.Keys.Keys) { if (-not $byKey.ContainsKey($k)) { $res['invocations-complete'].Add("runner entry '$k' has no invocation record") } }
@@ -378,14 +440,20 @@ function Invoke-RegistryChecks($R, $Validation) {
         } elseif ((@($actM | Sort-Object) -join "`n") -cne (@($expM | Sort-Object) -join "`n")) { $res['suite-membership-parity'].Add("${k}: memberships [$(@($actM | Sort-Object) -join '; ')] differ from the runner's [$(@($expM | Sort-Object) -join '; ')]") }
         $pol = Get-P $v 'executionPolicy'
         $es = if ($B.Safety.ContainsKey($k)) { $B.Safety[$k] } else { $null }
-        if ([string](Get-P $pol 'safetyClass') -cne [string]$es -or ($null -eq $es) -ne ($null -eq (Get-P $pol 'safetyClass'))) { $res['execution-policy-parity'].Add("${k}: safety class '$(Get-P $pol 'safetyClass')' differs from the runner's '$es'") }
+        if (-not $B.PolicyExact -and $null -eq $es -and $null -ne (Get-P $pol 'safetyClass')) { $script:PolicyDeltas += "${k}: safety class '$(Get-P $pol 'safetyClass')' added" }
+        elseif ([string](Get-P $pol 'safetyClass') -cne [string]$es -or ($null -eq $es) -ne ($null -eq (Get-P $pol 'safetyClass'))) { $res['execution-policy-parity'].Add("${k}: safety class '$(Get-P $pol 'safetyClass')' differs from the runner's '$es' (reference: $($B.PolicySource))") }
         $ef = if ($B.Fixed.ContainsKey($k)) { $B.Fixed[$k] } else { $null }; $af = Get-P $pol 'fixedTimeoutSeconds'
-        if (($null -eq $ef) -ne ($null -eq $af) -or ($null -ne $ef -and [int]$af -ne $ef)) { $res['execution-policy-parity'].Add("${k}: fixed timeout '$af' differs from the runner's '$ef'") }
+        if (-not $B.PolicyExact -and $null -eq $ef -and $null -ne $af) { $script:PolicyDeltas += "${k}: fixed timeout $af added" }
+        elseif (($null -eq $ef) -ne ($null -eq $af) -or ($null -ne $ef -and [int]$af -ne $ef)) { $res['execution-policy-parity'].Add("${k}: fixed timeout '$af' differs from the runner's '$ef' (reference: $($B.PolicySource))") }
         $ep = if ($B.PerAdapter.ContainsKey($k)) { $B.PerAdapter[$k] } else { $null }; $ap = Get-P $pol 'perAdapterTimeout'
         $apText = if ($ap -is [System.Management.Automation.PSCustomObject]) { @($ap.PSObject.Properties | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';' } else { $null }
-        if ([string]$apText -cne [string]$ep -or ($null -eq $ep) -ne ($null -eq $ap)) { $res['execution-policy-parity'].Add("${k}: per-adapter timeout '$apText' differs from the runner's '$ep'") }
+        if (-not $B.PolicyExact -and $null -eq $ep -and $null -ne $ap) { $script:PolicyDeltas += "${k}: per-adapter timeout '$apText' added" }
+        elseif ([string]$apText -cne [string]$ep -or ($null -eq $ep) -ne ($null -eq $ap)) { $res['execution-policy-parity'].Add("${k}: per-adapter timeout '$apText' differs from the runner's '$ep' (reference: $($B.PolicySource))") }
         $actI = @(foreach ($m in @(Get-P $v 'informationalMemberships')) { if ($m) { "$(Get-P $m 'setId')|$(Get-P $m 'order')" } }); $expI = @(if ($B.Info.ContainsKey($k)) { $B.Info[$k] })
-        if ((@($actI | Sort-Object) -join ';') -cne (@($expI | Sort-Object) -join ';')) { $res['informational-parity'].Add("${k}: informational memberships [$($actI -join ';')] differ from [$($expI -join ';')]") }
+        if (-not $B.PolicyExact) {
+            $lostI = @($expI | Where-Object { $actI -cnotcontains $_ }); foreach ($m in @($actI | Where-Object { $expI -cnotcontains $_ })) { $script:PolicyDeltas += "${k}: informational membership $m added" }
+            if ($lostI.Count) { $res['informational-parity'].Add("${k}: informational memberships [$($actI -join ';')] lost or changed [$($lostI -join ';')] (reference: $($B.PolicySource))") }
+        } elseif ((@($actI | Sort-Object) -join ';') -cne (@($expI | Sort-Object) -join ';')) { $res['informational-parity'].Add("${k}: informational memberships [$($actI -join ';')] differ from [$($expI -join ';')]") }
         $actR = @(Get-P (Get-P $v 'traceability') 'issueRefs' | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ } | Sort-Object -Unique)
         if (($actR -join ',') -cne (@($B.Refs[$k]) -join ',')) { $res['traceability-parity'].Add("${k}: issue references [$($actR -join ',')] differ from the runner comment's [$(@($B.Refs[$k]) -join ',')]") }
     }
@@ -521,6 +589,7 @@ $results = Invoke-RegistryChecks $R $read.Problems
 foreach ($id in $results.Keys) { Write-Check $id @($results[$id]) }
 foreach ($d in $script:BuildTargetDeltas) { Write-Host "  DELTA $d (against $($B.TargetsSource))" }
 foreach ($d in $script:SuiteDeltas) { Write-Host "  DELTA $d (against $($B.SuitesSource))" }
+foreach ($d in @(if (Get-Variable -Name PolicyDeltas -Scope Script -ErrorAction SilentlyContinue) { $script:PolicyDeltas })) { Write-Host "  DELTA $d (against $($B.PolicySource))" }
 
 # Build-Tests.ps1 keeps no build-target catalogue of its own (#486, ADR #552): it takes its build definitions from the
 # registry through the shared reader.  STATIC source check (the selection itself is exercised through the real build
@@ -612,7 +681,33 @@ if ($selfCheck -and $script:failed -eq 0) {
             $r.suites += [pscustomobject]@{ id = 'OptNested'; defaultTimeoutSeconds = 45; derivedFrom = @('All', 'Unit') }; return 'OptNested' } },
         @{ Name = 'suite-default-timeout-not-positive'; Expect = @('suite-declarations-parity'); Mutate = {
             param($r)   # a new suite with defaultTimeoutSeconds 0
-            $r.suites += [pscustomobject]@{ id = 'OptZero'; defaultTimeoutSeconds = 0 }; return 'OptZero' } }
+            $r.suites += [pscustomobject]@{ id = 'OptZero'; defaultTimeoutSeconds = 0 }; return 'OptZero' } },
+        # Per-test policy (#486: registry data, the runner keeps no table): against the policy reference a changed or lost
+        # safety class, timeout, classification or informational membership is a finding; an added policy is a delta.
+        @{ Name = 'safety-class-changed'; Expect = @('execution-policy-parity'); Mutate = {
+            param($r)   # the first ReadOnly invocation becomes Mutating
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.executionPolicy -and [string]$_.executionPolicy.safetyClass -ceq 'ReadOnly' })[0]
+            $v.executionPolicy.safetyClass = 'Mutating'; return [string]$v.runnerKey } },
+        @{ Name = 'fixed-timeout-changed'; Expect = @('execution-policy-parity'); Mutate = {
+            param($r)   # the first fixed timeout one second longer
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.executionPolicy -and $null -ne $_.executionPolicy.fixedTimeoutSeconds })[0]
+            $v.executionPolicy.fixedTimeoutSeconds = [int]$v.executionPolicy.fixedTimeoutSeconds + 1; return [string]$v.runnerKey } },
+        @{ Name = 'per-adapter-timeout-lost'; Expect = @('execution-policy-parity'); Mutate = {
+            param($r)   # the first per-adapter timeout removed
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.executionPolicy -and $null -ne $_.executionPolicy.perAdapterTimeout })[0]
+            $v.executionPolicy.perAdapterTimeout = $null; return [string]$v.runnerKey } },
+        @{ Name = 'classification-changed'; Expect = @('artifact-classification-parity'); Mutate = {
+            param($r)   # the first classified artifact gets another classification text
+            $a = @($r.programs | Where-Object { $_.PSObject.Properties['artifact'] -and $_.artifact -and $null -ne $_.artifact.classification } | ForEach-Object { $_.artifact })[0]
+            $a.classification = 'Obsolete: mutated'; return [string]$a.id } },
+        @{ Name = 'informational-membership-lost'; Expect = @('informational-parity'); Mutate = {
+            param($r)   # the first HardwareDependentTests membership removed
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.informationalMemberships).Count -gt 0 })[0]
+            $v.informationalMemberships = @(); return [string]$v.runnerKey } },
+        @{ Name = 'fixed-timeout-added'; Expect = @(); Delta = 'fixed timeout 77 added'; Mutate = {
+            param($r)   # an invocation without any timeout policy gets a fixed timeout
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.executionPolicy -and $null -eq $_.executionPolicy.fixedTimeoutSeconds -and $null -eq $_.executionPolicy.perAdapterTimeout -and $null -ne $_.executionPolicy.safetyClass })[0]
+            $v.executionPolicy.fixedTimeoutSeconds = 77; return [string]$v.runnerKey } }
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
@@ -622,7 +717,8 @@ if ($selfCheck -and $script:failed -eq 0) {
         $failing = @($fr.Keys | Where-Object { $fr[$_].Count -gt 0 })
         if ((@($failing | Sort-Object) -join ',') -cne (@($f.Expect | Sort-Object) -join ',')) { $fxBad += "$($f.Name): failing [$($failing -join ',')], expected [$($f.Expect -join ',')]" ; continue }
         foreach ($id in $f.Expect) { if (-not @($fr[$id] | Where-Object { $_.Contains($named) })) { $fxBad += "$($f.Name): $id does not name '$named'" } }
-        if ($f.ContainsKey('Delta') -and -not @($script:SuiteDeltas | Where-Object { $_.Contains($f.Delta) })) { $fxBad += "$($f.Name): no delta '$($f.Delta)' (deltas: $(@($script:SuiteDeltas | Where-Object { $_ -like 'suite *' }) -join '; '))"; continue }
+        $allDeltas = @(@($script:SuiteDeltas) + @(if (Get-Variable -Name PolicyDeltas -Scope Script -ErrorAction SilentlyContinue) { $script:PolicyDeltas }))
+        if ($f.ContainsKey('Delta') -and -not @($allDeltas | Where-Object { $_.Contains($f.Delta) })) { $fxBad += "$($f.Name): no delta '$($f.Delta)' (deltas: $(@($allDeltas | Where-Object { $_ -like 'suite *' -or $_ -like '*added' }) -join '; '))"; continue }
         Write-Host ("  fixture {0}: {1} -> {2}" -f $f.Name, $named, (@($f.Expect | ForEach-Object { "$_ ($(@($fr[$_])[0]))" }) -join ' | '))
     }
     Write-Check 'fixtures-fail-exactly-their-check' $fxBad
@@ -805,7 +901,9 @@ if ($BaselineRef) {
         $ci0 = Invoke-GitText @('show', "${sha}:tools/test/Run-Tests-CI.ps1")
         # A revision whose Run-Tests-CI.ps1 selects from the registry (#486) has its suite entries in its tests/Registry.json.
         $suites0 = if ($ci0 -notmatch '(?m)^\$UnitTests\s*=') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
-        $B0 = New-AvbRegistryBaseline $bt0 $ci0 "baseline $sha" $reg0 "tests/Registry.json at $sha" $suites0 "tests/Registry.json suites at $sha"
+        # A revision whose Run-Tests-CI.ps1 reads its policy from the registry (#486) has it in its tests/Registry.json.
+        $policy0 = if ($ci0 -notmatch '(?m)^\$HilTestSafety\s*=\s*@\{') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
+        $B0 = New-AvbRegistryBaseline $bt0 $ci0 "baseline $sha" $reg0 "tests/Registry.json at $sha" $suites0 "tests/Registry.json suites at $sha" $policy0 "tests/Registry.json policy at $sha"
         Write-Host "baseline $BaselineRef = $sha (tools/test/Run-Tests-CI.ps1 as committed; build targets: $($B0.TargetsSource))"
         $pr = Invoke-BaselinePreservation $R $B0
         foreach ($d in $pr.Deltas) { Write-Host "  DELTA $d" }

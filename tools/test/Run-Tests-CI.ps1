@@ -294,8 +294,12 @@ function Invoke-DriverHealthCheck {
 # its order and, for the last two, its reason).  This runner keeps no suite list of its own.  Its lists up to 4edc941 are
 # historical evidence in tools/archive/deprecated/registry-migration-486/Run-Tests-CI.ps1.pre-migration; the preservation
 # reference of their effective selection is tests/unit/ci/fixtures/runner-suites-pre-migration.json.
-# Policy stays here: the safety classes ($HilTestSafety), the timeouts ($HilTestTimeoutSeconds, $HilTestTimeoutPerAdapter,
-# the suite defaults below) and the artifact classifications ($TestArtifactClassification).
+# The per-test execution policy is registry data as well (executionPolicy: safetyClass, fixedTimeoutSeconds,
+# perAdapterTimeout), read through Get-AvbTestPolicyTable; artifact classifications and the informational hardware list
+# are registry data too (artifact.classification, informationalMemberships) and are not used by this runner.  Its own
+# per-test tables up to e21acaf, with the derivation of every timeout in their comments, are historical evidence in
+# tools/archive/deprecated/registry-migration-486/Run-Tests-CI.ps1.pre-policy-reader; the preservation reference of their
+# entries is tests/unit/ci/fixtures/runner-policy-pre-migration.json (test data only).  The suite defaults stay below.
 . (Join-Path $PSScriptRoot '..\lib\AvbTestRegistry.ps1')
 $RegistryRead = Read-AvbTestRegistry
 $registryProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
@@ -355,58 +359,6 @@ function ConvertTo-AvbArgumentText {
     return (@($parts) -join ' ')
 }
 
-# These tests open \\.\IntelAvbFilter or exercise hardware paths; they require
-# the driver to be installed and will always fail on a runner without the NIC.
-# Documentation only (no suite membership; tests/Registry.json informationalMemberships HardwareDependentTests).
-$HardwareDependentTests = @(
-    "test_cleanup_archive",        # checks build output structure against installed driver
-    "test_ioctl_simple",           # opens \\.\IntelAvbFilter via CreateFile
-    "test_ioctl_routing",          # DeviceIoControl -- driver must be loaded
-    "test_ioctl_trace",            # DeviceIoControl trace IOCTLs
-    "test_minimal_ioctl",          # minimal IOCTL round-trip to driver
-    "test_clock_config",           # hardware clock register access
-    "test_clock_working",          # PTP clock hardware test
-    "test_direct_clock",           # direct clock register read/write
-    "test_hal_performance",        # HAL timer/DMA performance -- needs NIC
-    "test_atdecc_event",           # ATDECC event subscription via driver IOCTL
-    "test_atdecc_aen_protocol",    # ATDECC AEN protocol -- driver IOCTL path
-    "test_ioctl_version",          # IOCTL_AVB_GET_VERSION to driver
-    "test_mdio_phy",               # MDIO PHY register access via driver
-    "test_dev_lifecycle",          # device open/close lifecycle -- needs driver node
-    "test_ts_event_sub",           # timestamp event subscription via driver
-    "test_ptp_getset",             # PTP get/set time via driver IOCTL
-        "test_tx_timestamp_provenance",  # Section L: pure logic + ABI static_assert (no device needed)
-                                     # Section H SKIPs gracefully when driver is absent.
-    # Integration-level tests -- all require driver + hardware
-    "ssot_register_validation_test",  # SSOT register validation via device access
-    "test_tsn_ioctl_handlers_um",     # TSN IOCTL user-mode handlers -- driver required
-    "tsn_ioctl_test",                 # same source as test_tsn_ioctl_handlers_um, built by tsn_ioctl_test.mak
-    "test_all_adapters",              # enumerates all Intel AVB adapters
-    "test_multidev_adapter_enum",     # multi-device adapter enumeration
-    "test_device_register_access",    # direct device register read/write
-    "test_ndis_send_path",            # NDIS send path -- needs NIC
-    "test_ndis_receive_path",         # NDIS receive path -- needs NIC
-    "test_hw_state_machine",          # hardware state machine transitions
-    "test_lazy_initialization",       # lazy init via driver device open
-    "test_registry_diagnostics"       # registry diagnostics -- driver service required
-)
-
-# Build targets (Build-Tests.ps1 Output name) and tests/unit test scripts that are deliberately NOT runner entries
-# (tests/unit/ci/test_artifact_completeness.ps1).  Value: 'Diagnostic: <justification>' | 'Supporting: <consumer ...>' |
-# 'Obsolete: <evidence ...>'.  Anything neither listed here nor a runner entry is Unknown and fails the gate.
-# Never execute a diagnostic tool merely because it is built.  Reviewed one by one 2026-10-29 (source + consumers).
-$TestArtifactClassification = [ordered]@{
-    'tas_gate_investigation' = 'Diagnostic: exploratory register investigation for #328 through the generic Debug-only WRITE_REGISTER; operator-started, LOCAL_DIAGNOSTIC evidence, never a suite entry; findings move to a dedicated IOCTL verified by hardware TDD'
-    'quick_diagnostics'     = 'Diagnostic: never opens the driver; runs wmic PnP queries and ping 8.8.8.8, prints them and always returns 0 - no verdict, manual triage only'
-    'intel_avb_diagnostics' = 'Diagnostic: informational by its own contract, main always returns 0 whatever it finds; no state-changing IOCTL; pings 8.8.8.8 - manual triage only'
-    'device_interface_test' = 'Diagnostic: opens \\.\IntelAvbFilter name variants with CreateFileA (closed again, no IOCTL) and reads registry keys with KEY_READ; prints its findings - manual triage only'
-    'avb_test_actual'       = 'Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it'
-    'avb_test_app'          = 'Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it'
-    'avb_test_standalone'   = 'Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it'
-    'AvbIntegrationTests'   = 'Obsolete: evidence - tests/integration/AvbIntegrationTests.c is a 7-line kernel-mode placeholder (no main), Build-Tests target Disabled, no other consumer; the real suite AvbIntegrationTests.cpp is the integration_suite target'
-    'ptp_bringup_fixed'     = 'Obsolete: evidence - tests/integration/ptp/ptp_bringup_fixed.c is 0 bytes, Build-Tests target Disabled, no other consumer'
-}
-
 # ===========================
 # Hardware suites (Q 2026-11-03): HardwareUnit and HardwareIntegration ONLY, both mandatory verification
 # ===========================
@@ -426,7 +378,8 @@ $TestArtifactClassification = [ordered]@{
 # ===========================
 # HIL safety registry (#343) --- enforced by the runner before every Hardware* test
 # ===========================
-# Key = the exact suite entry (binary + arguments).  An entry missing from this table is BLOCKED.
+# Key = the registered invocation (runnerKey: binary + arguments); the class is its executionPolicy.safetyClass in
+# tests/Registry.json (#486, ADR #552).  An entry without a class is BLOCKED.
 # Classes (from the comment- and string-stripped source, including local headers):
 #   ReadOnly        no IOCTL that changes adapter/PHC/TSN state (may open, read, timestamp, transmit)
 #   Init            IOCTL_AVB_INIT_DEVICE only (re-runs device init; I226 reseeds SYSTIM) --- runs, state verified
@@ -449,171 +402,7 @@ $TestArtifactClassification = [ordered]@{
 # SYSTIM := 1, TIMINCA rewritten; I219: TIMINCA rewritten), unbound-handle callers hit whichever adapter the previous
 # test opened, and the post-test state check does not detect a PHC time discontinuity.
 
-$HilTestSafety = @{
-    # --- ReadOnly ---
-    'test_cleanup_archive'             = 'ReadOnly'
-    'test_ioctl_simple'                = 'ReadOnly'
-    'test_ioctl_trace'                 = 'ReadOnly'
-    'test_hal_performance'             = 'ReadOnly'
-    'test_atdecc_event'                = 'ReadOnly'
-    'test_atdecc_aen_protocol'         = 'ReadOnly'
-    'test_ioctl_version'               = 'ReadOnly'
-    'test_power_management'            = 'ReadOnly'
-    'test_tx_timestamp_provenance'     = 'ReadOnly'
-    'test_tx_timestamp_retrieval'      = 'ReadOnly'
-    'test_ioctl_phc_query'             = 'ReadOnly'
-    'test_ioctl_phc_epoch'             = 'ReadOnly'
-    'test_ioctl_xstamp'                = 'ReadOnly'
-    'test_ioctl_xstamp_v2'             = 'ReadOnly'
-    'test_ioctl_abi'                   = 'ReadOnly'   # static sizeof/code checks; no DeviceIoControl call
-    'test_ptp_crosstimestamp'          = 'ReadOnly'
-    'test_zero_polling_overhead'       = 'ReadOnly'   # launches "wpr.exe -status" only
-    'test_hw_state'                    = 'ReadOnly'
-    'test_statistics_counters'         = 'ReadOnly'   # "devcon restart" appears only in a SKIP message
-    'test_build_sign'                  = 'ReadOnly'
-    'test_compat_win11'                = 'ReadOnly'
-    'test_win7_stub'                   = 'ReadOnly'
-    'test_avtp_tu_bit_events'          = 'ReadOnly'
-    'test_ptp_event_latency'           = 'ReadOnly'
-    'test_event_latency_4ch'           = 'ReadOnly'
-    'test_event_nf_zero_polling'       = 'ReadOnly'
-    'test_event_nf_latency'            = 'ReadOnly'
-    'test_send_ptp_debug'              = 'ReadOnly'
-    'test_timestamp_latency'           = 'ReadOnly'
-    'test_perf_regression'             = 'ReadOnly'
-    'test_ndis_fastpath_latency'       = 'ReadOnly'
-    'test_multi_adapter_phc_sync'      = 'ReadOnly'
-    'test_ioctl_phc_crosstimestamp_v2' = 'ReadOnly'
-    'test_all_adapters'                = 'ReadOnly'
-    'test_multidev_adapter_enum'       = 'ReadOnly'
-    'test_device_register_access'      = 'ReadOnly'
-    'test_ndis_send_path'              = 'ReadOnly'
-    'test_ndis_receive_path'           = 'ReadOnly'
-    'test_lazy_initialization'         = 'ReadOnly'
-    'test_registry_diagnostics'        = 'ReadOnly'
-    'test_vv_corr_003_crossdomain'     = 'ReadOnly'
-    'test_ptp_001'                     = 'ReadOnly'   # ADJUST_FREQUENCY appears only in comments/printf text
-    'test_ptp_corr'                    = 'ReadOnly'
-    'test_ptp_phc_stability'           = 'ReadOnly'   # no args = UT-CORR-007/008 only; 005/006 need --case; UT-CORR-009 is test_ptp_phc_lifecycle
-    'test_hardware_detection'          = 'ReadOnly'
-    'ssot_register_validation_test'    = 'ReadOnly'   # GET_DEVICE_INFO, GET_HW_STATE, READ_REGISTER on the default handle; GET_VERSION, GET_ADAPTER_IDENTITY, OPEN_ADAPTER_BY_LUID, GET_TAS_STATE, READ_REGISTER, QUERY_HW_SNAPSHOT on own per-adapter handles; no write
-    # --- Init (IOCTL_AVB_INIT_DEVICE) ---
-    'test_clock_config'                = 'Init'
-    'test_clock_working'               = 'Init'
-    'test_direct_clock'                = 'Init'
-    'test_dev_lifecycle'               = 'Init'       # "devcon" appears only in a SKIP message
-    'test_minimal_ioctl'               = 'Init'
-    'test_ioctl_routing'               = 'ReadOnly'   # INIT_DEVICE only a GetIoctlName() case label; sends ENUM/OPEN/READ_REGISTER/GET_CLOCK_CONFIG
-    'test_hw_state_machine'            = 'Init'
-    # --- Mutating, exact-target-aware ---
-    'test_ptp_freq'                    = 'Mutating:Target'   # AvbTestSelectTarget
-    'test_ptp_freq_complete'           = 'Mutating:Target'   # AvbTestSelectTarget
-    'test_ptp_phc_stability --case UT-CORR-005' = 'Mutating:Target'   # AvbTestSelectTargetIndex
-    'test_ptp_phc_stability --case UT-CORR-006' = 'Mutating:Target'   # AvbTestSelectTargetIndex
-    'test_qav_cbs'                     = 'Mutating:Target'   # shared AvbEnumerateAdapters/AvbOpenAdapter only
-    'avb_test_i217'                    = 'Mutating:Target'   # shared AvbEnumerateAdapters/AvbOpenAdapter only
-    'avb_test_i219'                    = 'Mutating:Target'   # shared AvbEnumerateAdapters/AvbOpenAdapter only
-    'avb_test_i225'                    = 'Mutating:Target'   # shared AvbEnumerateAdapters/AvbOpenAdapter only
-    'avb_test_i226_um'                 = 'Mutating:Target'   # shared AvbEnumerateAdapters/AvbOpenAdapter only
-    'avb_test_portability'             = 'Mutating:Target'   # shared AvbEnumerateAdapters/AvbOpenAdapter only
-    # --- Mutating, not target-aware (dispatched with their own adapter selection; they do not honour AVB_HIL_TARGET_DID) ---
-    'test_mdio_phy'                    = 'Mutating'   # MDIO_WRITE
-    'test_ts_event_sub'                = 'Mutating'   # SET_HW/RX/QUEUE_TIMESTAMP, SET_TARGET_TIME
-    'test_ptp_getset'                  = 'Mutating'   # SET_TIMESTAMP, SET_HW_TIMESTAMPING
-    'test_hw_ts_ctrl'                  = 'Mutating'   # SET_HW_TIMESTAMPING
-    'test_rx_timestamp'                = 'Mutating'   # SET_RX_TIMESTAMP, SET_QUEUE_TIMESTAMP
-    'test_rx_timestamp_complete'       = 'Mutating'   # SET_RX_TIMESTAMP, SET_QUEUE_TIMESTAMP
-    'test_ioctl_target_time'           = 'Mutating'   # SET_TARGET_TIME, SET_HW_TIMESTAMPING
-    'test_ioctl_target_time --case TC-TARGET-015' = 'Mutating'   # SET_TARGET_TIME timer 0 + TS_SUBSCRIBE/RING_MAP/UNSUBSCRIBE (#299)
-    'test_ioctl_target_time --case TC-TARGET-V2-001' = 'Mutating'   # negative mutation boundary (#515): per LUID-bound adapter QUERY_HW_SNAPSHOT x2, V2 QUERY (valid + invalid), invalid V2 ARM only (version 0, operation QUERY, input 47, flags 1; every ARM also carries target 0 ns; D-5 not tested here), read-only-handle QUERY + ARM access probe, QUERY_HW_SNAPSHOT; no valid ARM
-    'test_ioctl_tas'                   = 'Mutating'   # SETUP_TAS, DISARM_TAS
-    'test_ioctl_fp_ptm'                = 'Mutating'   # SETUP_FP, SETUP_PTM
-    'test_ioctl_offset'                = 'Mutating'   # PHC_OFFSET_ADJUST
-    'test_ioctl_phc_monotonicity'      = 'Mutating'   # PHC_OFFSET_ADJUST
-    'test_ioctl_access_control'        = 'Mutating'   # PHC_OFFSET_ADJUST
-    'test_ioctl_buffer_fuzz'           = 'Mutating'   # ADJUST_FREQUENCY, PHC_OFFSET_ADJUST
-    'ptp_clock_control_test'           = 'Mutating'   # SET_TIMESTAMP, ADJUST_FREQUENCY, INIT_DEVICE
-    'test_event_log'                   = 'Mutating'   # ADJUST_FREQUENCY.  OPEN SETUP REQUIREMENT (2026-10-29): needs an EventLog ETW-subscription refresh (EventLog restart, which can detach the filter); legacy Run-Tests.ps1 did it ungated, removed - no controlled, restorable setup exists yet
-    'test_eee_lpi'                     = 'Mutating'   # EEE_ENABLE/DISABLE
-    'test_pfc_pause'                   = 'Mutating'   # PFC_ENABLE
-    'test_srp_interface'               = 'Mutating'   # SRP_REGISTER/DEREGISTER_STREAM
-    'test_vlan_tag'                    = 'Mutating'   # VLAN_ENABLE/DISABLE
-    'test_vlan_pcp_tc_mapping'         = 'Mutating'   # SETUP_QAV
-    'test_security_validation'         = 'Mutating'   # SET_TIMESTAMP
-    'test_ioctl_launch_time'           = 'Mutating'   # SET_LAUNCH_TIME
-    'test_gptp_phc_interface'          = 'Mutating'   # ADJUST_FREQUENCY, PHC_OFFSET_ADJUST
-    'test_error_recovery'              = 'Mutating'   # ADJUST_FREQUENCY, PHC_OFFSET_ADJUST
-    'test_tsn_ioctl_handlers_um'       = 'Mutating'   # SETUP_TAS/FP/PTM, INIT_DEVICE
-    'test_tsn_ioctl_handlers'          = 'Mutating'   # same source as test_tsn_ioctl_handlers_um (#328 F23: stale 2026-04-08 binary issued SETUP_TAS/FP/PTM)
-    'tsn_ioctl_test'                   = 'Mutating'   # same source as test_tsn_ioctl_handlers_um (tsn_ioctl_test.mak)
-    'test_ptp_corr_extended'           = 'Mutating'   # SET_HW_TIMESTAMPING
-    'ptp_clock_control_production'     = 'Mutating'   # SET_TIMESTAMP, ADJUST_FREQUENCY
-    'ptp_ioctl_latency_test'           = 'Mutating'   # SET_TIMESTAMP, INIT_DEVICE
-    'hw_timestamping_control'          = 'Mutating'   # SET_HW_TIMESTAMPING
-    'rx_timestamping'                  = 'Mutating'   # SET_RX_TIMESTAMP, SET_QUEUE_TIMESTAMP
-    'tsauxc_toggle_test'               = 'Mutating'   # SET_HW_TIMESTAMPING
-    'test_gptp_daemon_coexist'         = 'Mutating'   # ADJUST_FREQUENCY, PHC_OFFSET_ADJUST
-    # --- Unsafe (NIC administration; removed from every suite list) ---
-    'test_hot_plug'                    = 'Unsafe'     # devcon enable/disable via CreateProcess
-    'test_lifecycle_coverage'          = 'Unsafe'     # CM_Disable_DevNode / CM_Enable_DevNode
-    'test_tas_isolated_arm'            = 'Unsafe'     # SETUP_TAS plus CM_Disable_DevNode / CM_Enable_DevNode
-    'test_tas_isolated_arm --armed-period-ms 200' = 'Unsafe'
-    'test_tas_isolated_arm --stall-probe 64' = 'Unsafe'
-    'test_tas_isolated_arm --stall-probe 512' = 'Unsafe'
-    'test_tas_isolated_arm --stall-probe 1400' = 'Unsafe'
-    'test_tas_activate --hold'         = 'Unsafe'     # TAS_ACTIVATE plus CM_Disable_DevNode / CM_Enable_DevNode (#357, #369)
-    'test_tas_activate --pass'         = 'Unsafe'     # TAS_ACTIVATE plus CM_Disable_DevNode / CM_Enable_DevNode (#357, #370)
-    'test_tas_activate --fault'        = 'Unsafe'     # TAS_ACTIVATE fault path plus CM_Disable_DevNode / CM_Enable_DevNode (#357)
-    'test_tas_activate --fault-versioned' = 'Unsafe'  # #482 F1/F2: versioned TAS_ACTIVATE fault path, owned CM_Disable_DevNode / CM_Enable_DevNode per case
-    'test_tas_activate --phc-hold-control' = 'Unsafe'  # #505: IOCTL_AVB_DEBUG_PHC_RESEED_HOLD (Debug), PHC_OFFSET_ADJUST steps compensated to net 0, TAS_ACTIVATE with a zero metadata pair (refused before any write); the mode NIC-cycles each PHC adapter twice (CM_Disable_DevNode / CM_Enable_DevNode in TEARDOWN_ARMED and TEARDOWN_HOLDING), plus once in CMP_UNHELD or CMP_HELD whose starting state is not proven, the class follows the shared source's NIC administration (HILGATE-009)
-    'test_tas_activate --success-retrieval' = 'Unsafe' # #460: TAS_ACTIVATE HOLD (commits a schedule), TAS_QUERY_HW lookups on bound instances of every adapter, owned CM_Disable_DevNode / CM_Enable_DevNode
-    'test_tas_activate --failure-retrieval' = 'Unsafe' # #379: TAS_ACTIVATE fault path (Debug), TAS_QUERY_HW lookups on bound instances of every adapter, owned CM_Disable_DevNode / CM_Enable_DevNode
-    'test_tas_activate --metadata-events' = 'Unsafe'   # #357 L9/L10/F1: TAS_ACTIVATE, SET_TIMESTAMP, PHC_OFFSET_ADJUST, SETUP_TAS, DISARM_TAS, QUERY_HW_SNAPSHOT v2, SET_HW_TIMESTAMPING, Debug-only WRITE_REGISTER of SYSTIML/H (HAL offsets, #503) and DEBUG_PHC_RESEED_HOLD (#505), owned CM_Disable_DevNode / CM_Enable_DevNode per case
-    'test_tas_query_clean'             = 'Unsafe'     # read-only TAS_QUERY_HW checks plus the owned CM_Disable_DevNode / CM_Enable_DevNode cleanup (#366)
-    'test_tas_query_clean --hw-verified' = 'Unsafe'   # TAS_ACTIVATE HOLD, TAS_QUERY_HW past BaseT, owned CM_Disable_DevNode / CM_Enable_DevNode cleanup (#381)
-    'test_tas_query_clean --tiers-unbound' = 'Unsafe' # TAS_QUERY_HW unbound / non-TAS / tiers, owned CM_Disable_DevNode / CM_Enable_DevNode cleanup (#367)
-    'test_tas_query_clean --invalid' = 'Unsafe'       # invalid 0x80C requests, the legacy function-71 request (can commit), owned CM_Disable_DevNode / CM_Enable_DevNode cleanup (#368)
-    'test_tas_query_clean --restore' = 'Unsafe'       # TAS_ACTIVATE HOLD, owned CM_Disable_DevNode / CM_Enable_DevNode cycle, reported restoration (#377)
-    'test_tas_query_clean --link-speed' = 'Unsafe'    # owned CM_Disable_DevNode / CM_Enable_DevNode cycle as setup, then TAS_QUERY_HW and GetIfEntry2 reads (#472)
-    'test_dev_lifecycle --init-retry-fault' = 'Unsafe'  # Debug-only initialization fault, owned CM_Disable_DevNode / CM_Enable_DevNode cycles, INIT_DEVICE retry (#412)
-    'test_dev_lifecycle --init-concurrent' = 'Unsafe'   # Debug-only HOLD (#412), owned CM_Disable_DevNode / CM_Enable_DevNode cycles, concurrent INIT_DEVICE (#313)
-    'test_dev_lifecycle --init-contract' = 'Init'     # INIT_DEVICE / OPEN_ADAPTER on READY adapters (#313 amendment, #404); a defective driver re-initializes and resets a healthy PHC: reported RED
-    'test_ptp_phc_lifecycle'           = 'Unsafe'     # UT-CORR-009: ControlService STOP + Install-Driver-Elevated.ps1 Reinstall (split from test_ptp_phc_stability)
-    'test_s3_sleep_wake'               = 'Unsafe'     # SetSuspendState (host S3); GET_CLOCK_CONFIG / GET_HW_STATE otherwise
-    # --- ReadOnly (24-hour run; declared gap) ---
-    'test_vv_corr_001_stability'       = 'ReadOnly'   # ENUM/OPEN_ADAPTER, GET_TIMESTAMP, GET_HW_STATE, TEST_SEND_PTP
-    # --- Built test programs formerly in no list (TEST-COMPLETE-001, 2026-10-29) ---
-    'device_open_test'                 = 'ReadOnly'
-    'test_extended_diag'               = 'ReadOnly'
-    'avb_diagnostic_test_um'           = 'ReadOnly'
-    'avb_diagnostic'                   = 'ReadOnly'   # program text generated by tests/diagnostic/avb_diagnostic.mak: CreateFile + CloseHandle
-    'avb_hw_state_test'                = 'ReadOnly'   # program text generated by tests/diagnostic/avb_hw_state_test.mak: CreateFile + CloseHandle
-    'avb_capability_validation'        = 'ReadOnly'
-    'avb_device_separation'            = 'ReadOnly'
-    'test_device_idle_regression'      = 'ReadOnly'   # ENUM/OPEN_ADAPTER, GET_VERSION, GET_STATISTICS; declared gap (user-initiated trigger)
-    'avb_hw_state_test_um'             = 'Init'
-    'avb_comprehensive_test'           = 'Init'
-    'hardware_investigation'           = 'Mutating'   # WRITE_REGISTER
-    'critical_prerequisites'           = 'Mutating'   # WRITE_REGISTER
-    'enhanced_tas_investigation'       = 'Mutating'   # WRITE_REGISTER
-    'diagnose_ptp'                     = 'Mutating'   # WRITE_REGISTER
-    'avb_test_i226'                    = 'Mutating'   # SET_TIMESTAMP, SETUP_TAS/FP/PTM, WRITE_REGISTER, INIT_DEVICE
-    'avb_test_i210'                    = 'Mutating'   # same source as avb_test_i226
-    'avb_test_project'                 = 'Mutating'   # same source as avb_test_i226 (nmake)
-    'tsn_hardware_activation'          = 'Mutating'   # SETUP_TAS, SETUP_FP, INIT_DEVICE
-    'comprehensive_ioctl_test'         = 'Mutating'   # every state-changing IOCTL incl. SETUP_TAS/FP/PTM
-    'avb_i226_test'                    = 'Mutating'   # SETUP_TAS, SETUP_FP, WRITE_REGISTER, INIT_DEVICE
-    'avb_multi_adapter'                = 'Mutating'   # WRITE_REGISTER, INIT_DEVICE
-    'avb_i226_advanced'                = 'Mutating'   # WRITE_REGISTER, INIT_DEVICE
-    'chatgpt5_i226_tas'                = 'Mutating'   # WRITE_REGISTER (TAS registers)
-    'corrected_i226_tas'               = 'Mutating'   # WRITE_REGISTER (TAS registers)
-    'avb_test_i210_device'             = 'ReadOnly'   # AvbReadReg + shared enumerator only (AvbWriteReg lives in avb_test_common.c, never called)
-    'avb_test_i350'                    = 'Mutating'   # WRITE_REGISTER, SET_HW_TIMESTAMPING, INIT_DEVICE; own CreateFile
-    'taef_tests'                       = 'Mutating'   # SET_TIMESTAMP, INIT_DEVICE; declared gap (TAEF host)
-    'integration_suite'                = 'Mutating'   # SET_TIMESTAMP, INIT_DEVICE; declared gap (output outside the runner directory)
-    'target_time_test'                 = 'Mutating'   # SET_TARGET_TIME; declared gap (build disabled)
-    'test_control_device_lifecycle'    = 'Unsafe'     # ControlService STOP/START + sc.exe; HardwareIntegration (#458)
-}
+$HilTestSafety = Get-AvbTestPolicyTable -Registry $RegistryRead.Registry -Table SafetyClass
 
 # ===========================
 # Resolve which tests to run
@@ -679,161 +468,14 @@ if ($TestTimeoutSeconds -eq 0) {
 }
 # Per-entry timeout (Get-AvbTestTimeoutSeconds) where a test's own bounded waits or its measured runtime exceed the suite
 # default; it never lowers the suite timeout and never changes the test's acceptance criteria.  Every value is derived
-# from the test source or from a recorded measurement.  Keys are the suite-list entries exactly as listed.
-$HilTestTimeoutSeconds = [ordered]@{
-    # test_tas_activate, test_tas_query_clean, test_tas_isolated_arm, test_dev_lifecycle and (Q 2026-12-09) test_ts_event_sub,
-    # test_atdecc_aen_protocol, test_ptp_event_latency, test_event_nf_zero_polling: per adapter, see $HilTestTimeoutPerAdapter below.
-    # Per adapter: TC-AEN-002 30 s + TC-AEN-005 60 s + TC-AEN-006 31 s of deadlines/sleeps (tests/atdecc/
-    # test_atdecc_aen_protocol.c) = 121 s; 3 adapters on the HIL host = 363 s, killed at 300 s on adapter 3 in
-    # LocalSuites_20261021_173805 .. 20261022_094632.  420 s = 363 s + 16 %.  TC-AEN-001 adds 80 s per adapter only with
-    # AVB_TEST_HAS_ATDECC_CONTROLLER=1 (not set on the HIL host; it would need 603 s).  Q 2026-12-09: kept as the lower bound
-    # of its per-adapter budget below (Get-AvbTestTimeoutSeconds takes the larger of the two).
-    'test_atdecc_aen_protocol' = 420
-    # 83 sandboxed runner cases.  Killed at the 60 s Unit timeout (FAILED(TIMEOUT)) in every Unit run of 2026-10-22 ..
-    # 2026-10-27 (8 runs), so the suite never completed in the chain.  Measured on the HIL host 2026-10-27: 199.6 s and
-    # 202.3 s (83/83).  300 s = 202.3 s + 48 % for slower GitHub-hosted Unit runners (their runtime: UNVERIFIED).
-    # 2026-10-29 (Q, provisional): 96 cases, 91 sandboxed runner invocations (85 call sites, was 65) - the runtime grew
-    # with the added coverage (about 3.1 s per invocation then and now, profiled: process start + required gates +
-    # JUnit/results, no redundant work found).  Measured on the HIL host: 270.3 s / 269.5 s / 277 s through the runner,
-    # 278 s and 297 s standalone; one Unit run timed out at 300.5 s.  Same rule: 297 s + 48 % = 440 s -> 450 s.  A hung
-    # run of this test is detected after 450 s instead of 300 s (each sandbox run keeps its own 300 s guard inside the
-    # test).  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095).  No issue-level requirement fixes
-    # this value; the testing contract requires every unattended process to be bounded.  #458 round 2 (2026-11-19) added
-    # sandbox runs (orchestration continuation, live operations, ownership per item): 484 s standalone + 48 % = 716 s
-    # -> 750 s.  Q 2026-12-09 (#486, ADR #552): 1200 s.  Every runner invocation now reads and validates tests/Registry.json before
-    # its first test (fail-closed); measured on the HIL host: 666 s standalone at 4edc941, 858 s with the registry migration,
-    # and with the optimized reader FAILED(TIMEOUT) at 750.5 s through the runner (all 120 checks printed, summary cut off).
-    # The registry (tests/Registry.json executionPolicy.fixedTimeoutSeconds) carries the same value.
-    'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1200
-    # Offline deployment-orchestration contract (#493 / PR #494).  Its gate-passing cases run the real orchestrator,
-    # whose crash-evidence collection reads the real System log (4.7-5.0 s per call measured); the recovery cases add
-    # about 20 child processes.  Registered run of 5839435 (default 60 s): FAILED(TIMEOUT) after 60.4 s at case 056.
-    # Direct runs on the HIL host 2026-11-20: 74 s, 81 s, 111.8 s (62/62).  Same rule as above: 111.8 s + 48 % = 165 s
-    # -> 180 s.  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095); a hung run is detected after
-    # 180 s.  Separate from the trust-boundary timeout tracked in #476.
-    'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
-    # Offline build-provenance contract (#328, #486): it builds and digests real test artifacts in isolated checkouts.  Killed
-    # by the 60 s Unit timeout in the GitHub-hosted Unit jobs of PR #551 (Q 2026-12-09, CI run 48267726414); on the HIL host
-    # 102 s to 124 s standalone (2026-12-08, was 68 s to 81 s before the registry reader became a digest root).  Q 2026-12-09:
-    # 240 s.  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095).  The registry carries the same value.
-    'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240
-    # Runner suite-selection contract (#486, PR #551 review): 16 cases, 11 of them through a sandboxed copy of the runner.
-    # Through this runner 62.1 s and 67.9 s, standalone 59 s to 67 s (HIL host, 2026-12-09); in full Unit runs this host was
-    # about 15 % slower than standalone.  120 s = 67.9 s + 77 %.  Test-specific only: the Unit suite timeout stays 60 s.
-    'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 120   # #486
-}
+# from the test source or from a recorded measurement (see the archived runner named above).  Registry data:
+# executionPolicy.fixedTimeoutSeconds and perAdapterTimeout, keyed by runnerKey (#486, ADR #552).
+$HilTestTimeoutSeconds = Get-AvbTestPolicyTable -Registry $RegistryRead.Registry -Table FixedTimeout
 # Per-adapter budget for an entry whose one process runs the adapters one after another (PR #397 R14).  Process timeout =
 # Seconds x the adapters the driver enumerated in the latest observed state (Get-AvbHilState, re-read after every test),
 # at least 1 and at most MaxAdapters, the entry's own adapter limit; MaxAdapters when no enumeration was observed.  No
 # device id or adapter count is assumed.  Like $HilTestTimeoutSeconds it never lowers the suite timeout.
-$HilTestTimeoutPerAdapter = [ordered]@{
-    # test_tas_activate, from its own bounds: 3.5 s baseline + 67.5 s send bound and drain (SEND_BOUND_MS 66 s covers the
-    # largest admitted BaseT lead, LEAD_MAX_NS 60 s, plus 4.5 cycles, PR #481; DRAIN_MS 1.5 s) + 120 s disable + 3 s + 60 s
-    # enable + 60 s return + 60 s link + 5 s settle + 60 s socket bind + 5.5 s TX probe and observer stop = 444 s for one TAS
-    # adapter, plus its test-owned setup recovery when the pre-state is not proved clean (#369): 120 s disable + 3 s + 60 s
-    # enable + 60 s return + 60 s link + 5 s settle = 308 s, so 752 s. 980 s = 752 s + 30 % (977.6 s, rounded up), the margin
-    # used for test_tas_isolated_arm (the 3.5 s baseline is the first observer trial).  It runs every enumerated adapter that
-    # advertises INTEL_CAP_TSN_TAS (the others are SKIP_UNSUPPORTED without a wait), with no fixed inventory (#369 amendment:
-    # the identities are allocated from the driver's count), so the budget scales with the enumerated count, uncapped.  Inside
-    # each adapter run every other enumerated adapter may be tried as the wire observer (no fixed observer model, #463): one
-    # trial is a 3.5 s baseline window (an estimate: wire_start and the 2 s window) = 3.5 s + 30 % = 4.55 s, rounded up to 5 s
-    # per other adapter: n x 980 + n x (n - 1) x 5 s.
-    'test_tas_activate --hold'  = @{ Seconds = 980; PerOtherAdapterSeconds = 5 }
-    'test_tas_activate --pass'  = @{ Seconds = 980; PerOtherAdapterSeconds = 5 }
-    'test_tas_activate --fault' = @{ Seconds = 980; PerOtherAdapterSeconds = 5 }
-    # #482: F1 then F2 per adapter, each a complete run with the --fault bounds and its own observer trial per other adapter
-    'test_tas_activate --fault-versioned' = @{ Seconds = 1960; PerOtherAdapterSeconds = 10 }
-    # --phc-hold-control (#505, PR #546 review r4791256362), from its own bounds per PHC adapter, the adapters one after another in one
-    # process: the primary lines (HOLD 3 s poll + 10 s worker + 30 s settle = 43 s, EXPIRY 0.8 s, and about 10 s of single IOCTLs without
-    # a wait, an estimate) = 53.8 s; CMP_UNHELD: one recovery NIC cycle when its start is not proven (120 s disable + 3 s + 60 s enable +
-    # 60 s return = 243 s), two proofs and two step-free intervals of 0.5 s each = 245 s; CMP_HELD: the same + 43 s for its held request =
-    # 288 s; TEARDOWN_ARMED: the cycle 243 s + the 60 s link wait and 0.05 s probe of its final verification = 303.1 s; TEARDOWN_HOLDING:
-    # 3 s poll + 243 s + 40 s for the held reseed after the cycle + 60.05 s = 346.1 s. 1236 s per adapter; 1610 s = + 30 % (1606.8 s,
-    # rounded up), the margin of the entries above. No inventory limit, and no work on the other adapters. Observed: 82 s to 88 s for 3
-    # adapters in the runs of 2026-12-03 (no recovery cycle and no bound reached)
-    'test_tas_activate --phc-hold-control' = @{ Seconds = 1610 }
-    # --metadata-events (#357, #352; Q 2026-12-09 after HIL run 48060678136, Debug job 147457775670: six I226-V, ended by the 600 s
-    # suite timeout during adapter processing), per TAS adapter the observed regular run plus the reachable disable failure path,
-    # not the sum of every bound (that path, recovery in every case, is not covered: it ends in a runner TIMEOUT).  The seven cases
-    # META-001 .. -007 run one after another per TAS adapter (one run_adapter call each), the TAS adapters one after another.
-    # Regular: 189.7 s for all seven cases on one TAS adapter (logs/RunTests_Debug_20261126_093958, 0x125B, every owned NIC cycle
-    # returned, no setup recovery); + 30 % = 246.6 s, rounded up to 250 s.  Test-internal cleanup reserve: one setup recovery when
-    # the pre-state is not proved clean (120 s disable + 3 s + 60 s enable + 60 s return + 60 s link + 5 s settle = 308 s) and the
-    # disable failure path from the first case on: OPS_SETTLE_MS 30 s + DISABLE_BOUND_MS 120 s in its owned cleanup, then each of
-    # the six later cases either BLOCKED at once (an operation still open) or its setup recovery's disable bounded by 120 s and
-    # BLOCKED (the process does not end after a failed restoration) = 30 + 7 x 120 = 870 s.  250 + 308 + 870 = 1428 s -> 1430 s.
-    # Each regular case tries the other enumerated adapters as the wire observer (3.5 s each, + 30 %, rounded up: 5 s): 7 x 5 s =
-    # 35 s per other adapter.  No inventory limit (the test sizes its arrays by the driver's count and runs every TAS adapter):
-    # n x 1430 + n x (n - 1) x 35 s.  The runner's own time after a timeout (tree termination, post-test state check) is outside it.
-    'test_tas_activate --metadata-events' = @{ Seconds = 1430; PerOtherAdapterSeconds = 35 }
-    # test_tas_query_clean, from its own bounds per TAS adapter: 7 s TX windows + 2 x 60 s socket bind + 120 s disable + 3 s +
-    # 60 s enable + 60 s return + 60 s link + 5 s settle + 3.5 s TX after the cycle = 438.5 s; 560 s = + 27 %.
-    # MaxAdapters = TAS_QUERY_CLEAN_MAX_ADAPTERS in tests/hardware/test_tas_query_clean.c, which also caps the TAS adapters it runs.
-    'test_tas_query_clean'      = @{ Seconds = 560; MaxAdapters = 8 }
-    # --hw-verified (#381): per TAS adapter at most 1.5 s lead + 15 s past-BaseT bound + the same cleanup bounds (120 + 3 + 60 +
-    # 60 + 60 + 5 + 3.5 s and a 60 s socket bind) = about 390 s; the same 560 s budget and inventory.
-    'test_tas_query_clean --hw-verified' = @{ Seconds = 560; MaxAdapters = 8 }
-    # --tiers-unbound (#367): a few read-only queries, then per TAS adapter the same cleanup bounds as above (at most 438.5 s
-    # without the TX windows); the same 560 s budget and inventory.
-    'test_tas_query_clean --tiers-unbound' = @{ Seconds = 560; MaxAdapters = 8 }
-    # --invalid (#368 amendment, PR #479 review): its own work per adapter under test, from its bounds: a 60 s socket bind; 28 cases
-    # (26, plus META_ZERO and NO_ACCEPTANCE of the 2026-11-19 oracle amendment) of a few IOCTLs each, no waits (bounded at 30 s); 2 TX windows of 3.5 s = 7 s; the legacy phase with at most one recovery
-    # cycle (120 + 3 + 60 + 60 + 5 s = 248 s); the owned cleanup (120 + 3 + 60 + 60 + 60 + 5 + 3.5 s and a 60 s socket bind =
-    # 371.5 s) = 716.5 s; 935 s = 716.5 s + 30 % (931.5 s, rounded up). Plus, for EVERY other enumerated adapter (no count
-    # limit): an observer trial (3.5 s baseline window), three queries if it is a TAS adapter (estimated 1 s each: open, bind and
-    # the query never wait) and, if a probe changed it, its owned recovery cycle (248 s) = 254.5 s; 335 s = 254.5 s + 30 %
-    # (330.9 s, rounded up). So for n enumerated adapters, all of them TAS adapters in the worst case:
-    # n x 935 + n x (n - 1) x 335 s. No inventory limit.
-    'test_tas_query_clean --invalid' = @{ Seconds = 935; PerOtherAdapterSeconds = 335 }
-    # --restore (#377): per TAS adapter a 60 s socket bind and a 3.5 s baseline window, one activation and query, then the same
-    # cleanup bounds (120 + 3 + 60 + 60 + 60 + 5 + 3.5 s and a 60 s socket bind) and one query = about 440 s; the same budget.
-    'test_tas_query_clean --restore' = @{ Seconds = 560; MaxAdapters = 8 }
-    # --link-speed (#472): per TAS adapter four OS-bracketed observations of at most 5 tries (about 3 s each) and the final reads,
-    # the owned cycle (120 + 3 + 60 + 60 s), a 60 s wait for the pre-test link and the 10 s STEADY interval = about 330 s; the
-    # same 560 s per adapter. No inventory limit (#472 review r4619159471): the executable runs every TAS adapter, so the budget
-    # scales with the enumerated count, uncapped.
-    'test_tas_query_clean --link-speed' = @{ Seconds = 560 }
-    # test_tas_isolated_arm (#328), from its own bounds per TAS adapter: 40 s TX windows + 120 s disable + 60 s enable + 60 s
-    # return + 60 s link + 25 s settle and probe = 365 s; 480 s = 365 s + 30 %, so a stalled NIC cycle ends in the test's
-    # verdict, not a kill.  One process runs its TAS adapters one after another (#458 / PR #542 review r4775645368: a fixed
-    # 480 s entry was capped by the 600 s suite timeout, which two adapters can exceed during restoration).  MaxAdapters =
-    # ARRAYSIZE(ids) in tests/hardware/test_tas_isolated_arm.c, which also caps the TAS adapters it stores and runs.
-    'test_tas_isolated_arm' = @{ Seconds = 480; MaxAdapters = 8 }
-    'test_tas_isolated_arm --armed-period-ms 200' = @{ Seconds = 480; MaxAdapters = 8 }
-    'test_tas_isolated_arm --stall-probe 64' = @{ Seconds = 480; MaxAdapters = 8 }
-    'test_tas_isolated_arm --stall-probe 512' = @{ Seconds = 480; MaxAdapters = 8 }
-    'test_tas_isolated_arm --stall-probe 1400' = @{ Seconds = 480; MaxAdapters = 8 }
-    # test_dev_lifecycle --init-retry-fault (#412), from its own bounds per adapter: 60 s READY before + phase A (120 s disable +
-    # 60 s enable + 60 s return + 60 s READY) + phase B (120 + 60 + 60 s) + 60 s READY after the retry + cleanup (60 s READY, a
-    # 120 + 60 s cycle, 60 s READY) = 960 s; 1220 s = + 27 %. No MaxAdapters: the test runs every validated identity (no
-    # fixed inventory limit, PR #462 review), so the budget is 1220 s times the adapters enumerated in the latest observed
-    # state, uncapped; with no observed enumeration, one adapter's budget (a shorter budget ends in a recorded TIMEOUT).
-    'test_dev_lifecycle --init-retry-fault' = @{ Seconds = 1220 }
-    # test_dev_lifecycle --init-concurrent (#313), from its own bounds per adapter: 25 s stale drain + 60 s READY before + one
-    # cycle (120 s disable + 60 s enable) + 60 s return + 2 s HOLD visibility + B and A workers (70 s + 5 s each) + 25 s history
-    # + 60 s READY after + cleanup (25 s drain, 60 s READY, a 120 + 60 s cycle, 60 s READY) = 887 s; 1130 s = + 27 %. No
-    # MaxAdapters: it runs every validated identity, so the budget scales with the enumerated adapters, uncapped.
-    'test_dev_lifecycle --init-concurrent' = @{ Seconds = 1130 }
-    # Four HardwareUnit programs that run every enumerated adapter one after another in one process, up to their own
-    # MAX_ADAPTERS (the enumeration loop stops there).  Q 2026-12-09: HIL run 48060678136, Debug job 147457775670, six I226-V:
-    # each was ended by its timeout during adapter processing.  Per adapter from the serial waits in the source and the rate
-    # observed in HIL run 43426943237 (2026-11-13, 3 adapters), the larger + 30 %, rounded up to 5 s.  None has a restoration
-    # path of its own (unsubscribe, unmap and CloseHandle only); the runner's state check follows after the process.
-    # test_ts_event_sub: RX wait 30 s (always waited in full) + TX wait at most 30 s + target-time poll 3 s = 63 s; observed
-    # 203.0 s / 3 = 67.7 s -> 90 s.  MaxAdapters = MAX_ADAPTERS 16 (tests/ioctl/test_ioctl_ts_event_sub.c).
-    'test_ts_event_sub' = @{ Seconds = 90; MaxAdapters = 16 }
-    # test_atdecc_aen_protocol: TC-AEN-002 30 s + TC-AEN-005 60 s + TC-AEN-006 31 s = 121 s (TC-AEN-001 adds 80 s only with
-    # AVB_TEST_HAS_ATDECC_CONTROLLER=1, not set on the HIL host); observed 363.4 s / 3 = 121.1 s -> 160 s.  MaxAdapters =
-    # MAX_ADAPTERS 8.  Its fixed 420 s above stays the lower bound (Q 2026-12-09): 1 to 2 adapters 420 s, 6 adapters 960 s,
-    # 8 and more 1280 s.
-    'test_atdecc_aen_protocol' = @{ Seconds = 160; MaxAdapters = 8 }
-    # test_ptp_event_latency: TC-PTP-LAT-002 5 s + 0.1 s + -004 60 s (10 s only with AVB_TEST_QUICK, not set) + -005 5 s = 70.1 s;
-    # observed 210.3 s / 3 = 70.1 s -> 95 s.  MaxAdapters = MAX_ADAPTERS 8 (tests/event/test_ptp_event_latency.c).
-    'test_ptp_event_latency' = @{ Seconds = 95; MaxAdapters = 8 }
-    # test_event_nf_zero_polling: TC-NF-ZP-001 0.2 s + -002 30 s + -003 2 x 10 s + -004 5 + 5 + 3 s + -005 10 s = 73.2 s
-    # (AVB_TEST_QUICK not set); observed 220.1 s / 3 = 73.4 s -> 100 s.  MaxAdapters = MAX_ADAPTERS 8.
-    'test_event_nf_zero_polling' = @{ Seconds = 100; MaxAdapters = 8 }
-}
+$HilTestTimeoutPerAdapter = Get-AvbTestPolicyTable -Registry $RegistryRead.Registry -Table PerAdapterTimeout
 
 # ===========================
 # Paths

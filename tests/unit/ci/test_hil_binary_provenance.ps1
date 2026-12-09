@@ -48,20 +48,16 @@ New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 # Static (real repository)
 # ---------------------------------------------------------------------------------------------------------
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
-function Get-RunnerList([string]$name) {
-    $as = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq $name }, $true) | Select-Object -First 1
-    if ($null -eq $as) { return @() }
-    return @($as.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
-}
 # Suite entries: tests/Registry.json through the shared reader and its suite selection (#486, ADR #552), per declared
-# suite (a derived suite such as All adds nothing); the documentation-only $HardwareDependentTests from the runner.
+# suite (a derived suite such as All adds nothing); the documentation-only HardwareDependentTests set from the registry's
+# informationalMemberships, in its order (#486: the runner keeps no copy).
 . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
 $SuiteRegistryRead = Read-AvbTestRegistry
 $suiteRegProblems = @(foreach ($k in @($SuiteRegistryRead.Problems.Keys)) { foreach ($m in @($SuiteRegistryRead.Problems[$k])) { "${k}: $m" } })
 if ($suiteRegProblems.Count) { Write-Host "[FAIL] TEST-HILPROV: test registry $($SuiteRegistryRead.Path) is invalid: $($suiteRegProblems -join '; ')" -ForegroundColor Red; exit 1 }
-$suiteLists = [ordered]@{ HardwareDependentTests = @(Get-RunnerList 'HardwareDependentTests') }
+$hdtRows = @(foreach ($p in @($SuiteRegistryRead.Registry.programs)) { foreach ($v in @($p.invocations)) { foreach ($m in @($v.informationalMemberships)) {
+    if ($null -ne $m -and [string]$m.setId -ceq 'HardwareDependentTests') { [pscustomobject]@{ Order = [long]$m.order; Entry = [string]$v.runnerKey } } } } })
+$suiteLists = [ordered]@{ HardwareDependentTests = @($hdtRows | Sort-Object Order | ForEach-Object { $_.Entry }) }
 foreach ($s in @($SuiteRegistryRead.Registry.suites)) {
     if ($s.PSObject.Properties['derivedFrom'] -and $null -ne $s.derivedFrom) { continue }
     $suiteLists[[string]$s.id] = @((Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite ([string]$s.id)).Scheduled)
@@ -75,14 +71,8 @@ foreach ($n in $suiteLists.Keys) {
         $suiteEntries[$bin] += $n
     }
 }
-$registry = @{}
-$regAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq 'HilTestSafety' }, $true) | Select-Object -First 1
-if ($null -ne $regAst) {
-    $ht = $regAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    foreach ($kv in $ht.KeyValuePairs) { $registry[$kv.Item1.Value] = ($kv.Item2.Extent.Text.Trim() -replace "^'|'$", '') }
-}
+# Safety classes: executionPolicy.safetyClass through the shared reader - the table the runner applies (#486).
+$registry = Get-AvbTestPolicyTable -Registry $SuiteRegistryRead.Registry -Table SafetyClass
 
 # Statically disabled build targets (output name -> build target), from the registry build definitions Build-Tests.ps1
 # builds (#486, ADR #552).

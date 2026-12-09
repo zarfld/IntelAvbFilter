@@ -1,0 +1,1585 @@
+{
+    "description":  "Preservation reference for #486 (ADR #552): the per-test policy tables of tools/test/Run-Tests-CI.ps1 before they were replaced by tests/Registry.json through the shared reader - the informational hardware list (HardwareDependentTests, in order), the artifact classifications (TestArtifactClassification), the safety classes (HilTestSafety), the fixed timeouts (HilTestTimeoutSeconds) and the per-adapter timeouts (HilTestTimeoutPerAdapter); each entry exactly as spelled in the runner, in source order, with the issue references written in the trailing comment of its line. Generated once from the git blob; never regenerate from the current tree. Test data only: no executor reads this file.",
+    "source":  {
+                   "path":  "tools/test/Run-Tests-CI.ps1",
+                   "revision":  "e21acaf28518eae73df055b1100aa976e5e90b3a",
+                   "gitBlob":  "2eda5753c526f68145f6fd9c277128de6541bf3a",
+                   "sha256Blob":  "481e69ac5fcbf28d876dce45f66af8b2f62bdd04dc219982f0d3386e34629f65"
+               },
+    "extraction":  "git cat-file blob \u003cgitBlob\u003e; the five top-level assignments located in its PowerShell syntax tree (ParseFile); hashtable keys via SafeGetValue, values evaluated from their literal text; issue references = #N in the comment token on the line of the entry key (list entries: of the string); source order kept.",
+    "tables":  {
+                   "HardwareDependentTests":  [
+                                                  {
+                                                      "entry":  "test_cleanup_archive",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ioctl_simple",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ioctl_routing",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ioctl_trace",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_minimal_ioctl",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_clock_config",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_clock_working",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_direct_clock",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_hal_performance",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_atdecc_event",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_atdecc_aen_protocol",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ioctl_version",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_mdio_phy",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_dev_lifecycle",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ts_event_sub",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ptp_getset",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_tx_timestamp_provenance",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "ssot_register_validation_test",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_tsn_ioctl_handlers_um",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "tsn_ioctl_test",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_all_adapters",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_multidev_adapter_enum",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_device_register_access",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ndis_send_path",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_ndis_receive_path",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_hw_state_machine",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_lazy_initialization",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  },
+                                                  {
+                                                      "entry":  "test_registry_diagnostics",
+                                                      "issueRefs":  [
+
+                                                                    ]
+                                                  }
+                                              ],
+                   "TestArtifactClassification":  [
+                                                      {
+                                                          "entry":  "tas_gate_investigation",
+                                                          "value":  "Diagnostic: exploratory register investigation for #328 through the generic Debug-only WRITE_REGISTER; operator-started, LOCAL_DIAGNOSTIC evidence, never a suite entry; findings move to a dedicated IOCTL verified by hardware TDD"
+                                                      },
+                                                      {
+                                                          "entry":  "quick_diagnostics",
+                                                          "value":  "Diagnostic: never opens the driver; runs wmic PnP queries and ping 8.8.8.8, prints them and always returns 0 - no verdict, manual triage only"
+                                                      },
+                                                      {
+                                                          "entry":  "intel_avb_diagnostics",
+                                                          "value":  "Diagnostic: informational by its own contract, main always returns 0 whatever it finds; no state-changing IOCTL; pings 8.8.8.8 - manual triage only"
+                                                      },
+                                                      {
+                                                          "entry":  "device_interface_test",
+                                                          "value":  "Diagnostic: opens \\\\.\\IntelAvbFilter name variants with CreateFileA (closed again, no IOCTL) and reads registry keys with KEY_READ; prints its findings - manual triage only"
+                                                      },
+                                                      {
+                                                          "entry":  "avb_test_actual",
+                                                          "value":  "Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it"
+                                                      },
+                                                      {
+                                                          "entry":  "avb_test_app",
+                                                          "value":  "Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it"
+                                                      },
+                                                      {
+                                                          "entry":  "avb_test_standalone",
+                                                          "value":  "Obsolete: evidence - kernel-mode build placeholder (one empty function, no main), Build-Tests target Disabled and never built; the source file stays, IntelAvbFilter.vcxproj compiles it"
+                                                      },
+                                                      {
+                                                          "entry":  "AvbIntegrationTests",
+                                                          "value":  "Obsolete: evidence - tests/integration/AvbIntegrationTests.c is a 7-line kernel-mode placeholder (no main), Build-Tests target Disabled, no other consumer; the real suite AvbIntegrationTests.cpp is the integration_suite target"
+                                                      },
+                                                      {
+                                                          "entry":  "ptp_bringup_fixed",
+                                                          "value":  "Obsolete: evidence - tests/integration/ptp/ptp_bringup_fixed.c is 0 bytes, Build-Tests target Disabled, no other consumer"
+                                                      }
+                                                  ],
+                   "HilTestSafety":  [
+                                         {
+                                             "entry":  "test_cleanup_archive",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_simple",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_trace",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_hal_performance",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_atdecc_event",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_atdecc_aen_protocol",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_version",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_power_management",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tx_timestamp_provenance",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tx_timestamp_retrieval",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_phc_query",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_phc_epoch",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_xstamp",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_xstamp_v2",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_abi",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_crosstimestamp",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_zero_polling_overhead",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_hw_state",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_statistics_counters",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_build_sign",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_compat_win11",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_win7_stub",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_avtp_tu_bit_events",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_event_latency",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_event_latency_4ch",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_event_nf_zero_polling",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_event_nf_latency",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_send_ptp_debug",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_timestamp_latency",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_perf_regression",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ndis_fastpath_latency",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_multi_adapter_phc_sync",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_phc_crosstimestamp_v2",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_all_adapters",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_multidev_adapter_enum",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_device_register_access",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ndis_send_path",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ndis_receive_path",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_lazy_initialization",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_registry_diagnostics",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_vv_corr_003_crossdomain",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_001",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_corr",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_phc_stability",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_hardware_detection",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "ssot_register_validation_test",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_clock_config",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_clock_working",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_direct_clock",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_dev_lifecycle",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_minimal_ioctl",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_routing",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_hw_state_machine",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_freq",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_freq_complete",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_phc_stability --case UT-CORR-005",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_phc_stability --case UT-CORR-006",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_qav_cbs",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i217",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i219",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i225",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i226_um",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_portability",
+                                             "value":  "Mutating:Target",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_mdio_phy",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ts_event_sub",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_getset",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_hw_ts_ctrl",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_rx_timestamp",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_rx_timestamp_complete",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_target_time",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_target_time --case TC-TARGET-015",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+                                                               299
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_target_time --case TC-TARGET-V2-001",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+                                                               515
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_tas",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_fp_ptm",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_offset",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_phc_monotonicity",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_access_control",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_buffer_fuzz",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "ptp_clock_control_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_event_log",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_eee_lpi",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_pfc_pause",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_srp_interface",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_vlan_tag",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_vlan_pcp_tc_mapping",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_security_validation",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ioctl_launch_time",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_gptp_phc_interface",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_error_recovery",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tsn_ioctl_handlers_um",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tsn_ioctl_handlers",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+                                                               328
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "tsn_ioctl_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_corr_extended",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "ptp_clock_control_production",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "ptp_ioctl_latency_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "hw_timestamping_control",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "rx_timestamping",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "tsauxc_toggle_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_gptp_daemon_coexist",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_hot_plug",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_lifecycle_coverage",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_isolated_arm",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_isolated_arm --armed-period-ms 200",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_isolated_arm --stall-probe 64",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_isolated_arm --stall-probe 512",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_isolated_arm --stall-probe 1400",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --hold",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               357,
+                                                               369
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --pass",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               357,
+                                                               370
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --fault",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               357
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --fault-versioned",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               482
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --phc-hold-control",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               505
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --success-retrieval",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               460
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --failure-retrieval",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               379
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_activate --metadata-events",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               357,
+                                                               503,
+                                                               505
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_query_clean",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               366
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_query_clean --hw-verified",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               381
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_query_clean --tiers-unbound",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               367
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_query_clean --invalid",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               368
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_query_clean --restore",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               377
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_tas_query_clean --link-speed",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               472
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_dev_lifecycle --init-retry-fault",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               412
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_dev_lifecycle --init-concurrent",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               412,
+                                                               313
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_dev_lifecycle --init-contract",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+                                                               313,
+                                                               404
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_ptp_phc_lifecycle",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_s3_sleep_wake",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_vv_corr_001_stability",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "device_open_test",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_extended_diag",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_diagnostic_test_um",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_diagnostic",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_hw_state_test",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_capability_validation",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_device_separation",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_device_idle_regression",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_hw_state_test_um",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_comprehensive_test",
+                                             "value":  "Init",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "hardware_investigation",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "critical_prerequisites",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "enhanced_tas_investigation",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "diagnose_ptp",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i226",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i210",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_project",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "tsn_hardware_activation",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "comprehensive_ioctl_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_i226_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_multi_adapter",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_i226_advanced",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "chatgpt5_i226_tas",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "corrected_i226_tas",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i210_device",
+                                             "value":  "ReadOnly",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "avb_test_i350",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "taef_tests",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "integration_suite",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "target_time_test",
+                                             "value":  "Mutating",
+                                             "issueRefs":  [
+
+                                                           ]
+                                         },
+                                         {
+                                             "entry":  "test_control_device_lifecycle",
+                                             "value":  "Unsafe",
+                                             "issueRefs":  [
+                                                               458
+                                                           ]
+                                         }
+                                     ],
+                   "HilTestTimeoutSeconds":  [
+                                                 {
+                                                     "entry":  "test_atdecc_aen_protocol",
+                                                     "value":  420,
+                                                     "issueRefs":  [
+
+                                                                   ]
+                                                 },
+                                                 {
+                                                     "entry":  "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1",
+                                                     "value":  1200,
+                                                     "issueRefs":  [
+
+                                                                   ]
+                                                 },
+                                                 {
+                                                     "entry":  "ps1:tests/unit/ci/test_ci_driver_deploy.ps1",
+                                                     "value":  180,
+                                                     "issueRefs":  [
+
+                                                                   ]
+                                                 },
+                                                 {
+                                                     "entry":  "ps1:tests/unit/ci/test_hil_binary_provenance.ps1",
+                                                     "value":  240,
+                                                     "issueRefs":  [
+
+                                                                   ]
+                                                 },
+                                                 {
+                                                     "entry":  "ps1:tests/unit/ci/test_runner_registry_selection.ps1",
+                                                     "value":  120,
+                                                     "issueRefs":  [
+                                                                       486
+                                                                   ]
+                                                 }
+                                             ],
+                   "HilTestTimeoutPerAdapter":  [
+                                                    {
+                                                        "entry":  "test_tas_activate --hold",
+                                                        "value":  {
+                                                                      "PerOtherAdapterSeconds":  5,
+                                                                      "Seconds":  980
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_activate --pass",
+                                                        "value":  {
+                                                                      "PerOtherAdapterSeconds":  5,
+                                                                      "Seconds":  980
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_activate --fault",
+                                                        "value":  {
+                                                                      "PerOtherAdapterSeconds":  5,
+                                                                      "Seconds":  980
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_activate --fault-versioned",
+                                                        "value":  {
+                                                                      "PerOtherAdapterSeconds":  10,
+                                                                      "Seconds":  1960
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_activate --phc-hold-control",
+                                                        "value":  {
+                                                                      "Seconds":  1610
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_activate --metadata-events",
+                                                        "value":  {
+                                                                      "PerOtherAdapterSeconds":  35,
+                                                                      "Seconds":  1430
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_query_clean",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  560
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_query_clean --hw-verified",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  560
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_query_clean --tiers-unbound",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  560
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_query_clean --invalid",
+                                                        "value":  {
+                                                                      "PerOtherAdapterSeconds":  335,
+                                                                      "Seconds":  935
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_query_clean --restore",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  560
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_query_clean --link-speed",
+                                                        "value":  {
+                                                                      "Seconds":  560
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_isolated_arm",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  480
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_isolated_arm --armed-period-ms 200",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  480
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_isolated_arm --stall-probe 64",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  480
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_isolated_arm --stall-probe 512",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  480
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_tas_isolated_arm --stall-probe 1400",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  480
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_dev_lifecycle --init-retry-fault",
+                                                        "value":  {
+                                                                      "Seconds":  1220
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_dev_lifecycle --init-concurrent",
+                                                        "value":  {
+                                                                      "Seconds":  1130
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_ts_event_sub",
+                                                        "value":  {
+                                                                      "MaxAdapters":  16,
+                                                                      "Seconds":  90
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_atdecc_aen_protocol",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  160
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_ptp_event_latency",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  95
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    },
+                                                    {
+                                                        "entry":  "test_event_nf_zero_polling",
+                                                        "value":  {
+                                                                      "MaxAdapters":  8,
+                                                                      "Seconds":  100
+                                                                  },
+                                                        "issueRefs":  [
+
+                                                                      ]
+                                                    }
+                                                ]
+               }
+}
