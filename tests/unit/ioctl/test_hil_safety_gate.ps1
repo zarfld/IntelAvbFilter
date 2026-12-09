@@ -477,6 +477,7 @@ else {
     # Every other budget is unchanged and nothing is added or removed silently: snapshots of BOTH tables
     # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).  #458 / PR #542 review
     # r4775645368: the five test_tas_isolated_arm entries moved from the fixed table to the per-adapter table (TEST-HILGATE-098).
+    # Q 2026-12-09: test_atdecc_aen_protocol keeps its 420 s as the lower bound of its per-adapter budget (TEST-HILGATE-073/098).
     $toWant = [ordered]@{
         'test_atdecc_aen_protocol' = 420
         'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1200; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
@@ -496,6 +497,9 @@ else {
         'test_tas_isolated_arm --stall-probe 64' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --stall-probe 512' = '@{ Seconds = 480; MaxAdapters = 8 }'
         'test_tas_isolated_arm --stall-probe 1400' = '@{ Seconds = 480; MaxAdapters = 8 }'
         'test_dev_lifecycle --init-retry-fault' = '@{ Seconds = 1220 }'; 'test_dev_lifecycle --init-concurrent' = '@{ Seconds = 1130 }'
+        # Q 2026-12-09 (HIL run 48060678136): four HardwareUnit programs per adapter, at most their MAX_ADAPTERS (TEST-HILGATE-098)
+        'test_ts_event_sub' = '@{ Seconds = 90; MaxAdapters = 16 }'; 'test_atdecc_aen_protocol' = '@{ Seconds = 160; MaxAdapters = 8 }'
+        'test_ptp_event_latency' = '@{ Seconds = 95; MaxAdapters = 8 }'; 'test_event_nf_zero_polling' = '@{ Seconds = 100; MaxAdapters = 8 }'
     }
     $paHave = [ordered]@{}
     $paTop = $paAsg.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
@@ -604,13 +608,19 @@ foreach ($e in 'test_tas_isolated_arm', 'test_tas_isolated_arm --armed-period-ms
     $o["$e@limit"] = $(if ($HilTestTimeoutPerAdapter.Contains($e)) { [int]$HilTestTimeoutPerAdapter[$e].MaxAdapters } else { -1 })
     $o["$e@perOther"] = $(if ($HilTestTimeoutPerAdapter.Contains($e)) { $HilTestTimeoutPerAdapter[$e].Contains('PerOtherAdapterSeconds') } else { $false })
 }
-$o['atdecc@9'] = Get-AvbTestTimeoutSeconds -Entry 'test_atdecc_aen_protocol' -SuiteSeconds 60 -AdapterCount 9
+foreach ($e in 'test_ts_event_sub', 'test_atdecc_aen_protocol', 'test_ptp_event_latency', 'test_event_nf_zero_polling') {   # Q 2026-12-09
+    foreach ($n in -1, 0, 1, 2, 6, 8, 9, 16, 17) { $o["$e@$n"] = Get-AvbTestTimeoutSeconds -Entry $e -SuiteSeconds 300 -AdapterCount $n }
+    $o["$e@limit"] = $(if ($HilTestTimeoutPerAdapter.Contains($e)) { [int]$HilTestTimeoutPerAdapter[$e].MaxAdapters } else { -1 })
+    $o["$e@perOther"] = $(if ($HilTestTimeoutPerAdapter.Contains($e)) { $HilTestTimeoutPerAdapter[$e].Contains('PerOtherAdapterSeconds') } else { $false })
+}
+$o['PlainHu'] = (@($HilTestTimeoutSeconds.Keys) -match '^test_(ts_event_sub|ptp_event_latency|event_nf_zero_polling)$').Count
+$o['atdecc@suite1500'] = Get-AvbTestTimeoutSeconds -Entry 'test_atdecc_aen_protocol' -SuiteSeconds 1500 -AdapterCount 6
 $o['gate@9'] = Get-AvbTestTimeoutSeconds -Entry 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' -SuiteSeconds 60 -AdapterCount 9
 $o['other@9'] = Get-AvbTestTimeoutSeconds -Entry 'test_ptp_freq_complete' -SuiteSeconds 300 -AdapterCount 9
 $o
 '@))
     $pa = & $paCheck
-    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the five test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault and test_dev_lifecycle --init-concurrent only" }
+    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the five test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
     # #458 / PR #542 review r4775645368: test_tas_isolated_arm, 480 s per enumerated adapter, at most its own limit ids[N]; that
     # limit when nothing was observed; never a fixed one-adapter value, and never capped at the 600 s suite timeout for two adapters
     $alim = [int]$iaMax.Groups[1].Value
@@ -676,7 +686,28 @@ $o
     if ($pa['hc@perOther']) { $paBad += 'test_tas_activate --phc-hold-control declares PerOtherAdapterSeconds; its adapter runs do not work on the other adapters' }
     $hwant = [ordered]@{ '1' = 1610; '2' = 3220; '3' = 4830; '8' = 12880; '0' = 1610; '-1' = 1610 }
     foreach ($n in $hwant.Keys) { if ([int]$pa["hc@$n"] -ne [int]$hwant[$n]) { $paBad += "test_tas_activate --phc-hold-control with $n enumerated adapter(s) under a 600 s suite: $($pa["hc@$n"]) s, expected $($hwant[$n]) s" } }
-    if ([int]$pa['atdecc@9'] -ne 420) { $paBad += "test_atdecc_aen_protocol depends on the adapter count ($($pa['atdecc@9']) s)" }
+    # Q 2026-12-09 (HIL run 48060678136, Debug job 147457775670, six I226-V: each ended by its timeout during adapter processing):
+    # four HardwareUnit programs run every enumerated adapter one after another, up to their own MAX_ADAPTERS (static source
+    # check): Seconds x clamp(n, 1, MAX_ADAPTERS), that limit when nothing was observed, never below the 300 s suite timeout;
+    # no work on the other adapters.  test_atdecc_aen_protocol keeps its fixed 420 s as the lower bound (the larger applies);
+    # the three others have no fixed-table entry.
+    if ($pa.PlainHu -ne 0) { $paBad += 'test_ts_event_sub, test_ptp_event_latency or test_event_nf_zero_polling has a fixed timeout ($HilTestTimeoutSeconds)' }
+    if ([int]$pa['atdecc@suite1500'] -ne 1500) { $paBad += "test_atdecc_aen_protocol lowers a 1500 s suite timeout to $($pa['atdecc@suite1500']) s at six adapters" }
+    $huWant = [ordered]@{
+        'test_ts_event_sub'          = @{ Src = 'tests\ioctl\test_ioctl_ts_event_sub.c'; Want = [ordered]@{ '-1' = 1440; '0' = 300; '1' = 300; '2' = 300; '6' = 540; '8' = 720; '9' = 810; '16' = 1440; '17' = 1440 } }
+        'test_atdecc_aen_protocol'   = @{ Src = 'tests\atdecc\test_atdecc_aen_protocol.c'; Want = [ordered]@{ '-1' = 1280; '0' = 420; '1' = 420; '2' = 420; '6' = 960; '8' = 1280; '9' = 1280; '16' = 1280; '17' = 1280 } }
+        'test_ptp_event_latency'     = @{ Src = 'tests\event\test_ptp_event_latency.c'; Want = [ordered]@{ '-1' = 760; '0' = 300; '1' = 300; '2' = 300; '6' = 570; '8' = 760; '9' = 760; '16' = 760; '17' = 760 } }
+        'test_event_nf_zero_polling' = @{ Src = 'tests\event\test_event_nf_zero_polling.c'; Want = [ordered]@{ '-1' = 800; '0' = 300; '1' = 300; '2' = 300; '6' = 600; '8' = 800; '9' = 800; '16' = 800; '17' = 800 } }
+    }
+    foreach ($e in $huWant.Keys) {
+        $srcText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot $huWant[$e].Src))
+        $srcMax = [regex]::Match($srcText, '(?m)^#define\s+MAX_ADAPTERS\s+(\d+)\s*$')
+        if (-not $srcMax.Success) { $paBad += "MAX_ADAPTERS not found in $($huWant[$e].Src)" }
+        elseif ($pa["$e@limit"] -ne [int]$srcMax.Groups[1].Value) { $paBad += "$e adapter limit $($pa["$e@limit"]), its source enumerates at most MAX_ADAPTERS $($srcMax.Groups[1].Value)" }
+        if ($srcText -notmatch '=\s*EnumerateAdapters\s*\(\s*[\w.]+\s*,\s*MAX_ADAPTERS\s*\)') { $paBad += "$($huWant[$e].Src) does not enumerate its adapters up to MAX_ADAPTERS" }
+        if ($pa["$e@perOther"]) { $paBad += "$e declares PerOtherAdapterSeconds; its adapter runs do not work on the other adapters" }
+        foreach ($n in $huWant[$e].Want.Keys) { if ([int]$pa["$e@$n"] -ne [int]$huWant[$e].Want[$n]) { $paBad += "$e with $n enumerated adapter(s) under the 300 s suite: $($pa["$e@$n"]) s, expected $($huWant[$e].Want[$n]) s" } }
+    }
     if ([int]$pa['gate@9'] -ne 1200) { $paBad += "test_hil_safety_gate.ps1 depends on the adapter count ($($pa['gate@9']) s)" }
     if ([int]$pa['other@9'] -ne 300) { $paBad += "an unlisted entry depends on the adapter count ($($pa['other@9']) s)" }
     $runnerText = [System.IO.File]::ReadAllText($RunCIPath)
@@ -1758,10 +1789,26 @@ $toAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.
                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'HilTestTimeoutSeconds' }, $true) | Select-Object -First 1
 $atdecc = $null
 if ($toAst) { foreach ($kv in @($toAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs)) { if ($kv.Item1.Value -eq 'test_atdecc_aen_protocol') { $atdecc = $kv.Item2.Extent.Text } } }
+# Q 2026-12-09 (HIL run 48060678136, six I226-V: atdecc ended by its 420 s during adapter processing): the 420 s stays the lower
+# bound and the budget scales with the enumerated adapters (160 s each, at most MAX_ADAPTERS 8).  Productive resolution in
+# HardwareUnit: the runner's own suite default, tables and Get-AvbTestTimeoutSeconds from its syntax tree.  Without the scaling
+# six adapters would get 420 s; without the lower bound one adapter would get the 300 s suite default.
+$atRes = @{}
+$atPa  = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'HilTestTimeoutPerAdapter' }, $true) | Select-Object -First 1
+$atFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
+$atDef = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestTimeoutSeconds -eq 0' }, $true)
+if ($toAst -and $atPa -and $atFn -and $atDef) {
+    $atRes = & ([scriptblock]::Create('$script:IsSandbox = $false; $Suite = ''HardwareUnit''; $TestTimeoutSeconds = 0' + "`n" + $atDef.Extent.Text + "`n" +
+        '$HilTestTimeoutSeconds = ' + $toAst.Right.Extent.Text + "`n" + '$HilTestTimeoutPerAdapter = ' + $atPa.Right.Extent.Text + "`n" + $atFn.Extent.Text + "`n" +
+        '$r = @{ suite = $TestTimeoutSeconds }; foreach ($n in 1, 6, 8, 9) { $r["$n"] = Get-AvbTestTimeoutSeconds -Entry ''test_atdecc_aen_protocol'' -SuiteSeconds $TestTimeoutSeconds -AdapterCount $n }; $r'))
+}
+$atWant = [ordered]@{ 'suite' = 300; '1' = 420; '6' = 960; '8' = 1280; '9' = 1280 }
+$atBad = @(foreach ($k in $atWant.Keys) { if ([string]$atRes[$k] -ne [string]$atWant[$k]) { "$k -> '$($atRes[$k])' (expected $($atWant[$k]))" } })
 tc_check 'TEST-HILGATE-073-per-test-timeout-applies-to-that-entry-only' `
     ($rTo4.Out -notmatch 'test_sbfake_roslow\.ps1 TIMEOUT' -and $rTo4.Out -match 'test_sbfake_roslow\.ps1 PASSED' -and $rTo4.Out -match 'test_sbfake_rosleep\.ps1 TIMEOUT after 3s' -and
-     $atdecc -eq '420') `
-    ("atdecc table value={0}; {1}" -f $atdecc, (Tail $rTo4))
+     $atdecc -eq '420' -and $atBad.Count -eq 0) `
+    ("atdecc table value={0}; HardwareUnit resolution: {1}; {2}" -f $atdecc, $(if ($atBad.Count) { $atBad -join ', ' } else { 'suite 300, n=1 420, n=6 960, n=8 1280, n=9 1280' }), (Tail $rTo4))
 
 # --- D1 (Q 2026-10-22): a Mutating test that reports FAILED_SETUP before any state change ("no state modified") is not
 # INCONCLUSIVE_RESTORATION from its static class alone - only when the runner independently verifies that nothing changed:

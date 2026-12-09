@@ -4388,7 +4388,10 @@
           "executionPolicy": {
             "safetyClass": "Mutating",
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 90,
+              "MaxAdapters": 16
+            }
           },
           "informationalMemberships": [
             {
@@ -7239,7 +7242,10 @@
           "executionPolicy": {
             "safetyClass": "ReadOnly",
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 100,
+              "MaxAdapters": 8
+            }
           },
           "informationalMemberships": [],
           "traceability": {
@@ -7296,7 +7302,10 @@
           "executionPolicy": {
             "safetyClass": "ReadOnly",
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 95,
+              "MaxAdapters": 8
+            }
           },
           "informationalMemberships": [],
           "traceability": {
@@ -7467,7 +7476,10 @@
           "executionPolicy": {
             "safetyClass": "ReadOnly",
             "fixedTimeoutSeconds": 420,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 160,
+              "MaxAdapters": 8
+            }
           },
           "informationalMemberships": [
             {

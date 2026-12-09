@@ -648,11 +648,13 @@ if ($TestTimeoutSeconds -eq 0) {
 # default; it never lowers the suite timeout and never changes the test's acceptance criteria.  Every value is derived
 # from the test source or from a recorded measurement.  Keys are the suite-list entries exactly as listed.
 $HilTestTimeoutSeconds = [ordered]@{
-    # test_tas_activate, test_tas_query_clean, test_tas_isolated_arm: per adapter, see $HilTestTimeoutPerAdapter below.
+    # test_tas_activate, test_tas_query_clean, test_tas_isolated_arm, test_dev_lifecycle and (Q 2026-12-09) test_ts_event_sub,
+    # test_atdecc_aen_protocol, test_ptp_event_latency, test_event_nf_zero_polling: per adapter, see $HilTestTimeoutPerAdapter below.
     # Per adapter: TC-AEN-002 30 s + TC-AEN-005 60 s + TC-AEN-006 31 s of deadlines/sleeps (tests/atdecc/
     # test_atdecc_aen_protocol.c) = 121 s; 3 adapters on the HIL host = 363 s, killed at 300 s on adapter 3 in
     # LocalSuites_20261021_173805 .. 20261022_094632.  420 s = 363 s + 16 %.  TC-AEN-001 adds 80 s per adapter only with
-    # AVB_TEST_HAS_ATDECC_CONTROLLER=1 (not set on the HIL host; it would need 603 s).
+    # AVB_TEST_HAS_ATDECC_CONTROLLER=1 (not set on the HIL host; it would need 603 s).  Q 2026-12-09: kept as the lower bound
+    # of its per-adapter budget below (Get-AvbTestTimeoutSeconds takes the larger of the two).
     'test_atdecc_aen_protocol' = 420
     # 83 sandboxed runner cases.  Killed at the 60 s Unit timeout (FAILED(TIMEOUT)) in every Unit run of 2026-10-22 ..
     # 2026-10-27 (8 runs), so the suite never completed in the chain.  Measured on the HIL host 2026-10-27: 199.6 s and
@@ -756,6 +758,25 @@ $HilTestTimeoutPerAdapter = [ordered]@{
     # + 60 s READY after + cleanup (25 s drain, 60 s READY, a 120 + 60 s cycle, 60 s READY) = 887 s; 1130 s = + 27 %. No
     # MaxAdapters: it runs every validated identity, so the budget scales with the enumerated adapters, uncapped.
     'test_dev_lifecycle --init-concurrent' = @{ Seconds = 1130 }
+    # Four HardwareUnit programs that run every enumerated adapter one after another in one process, up to their own
+    # MAX_ADAPTERS (the enumeration loop stops there).  Q 2026-12-09: HIL run 48060678136, Debug job 147457775670, six I226-V:
+    # each was ended by its timeout during adapter processing.  Per adapter from the serial waits in the source and the rate
+    # observed in HIL run 43426943237 (2026-11-13, 3 adapters), the larger + 30 %, rounded up to 5 s.  None has a restoration
+    # path of its own (unsubscribe, unmap and CloseHandle only); the runner's state check follows after the process.
+    # test_ts_event_sub: RX wait 30 s (always waited in full) + TX wait at most 30 s + target-time poll 3 s = 63 s; observed
+    # 203.0 s / 3 = 67.7 s -> 90 s.  MaxAdapters = MAX_ADAPTERS 16 (tests/ioctl/test_ioctl_ts_event_sub.c).
+    'test_ts_event_sub' = @{ Seconds = 90; MaxAdapters = 16 }
+    # test_atdecc_aen_protocol: TC-AEN-002 30 s + TC-AEN-005 60 s + TC-AEN-006 31 s = 121 s (TC-AEN-001 adds 80 s only with
+    # AVB_TEST_HAS_ATDECC_CONTROLLER=1, not set on the HIL host); observed 363.4 s / 3 = 121.1 s -> 160 s.  MaxAdapters =
+    # MAX_ADAPTERS 8.  Its fixed 420 s above stays the lower bound (Q 2026-12-09): 1 to 2 adapters 420 s, 6 adapters 960 s,
+    # 8 and more 1280 s.
+    'test_atdecc_aen_protocol' = @{ Seconds = 160; MaxAdapters = 8 }
+    # test_ptp_event_latency: TC-PTP-LAT-002 5 s + 0.1 s + -004 60 s (10 s only with AVB_TEST_QUICK, not set) + -005 5 s = 70.1 s;
+    # observed 210.3 s / 3 = 70.1 s -> 95 s.  MaxAdapters = MAX_ADAPTERS 8 (tests/event/test_ptp_event_latency.c).
+    'test_ptp_event_latency' = @{ Seconds = 95; MaxAdapters = 8 }
+    # test_event_nf_zero_polling: TC-NF-ZP-001 0.2 s + -002 30 s + -003 2 x 10 s + -004 5 + 5 + 3 s + -005 10 s = 73.2 s
+    # (AVB_TEST_QUICK not set); observed 220.1 s / 3 = 73.4 s -> 100 s.  MaxAdapters = MAX_ADAPTERS 8.
+    'test_event_nf_zero_polling' = @{ Seconds = 100; MaxAdapters = 8 }
 }
 
 # ===========================
@@ -1759,7 +1780,10 @@ function Get-AvbTestTimeoutSeconds {
         $own = [int]$p.Seconds * $n
         # Work per OTHER adapter inside each adapter run (test_tas_query_clean --invalid, PR #479 review): n x (n - 1) x that
         if ($p.Contains('PerOtherAdapterSeconds')) { $own += [int]$p.PerOtherAdapterSeconds * $n * ($n - 1) }
-    } elseif ($HilTestTimeoutSeconds.Contains($Entry)) { $own = [int]$HilTestTimeoutSeconds[$Entry] }
+    }
+    # A fixed entry is the entry's own budget; next to a per-adapter entry it is that budget's lower bound (Q 2026-12-09,
+    # test_atdecc_aen_protocol keeps 420 s): the larger of the two applies.  Like every entry it never lowers the suite timeout.
+    if (-not $script:IsSandbox -and $HilTestTimeoutSeconds.Contains($Entry)) { $own = [Math]::Max($own, [int]$HilTestTimeoutSeconds[$Entry]) }
     return [Math]::Max($SuiteSeconds, $own)
 }
 
