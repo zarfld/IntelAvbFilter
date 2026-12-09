@@ -309,9 +309,31 @@ if (-not $SuiteSelection.Known) {
     Write-Host "[FAIL] -Suite '$Suite' is not declared in the test registry $($RegistryRead.Path) (declared: $((@($RegistryRead.Registry.suites) | ForEach-Object { $_.id }) -join ', ')) --- no test executed" -ForegroundColor Red
     exit 1
 }
-# Entries scheduled in a hardware-independent suite of the registry: the only entries that may run outside a Hardware*
-# suite (the former UnitTests / IntegrationTests lists).
-$NonHardwareSuiteEntries = @(@(foreach ($s in @($RegistryRead.Registry.suites)) { if ([string]$s.id -notlike 'Hardware*') { @((Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite ([string]$s.id)).Scheduled) } }) | Select-Object -Unique)
+# Hardware need from validated registry metadata, not from suite names (PR #551 review r4854548116, r4854548502): an
+# invocation with a safety class (executionPolicy.safetyClass) needs hardware wherever it is selected.  Documented offline
+# exception: an invocation scheduled in the established hardware-independent suites Unit or Integration (test_ioctl_abi:
+# static sizeof/code checks, no DeviceIoControl) runs offline when selected through them.  $NonHardwareSuiteEntries are the
+# scheduled entries (in every declared suite) that may run outside the hardware path: those without a safety class, and the
+# offline exceptions.  An additional suite membership never moves a hardware invocation into this list.
+$NonHardwareSuiteEntries = @(& {
+    $sel = [ordered]@{}; foreach ($s in @($RegistryRead.Registry.suites)) { $sel[[string]$s.id] = Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite ([string]$s.id) }
+    $exception = @(foreach ($id in 'Unit', 'Integration') { if ($sel.Contains($id)) { foreach ($e in @($sel[$id].Scheduled)) { $SuiteSelection.Index[$e].RunnerKey } } })
+    foreach ($id in $sel.Keys) { foreach ($e in @($sel[$id].Scheduled)) { $i = $SuiteSelection.Index[$e]; if ($null -eq $i.SafetyClass -or $exception -ccontains $i.RunnerKey) { $e } } }
+} | Select-Object -Unique)
+$NonHardwareRunnerKeys = @($NonHardwareSuiteEntries | ForEach-Object { $SuiteSelection.Index[$_].RunnerKey } | Select-Object -Unique)
+# The established hardware-independent suites (FullSuite.ps1 $OfflineSuites, and All derived from them): their runs stay
+# offline whatever they are asked for; a hardware invocation requested there is BLOCKED (TEST-HILGATE-029).
+$OfflineSuiteIds = @('Unit', 'Integration', 'All')
+# Hardware need of one entry as registered: 'hardware' (safety class, no offline exception), 'offline-exception' (safety class,
+# scheduled in Unit or Integration), 'unclassified' (no safety class: needs no hardware) or $null (not registered).
+function Get-AvbRegisteredHardwareNeed {
+    param([string]$Entry)
+    $i = $SuiteSelection.Index[$Entry]
+    if (-not $i) { return $null }
+    if ($null -eq $i.SafetyClass) { return 'unclassified' }
+    if ($NonHardwareRunnerKeys -ccontains $i.RunnerKey) { return 'offline-exception' }
+    return 'hardware'
+}
 
 # Command-line text of one argument vector for ProcessStartInfo.Arguments, so that the started program receives exactly
 # these arguments (the Windows CommandLineToArgvW / C runtime rules): an argument with white space, a double quote or no
@@ -619,12 +641,21 @@ function Expand-AvbBareProgram {
 # gap, attended-only), for any other suite every entry scheduled in a hardware-independent suite.
 if ($Tests.Count -gt 0) {
     $TestList = @(Expand-AvbBareProgram -Names $Tests -Classified @($HilTestSafety.Keys) -Registered $(if ($Suite -like 'Hardware*') {
-        @($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) } else { @($NonHardwareSuiteEntries) }))
+        @($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) } else {
+        @(@($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) + @($NonHardwareSuiteEntries) | Select-Object -Unique) }))
     # $IsMandatorySuite is determined solely by $Suite, even when -Tests overrides the list (the behavioral sentinel
     # test injects a custom list while exercising the hardware-suite control flow).
 } else {
     $TestList = @($SuiteSelection.Scheduled)
 }
+# Execution path (PR #551 review r4854548116): the hardware path - identity, adapter baseline, machine lock, provenance,
+# safety class, ownership, target selection, state checks, mandatory verdicts - for a Hardware* suite, and for any other
+# suite except the established offline ones whose selection (the -Tests list, else its scheduled, coverage-gap and
+# attended-only entries) holds an invocation that needs hardware.  A free, explicit or derived selection of a hardware
+# invocation therefore never runs it without those checks.
+$IsHardwareSuite = ($Suite -like 'Hardware*') -or (($OfflineSuiteIds -notcontains $SuiteSelection.Id) -and
+    @(@($TestList) + @(if ($Tests.Count -eq 0) { @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) }) |
+      Where-Object { (Get-AvbRegisteredHardwareNeed $_) -ceq 'hardware' }).Count -gt 0)
 # Every hardware suite is mandatory verification (Q 2026-11-03): binary missing = FAILED(BUILD), driver loss =
 # FAILED(INFRA), exit 2 SKIP_ONLY = FAILED(SKIP_ONLY).  Determined by Suite alone - not by whether -Tests was used.
 $IsMandatorySuite = ($Suite -in @('HardwareUnit', 'HardwareIntegration'))
@@ -838,7 +869,7 @@ if (-not (Test-Path $logsDir)) {
 # ===========================
 # Driver version + build SHA (hardware suites only)
 # ===========================
-if ($Suite -like 'Hardware*') {
+if ($IsHardwareSuite) {
     Write-Host ""
     Write-Host "==> Build and driver identity" -ForegroundColor Cyan
 
@@ -889,7 +920,7 @@ Write-Host @"
   Test binaries : $testExeDir
   Log output    : $logsDir
   Timeout/test  : ${TestTimeoutSeconds}s
-  Hardware tests: $( if ($Suite -like 'Hardware*') { 'ENABLED (self-hosted runner with Intel NIC)' } else { 'SKIPPED (no Intel NIC expected on CI runner)' } )
+  Hardware tests: $( if ($IsHardwareSuite) { 'ENABLED (self-hosted runner with Intel NIC)' } else { 'SKIPPED (no Intel NIC expected on CI runner)' } )
 ================================================================
 "@ -ForegroundColor Cyan
 
@@ -939,7 +970,7 @@ $HilPhcTolerance = @{}      # DID -> hardware-derived tolerance (Get-AvbHilPhcTo
 $HilMutatedState = [ordered]@{
     # none declared yet: every real non-ReadOnly entry is treated as modifying unobserved state
 }
-$IsHardwareSuite     = ($Suite -like 'Hardware*')
+# $IsHardwareSuite: the execution path, decided from the registry selection above (after the -Tests resolution).
 $HilSettleSeconds    = 10
 if ($IsSandbox -and $env:AVB_TEST_STATE_SETTLE_SECONDS -match '^\d+$') { $HilSettleSeconds = [int]$env:AVB_TEST_STATE_SETTLE_SECONDS }
 $stateHalt           = ''      # non-empty: every later non-ReadOnly test is BLOCKED
@@ -2676,8 +2707,16 @@ foreach ($WorkItem in $WorkItems) {
     # FAILED(INFRA), #328 sentinel) and never stops this item: it executes and attempts its own setup (was: every later
     # item FAILED(INFRA) / SKIPPED(INFRA) without execution).
 
-    # A known hardware entry never runs outside a Hardware* suite: there is no baseline or gate there.
-    if (-not $IsHardwareSuite -and $HilTestSafety.ContainsKey((ConvertTo-AvbHilEntryKey $TestName)) -and (@($NonHardwareSuiteEntries) -notcontains $TestName)) {
+    # Hardware need of this item from the registry (Get-AvbRegisteredHardwareNeed).  "Needs hardware" and "is mandatory" are
+    # two decisions: a registered invocation without a safety class needs no hardware and runs on the hardware path without
+    # the class gate and the per-test state check (mixed suite, Q 2026-12-09); every other item of the hardware path is a
+    # required hardware case - a missing binary is FAILED(BUILD), exit 2 is FAILED(SKIP_ONLY) - in a Hardware* suite as in
+    # any other selection, so an additional suite membership never makes it optional (PR #551 review r4854548502).
+    $itemNeed = Get-AvbRegisteredHardwareNeed $TestName
+    $itemOffline = ($itemNeed -ceq 'unclassified')
+    $itemMandatory = $IsMandatorySuite -or ($IsHardwareSuite -and -not $itemOffline)
+    # A known hardware entry never runs off the hardware path: there is no baseline or gate there.
+    if (-not $IsHardwareSuite -and ($itemNeed -ceq 'hardware' -or $HilTestSafety.ContainsKey((ConvertTo-AvbHilEntryKey $TestName))) -and (@($NonHardwareSuiteEntries) -notcontains $TestName)) {
         Add-HilBlocked -Entry $TestName -Display $exeName -Stem $itemStem -Reason 'hardware test requested outside a Hardware* suite (no adapter baseline or safety gate)'
         continue
     }
@@ -2695,8 +2734,8 @@ foreach ($WorkItem in $WorkItems) {
     }
 
     if (-not (Test-Path $exePath)) {
-        if ($IsMandatorySuite) {
-            Write-Fail "$exeName [BUILD-FAIL] binary not found at $exePath --- mandatory test suite requires this binary"
+        if ($itemMandatory) {
+            Write-Fail "$exeName [BUILD-FAIL] binary not found at $exePath --- $(if ($IsMandatorySuite) { 'mandatory test suite' } else { 'required hardware case' }) requires this binary"
             $failedTests++
             $totalTests++
             Add-AvbResult -Name $exeName -Status "FAILED(BUILD)" -Exit "N/A"
@@ -2725,8 +2764,9 @@ foreach ($WorkItem in $WorkItems) {
     }
 
     # HIL safety gate (#343): decided by the runner before the process is started.
+    # A registered invocation without a safety class needs no hardware: no class gate (it has no class), no ownership.
     $hilClass = ''
-    if ($IsHardwareSuite) {
+    if ($IsHardwareSuite -and -not $itemOffline) {
         $hilClass = Get-AvbHilTestClass $TestName
         $script:AvbItem.Class = $hilClass
         # #458: current conditions for THIS item only - exclusive ownership now, no live competing operation now.  ReadOnly
@@ -2751,7 +2791,7 @@ foreach ($WorkItem in $WorkItems) {
     Write-Host "`n  => $exeName$(if ($testArgs) { " $testArgs" } else { '' })$(if ($hilClass) { "  [$hilClass]" } else { '' })" -ForegroundColor Cyan
 
     # Pre-test state of a non-ReadOnly test: the PHC continuity reference for a verified no-mutation result (D1).
-    $script:HilPreTest = if ($IsHardwareSuite -and $hilClass -ne 'ReadOnly' -and $null -ne $script:HilBaseline) { Get-AvbHilState -PhcReads $HilPhcReads } else { $null }
+    $script:HilPreTest = if ($IsHardwareSuite -and -not $itemOffline -and $hilClass -ne 'ReadOnly' -and $null -ne $script:HilBaseline) { Get-AvbHilState -PhcReads $HilPhcReads } else { $null }
 
     # --- Lifecycle snapshot BEFORE ---
     $lcyBefore = if ($IsSandbox) { $null } else { Get-AvbLifecycleSnapshot }
@@ -2879,7 +2919,7 @@ foreach ($WorkItem in $WorkItems) {
             Write-Note "$exeName (optional verification): $($vc.NotImplemented) SKIP_NOT_IMPLEMENTED, $($vc.Inconclusive) INCONCLUSIVE --- reported, not verified"
         }
         Add-AvbResult -Name $exeName -Status "PASSED" -Exit 0
-    } elseif ($exitCode -eq 2 -and $IsMandatorySuite) {
+    } elseif ($exitCode -eq 2 -and $itemMandatory) {
         # Exit 2 = SKIP_ONLY from test_tx_timestamp_provenance (driver absent / all H tests skipped).
         # On a mandatory HIL suite the driver MUST be present --- SKIP_ONLY means
         # Section H never ran, so V1/V2 canary, cross-handle isolation, etc. were not exercised.
@@ -2925,7 +2965,7 @@ foreach ($WorkItem in $WorkItems) {
     # CRITICAL: this block must increment $failedTests and $totalTests unconditionally
     # when the health check fails --- even when the preceding test PASSED --- so the
     # suite always exits non-zero on driver loss, not silently exit 0.
-    if ($Suite -like 'Hardware*' -and -not (Invoke-DriverHealthCheck -AfterTest $exeName)) {
+    if ($IsHardwareSuite -and -not (Invoke-DriverHealthCheck -AfterTest $exeName)) {
         # Record driver identity at the point of failure for traceability.
         $drvVer   = if ($env:HIL_DRIVER_VERSION) { $env:HIL_DRIVER_VERSION } else { 'unknown' }
         $drvSha   = if ($env:HIL_DRIVER_SHA256)  { $env:HIL_DRIVER_SHA256.Substring(0, [Math]::Min(12, $env:HIL_DRIVER_SHA256.Length)) + '...' } else { 'unknown' }
@@ -2946,8 +2986,9 @@ foreach ($WorkItem in $WorkItems) {
         Add-AvbResult -Name "$exeName[INFRA-HEALTH]" -Status "FAILED(INFRA)" -Exit -2 -Check -LogPath $infraLogFile
     }
 
-    # Post-test adapter/PHC state integrity (#343) --- also after a timeout kill.
-    if ($IsHardwareSuite) {
+    # Post-test adapter/PHC state integrity (#343) --- also after a timeout kill.  An item that needs no hardware has no
+    # class and no restoration duty; a change it would leave is still seen by the next check and the end-of-suite comparison.
+    if ($IsHardwareSuite -and -not $itemOffline) {
         Invoke-HilPostTestCheck -Display $exeName -Class $hilClass -TimedOut $timedOut -Output $combined
     }
     if ($failFastStop) { break }

@@ -227,7 +227,8 @@ function Test-AvbTestRegistry($Registry) {
 #   AttendedOnly  ordered map entry -> reason (disposition attended-only)
 #   Index         every registered invocation of the model by entry text (runnerKey and every spelling):
 #                 @{ RunnerKey; Kind (executable | script); Program (program id); Script (repository-relative script path, scripts
-#                 only); Arguments (string[], the argument vector exactly as registered) }
+#                 only); Arguments (string[], the argument vector exactly as registered); SafetyClass (executionPolicy.safetyClass,
+#                 $null for an invocation that needs no hardware) }
 # Runtime (#486): one pass over the programs builds the index and, per part of the suite, the membership rows of each
 # disposition in registry order; each disposition is then sorted by order (Sort-Object, as before).
 function Get-AvbTestSuiteSelection {
@@ -250,7 +251,8 @@ function Get-AvbTestSuiteSelection {
         foreach ($v in @($p.invocations)) {
             if (-not ($null -ne $v)) { continue }
             $info = @{ RunnerKey = [string]$v.runnerKey; Kind = [string]$p.kind; Program = [string]$p.id; Script = $(if ([string]$p.kind -ceq 'script') { [string]$p.script } else { $null })
-                       Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } }) }
+                       Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } })
+                       SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null }) }
             $index[[string]$v.runnerKey] = $info
             foreach ($m in @($v.suiteMemberships)) {
                 if (-not ($null -ne $m)) { continue }

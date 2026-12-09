@@ -10,8 +10,10 @@
 # vector to a file inside the checkout and exits 0; no driver, no device, no service, no adapter).  One argument contains
 # a space; one variant is also a member of the second suite.  Observed per suite: the calls of the script, in order, with
 # their argument vectors.  A suite the registry does not declare, and a registry with a reader finding, must stop the run
-# before the first test starts, with a diagnostic.  Hardware-independent suite only: nothing here reaches a Hardware*
-# path, so this is no hardware evidence.
+# before the first test starts, with a diagnostic.  Cases 008-016 select registered invocations with a safety class
+# through free, explicit (-Tests) and derived selections in the runner's sandbox mode (AVB_TEST_SANDBOX=1: adapter state
+# from a JSON file, harmless fake scripts outside the checkout); they prove the runner's dispatch decisions, and nothing
+# here is hardware evidence.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -133,6 +135,164 @@ try {
     tc_check 'TEST-RUNNER-REGISTRY-007-derived-suite-runs-an-overlapping-invocation-once-at-its-first-position' `
         (($r7.Exit -eq 0) -and ((Format-Calls $r7.Calls) -ceq $exp1)) `
         ("exit {0}; calls {1} (expected {2}); {3}" -f $r7.Exit, (Format-Calls $r7.Calls), $exp1, (Tail $r7.Out))
+
+    # --- 008-016: hardware execution path from validated metadata (PR #551 review r4854548116, r4854548502) ----------
+    # A registered invocation with a safety class needs hardware wherever it is selected: a free suite name, an explicit
+    # -Tests list or a derived suite takes the hardware path (provenance, safety class, ownership, target selection, state
+    # check, mandatory verdicts) for it, and an additional suite membership neither stops it nor makes it optional.  The
+    # documented offline exception stays: an invocation scheduled in Unit or Integration (test_ioctl_abi) runs offline when
+    # selected through them, and a hardware invocation requested through Unit -Tests stays BLOCKED (TEST-HILGATE-029).
+    # Sandboxed runner (AVB_TEST_SANDBOX=1): the adapter state is a JSON file, the driver health check and lifecycle
+    # snapshots are stubbed, and only the harmless fake scripts below (outside the checkout) may start; each writes one start
+    # marker line (name, AVB_HIL_TARGET_DID) and exits with its code.  No device, driver, adapter or service is touched: this
+    # proves the runner's dispatch decisions, it is no hardware evidence.
+    $Fakes = Join-Path $Tmp 'fakes'; New-Item -ItemType Directory -Path $Fakes -Force | Out-Null
+    $RanLog = Join-Path $Tmp 'ran.log'
+    function New-SbxFake([string]$Name, [int]$Exit = 0) {
+        $p = Join-Path $Fakes "$Name.ps1"
+        ("Add-Content -LiteralPath '{0}' -Value ('RAN {1} target=' + `$env:AVB_HIL_TARGET_DID)`r`n" -f $RanLog.Replace("'", "''"), $Name) +
+            $(if ($Exit -eq 2) { "Write-Host '  [SKIP] TC-SBX-001: $Name skipped'`r`n" } else { "Write-Host '  [PASS] TC-SBX-001: $Name ok'`r`n" }) + "exit $Exit" |
+            Set-Content -LiteralPath $p -Encoding UTF8
+        return $p.Replace('\', '/')
+    }
+    $sbx = [ordered]@{}
+    foreach ($n in 'sbx_offline', 'sbx_unsafe', 'sbx_offline2', 'sbx_tgt', 'sbx_tamper', 'sbx_roabi') { $sbx[$n] = New-SbxFake $n }
+    $sbx['sbx_skiponly'] = New-SbxFake 'sbx_skiponly' 2
+    $sbx['sbx_missing'] = (Join-Path $Fakes 'sbx_missing.ps1').Replace('\', '/')   # registered, never created: missing binary
+    $sbxClass = [ordered]@{ sbx_offline = $null; sbx_offline2 = $null; sbx_unsafe = 'Unsafe'; sbx_tgt = 'Mutating:Target'; sbx_tamper = 'ReadOnly'
+                            sbx_roabi = 'ReadOnly'; sbx_skiponly = 'ReadOnly'; sbx_missing = 'ReadOnly' }
+    $sbxMembers = [ordered]@{
+        sbx_offline  = @(@('TasProbe', 1), @('TasProv', 2), @('TasMissing', 2))
+        sbx_unsafe   = @(@('HardwareUnit', 1), @('TasProbe', 2))
+        sbx_offline2 = @(, @('TasProbe', 3))
+        sbx_tgt      = @(, @('TasTarget', 1))
+        sbx_tamper   = @(, @('TasProv', 1))
+        sbx_missing  = @(, @('TasMissing', 1))
+        sbx_skiponly = @(, @('TasSkip', 1))
+        sbx_roabi    = @(, @('Unit', 1))
+    }
+    $sbxKey = @{}; foreach ($n in $sbx.Keys) { $sbxKey[$n] = "ps1:$($sbx[$n])" }
+    $sbxReg = [ordered]@{ schemaVersion = 1
+        suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'HardwareUnit'; defaultTimeoutSeconds = 300 },
+                   [ordered]@{ id = 'TasProbe'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'TasTarget'; defaultTimeoutSeconds = 60 },
+                   [ordered]@{ id = 'TasProv'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'TasMissing'; defaultTimeoutSeconds = 60 },
+                   [ordered]@{ id = 'TasSkip'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'TasMix'; defaultTimeoutSeconds = 60; derivedFrom = @('TasProbe', 'HardwareUnit') })
+        programs = @(foreach ($n in $sbx.Keys) {
+            [ordered]@{ id = $n; kind = 'script'; script = $sbx[$n]; invocations = @([ordered]@{ id = $sbxKey[$n]; runnerKey = $sbxKey[$n]; arguments = @()
+                suiteMemberships = @(foreach ($m in $sbxMembers[$n]) { [ordered]@{ suiteId = $m[0]; disposition = 'scheduled'; order = $m[1] } })
+                executionPolicy = [ordered]@{ safetyClass = $sbxClass[$n]; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }
+                informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }) } }) }
+    # Build manifest of the fakes (the hardware path dispatches only manifest-authorized artifacts); sbx_tamper is recorded
+    # with a wrong SHA-256: a violated provenance prerequisite.
+    $mEntries = @(foreach ($n in $sbx.Keys) { $fp = $sbx[$n].Replace('/', '\'); if (-not (Test-Path -LiteralPath $fp)) { continue }
+        [ordered]@{ name = $n; type = 'sandbox-fake'; enabled = $true; status = 'built'; reason = ''; artifact = "$n.ps1"
+                    sha256 = $(if ($n -eq 'sbx_tamper') { '0' * 64 } else { (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash })
+                    sourceRevision = 'sandbox-rev'; sourceDirty = $false } })
+    $mDir = Join-Path $Tree 'build\tools\avb_test\x64\Debug'; New-Item -ItemType Directory -Path $mDir -Force | Out-Null
+    ([ordered]@{ schemaVersion = 1; producer = 'test_runner_registry_selection.ps1'; configuration = 'Debug'; platform = 'x64'; entries = $mEntries } |
+        ConvertTo-Json -Depth 5) | Set-Content -LiteralPath (Join-Path $mDir 'test-build-manifest.json') -Encoding UTF8
+    $sbxClasses = (@($sbxClass.Keys | Where-Object { $sbxClass[$_] } | ForEach-Object { "$_=$($sbxClass[$_])" }) -join ';')
+    function Invoke-SbxRunner([string]$Suite, [string]$Name, [string[]]$Tests = @()) {
+        [System.IO.File]::WriteAllText((Join-Path $Tree 'tests\Registry.json'), (ConvertTo-Json -InputObject $sbxReg -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $RanLog) { Remove-Item -LiteralPath $RanLog -Force }
+        $dir = Join-Path $Tmp $Name; New-Item -ItemType Directory -Path (Join-Path $dir 'logs') -Force | Out-Null
+        # I226 and I210 supported and enabled, I211 unsupported (no binding): the targets of a Mutating:Target entry are 0x125B, 0x1533.
+        $state = [ordered]@{
+            adapters = @([ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\SB01'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'SB I226' },
+                         [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_1533&SUBSYS_00008086&REV_03\SB02'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'SB I210' },
+                         [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_1539&SUBSYS_00008086&REV_03\SB04'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'False'; Name = 'SB I211' })
+            clock = @([ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x08000000; Tsauxc = 0 }, [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0; Tsauxc = 0 }) }
+        $stateFile = Join-Path $dir 'state.json'; ($state | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $stateFile -Encoding UTF8
+        $envs = [ordered]@{ AVB_TEST_SANDBOX = '1'; AVB_TEST_ADAPTER_STATE_FILE = $stateFile; AVB_TEST_SANDBOX_CLASSES = $sbxClasses; AVB_TEST_SANDBOX_MUTATES = ''
+            AVB_TEST_STATE_SETTLE_SECONDS = '1'; AVB_TEST_SANDBOX_SOURCE_REVISION = 'sandbox-rev'; AVB_TEST_SANDBOX_SOURCE_DIRTY = '0' }
+        $lines = @('foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''GITHUB_RUN_ID'', ''GITHUB_RUN_ATTEMPT'', ''GITHUB_JOB'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_HIL_TARGET_DID'', ''AVB_HIL_AUTHORIZE_UNSAFE'', ''AVB_TEST_HIL_SAFETY_FILE'', ''AVB_TEST_HIL_LOCK_FILE'', ''AVB_TEST_HIL_SESSION_FILE'', ''AVB_TEST_HEALTH_FAIL_AFTER'', ''AVB_TEST_SANDBOX_TIMEOUTS'', ''AVB_TEST_SANDBOX_LEAVE_RUNNING'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }')
+        foreach ($k in $envs.Keys) { if ($envs[$k]) { $lines += ("`$env:{0} = '{1}'" -f $k, $envs[$k].Replace("'", "''")) } else { $lines += "Remove-Item Env:$k -ErrorAction SilentlyContinue" } }
+        $testsArg = if ($Tests.Count) { ' -Tests @(' + (($Tests | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ', ') + ')' } else { '' }
+        $lines += '$ErrorActionPreference = ''Stop''; $global:LASTEXITCODE = $null'
+        # -EnforceProvenance: build provenance enforced as in the HIL / CI path (a local run is otherwise LOCAL_DIAGNOSTIC: the
+        # provenance decision is reported per item but not enforced).
+        $lines += ("try {{ & '{0}' -Suite '{1}'{2} -Configuration Debug -EnforceProvenance -LogsDir '{3}' -ResultsJson '{4}' }} catch {{ Write-Host ""[WRAPPER] runner call failed: `$_""; exit 98 }}" -f (Join-Path $Tree 'tools\test\Run-Tests-CI.ps1'), $Suite, $testsArg, (Join-Path $dir 'logs'), (Join-Path $dir 'results.json'))
+        $lines += 'if ($null -eq $global:LASTEXITCODE) { exit 97 }; exit $global:LASTEXITCODE'
+        $wrapper = Join-Path $dir 'wrapper.ps1'; $lines | Set-Content -LiteralPath $wrapper -Encoding UTF8
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'; $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$wrapper`""
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $dir
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(180000)) { $p.Kill(); return @{ Exit = -999; Out = 'TIMEOUT'; Ran = @(); Rec = @{}; Overall = '' } }
+        $ran = @(if (Test-Path -LiteralPath $RanLog) { Get-Content -LiteralPath $RanLog | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() } })
+        $rec = @{}; $overall = ''
+        $rj = Join-Path $dir 'results.json'
+        if (Test-Path -LiteralPath $rj) { $doc = Get-Content -LiteralPath $rj -Raw | ConvertFrom-Json; $overall = [string]$doc.overall; foreach ($r in @($doc.records)) { if ($r) { $rec[[string]$r.name] = $r } } }
+        return @{ Exit = $p.ExitCode; Out = ($o.Result + "`n" + $e.Result); Ran = $ran; Rec = $rec; Overall = $overall }
+    }
+    # Hardware path of one executed item: started under its safety class, provenance verified, the runner's state check ran.
+    function Test-HwItem($r, [string]$Name, [string]$Class) {
+        $why = @(); $x = if ($r.Rec.ContainsKey("$Name.ps1")) { $r.Rec["$Name.ps1"] } else { $null }
+        if ($r.Out -notmatch ('(?m)^\s*=> ' + [regex]::Escape("$Name.ps1") + '\s+\[' + [regex]::Escape($Class) + '\]')) { $why += "$Name not started under its class [$Class]" }
+        if (-not $x) { $why += "$Name has no result record" }
+        else {
+            if (-not $x.executed) { $why += "$Name record not executed" }
+            if ([string]$x.safetyClass -cne $Class) { $why += "$Name record safetyClass '$($x.safetyClass)'" }
+            if (-not ($x.provenance -and $x.provenance.verified)) { $why += "$Name provenance not verified" }
+            if (-not ($x.PSObject.Properties['cleanup'] -and $x.cleanup)) { $why += "$Name has no cleanup record (state check not run)" }
+        }
+        return $why
+    }
+    function Test-OfflineItem($r, [string]$Name) {
+        $why = @(); $x = if ($r.Rec.ContainsKey("$Name.ps1")) { $r.Rec["$Name.ps1"] } else { $null }
+        if (-not $x) { return @("$Name has no result record") }
+        if ([string]$x.status -cne 'PASSED') { $why += "$Name status $($x.status)" }
+        if ([string]$x.safetyClass) { $why += "$Name gated as '$($x.safetyClass)'" }
+        return $why
+    }
+    function Format-Ran($r) { return ($r.Ran -join ' / ') }
+
+    # 008: free suite, mixed: offline, Unsafe, offline start in the declared order; the Unsafe case on the hardware path.
+    $r8 = Invoke-SbxRunner 'TasProbe' 'sbx-free'
+    $w8 = @(Test-HwItem $r8 'sbx_unsafe' 'Unsafe') + @(Test-OfflineItem $r8 'sbx_offline') + @(Test-OfflineItem $r8 'sbx_offline2')
+    if ((Format-Ran $r8) -cne 'RAN sbx_offline target= / RAN sbx_unsafe target= / RAN sbx_offline2 target=') { $w8 += "start order [$(Format-Ran $r8)]" }
+    tc_check 'TEST-RUNNER-REGISTRY-008-free-suite-runs-offline-and-unsafe-cases-in-order-the-unsafe-case-on-the-hardware-path' ($w8.Count -eq 0) ("{0}; exit {1}; {2}" -f ($w8 -join '; '), $r8.Exit, (Tail $r8.Out))
+    # 009: the same Unsafe invocation through -Tests of the free suite.
+    $r9 = Invoke-SbxRunner 'TasProbe' 'sbx-tests' @($sbxKey['sbx_unsafe'])
+    $w9 = @(Test-HwItem $r9 'sbx_unsafe' 'Unsafe'); if ((Format-Ran $r9) -cne 'RAN sbx_unsafe target=') { $w9 += "starts [$(Format-Ran $r9)]" }
+    tc_check 'TEST-RUNNER-REGISTRY-009-explicit-tests-of-a-free-suite-run-the-unsafe-case-on-the-hardware-path' ($w9.Count -eq 0) ("{0}; exit {1}; {2}" -f ($w9 -join '; '), $r9.Exit, (Tail $r9.Out))
+    # 010: Unit -Tests with the hardware invocation (it also belongs to the free suite): BLOCKED, never started offline.
+    $r10 = Invoke-SbxRunner 'Unit' 'sbx-unit-tests' @($sbxKey['sbx_unsafe'])
+    tc_check 'TEST-RUNNER-REGISTRY-010-unit-tests-with-a-hardware-invocation-of-another-suite-stays-blocked' `
+        (($r10.Ran.Count -eq 0) -and $r10.Out -match 'sbx_unsafe[^\r\n]*hardware test requested outside a Hardware\* suite' -and $r10.Exit -ne 0) `
+        ("starts [{0}]; exit {1}; {2}" -f (Format-Ran $r10), $r10.Exit, (Tail $r10.Out))
+    # 011: documented offline exception: a classified invocation scheduled in Unit runs offline through Unit, ungated.
+    $r11 = Invoke-SbxRunner 'Unit' 'sbx-unit'
+    $w11 = @(Test-OfflineItem $r11 'sbx_roabi'); if ((Format-Ran $r11) -cne 'RAN sbx_roabi target=') { $w11 += "starts [$(Format-Ran $r11)]" }
+    if ($r11.Exit -ne 0) { $w11 += "exit $($r11.Exit)" }
+    tc_check 'TEST-RUNNER-REGISTRY-011-offline-exception-classified-unit-invocation-runs-offline-through-unit' ($w11.Count -eq 0) ("{0}; {1}" -f ($w11 -join '; '), (Tail $r11.Out))
+    # 012: target selection kept: a Mutating:Target invocation of a free suite starts once per supported, enabled adapter.
+    $r12 = Invoke-SbxRunner 'TasTarget' 'sbx-target'
+    $t12 = @($r12.Ran | ForEach-Object { ($_ -split 'target=')[1] } | Sort-Object) -join ','
+    tc_check 'TEST-RUNNER-REGISTRY-012-free-suite-mutating-target-case-fans-out-per-supported-enabled-adapter' `
+        ((@($r12.Ran | Where-Object { $_ -notmatch '^RAN sbx_tgt ' }).Count -eq 0) -and $t12 -ceq '0x125B,0x1533') ("targets [{0}]; exit {1}; {2}" -f $t12, $r12.Exit, (Tail $r12.Out))
+    # 013: a violated prerequisite (artifact SHA-256 differs from the build manifest) stops only that hardware start, with
+    # the provenance diagnostic; the offline case of the suite still starts.
+    $r13 = Invoke-SbxRunner 'TasProv' 'sbx-prov'
+    tc_check 'TEST-RUNNER-REGISTRY-013-violated-provenance-stops-the-hardware-start-with-diagnostic-offline-case-runs' `
+        (((Format-Ran $r13) -ceq 'RAN sbx_offline target=') -and $r13.Out -match 'TC-SAFETY-GATE-002: [^\r\n]*sbx_tamper[^\r\n]*provenance' -and $r13.Exit -ne 0) `
+        ("starts [{0}]; exit {1}; {2}" -f (Format-Ran $r13), $r13.Exit, ((@($r13.Out -split "`n" | Where-Object { $_ -match 'sbx_tamper|Hardware tests|provenance|PROVENANCE|manifest' } | ForEach-Object { $_.Trim() }) -join ' | ')))
+    # 014: a missing binary of a required hardware case in a free suite is FAILED(BUILD) and fails the run.
+    $r14 = Invoke-SbxRunner 'TasMissing' 'sbx-missing'
+    $s14 = if ($r14.Rec.ContainsKey('sbx_missing.ps1')) { [string]$r14.Rec['sbx_missing.ps1'].status } else { '<none>' }
+    tc_check 'TEST-RUNNER-REGISTRY-014-missing-binary-of-a-required-hardware-case-in-a-free-suite-fails-the-run' `
+        ($s14 -ceq 'FAILED(BUILD)' -and $r14.Overall -ceq 'FAILED' -and $r14.Exit -ne 0) ("status {0}; overall {1}; exit {2}; {3}" -f $s14, $r14.Overall, $r14.Exit, (Tail $r14.Out))
+    # 015: exit 2 (SKIP_ONLY) of a required hardware case in a free suite is FAILED(SKIP_ONLY) and fails the run.
+    $r15 = Invoke-SbxRunner 'TasSkip' 'sbx-skip'
+    $s15 = if ($r15.Rec.ContainsKey('sbx_skiponly.ps1')) { [string]$r15.Rec['sbx_skiponly.ps1'].status } else { '<none>' }
+    tc_check 'TEST-RUNNER-REGISTRY-015-skip-only-of-a-required-hardware-case-in-a-free-suite-fails-the-run' `
+        ($s15 -ceq 'FAILED(SKIP_ONLY)' -and $r15.Overall -ceq 'FAILED' -and $r15.Exit -ne 0) ("status {0}; overall {1}; exit {2}; {3}" -f $s15, $r15.Overall, $r15.Exit, (Tail $r15.Out))
+    # 016: derived suite (TasProbe + HardwareUnit, overlapping in the Unsafe invocation): started once, on the hardware path.
+    $r16 = Invoke-SbxRunner 'TasMix' 'sbx-derived'
+    $w16 = @(Test-HwItem $r16 'sbx_unsafe' 'Unsafe') + @(Test-OfflineItem $r16 'sbx_offline')
+    if ((Format-Ran $r16) -cne 'RAN sbx_offline target= / RAN sbx_unsafe target= / RAN sbx_offline2 target=') { $w16 += "start order [$(Format-Ran $r16)]" }
+    tc_check 'TEST-RUNNER-REGISTRY-016-derived-suite-runs-the-overlapping-unsafe-case-once-on-the-hardware-path' ($w16.Count -eq 0) ("{0}; exit {1}; {2}" -f ($w16 -join '; '), $r16.Exit, (Tail $r16.Out))
 } finally {
     Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
