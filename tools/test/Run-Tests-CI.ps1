@@ -679,6 +679,11 @@ $HilTestTimeoutSeconds = [ordered]@{
     # -> 180 s.  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095); a hung run is detected after
     # 180 s.  Separate from the trust-boundary timeout tracked in #476.
     'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
+    # Offline build-provenance contract (#328, #486): it builds and digests real test artifacts in isolated checkouts.  Killed
+    # by the 60 s Unit timeout in the GitHub-hosted Unit jobs of PR #551 (Q 2026-12-09, CI run 48267726414); on the HIL host
+    # 102 s to 124 s standalone (2026-12-08, was 68 s to 81 s before the registry reader became a digest root).  Q 2026-12-09:
+    # 240 s.  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095).  The registry carries the same value.
+    'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240
 }
 # Per-adapter budget for an entry whose one process runs the adapters one after another (PR #397 R14).  Process timeout =
 # Seconds x the adapters the driver enumerated in the latest observed state (Get-AvbHilState, re-read after every test),
