@@ -672,7 +672,9 @@ if ($TestTimeoutSeconds -eq 0) {
         "All"               { 120 }
         "HardwareUnit"      { 300 }
         "HardwareIntegration" { 600 }
-        default             { 120 }
+        # A suite declared only in the registry runs with its declared default (PR #551 review r4854548256); the
+        # registry checker keeps the five suites above equal to their declarations.
+        default             { [int]@($RegistryRead.Registry.suites | Where-Object { [string]$_.id -ceq $SuiteSelection.Id })[0].defaultTimeoutSeconds }
     }
 }
 # Per-entry timeout (Get-AvbTestTimeoutSeconds) where a test's own bounded waits or its measured runtime exceed the suite

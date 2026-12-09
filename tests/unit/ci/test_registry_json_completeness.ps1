@@ -394,10 +394,22 @@ function Invoke-RegistryChecks($R, $Validation) {
         $s = @($suites | Where-Object { [string](Get-P $_ 'id') -ceq $n })
         if ($s.Count -ne 1) { $res['suite-declarations-parity'].Add("suite '$n' not declared once") } elseif ([int](Get-P $s[0] 'defaultTimeoutSeconds') -ne $B.SuiteDefaults[$n]) { $res['suite-declarations-parity'].Add("suite '$n' default timeout differs") }
     }
-    foreach ($s in $suites) { if (-not $B.SuiteDefaults.Contains([string](Get-P $s 'id'))) { $res['suite-declarations-parity'].Add("suite '$(Get-P $s 'id')' is no runner suite") } }
     $all = @($suites | Where-Object { [string](Get-P $_ 'id') -ceq 'All' }) | Select-Object -First 1
     if (-not $all -or ((@(Get-P $all 'derivedFrom') -join '+') -cne ($B.AllDerivedFrom -join '+'))) { $res['suite-declarations-parity'].Add("All must derive from $($B.AllDerivedFrom -join ' + ')") }
-    foreach ($s in $suites) { if ([string](Get-P $s 'id') -cne 'All' -and (Test-Has $s 'derivedFrom')) { $res['suite-declarations-parity'].Add("suite '$(Get-P $s 'id')' is no derived runner suite") } }
+    # An additional suite (PR #551 review r4854548256) is a delta, not a finding, when it is valid: a positive whole number of
+    # seconds as its default (the runner applies it), and, when derived, only simple suites as its parts (the selection reads
+    # memberships of the parts; a derived part has none).  Undeclared parts are registry-identities findings of the reader.
+    foreach ($s in $suites) {
+        $id = [string](Get-P $s 'id'); if ($B.SuiteDefaults.Contains($id)) { continue }
+        $d = Get-P $s 'defaultTimeoutSeconds'
+        if (-not ($d -is [int] -or $d -is [long]) -or [long]$d -le 0) { $res['suite-declarations-parity'].Add("suite '$id': defaultTimeoutSeconds '$d' is no positive whole number of seconds") }
+        $parts = @(if ((Test-Has $s 'derivedFrom') -and $null -ne (Get-P $s 'derivedFrom')) { @(Get-P $s 'derivedFrom') | ForEach-Object { [string]$_ } })
+        foreach ($pt in $parts) {
+            $ps = @($suites | Where-Object { [string](Get-P $_ 'id') -ceq $pt })
+            if ($ps.Count -eq 1 -and (Test-Has $ps[0] 'derivedFrom') -and $null -ne (Get-P $ps[0] 'derivedFrom')) { $res['suite-declarations-parity'].Add("suite '$id' derives from the derived suite '$pt'") }
+        }
+        $script:SuiteDeltas += "suite '$id' added ($(if ($parts.Count) { "derived from $($parts -join ' + ')" } else { 'simple' }), default $d s)"
+    }
     return $res
 }
 
@@ -573,7 +585,34 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
             param($r)   # an effective build parameter of the first build target with include paths changes
             $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
-            $t.properties.Includes = "$($t.properties.Includes) -I mutated"; return "build target '$($t.id)'" } }
+            $t.properties.Includes = "$($t.properties.Includes) -I mutated"; return "build target '$($t.id)'" } },
+        # Suite declarations (PR #551 review r4854548256): the baseline suites with their default timeouts and the exact All
+        # derivation are protected; an additional valid simple or derived suite is a delta, never a finding.
+        @{ Name = 'optional-suite-added'; Expect = @(); Delta = "suite 'OptProbe' added"; Mutate = {
+            param($r)   # declare OptProbe (45 s) and schedule the first Unit invocation in it
+            $r.suites += [pscustomobject]@{ id = 'OptProbe'; defaultTimeoutSeconds = 45 }
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -eq 'Unit' -and $_.disposition -eq 'scheduled' }).Count -gt 0 })[0]
+            $v.suiteMemberships = @(@($v.suiteMemberships) + [pscustomobject]@{ suiteId = 'OptProbe'; disposition = 'scheduled'; order = 1 }); return 'OptProbe' } },
+        @{ Name = 'derived-suite-added'; Expect = @(); Delta = "suite 'OptMix' added"; Mutate = {
+            param($r)   # OptProbe as above and OptMix derived from Unit + OptProbe
+            $r.suites += [pscustomobject]@{ id = 'OptProbe'; defaultTimeoutSeconds = 45 }
+            $r.suites += [pscustomobject]@{ id = 'OptMix'; defaultTimeoutSeconds = 45; derivedFrom = @('Unit', 'OptProbe') }
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -eq 'Unit' -and $_.disposition -eq 'scheduled' }).Count -gt 0 })[0]
+            $v.suiteMemberships = @(@($v.suiteMemberships) + [pscustomobject]@{ suiteId = 'OptProbe'; disposition = 'scheduled'; order = 1 }); return 'OptMix' } },
+        @{ Name = 'mandatory-suite-removed'; Expect = @('suite-declarations-parity', 'suite-membership-parity'); Mutate = {
+            param($r)   # drop the HardwareIntegration declaration and every membership in it
+            $r.suites = @($r.suites | Where-Object { $_.id -ne 'HardwareIntegration' })
+            foreach ($v in @($r.programs | ForEach-Object { @($_.invocations) })) { $v.suiteMemberships = @($v.suiteMemberships | Where-Object { $_.suiteId -ne 'HardwareIntegration' }) }
+            return 'HardwareIntegration' } },
+        @{ Name = 'all-derivation-changed'; Expect = @('suite-declarations-parity'); Mutate = {
+            param($r)   # All derives from Integration + Unit (order swapped)
+            $a = @($r.suites | Where-Object { $_.id -eq 'All' })[0]; $a.derivedFrom = @(@($a.derivedFrom)[1], @($a.derivedFrom)[0]); return 'All' } },
+        @{ Name = 'derived-suite-of-a-derived-suite'; Expect = @('suite-declarations-parity'); Mutate = {
+            param($r)   # a new suite derived from the derived All
+            $r.suites += [pscustomobject]@{ id = 'OptNested'; defaultTimeoutSeconds = 45; derivedFrom = @('All', 'Unit') }; return 'OptNested' } },
+        @{ Name = 'suite-default-timeout-not-positive'; Expect = @('suite-declarations-parity'); Mutate = {
+            param($r)   # a new suite with defaultTimeoutSeconds 0
+            $r.suites += [pscustomobject]@{ id = 'OptZero'; defaultTimeoutSeconds = 0 }; return 'OptZero' } }
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
@@ -583,6 +622,7 @@ if ($selfCheck -and $script:failed -eq 0) {
         $failing = @($fr.Keys | Where-Object { $fr[$_].Count -gt 0 })
         if ((@($failing | Sort-Object) -join ',') -cne (@($f.Expect | Sort-Object) -join ',')) { $fxBad += "$($f.Name): failing [$($failing -join ',')], expected [$($f.Expect -join ',')]" ; continue }
         foreach ($id in $f.Expect) { if (-not @($fr[$id] | Where-Object { $_.Contains($named) })) { $fxBad += "$($f.Name): $id does not name '$named'" } }
+        if ($f.ContainsKey('Delta') -and -not @($script:SuiteDeltas | Where-Object { $_.Contains($f.Delta) })) { $fxBad += "$($f.Name): no delta '$($f.Delta)' (deltas: $(@($script:SuiteDeltas | Where-Object { $_ -like 'suite *' }) -join '; '))"; continue }
         Write-Host ("  fixture {0}: {1} -> {2}" -f $f.Name, $named, (@($f.Expect | ForEach-Object { "$_ ($(@($fr[$_])[0]))" }) -join ' | '))
     }
     Write-Check 'fixtures-fail-exactly-their-check' $fxBad

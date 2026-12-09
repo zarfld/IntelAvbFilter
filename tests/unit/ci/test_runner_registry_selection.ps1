@@ -135,6 +135,16 @@ try {
     tc_check 'TEST-RUNNER-REGISTRY-007-derived-suite-runs-an-overlapping-invocation-once-at-its-first-position' `
         (($r7.Exit -eq 0) -and ((Format-Calls $r7.Calls) -ceq $exp1)) `
         ("exit {0}; calls {1} (expected {2}); {3}" -f $r7.Exit, (Format-Calls $r7.Calls), $exp1, (Tail $r7.Out))
+    # 017: a suite declared only in the registry runs with its declared defaultTimeoutSeconds (45 s, not the runner's former
+    # 120 s fallback; PR #551 review r4854548256): the runner logs the effective per-test timeout in its banner.
+    $varC = [ordered]@{}; foreach ($k in $varB.Keys) { $varC[$k] = $varB[$k] }
+    $varC.suiteMemberships = @(@($varB.suiteMemberships) + [ordered]@{ suiteId = 'OptProbe'; disposition = 'scheduled'; order = 1 })
+    Write-IsoRegistry @($varA, $varC) @([ordered]@{ id = 'OptProbe'; defaultTimeoutSeconds = 45 })
+    $r17 = Invoke-IsoRunner 'OptProbe' 'optprobe'
+    $to17 = [regex]::Match($r17.Out, 'Timeout/test\s*:\s*(\d+)s').Groups[1].Value
+    tc_check 'TEST-RUNNER-REGISTRY-017-registry-only-suite-runs-its-probe-with-the-declared-default-timeout' `
+        (($r17.Exit -eq 0) -and ((Format-Calls $r17.Calls) -ceq "['--label', 'plain']") -and $to17 -eq '45') `
+        ("exit {0}; calls {1}; effective timeout '{2}' s (expected 45); {3}" -f $r17.Exit, (Format-Calls $r17.Calls), $to17, (Tail $r17.Out))
 
     # --- 008-016: hardware execution path from validated metadata (PR #551 review r4854548116, r4854548502) ----------
     # A registered invocation with a safety class needs hardware wherever it is selected: a free suite name, an explicit
