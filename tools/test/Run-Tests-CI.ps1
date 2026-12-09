@@ -715,6 +715,10 @@ $HilTestTimeoutSeconds = [ordered]@{
     # 102 s to 124 s standalone (2026-12-08, was 68 s to 81 s before the registry reader became a digest root).  Q 2026-12-09:
     # 240 s.  Test-specific only: the Unit suite timeout stays 60 s (TEST-HILGATE-095).  The registry carries the same value.
     'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240
+    # Runner suite-selection contract (#486, PR #551 review): 16 cases, 11 of them through a sandboxed copy of the runner.
+    # Through this runner 62.1 s and 67.9 s, standalone 59 s to 67 s (HIL host, 2026-12-09); in full Unit runs this host was
+    # about 15 % slower than standalone.  120 s = 67.9 s + 77 %.  Test-specific only: the Unit suite timeout stays 60 s.
+    'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 120   # #486
 }
 # Per-adapter budget for an entry whose one process runs the adapters one after another (PR #397 R14).  Process timeout =
 # Seconds x the adapters the driver enumerated in the latest observed state (Get-AvbHilState, re-read after every test),

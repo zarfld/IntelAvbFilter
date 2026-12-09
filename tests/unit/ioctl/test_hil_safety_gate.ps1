@@ -482,6 +482,7 @@ else {
         'test_atdecc_aen_protocol' = 420
         'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1200; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
         'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240   # Q 2026-12-09, PR #551 CI timeout
+        'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 120   # PR #551 review cases 008-016, measured 2026-12-09
     }
     $toHave = [ordered]@{}
     foreach ($kv in @($toAsg.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs)) { $toHave[[string]$kv.Item1.Value] = $kv.Item2.Extent.Text }
