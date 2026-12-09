@@ -490,6 +490,7 @@ else {
         'test_tas_activate --hold' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'; 'test_tas_activate --pass' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'
         'test_tas_activate --fault' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'; 'test_tas_activate --fault-versioned' = '@{ Seconds = 1960; PerOtherAdapterSeconds = 10 }'
         'test_tas_activate --phc-hold-control' = '@{ Seconds = 1610 }'   # #505, PR #546 review r4791256362 (TEST-HILGATE-098)
+        'test_tas_activate --metadata-events' = '@{ Seconds = 1430; PerOtherAdapterSeconds = 35 }'   # Q 2026-12-09, HIL run 48060678136
         'test_tas_query_clean' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --hw-verified' = '@{ Seconds = 560; MaxAdapters = 8 }'
         'test_tas_query_clean --tiers-unbound' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --invalid' = '@{ Seconds = 935; PerOtherAdapterSeconds = 335 }'
         'test_tas_query_clean --restore' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --link-speed' = '@{ Seconds = 560 }'
@@ -615,12 +616,18 @@ foreach ($e in 'test_ts_event_sub', 'test_atdecc_aen_protocol', 'test_ptp_event_
 }
 $o['PlainHu'] = (@($HilTestTimeoutSeconds.Keys) -match '^test_(ts_event_sub|ptp_event_latency|event_nf_zero_polling)$').Count
 $o['atdecc@suite1500'] = Get-AvbTestTimeoutSeconds -Entry 'test_atdecc_aen_protocol' -SuiteSeconds 1500 -AdapterCount 6
+$me = 'test_tas_activate --metadata-events'   # Q 2026-12-09
+foreach ($n in -1, 0, 1, 2, 6, 8, 16) { $o["me@$n"] = Get-AvbTestTimeoutSeconds -Entry $me -SuiteSeconds 600 -AdapterCount $n }
+$o['me@suite9000'] = Get-AvbTestTimeoutSeconds -Entry $me -SuiteSeconds 9000 -AdapterCount 1
+$o['me@hasLimit'] = $(if ($HilTestTimeoutPerAdapter.Contains($me)) { $HilTestTimeoutPerAdapter[$me].Contains('MaxAdapters') } else { $false })
+$o['me@fixed'] = $HilTestTimeoutSeconds.Contains($me)
+$o['hold@6'] = Get-AvbTestTimeoutSeconds -Entry 'test_tas_activate --hold' -SuiteSeconds 600 -AdapterCount 6
 $o['gate@9'] = Get-AvbTestTimeoutSeconds -Entry 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' -SuiteSeconds 60 -AdapterCount 9
 $o['other@9'] = Get-AvbTestTimeoutSeconds -Entry 'test_ptp_freq_complete' -SuiteSeconds 300 -AdapterCount 9
 $o
 '@))
     $pa = & $paCheck
-    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the five test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
+    if ($pa.Keys -ne 'test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_activate --metadata-events|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling') { $paBad += "per-adapter entries are '$($pa.Keys)', expected the six test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505; --metadata-events: Q 2026-12-09), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
     # #458 / PR #542 review r4775645368: test_tas_isolated_arm, 480 s per enumerated adapter, at most its own limit ids[N]; that
     # limit when nothing was observed; never a fixed one-adapter value, and never capped at the 600 s suite timeout for two adapters
     $alim = [int]$iaMax.Groups[1].Value
@@ -708,6 +715,15 @@ $o
         if ($pa["$e@perOther"]) { $paBad += "$e declares PerOtherAdapterSeconds; its adapter runs do not work on the other adapters" }
         foreach ($n in $huWant[$e].Want.Keys) { if ([int]$pa["$e@$n"] -ne [int]$huWant[$e].Want[$n]) { $paBad += "$e with $n enumerated adapter(s) under the 300 s suite: $($pa["$e@$n"]) s, expected $($huWant[$e].Want[$n]) s" } }
     }
+    # Q 2026-12-09: --metadata-events, per TAS adapter the observed regular run + the reachable disable failure path, every TAS
+    # adapter (no inventory limit, like --hold): n x 1430 + n x (n - 1) x 35 s; unknown (-1) and 0 are one adapter; no fixed entry;
+    # a larger suite timeout is never lowered.  Other TAS modes keep their budgets (--hold at six adapters: 6 x 980 + 30 x 5 = 6030 s).
+    if ($pa['me@hasLimit']) { $paBad += 'test_tas_activate --metadata-events declares MaxAdapters; the test runs every TAS adapter the driver enumerates' }
+    if ($pa['me@fixed']) { $paBad += 'test_tas_activate --metadata-events has a fixed timeout entry besides its per-adapter budget' }
+    $mwant = [ordered]@{ '-1' = 1430; '0' = 1430; '1' = 1430; '2' = 2930; '6' = 9630; '8' = 13400; '16' = 31280 }
+    foreach ($n in $mwant.Keys) { if ([int]$pa["me@$n"] -ne [int]$mwant[$n]) { $paBad += "test_tas_activate --metadata-events with $n enumerated adapter(s) under the 600 s suite: $($pa["me@$n"]) s, expected $($mwant[$n]) s" } }
+    if ([int]$pa['me@suite9000'] -ne 9000) { $paBad += "test_tas_activate --metadata-events lowers a 9000 s suite timeout to $($pa['me@suite9000']) s" }
+    if ([int]$pa['hold@6'] -ne 6030) { $paBad += "test_tas_activate --hold with six adapters: $($pa['hold@6']) s, expected 6030 s (unchanged by --metadata-events)" }
     if ([int]$pa['gate@9'] -ne 1200) { $paBad += "test_hil_safety_gate.ps1 depends on the adapter count ($($pa['gate@9']) s)" }
     if ([int]$pa['other@9'] -ne 300) { $paBad += "an unlisted entry depends on the adapter count ($($pa['other@9']) s)" }
     $runnerText = [System.IO.File]::ReadAllText($RunCIPath)

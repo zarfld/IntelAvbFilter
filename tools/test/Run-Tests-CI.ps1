@@ -710,6 +710,20 @@ $HilTestTimeoutPerAdapter = [ordered]@{
     # rounded up), the margin of the entries above. No inventory limit, and no work on the other adapters. Observed: 82 s to 88 s for 3
     # adapters in the runs of 2026-12-03 (no recovery cycle and no bound reached)
     'test_tas_activate --phc-hold-control' = @{ Seconds = 1610 }
+    # --metadata-events (#357, #352; Q 2026-12-09 after HIL run 48060678136, Debug job 147457775670: six I226-V, ended by the 600 s
+    # suite timeout during adapter processing), per TAS adapter the observed regular run plus the reachable disable failure path,
+    # not the sum of every bound (that path, recovery in every case, is not covered: it ends in a runner TIMEOUT).  The seven cases
+    # META-001 .. -007 run one after another per TAS adapter (one run_adapter call each), the TAS adapters one after another.
+    # Regular: 189.7 s for all seven cases on one TAS adapter (logs/RunTests_Debug_20261126_093958, 0x125B, every owned NIC cycle
+    # returned, no setup recovery); + 30 % = 246.6 s, rounded up to 250 s.  Test-internal cleanup reserve: one setup recovery when
+    # the pre-state is not proved clean (120 s disable + 3 s + 60 s enable + 60 s return + 60 s link + 5 s settle = 308 s) and the
+    # disable failure path from the first case on: OPS_SETTLE_MS 30 s + DISABLE_BOUND_MS 120 s in its owned cleanup, then each of
+    # the six later cases either BLOCKED at once (an operation still open) or its setup recovery's disable bounded by 120 s and
+    # BLOCKED (the process does not end after a failed restoration) = 30 + 7 x 120 = 870 s.  250 + 308 + 870 = 1428 s -> 1430 s.
+    # Each regular case tries the other enumerated adapters as the wire observer (3.5 s each, + 30 %, rounded up: 5 s): 7 x 5 s =
+    # 35 s per other adapter.  No inventory limit (the test sizes its arrays by the driver's count and runs every TAS adapter):
+    # n x 1430 + n x (n - 1) x 35 s.  The runner's own time after a timeout (tree termination, post-test state check) is outside it.
+    'test_tas_activate --metadata-events' = @{ Seconds = 1430; PerOtherAdapterSeconds = 35 }
     # test_tas_query_clean, from its own bounds per TAS adapter: 7 s TX windows + 2 x 60 s socket bind + 120 s disable + 3 s +
     # 60 s enable + 60 s return + 60 s link + 5 s settle + 3.5 s TX after the cycle = 438.5 s; 560 s = + 27 %.
     # MaxAdapters = TAS_QUERY_CLEAN_MAX_ADAPTERS in tests/hardware/test_tas_query_clean.c, which also caps the TAS adapters it runs.

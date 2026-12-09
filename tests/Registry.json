@@ -7868,7 +7868,10 @@
           "executionPolicy": {
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 1430,
+              "PerOtherAdapterSeconds": 35
+            }
           },
           "informationalMemberships": [],
           "traceability": {
