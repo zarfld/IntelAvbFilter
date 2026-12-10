@@ -4,7 +4,7 @@
 # Reconciles, offline and from the sources:
 #   declared build targets (tests/Registry.json build definitions through tools/lib/AvbTestRegistry.ps1, the source
 #   Build-Tests.ps1 builds from; keyed by OUTPUT executable name - the runner resolves an entry to <testExeDir>\<entry>.exe)
-#   ->  runner registry / suite lists / coverage-gap tables (tools/test/Run-Tests-CI.ps1)
+#   ->  runner registry / suite lists / coverage-gap tables (tools/lib/AvbTestExecution.ps1, shared by both runners)
 #   ->  explicit classification of everything that is not a runner entry (artifact.classification in tests/Registry.json).
 # Categories for a non-runner artifact: Diagnostic (utility, justified), Supporting (names its consumer), Obsolete
 # (evidence required before removal).  Anything else is Unknown and FAILS - an artifact must never disappear silently.
@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
-$Runner    = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$Runner    = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # the runners' artifact resolution (shared executor, #486)
 $BuildTests = Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'
 
 $total = 0; $passed = 0; $failed = 0

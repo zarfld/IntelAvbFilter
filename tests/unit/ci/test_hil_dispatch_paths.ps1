@@ -585,7 +585,7 @@ tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' 
 # 019: the Run-Tests.ps1 frontend (Q decision 1 2026-10-29) resolves a typed program to its registered runner entry
 #      and suite, fails closed for anything unregistered, and its full run is Unit + both hardware suites
 #      (HardwareUnit, HardwareIntegration - the only ones, Q 2026-11-03).  Its own functions are loaded from its syntax tree and called offline (nothing executed
-#      besides them; the dispatch itself is Run-Tests-CI.ps1, covered by TEST-HILGATE).
+#      besides them; the dispatch itself is the shared executor tools/lib/AvbTestExecution.ps1 (#486), covered by TEST-HILGATE).
 $feBad = @()
 $fePath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
 $feAst = [System.Management.Automation.Language.Parser]::ParseFile($fePath, [ref]$null, [ref]$null)
@@ -624,11 +624,14 @@ if ($feText -match 'Read-Host') { $feBad += 'interactive prompt still present' }
 tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-closed-and-runs-every-suite' ($feBad.Count -eq 0) ($feBad -join '; ')
 
 # 025 (#473): a program selected without arguments stands for all its registered modes, each once, in every local route
-#      (Run-Tests.ps1 -TestExecutable and Run-Tests-CI.ps1 -Tests, the target of Run-Tests-Elevated.ps1 with and without -Suite);
+#      (Run-Tests.ps1 -TestExecutable and -Suite, the target of Run-Tests-Elevated.ps1 with and without -Suite, and the -Tests
+#      selection of the shared executor that Run-Tests.ps1 and Run-Tests-CI.ps1 load, #486);
 #      an explicit argument selects that mode only, an exact bare entry is run once, anything else fails closed.  The real
 #      functions and dispatch statements are taken from the syntax trees; the runner calls are recorded, nothing is executed.
 $mdBad = @()
-$ciTree = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
+# The selection statements live in the shared executor (#486); its run state is module script scope, so the extracted
+# statements are evaluated with '$script:' removed (local to the recording script block).
+$ciTree = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)
 $mdGroups = { param($r) if ($r.ContainsKey('Groups')) { @(foreach ($s in $r.Groups.Keys) { "$s=$(@($r.Groups[$s]) -join '|')" }) -join ';' } elseif ($r.Suite) { "$($r.Suite)=$($r.Entry)" } else { '' } }
 if ($feBad.Count -eq 0) {
     $want = @($feReg['HardwareIntegration'] | Where-Object { ($_ -split '\s+', 2)[0] -eq 'test_tas_activate' })
@@ -644,31 +647,40 @@ if ($feBad.Count -eq 0) {
     foreach ($k in $synCases.Keys) { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $k -Arguments '' -Registry $syn); if ($got -ne $synCases[$k]) { $mdBad += "synthetic $k -> '$got', expected '$($synCases[$k])'" } }
     $got = & $mdGroups (Resolve-AvbRunnerEntry -Name 'foo' -Arguments '--c' -Registry $syn); if ($got -ne '') { $mdBad += "unregistered explicit mode -> '$got'" }
     # the front end's own dispatch statement
-    $disp = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestExecutable' -and $x.Extent.Text -match 'Invoke-AvbDispatch' }, $true) | Select-Object -First 1
+    # The selection statement: -Suite S [-TestExecutable E], else -TestExecutable E, else -Quick, else the full run (#486).
+    $disp = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Suite' -and
+                                       @($x.Clauses | Where-Object { $_.Item1.Extent.Text -eq '$TestExecutable' }).Count -eq 1 -and $x.Extent.Text -match 'Invoke-AvbLocalRun' }, $true) | Select-Object -First 1
     if (-not $disp) { $mdBad += 'Run-Tests.ps1: no dispatch statement' }
     else {
-        $run = [scriptblock]::Create('param($TestExecutable, $TestArgs, $runnerRegistry, $ReportDir) $rec = New-Object System.Collections.ArrayList' + "`n" +
-            'function Invoke-AvbDispatch { param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir) [void]$rec.Add("$Suite=$($Entries -join ''|'')") }' + "`n" +
-            'function Add-AvbUnregistered([string]$Entry) { [void]$rec.Add("UNREGISTERED=$Entry") }' + "`n" + 'function Write-Step { }; function Write-Info { }' + "`n" +
-            'if ($TestExecutable) ' + $disp.Clauses[0].Item2.Extent.Text + "`n" + '$rec')
+        $run = [scriptblock]::Create('param($TestExecutable, $TestArgs, $runnerRegistry, $ReportDir, $Suite = '''', $ResultsJson = '''') $rec = New-Object System.Collections.ArrayList; $Quick = $false; $suiteOrder = @()' + "`n" +
+            'function Invoke-AvbLocalRun { param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir, [string]$ResultsDocument) [void]$rec.Add("$Suite=$($Entries -join ''|'')") }' + "`n" +
+            'function Add-AvbUnregistered([string]$Entry) { [void]$rec.Add("UNREGISTERED=$Entry") }' + "`n" + 'function Write-Step { }; function Write-Info { }; function Invoke-AvbStaticVerification { }' + "`n" +
+            $disp.Extent.Text + "`n" + '$rec')
         $o = @(& $run 'test_tas_activate.exe' '' $feReg 'C:\r') -join ';'
         if ($o -ne "HardwareIntegration=$($want -join '|')") { $mdBad += "front-end dispatch of the bare program: '$o'" }
         $o = @(& $run 'test_tas_activate.exe' '--hold' $feReg 'C:\r') -join ';'
         if ($o -ne 'HardwareIntegration=test_tas_activate --hold') { $mdBad += "front-end dispatch of --hold: '$o'" }
         $o = @(& $run 'not_a_registered_program.exe' '' $feReg 'C:\r') -join ';'
         if ($o -ne 'UNREGISTERED=not_a_registered_program') { $mdBad += "front-end dispatch of an unregistered program: '$o'" }
+        # -Suite: one run of that suite with the entry as given (the executor resolves it against the suite, cases below).
+        $o = @(& $run 'test_tas_activate.exe' '' $feReg 'C:\r' 'HardwareIntegration') -join ';'
+        if ($o -ne 'HardwareIntegration=test_tas_activate.exe') { $mdBad += "front-end -Suite dispatch of the bare program: '$o'" }
+        $o = @(& $run 'test_tas_activate.exe' '--hold' $feReg 'C:\r' 'HardwareIntegration') -join ';'
+        if ($o -ne 'HardwareIntegration=test_tas_activate.exe --hold') { $mdBad += "front-end -Suite dispatch of --hold: '$o'" }
+        $o = @(& $run '' '' $feReg 'C:\r' 'HardwareUnit') -join ';'
+        if ($o -ne 'HardwareUnit=') { $mdBad += "front-end -Suite dispatch without an entry: '$o'" }
     }
-    # Run-Tests-CI.ps1 -Suite S -Tests <program>: its own list resolution with its own tables
-    $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$TestList' }, $true) | Select-Object -First 1
+    # The executor's -Tests <program> list resolution with its own tables (Run-Tests.ps1 and Run-Tests-CI.ps1, #486)
+    $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$(script:)?TestList' }, $true) | Select-Object -First 1
     # The runner selects from tests/Registry.json through the shared reader (#486, ADR #552): that reader, then the runner's
     # own registry and selection statements and its safety table.
     $tables = @((". '{0}'" -f (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1').Replace("'", "''"))) + @(foreach ($n in 'RegistryRead', 'SuiteSelection', 'NonHardwareSuiteEntries', 'HilTestSafety') {
-        $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-        if ($a) { $a.Extent.Text } else { $mdBad += "Run-Tests-CI.ps1: table $n missing" } })
+        $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @("`$$n", "`$script:$n") }, $true) | Select-Object -First 1
+        if ($a) { $a.Extent.Text -replace '\$script:', '$' } else { $mdBad += "executor library: table $n missing" } })
     $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
-    if (-not $tl) { $mdBad += 'Run-Tests-CI.ps1: no -Tests resolution statement' }
+    if (-not $tl) { $mdBad += 'executor library: no -Tests resolution statement' }
     else {
-        $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($tables + $fnText + $tl.Extent.Text) -join "`n") + "`n" + '@($TestList)')
+        $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($tables + $fnText + ($tl.Extent.Text -replace '\$script:', '$')) -join "`n") + "`n" + '@($TestList)')
         $ciCases = @(
             @('HardwareIntegration', @('test_tas_activate'), ($want -join '|')),
             @('HardwareIntegration', @('test_tas_activate.exe'), ($want -join '|')),

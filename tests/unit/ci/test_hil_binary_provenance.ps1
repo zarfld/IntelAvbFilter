@@ -31,6 +31,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
 $RunCIPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$ExecLibPath = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # the executor of both runners (#486)
 $BuildPath = Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'
 
 $total = 0; $passed = 0; $failed = 0
@@ -47,7 +48,7 @@ New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 # ---------------------------------------------------------------------------------------------------------
 # Static (real repository)
 # ---------------------------------------------------------------------------------------------------------
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($ExecLibPath, [ref]$null, [ref]$null)   # the runners' code (#486)
 # Suite entries: tests/Registry.json through the shared reader and its suite selection (#486, ADR #552), per declared
 # suite (a derived suite such as All adds nothing); the documentation-only HardwareDependentTests set from the registry's
 # informationalMemberships, in its order (#486: the runner keeps no copy).
@@ -97,7 +98,7 @@ tc_check 'TEST-HILPROV-010-no-suite-entry-resolves-to-a-disabled-build-entry' ($
 # 011 (lists authoritative, Q 2026-10-22): the listed test_tsn_ioctl_handlers is classified (HILGATE-001) but never again
 # as ReadOnly/Init/Mutating:Target - #328 F23: as ReadOnly its stale binary issued SETUP_TAS/FP/PTM; the UM variant stays
 # Mutating.  No hazard hold (Q 2026-11-22): the runner keeps no hold table, so a listed entry is never held at dispatch.
-$hhLine = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1')), '(?m)^\s*\$(HilHazardHolds|Hold\d+\w*)\s*=')
+$hhLine = [regex]::Match([System.IO.File]::ReadAllText($RunCIPath) + [System.IO.File]::ReadAllText($ExecLibPath), '(?m)^\s*\$(script:)?(HilHazardHolds|Hold\d+\w*)\s*=')
 tc_check 'TEST-HILPROV-011-tsn-placeholder-never-readonly-class-no-hazard-hold-um-variant-stays-mutating' `
     (($registry.ContainsKey('test_tsn_ioctl_handlers') -and $registry['test_tsn_ioctl_handlers'] -notin @('ReadOnly', 'Init', 'Mutating:Target')) -and -not $hhLine.Success -and
      ($registry['test_tsn_ioctl_handlers_um'] -eq 'Mutating')) `
@@ -142,18 +143,20 @@ try {
 } catch { $fnMissing = $_.Exception.Message }
 tc_check 'TEST-HILPROV-019-provenance-functions-present' ($fnMissing -eq '') $fnMissing
 # 078 (#486, ADR #552): one provenance implementation for every entry point - tools/lib/ArtifactProvenance.ps1 defines the
-# five functions, Run-Tests-CI.ps1 dot-sources that library and defines none of them (static: syntax trees).
+# five functions; the executor of both runners (tools/lib/AvbTestExecution.ps1) dot-sources that library, and neither it
+# nor Run-Tests-CI.ps1 defines any of them (static: syntax trees).
 $provFns = @('Get-AvbManifestProp', 'Read-AvbBuildManifest', 'Get-AvbHilProvenanceDecision', 'Test-AvbHilNeedsProvenance', 'Get-AvbSourceIdentity')
 $provLib = Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1'
 $provLibDefs = if (Test-Path -LiteralPath $provLib) {
     @(([System.Management.Automation.Language.Parser]::ParseFile($provLib, [ref]$null, [ref]$null)).FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
 } else { @() }
-$provCiDefs = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $provFns -contains $x.Name }, $true) | ForEach-Object { $_.Name })
-$provCiDot = [regex]::IsMatch([System.IO.File]::ReadAllText($RunCIPath), "(?m)^\.\s*\(Join-Path \`$PSScriptRoot '\.\.\\lib\\ArtifactProvenance\.ps1'\)")
+$ciRunnerAst = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
+$provCiDefs = @(@($ast, $ciRunnerAst) | ForEach-Object { $_.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $provFns -contains $x.Name }, $true) } | ForEach-Object { $_.Name })
+$provCiDot = [regex]::IsMatch([System.IO.File]::ReadAllText($ExecLibPath), "(?m)^\.\s*\(Join-Path \`$PSScriptRoot 'ArtifactProvenance\.ps1'\)")
 $provLibMissing = @($provFns | Where-Object { $provLibDefs -notcontains $_ })
 tc_check 'TEST-HILPROV-078-provenance-functions-live-in-the-shared-library-and-nowhere-in-the-ci-runner' `
     ($provLibMissing.Count -eq 0 -and $provCiDefs.Count -eq 0 -and $provCiDot) `
-    ("missing in tools/lib/ArtifactProvenance.ps1: [{0}]; defined in Run-Tests-CI.ps1: [{1}]; runner dot-sources the library: {2}" -f ($provLibMissing -join ','), ($provCiDefs -join ','), $provCiDot)
+    ("missing in tools/lib/ArtifactProvenance.ps1: [{0}]; defined in the executor or Run-Tests-CI.ps1: [{1}]; executor dot-sources the library: {2}" -f ($provLibMissing -join ','), ($provCiDefs -join ','), $provCiDot)
 
 if ($fnMissing -eq '') {
     $U = Join-Path $Tmp 'unit'; New-Item -ItemType Directory -Path $U -Force | Out-Null
@@ -577,6 +580,7 @@ Copy-Item (Join-Path $RepoRoot 'tools\lib\TestVerdict.ps1') (Join-Path $Tree 'to
 Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $Tree 'tools\lib\NativeExit.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $Tree 'tools\lib\SourceDigest.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1') (Join-Path $Tree 'tools\lib\ArtifactProvenance.ps1')   # build provenance (Run-Tests-CI dot-sources it, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1') (Join-Path $Tree 'tools\lib\AvbTestExecution.ps1')   # the executor the runner loads (#486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $Tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $Tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (Run-Tests-CI dot-sources it)
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
@@ -698,7 +702,7 @@ function Show-Prov($r, [string]$Name) {
     return ("ran={0}; line={1}" -f (Get-RanCount $r $Name), $(if ($l.Count) { $l[0].Trim() } else { '<none>' }))
 }
 
-if ([System.IO.File]::ReadAllText($TreeRunner) -notmatch '\$env:AVB_TEST_SANDBOX\b') {
+if (([System.IO.File]::ReadAllText($TreeRunner) + [System.IO.File]::ReadAllText((Join-Path $Tree 'tools\lib\AvbTestExecution.ps1'))) -notmatch '\$env:AVB_TEST_SANDBOX\b') {   # runner + its executor (#486)
     tc_fail 'TEST-HILPROV-000-runner-sandbox-available' 'runner has no sandbox mode - behavioral cases NOT executed (they would open the real device)'
     Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total) -ForegroundColor Cyan
@@ -842,7 +846,7 @@ Write-Manifest $diagManifest
 # a sandbox run stays 'sandbox' whatever it requested, and its document records that provenance was not enforced.
 $ecErr = ''; $ec = @{}
 try {
-    . ([scriptblock]::Create((Get-FunctionText $RunCIPath @('Get-AvbEvidenceClass'))))
+    . ([scriptblock]::Create((Get-FunctionText $ExecLibPath @('Get-AvbEvidenceClass'))))
     $srcClean = @{ Mode = 'local'; Dirty = $false }; $srcDirty = @{ Mode = 'local'; Dirty = $true }
     $ec.diagClean = Get-AvbEvidenceClass -UnderGitHubActions $false -IsSandbox $false -LocalDiagnostic $true -Source $srcClean
     $ec.diagDirty = Get-AvbEvidenceClass -UnderGitHubActions $false -IsSandbox $false -LocalDiagnostic $true -Source $srcDirty
@@ -908,11 +912,12 @@ try {
     . ([scriptblock]::Create((Get-FunctionText (Join-Path $RepoRoot 'tools\test\Run-Tests-Elevated.ps1') @('ConvertTo-AvbPsLiteral', 'New-AvbElevatedCommand'))))
     foreach ($rj in '', 'C:\r\x.json') {
         $cmdE = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' `
-                    -Suite 'HardwareUnit' -ResultsJson $rj -LegacyScript 'C:\t\Run-Tests.ps1' -RunCiScript 'C:\t\Run-Tests-CI.ps1'
-        if ($cmdE -notmatch "& 'C:\\t\\Run-Tests-CI\.ps1' [^;]*-LocalDiagnostic") { $sBad += "Run-Tests-Elevated -Suite command lacks -LocalDiagnostic (ResultsJson '$rj'): $cmdE" }
+                    -Suite 'HardwareUnit' -ResultsJson $rj -RunTestsScript 'C:\t\Run-Tests.ps1'
+        # -Suite runs through Run-Tests.ps1 too (#486), whose every run requests LOCAL_DIAGNOSTIC (checked below)
+        if ($cmdE -notmatch "& 'C:\\t\\Run-Tests\.ps1' [^;]*-Suite HardwareUnit" -or $cmdE -match 'Run-Tests-CI') { $sBad += "Run-Tests-Elevated -Suite command does not run Run-Tests.ps1 (ResultsJson '$rj'): $cmdE" }
     }
 } catch { $sBad += "Run-Tests-Elevated functions: $($_.Exception.Message)" }
-if ($rtTxt -notmatch '\$ciArgs = @\{[^}]*LocalDiagnostic = \$true') { $sBad += 'Run-Tests.ps1 Invoke-AvbDispatch does not pass -LocalDiagnostic' }
+if ($rtTxt -notmatch '\$options = @\{[^}]*LocalDiagnostic = \$true') { $sBad += 'Run-Tests.ps1 Invoke-AvbLocalRun does not request LocalDiagnostic' }
 if ($lsTxt -notmatch '& \$RunCI -Suite \$Suite -Configuration \$Configuration -ResultsJson \$json -PriorResultsDir \$ReportDir -LocalDiagnostic') { $sBad += 'LocalSuites does not pass -LocalDiagnostic' }
 foreach ($wf in @(Get-ChildItem (Join-Path $RepoRoot '.github\workflows') -Filter '*.yml')) {
     if ([System.IO.File]::ReadAllText($wf.FullName) -match 'LocalDiagnostic') { $sBad += "workflow $($wf.Name) mentions LocalDiagnostic" }

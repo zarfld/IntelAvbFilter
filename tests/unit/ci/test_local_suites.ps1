@@ -10,10 +10,20 @@
 #   - TIMEOUT / INFRA / CLEANUP / state halt stop the run;
 #   - reproduction: operator-confirmed, this configuration only (its driver is installed), executed ReadOnly failures
 #     without a target, deduplicated across suites;
-#   - Run-Tests-Elevated -Suite routes through Run-Tests-CI.ps1 (all gates); a DbgView capture that cannot be confirmed
+#   - Run-Tests-Elevated runs every selection through Run-Tests.ps1 and the shared executor (all gates; never the CI entry
+#     point Run-Tests-CI.ps1) and waits for its end unless -TimeoutSeconds is given; a DbgView capture that cannot be confirmed
 #     (process alive + log created) prevents the test; a capture is never claimed without a log.
 # Functions are extracted by AST from the real scripts; the DbgView checks use a harmless sleeping powershell.exe
 # process and temporary files - DebugView itself is never started.
+#
+# Modes (Q 2026-12-10, #486):
+#   default       every automatable case, also from an unelevated shell: the scheduled Unit entry of tests/Registry.json.
+#   -Acceptance   additionally TEST-LOCALSUITES-041, the real entry points Run-Tests-Elevated.ps1 -> Run-Tests.ps1 in a
+#                 fixture without Run-Tests-CI.ps1 (Run-Tests.ps1 requires Administrator); its verdict comes from the
+#                 operator's elevated run.  OPEN (#486): tests/Registry.json has no entry for this mode - the registry
+#                 checker admits only 'ps1:<script>' for a script program and the executor's safety gate counts only
+#                 scheduled memberships outside the Hardware* suites - so no Run-Tests-Elevated.ps1 call reaches it yet.
+param([switch]$Acceptance)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -48,7 +58,8 @@ try {
     . (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1')
     Import-Functions $LocalPath @('Read-AvbSuiteResults', 'Get-AvbFailureInventory', 'Get-AvbStopReason', 'Get-AvbReproductionQueue', 'Format-AvbStepResult', 'Get-AvbSafetyHalt', 'Get-AvbCleanupIncidentSummary',
                                   'Read-AvbTimedChoice', 'New-AvbUntrustedSuiteRow')
-    Import-Functions $ElevPath @('ConvertTo-AvbPsLiteral', 'Get-AvbElevatedAuthorization', 'New-AvbElevatedCommand', 'Wait-AvbDbgViewStarted', 'Get-AvbDbgViewCaptureResult')
+    Import-Functions $ElevPath @('ConvertTo-AvbPsLiteral', 'Get-AvbElevatedAuthorization', 'New-AvbElevatedCommand', 'Wait-AvbDbgViewStarted', 'Get-AvbDbgViewCaptureResult',
+                                 'Wait-AvbElevatedChild')
 } catch { $missing = $_.Exception.Message }
 tc_check 'TEST-LOCALSUITES-000-decision-functions-present' ($missing -eq '') $missing
 if ($missing) { Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue; Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total); exit 1 }
@@ -263,19 +274,19 @@ tc_check 'TEST-LOCALSUITES-012-never-reboots-or-retries-installation' `
 
 # --- Run-Tests-Elevated: the operator's Unsafe authorization survives the relaunch -------------------------------
 # Start-Process -Verb RunAs builds a new environment, so the runner's safety gate never saw a variable set by the operator
-# and every Unsafe entry stayed BLOCKED(SAFETY).  The wrapper only carries the value; the gate in Run-Tests-CI.ps1 decides.
+# and every Unsafe entry stayed BLOCKED(SAFETY).  The wrapper only carries the value; the gate of the shared executor decides.
 $authIssues = @()
 try {
     $fwTmp = Join-Path $env:TEMP ("avb_elev_auth_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $fwTmp -Force | Out-Null
     $fakeCi = Join-Path $fwTmp 'fake-ci.ps1'; $seen = Join-Path $fwTmp 'seen.txt'
     Set-Content -LiteralPath $fakeCi -Encoding ASCII -Value @"
-param([string]`$Suite, [string]`$Configuration, [string[]]`$Tests, [string]`$ResultsJson, [switch]`$LocalDiagnostic)
+param([string]`$Configuration, [string]`$Suite, [string]`$TestExecutable, [string]`$TestArgs, [string]`$ResultsJson, [string]`$PriorResultsDir, [switch]`$Full, [switch]`$CollectLogs)
 Set-Content -LiteralPath '$seen' -Value "[`$env:AVB_HIL_AUTHORIZE_UNSAFE]" -Encoding ASCII
 `$global:LASTEXITCODE = 0
 "@
     $fwArgs = @{ Configuration = 'Debug'; TestName = 'test_x'; TestArgs = ''; TestExecutable = ''; Full = $false; LogFile = ''; Suite = 'HardwareIntegration'
-                 ResultsJson = ''; LegacyScript = 'C:\t\Run-Tests.ps1'; RunCiScript = $fakeCi }
+                 ResultsJson = ''; RunTestsScript = $fakeCi }
     foreach ($case in @(@{ Value = "test_o'x"; Want = "[test_o'x]" }, @{ Value = ''; Want = '[]' })) {
         $cmdA = New-AvbElevatedCommand @fwArgs -AuthorizeUnsafe $case.Value
         $parseErr = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($cmdA, [ref]$null, [ref]$parseErr)
@@ -320,14 +331,16 @@ tc_check 'TEST-LOCALSUITES-032-STATIC-the-wrapper-passes-the-computed-authorizat
     'Run-Tests-Elevated.ps1 does not pass $authorizeUnsafe to New-AvbElevatedCommand'
 
 # --- Run-Tests-Elevated: routing and DbgView capture --------------------------------------------------------
+# #486 (Q 2026-12-10): every selection - also -Suite - runs through Run-Tests.ps1 (the local executor); the CI entry point
+# Run-Tests-CI.ps1 is never named in the elevated command.
 $cmdS = New-AvbElevatedCommand -Configuration 'Debug' -TestName "test_x --case TC-O'1" -TestArgs '' -TestExecutable '' -Full $false -LogFile 'C:\l\t.log' `
-            -Suite 'HardwareUnit' -ResultsJson 'C:\r\x.json' -LegacyScript 'C:\t\Run-Tests.ps1' -RunCiScript 'C:\t\Run-Tests-CI.ps1'
+            -Suite 'HardwareUnit' -ResultsJson 'C:\r\x.json' -RunTestsScript 'C:\t\Run-Tests.ps1'
 $cmdL = New-AvbElevatedCommand -Configuration 'Release' -TestName 'test_y' -TestArgs '--fast' -TestExecutable '' -Full $false -LogFile '' `
-            -Suite '' -ResultsJson '' -LegacyScript 'C:\t\Run-Tests.ps1' -RunCiScript 'C:\t\Run-Tests-CI.ps1'
+            -Suite '' -ResultsJson '' -RunTestsScript 'C:\t\Run-Tests.ps1'
 $psErr = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($cmdS, [ref]$null, [ref]$psErr)
-tc_check 'TEST-LOCALSUITES-013-suite-reproduction-runs-through-run-tests-ci-with-results-json' `
-    (($cmdS -match [regex]::Escape("& 'C:\t\Run-Tests-CI.ps1' -Suite HardwareUnit -Configuration Debug -Tests @('test_x --case TC-O''1') -ResultsJson 'C:\r\x.json'")) -and
-     ($cmdS -notmatch 'Run-Tests\.ps1') -and ($psErr.Count -eq 0) -and ($cmdS -match 'if \(\$null -eq \$_innerCode\) \{ \$_innerCode = 1 \}') -and
+tc_check 'TEST-LOCALSUITES-013-suite-reproduction-runs-through-run-tests-with-results-json' `
+    (($cmdS -match [regex]::Escape("& 'C:\t\Run-Tests.ps1' -Configuration Debug -Suite HardwareUnit -TestExecutable 'test_x --case TC-O''1' -ResultsJson 'C:\r\x.json'")) -and
+     ($cmdS -notmatch 'Run-Tests-CI') -and ($psErr.Count -eq 0) -and ($cmdS -match 'if \(\$null -eq \$_innerCode\) \{ \$_innerCode = 1 \}') -and
      ($cmdL -match [regex]::Escape("& 'C:\t\Run-Tests.ps1' -Configuration Release -TestExecutable 'test_y.exe' -TestArgs '--fast'"))) "suite: $cmdS | legacy: $cmdL"
 
 $logMissing = Join-Path $Tmp 'never.log'; $logPresent = Join-Path $Tmp 'present.log'; $logEmpty = Join-Path $Tmp 'empty.log'
@@ -380,121 +393,181 @@ if ($lsTxt -notmatch '\$BuildFailures\.Count -gt 0') { $tbBad += 'build failures
 if ($lsTxt -notmatch 'Get-AvbTestBuildFailures \$cfg\.testBuild \$man') { $tbBad += 'the Build-Tests step does not use Get-AvbTestBuildFailures' }
 tc_check 'TEST-LOCALSUITES-021-failed-test-build-continues-the-matrix-and-stays-nonpassing' ($tbBad.Count -eq 0) ($tbBad -join ' ### ')
 
-# --- 024: Run-Tests-Elevated -Suite without -TestName runs the WHOLE registered suite through Run-Tests-CI.ps1
+# --- 024: Run-Tests-Elevated -Suite without -TestName runs the WHOLE registered suite through Run-Tests.ps1 (#486)
 #     (elevated; the DbgView handling around the child is unchanged) and carries earlier halts (-PriorResultsDir) ---
 $cmdW = $null; $wErr = ''
 try {
     $cmdW = New-AvbElevatedCommand -Configuration 'Release' -TestName '' -TestArgs '' -TestExecutable '' -Full $false -LogFile 'C:\l\s.log' `
-                -Suite 'HardwareIntegration' -ResultsJson 'C:\r\w.json' -PriorResultsDir 'C:\r' -LegacyScript 'C:\t\Run-Tests.ps1' -RunCiScript 'C:\t\Run-Tests-CI.ps1'
+                -Suite 'HardwareIntegration' -ResultsJson 'C:\r\w.json' -PriorResultsDir 'C:\r' -RunTestsScript 'C:\t\Run-Tests.ps1'
 } catch { $wErr = $_.Exception.Message }
 $wPsErr = $null; if ($cmdW) { [void][System.Management.Automation.Language.Parser]::ParseInput($cmdW, [ref]$null, [ref]$wPsErr) }
 $elSrc = [System.IO.File]::ReadAllText($ElevPath)
-tc_check 'TEST-LOCALSUITES-024-elevated-whole-suite-runs-every-registered-entry-through-run-tests-ci-with-prior-halts' `
-    (($null -ne $cmdW) -and ($cmdW -match [regex]::Escape("& 'C:\t\Run-Tests-CI.ps1' -Suite HardwareIntegration -Configuration Release -ResultsJson 'C:\r\w.json' -PriorResultsDir 'C:\r' -LocalDiagnostic")) -and
-     ($cmdW -notmatch ' -Tests ') -and ($cmdW -notmatch 'Run-Tests\.ps1') -and (@($wPsErr).Count -eq 0) -and ($elSrc -notmatch '-Suite requires -TestName')) `
+tc_check 'TEST-LOCALSUITES-024-elevated-whole-suite-runs-every-registered-entry-through-run-tests-with-prior-halts' `
+    (($null -ne $cmdW) -and ($cmdW -match [regex]::Escape("& 'C:\t\Run-Tests.ps1' -Configuration Release -Suite HardwareIntegration -ResultsJson 'C:\r\w.json' -PriorResultsDir 'C:\r';")) -and
+     ($cmdW -notmatch ' -TestExecutable ') -and ($cmdW -notmatch 'Run-Tests-CI') -and (@($wPsErr).Count -eq 0) -and ($elSrc -notmatch '-Suite requires -TestName')) `
     $(if ($wErr) { "error: $wErr" } else { "cmd: $cmdW" })
 
-# --- 036 (#480): the default outer deadline of the elevated child covers the budget of what it runs --------------------
-# Expected values are written out from the documented per-adapter budgets (n x 980 + n x (n-1) x 5 s and 1960 / 10 s) and the
-# HardwareIntegration suite default of 600 s (four bare entries: --phc-hold-control, --metadata-events, since #379
-# --failure-retrieval and since #460 --success-retrieval), plus the wrapper's own 300 s and 60 s per item.  Nothing is executed.
-# --metadata-events has its own per-adapter budget since Q 2026-12-09 (n x 1430 + n x (n-1) x 35 s); the two retrieval modes
-# keep the flat 600 s.
+# --- 036 (Q 2026-12-10): no deadline unless -TimeoutSeconds is given; a given value > 0 is ONE deadline for the whole call --
+# The wrapper waits for the end of Run-Tests.ps1: no registry budget, no computed deadline and no report from the child ends a
+# local run (the operator can still abort it).  Only an explicitly given -TimeoutSeconds > 0 bounds the call: one deadline,
+# counted from the start of the wait and never restarted when the run moves on to its next test; on expiry the existing
+# timeout path terminates and verifies the child's process tree (Stop-AvbProcessTree), reports TIMEOUT and still stops and
+# evaluates a requested DbgView capture.  The deadline statement comes from the wrapper's syntax tree and is evaluated with and
+# without the parameter; the wait itself runs against real child processes (no elevation, no driver).
 $dlBad = @()
-try { Import-Functions $ElevPath @('Get-AvbElevatedBudget', 'Resolve-AvbElevatedDeadline', 'Get-AvbFilterAdapterBound') } catch { $dlBad += $_.Exception.Message }
-if ($dlBad.Count -eq 0) {
-    $dlCi = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'; $dlFe = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
-    $bud = { param([string]$Name, [string]$TArgs, [int]$N, [string]$S = '', [bool]$F = $false) Get-AvbElevatedBudget -RunCiScript $dlCi -FrontEndScript $dlFe -Suite $S -TestName $Name -TestArgs $TArgs -Full $F -AdapterCount $N }
-    $hold = { param([int]$n) $m = [Math]::Max(1, $n); 980 * $m + 5 * $m * ($m - 1) }
-    $meta = { param([int]$n) $m = [Math]::Max(1, $n); 1430 * $m + 35 * $m * ($m - 1) }
-    foreach ($n in -1, 0, 1, 3, 9) {
-        $b = & $bud 'test_tas_activate' '--hold' $n $(if ($n -eq 3) { '' } else { 'HardwareIntegration' }); if ($b.Seconds -ne (& $hold $n) + 360) { $dlBad += "--hold with $n adapter(s): $($b.Seconds) s, expected $((& $hold $n) + 360) s" }
-        # #505 (PR #546 review r4791256362): --phc-hold-control has 1610 s per PHC adapter; Q 2026-12-09: --metadata-events its own
-        # per-adapter budget, so two entries keep the flat 600 s
-        $all = 3 * (& $hold $n) + 2 * (& $hold $n) + 2 * 600 + (& $meta $n) + 1610 * [Math]::Max(1, $n) + 8 * 60 + 300
-        foreach ($s in $(if ($n -eq 3) { '', 'HardwareIntegration' } else { 'HardwareIntegration' })) {
-            $b = & $bud 'test_tas_activate' '' $n $s
-            if ($b.Seconds -ne $all -or @($b.Entries).Count -ne 8) { $dlBad += "bare program (suite '$s') with $n adapter(s): $($b.Seconds) s for $(@($b.Entries).Count) entries, expected $all s for 8" }
-        }
+$elA = [System.Management.Automation.Language.Parser]::ParseFile($ElevPath, [ref]$null, [ref]$null)
+$tp = @($elA.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'TimeoutSeconds' })
+if ($tp.Count -ne 1 -or $tp[0].StaticType -ne [int] -or "$($tp[0].DefaultValue)" -ne '0') { $dlBad += "TimeoutSeconds parameter: $(if ($tp.Count) { $tp[0].Extent.Text } else { 'missing' })" }
+$dlAsg = @($elA.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq '$deadlineSeconds' })
+if ($dlAsg.Count -ne 1) { $dlBad += "expected one top-level `$deadlineSeconds statement, found $($dlAsg.Count)" }
+else {
+    $dlTxt = $dlAsg[0].Right.Extent.Text
+    if ($dlTxt -notmatch '\$PSBoundParameters\.ContainsKey\(''TimeoutSeconds''\)') { $dlBad += "the deadline does not distinguish a given -TimeoutSeconds: $dlTxt" }
+    $dlEval = [scriptblock]::Create('param($Bound, $TimeoutSeconds) $d = ' + ($dlTxt -replace '\$PSBoundParameters\b', '$Bound') + "`n" + '$d')
+    foreach ($c in @(@('not given', @{}, 0, 0), @('given 0', @{ TimeoutSeconds = 0 }, 0, 0), @('given -5', @{ TimeoutSeconds = -5 }, -5, 0),
+                     @('given 4', @{ TimeoutSeconds = 4 }, 4, 4), @('given 21600 (FullSuite)', @{ TimeoutSeconds = 21600 }, 21600, 21600))) {
+        $got = & $dlEval $c[1] $c[2]
+        if ([long]$got -ne $c[3]) { $dlBad += "$($c[0]): deadline $got s, expected $($c[3]) s" }
     }
-    # #505 (PR #546 review r4791256362): the mode's own registration, 1610 s per PHC adapter, plus the wrapper's 300 s and 60 s per item
-    $b = & $bud 'test_tas_activate.exe' '--phc-hold-control' 3; if ($b.Seconds -ne 3 * 1610 + 360) { $dlBad += "--phc-hold-control: $($b.Seconds) s, expected $(3 * 1610 + 360) s" }
-    $b = & $bud 'test_x_not_registered' '' 3; if ($b.Seconds -ne 960 -or -not $b.Note) { $dlBad += "unregistered name: $($b.Seconds) s, note '$($b.Note)'" }
-    $b = & $bud 'Test-DebugLevelVerbosity.ps1' '' 3; if (@($b.Entries).Count -ne 1 -or $b.Seconds -lt 960) { $dlBad += "registered script: $($b.Seconds) s for $(@($b.Entries) -join '|')" }
-    $hi = & $bud '' '' 3 'HardwareIntegration'; $hu = & $bud '' '' 3 'HardwareUnit'; $full = & $bud '' '' 3 '' $true
-    if (@($hu.Entries).Count -lt 50 -or $hu.Seconds -le 1800 -or @($hi.Entries).Count -lt 40 -or $hi.Seconds -le 1800) { $dlBad += "suite budgets: HardwareUnit $($hu.Seconds) s / $(@($hu.Entries).Count), HardwareIntegration $($hi.Seconds) s / $(@($hi.Entries).Count)" }
-    if ($full.Seconds -le $hi.Seconds + $hu.Seconds - 300) { $dlBad += "full run $($full.Seconds) s does not cover its suites ($($hu.Seconds) + $($hi.Seconds) s)" }
-    if ((& $bud '' '' 9 'HardwareIntegration').Seconds -le $hi.Seconds) { $dlBad += 'the suite budget does not scale with the adapters' }
-    # below, at and above the former fixed default; explicit values keep their meaning and never shrink silently
-    $at = @{ Seconds = 1800; Entries = @('x'); Note = '' }; $above = @{ Seconds = 16050; Entries = @('x'); Note = '' }; $below = @{ Seconds = 960; Entries = @('x'); Note = '' }
-    foreach ($c in @(@($at, 0, 1800, $false), @($above, 0, 16050, $false), @($below, 0, 960, $false), @($above, 1200, 1200, $true), @($above, 16050, 16050, $false), @($above, 20000, 20000, $false), @($below, 959, 959, $true))) {
-        $r = Resolve-AvbElevatedDeadline -Requested $c[1] -Budget $c[0]
-        if ($r.Seconds -ne $c[2] -or [bool]$r.Warning -ne $c[3] -or ($c[3] -and ($r.Warning -notmatch [string]$c[1] -or $r.Warning -notmatch [string]$c[0].Seconds))) { $dlBad += "requested $($c[1]) for budget $($c[0].Seconds): $($r.Seconds) s, warning '$($r.Warning)'" }
-    }
-    $unk = & $bud 'test_tas_activate' '--hold' -1 'HardwareIntegration'; if (-not $unk.Note) { $dlBad += 'an unknown adapter count is not reported' }
-    $n0 = Get-AvbFilterAdapterBound; if ($n0 -isnot [int] -or $n0 -lt -1) { $dlBad += "adapter bound '$n0'" }
-    # STATIC: the script itself uses the computed deadline, keeps the verified tree termination, and records both values.
-    $elA = [System.Management.Automation.Language.Parser]::ParseFile($ElevPath, [ref]$null, [ref]$null)
-    $tp = @($elA.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'TimeoutSeconds' })
-    if ($tp.Count -ne 1 -or $tp[0].DefaultValue.Extent.Text -ne '0') { $dlBad += "TimeoutSeconds default '$($tp[0].DefaultValue)'" }
-    $elT = [System.IO.File]::ReadAllText($ElevPath)
-    if ($elT -notmatch 'Wait-AvbElevatedChild -Process \$childProc -Deadline \$deadline -Requested \$TimeoutSeconds') { $dlBad += 'the child is not waited for with the resolved deadline' }
-    if ($elT -notmatch 'Stop-AvbProcessTree -Process \$childProc') { $dlBad += 'the timed-out tree is no longer terminated and verified' }
-    foreach ($f in 'timeoutSeconds', 'timeoutBudgetSeconds') { if ($elT -notmatch "\b$f\s*=") { $dlBad += "capture record lacks $f" } }
 }
-tc_check 'TEST-LOCALSUITES-036-the-default-elevated-deadline-covers-the-budget-of-what-it-runs' ($dlBad.Count -eq 0) ($dlBad -join ' ### ')
+# STATIC: exactly one wait, with that value; the existing timeout path and capture record stay; nothing computes a budget.
+$elT = [System.IO.File]::ReadAllText($ElevPath)
+if ([regex]::Matches($elT, 'Wait-AvbElevatedChild -Process').Count -ne 1 -or $elT -notmatch 'Wait-AvbElevatedChild -Process \$childProc -DeadlineSeconds \$deadlineSeconds\r?\n') { $dlBad += 'the child is not waited for exactly once with $deadlineSeconds' }
+if ($elT -notmatch 'Stop-AvbProcessTree -Process \$childProc') { $dlBad += 'the timed-out tree is no longer terminated and verified' }
+foreach ($f in 'deadline', 'timeoutSeconds', 'terminationVerified') { if ($elT -notmatch "\b$f\s*=") { $dlBad += "capture record lacks $f" } }
+$dlGone = @('Get-AvbElevatedBudget', 'Resolve-AvbElevatedDeadline', 'Update-AvbElevatedDeadline', 'Read-AvbObservedInventory', 'Get-AvbFilterAdapterBound', 'AVB_ELEVATED_INVENTORY_FILE') | Where-Object { $elT -match [regex]::Escape($_) }
+if (@($dlGone).Count) { $dlBad += "budget or deadline computation still present: $(@($dlGone) -join ', ')" }
+if (-not (Get-Command Wait-AvbElevatedChild -ErrorAction SilentlyContinue)) { $dlBad += 'Wait-AvbElevatedChild missing' }
+else {
+    $psExe = (Get-Command powershell.exe).Source
+    # (a) not given: a child running 3 s ends on its own, its exit code intact
+    $p = Start-Process $psExe -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 3; exit 7' -PassThru -WindowStyle Hidden; $null = $p.Handle
+    $sw = [System.Diagnostics.Stopwatch]::StartNew(); $w = Wait-AvbElevatedChild -Process $p -DeadlineSeconds 0; $el = $sw.Elapsed.TotalSeconds
+    if (-not $w.Exited -or $p.ExitCode -ne 7 -or $el -lt 2.5) { $dlBad += "no deadline: exited=$($w.Exited) exit=$($p.ExitCode) after $([Math]::Round($el, 1)) s" }
+    # (b) given 4 s: the child runs two 'tests' one after the other (2 s, then 20 s); the one deadline ends the call during the
+    # second (a deadline restarted at the second test would end it 2 s or more later), then the existing timeout path.
+    $p = Start-Process $psExe -ArgumentList '-NoProfile', '-Command', "& '$psExe' -NoProfile -Command 'Start-Sleep -Seconds 2'; & '$psExe' -NoProfile -Command 'Start-Sleep -Seconds 20'; exit 0" -PassThru -WindowStyle Hidden; $null = $p.Handle
+    $sw = [System.Diagnostics.Stopwatch]::StartNew(); $w = Wait-AvbElevatedChild -Process $p -DeadlineSeconds 4; $el = $sw.Elapsed.TotalSeconds
+    $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.ProcessId })
+    $term = Stop-AvbProcessTree -Process $p
+    $alive = @($kids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+    if ($w.Exited -or $el -lt 3.9 -or $el -ge 6) { $dlBad += "deadline 4 s: exited=$($w.Exited) after $([Math]::Round($el, 1)) s (one deadline for the call)" }
+    if (-not $term.Ok -or -not $p.HasExited -or $kids.Count -lt 1 -or $alive.Count -gt 0) { $dlBad += "timeout path: termination '$($term.Detail)', root exited $($p.HasExited), child processes $($kids.Count), still alive $($alive.Count)" }
+}
+tc_check 'TEST-LOCALSUITES-036-the-wrapper-waits-for-run-tests-and-only-a-given-timeout-is-one-deadline-for-the-call' ($dlBad.Count -eq 0) ($dlBad -join ' ### ')
 
-# --- 037 (#480, PR #518 review): parent count unknown, the elevated runner enumerates three adapters ---------------------
-# The runner reports the count it budgets with (real function of Run-Tests-CI.ps1); the wrapper reconciles its DEFAULT deadline
-# with it while it waits.  Explicit deadlines, a smaller count or an unreadable report change nothing.  Real child processes; no
-# elevation, no driver.
-$rcBad = @()
-try { Import-Functions $ElevPath @('Get-AvbElevatedBudget', 'Resolve-AvbElevatedDeadline', 'Read-AvbObservedInventory', 'Update-AvbElevatedDeadline', 'Wait-AvbElevatedChild') } catch { $rcBad += $_.Exception.Message }
-try { Import-Functions (Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1') @('Write-AvbObservedInventory') } catch { $rcBad += $_.Exception.Message }
-if ($rcBad.Count -eq 0) {
-    $rcBudget = { param([int]$n) Get-AvbElevatedBudget -RunCiScript (Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1') -FrontEndScript (Join-Path $RepoRoot 'tools\test\Run-Tests.ps1') -Suite 'HardwareIntegration' -TestName 'test_tas_activate' -TestArgs '--hold' -AdapterCount $n }
-    $inv = Join-Path $Tmp 'inventory.txt'
-    $b0 = & $rcBudget -1
-    $d0 = Resolve-AvbElevatedDeadline -Requested 0 -Budget $b0
-    # the review's case: outside unknown, inside three (inner allowance 2970 s)
-    Write-AvbObservedInventory -Path $inv -AdapterCount 3
-    $d1 = Update-AvbElevatedDeadline -Deadline $d0 -Requested 0 -BudgetedCount -1 -Observed (Read-AvbObservedInventory $inv) -BudgetFor $rcBudget
-    if ($d1.Deadline.Seconds -lt 2970 + 360 -or $d1.BudgetedCount -ne 3) { $rcBad += "unknown outside, three inside: deadline $($d1.Deadline.Seconds) s for $($d1.BudgetedCount) adapter(s), the runner allows 2970 s" }
-    # fewer bindings than enumerated adapters (count known, too small)
-    $d2 = Update-AvbElevatedDeadline -Deadline (Resolve-AvbElevatedDeadline -Requested 0 -Budget (& $rcBudget 2)) -Requested 0 -BudgetedCount 2 -Observed 9 -BudgetFor $rcBudget
-    if ($d2.Deadline.Seconds -ne 980 * 9 + 5 * 72 + 360) { $rcBad += "two outside, nine inside: $($d2.Deadline.Seconds) s" }
-    foreach ($c in @(@(3, 1), @(3, 3), @(3, -1), @(3, 0))) {
-        $k = Resolve-AvbElevatedDeadline -Requested 0 -Budget (& $rcBudget $c[0])
-        $u = Update-AvbElevatedDeadline -Deadline $k -Requested 0 -BudgetedCount $c[0] -Observed $c[1] -BudgetFor $rcBudget
-        if ($u.Deadline.Seconds -ne $k.Seconds -or $u.BudgetedCount -ne $c[0]) { $rcBad += "budgeted $($c[0]), observed $($c[1]): the deadline changed to $($u.Deadline.Seconds) s" }
+# --- 037 (Q 2026-12-10): a registry budget never ends a local run; no budget is reported to the wrapper -------------------
+# Run-Tests.ps1 requests WaitForProcessEnd from the shared executor: an item's registry budget is reported, not enforced, and
+# the test process gets no time limit ([double]::PositiveInfinity, TEST-NATIVE-EXIT-028).  The CI entry point keeps its timeout
+# policy (it never requests WaitForProcessEnd).  Behaviour: the real executor in an isolated fixture WITHOUT Run-Tests-CI.ps1
+# (New-AvbFxTree, shared with 041): a harmless script of a suite declared only there with a 2 s default runs 6 s and writes its
+# completion marker right before its regular end.  With the local request it reaches the marker, PASSED, exit 0; with the
+# executor's CI policy the same budget ends it as FAILED(TIMEOUT) before the marker (the budget is real).
+function New-AvbFxTree([string]$Name) {
+    $t = Join-Path $Tmp $Name
+    foreach ($d in 'tools\test', 'tools\lib', 'tests\fx', 'src', 'include', 'logs', 'build\tools\avb_test\x64\Debug', '.github\skills\DbgView') { New-Item -ItemType Directory -Path (Join-Path $t $d) -Force | Out-Null }
+    foreach ($f in 'Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $t "tools\test\$f") }
+    Get-ChildItem (Join-Path $RepoRoot 'tools\lib') -Filter '*.ps1' | Where-Object { $_.Name -ne 'Lib-AvbLifecycle.ps1' } | ForEach-Object { Copy-Item $_.FullName (Join-Path $t "tools\lib\$($_.Name)") }
+    # The lifecycle snapshot queries the installed driver; the fixture has none to observe.
+    "function Get-AvbLifecycleSnapshot { return `$null }`r`nfunction Write-LifecycleDiff { param(`$Before, `$After, `$Label) return `$false }" | Set-Content (Join-Path $t 'tools\lib\Lib-AvbLifecycle.ps1') -Encoding UTF8
+    Copy-Item (Join-Path $RepoRoot 'src\avb_integration_fixed.c') (Join-Path $t 'src\avb_integration_fixed.c')
+    Copy-Item (Join-Path $RepoRoot 'include\intel_pci_ids.h') (Join-Path $t 'include\intel_pci_ids.h')
+    # Harmless tests.  Each start appends one line to tests\fx\order.log with the argument vector it received.
+    # fx_args.ps1 (no param block: $args is the vector as received); fx_argv.exe (a console program built here);
+    # fx_long.ps1: START, its work, then the completion marker immediately before its regular end (fx-long.log).
+    @('Add-Content -LiteralPath (Join-Path $PSScriptRoot ''order.log'') -Value (''SCRIPT '' + ((@($args) | ForEach-Object { "[$_]" }) -join ''|''))',
+      'Write-Host ''  [PASS] TEST-FX-ARGS-001: arguments received''', 'exit 0') | Set-Content (Join-Path $t 'tests\fx\fx_args.ps1') -Encoding UTF8
+    @('param([string]$Label, [int]$Seconds = 6)', '$log = Join-Path $PSScriptRoot ''fx-long.log''',
+      'Add-Content -LiteralPath (Join-Path $PSScriptRoot ''order.log'') -Value "LONG [$Label]"',
+      'Add-Content -LiteralPath $log -Value ("START [{0}] {1}" -f $Label, (Get-Date).ToUniversalTime().ToString(''o''))', 'Write-Host "FX-LONG-START [$Label]"',
+      'Start-Sleep -Seconds $Seconds',
+      'Write-Host ''  [PASS] TEST-FX-LONG-001: ran to its own end''', 'Write-Host "FX-LONG-END [$Label]"',
+      'Add-Content -LiteralPath $log -Value ("END [{0}] {1}" -f $Label, (Get-Date).ToUniversalTime().ToString(''o''))', 'exit 0') |
+        Set-Content (Join-Path $t 'tests\fx\fx_long.ps1') -Encoding UTF8
+    $cs = @'
+using System; using System.IO;
+public static class FxArgv {
+    public static int Main(string[] a) {
+        string log = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\..\..\..\tests\fx\order.log"));
+        string line = "EXE";
+        for (int i = 0; i < a.Length; i++) { line += (i == 0 ? " " : "|") + "[" + a[i] + "]"; }
+        File.AppendAllText(log, line + Environment.NewLine);
+        Console.WriteLine("  [PASS] TEST-FX-ARGV-001: arguments received");
+        return 0;
     }
-    $ex = Resolve-AvbElevatedDeadline -Requested 1200 -Budget $b0
-    if ((Update-AvbElevatedDeadline -Deadline $ex -Requested 1200 -BudgetedCount -1 -Observed 3 -BudgetFor $rcBudget).Deadline.Seconds -ne 1200) { $rcBad += 'an explicit deadline was changed' }
-    # the report: largest count wins, nothing is written for an unobserved inventory, unreadable content is "not observed"
-    Write-AvbObservedInventory -Path $inv -AdapterCount 2; if ((Read-AvbObservedInventory $inv) -ne 2 -and (Read-AvbObservedInventory $inv) -ne 3) { $rcBad += 'a later report is not readable' }
-    $none = Join-Path $Tmp 'inventory-none.txt'; Write-AvbObservedInventory -Path $none -AdapterCount -1; if (Test-Path -LiteralPath $none) { $rcBad += 'an unobserved inventory was reported' }
-    Write-AvbObservedInventory -Path '' -AdapterCount 3   # no report requested: no error
-    foreach ($t in 'x', '', '-5', '3 adapters') { [System.IO.File]::WriteAllText($none, $t); if ((Read-AvbObservedInventory $none) -ne -1) { $rcBad += "report '$t' read as a count" } }
-    if ((Read-AvbObservedInventory (Join-Path $Tmp 'absent.txt')) -ne -1) { $rcBad += 'a missing report read as a count' }
-    # the wait itself: a child that outlives the first deadline is not ended when the runner reports three adapters, and is without it
-    $fast = { param([int]$n) @{ Seconds = $(if ($n -ge 3) { 60 } else { 4 }); Entries = @('x'); Note = '' } }
-    foreach ($c in @(@('reported', $true, $true), @('not reported', $false, $false))) {
-        $f = Join-Path $Tmp "wait-$($c[0] -replace ' ','').txt"
-        $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', "Start-Sleep -Milliseconds 700; if ('$($c[1])' -eq 'True') { [IO.File]::WriteAllText('$f', '3') }; Start-Sleep -Seconds 6; exit 7" -PassThru -WindowStyle Hidden
-        $null = $p.Handle
-        $w = Wait-AvbElevatedChild -Process $p -Deadline (Resolve-AvbElevatedDeadline -Requested 0 -Budget (& $fast -1)) -Requested 0 -BudgetedCount -1 -InventoryFile $f -BudgetFor $fast
-        if ([bool]$w.Exited -ne $c[2]) { $rcBad += "child with inventory $($c[0]): exited=$($w.Exited) deadline $($w.Deadline.Seconds) s" }
-        if ($c[2] -and ($p.ExitCode -ne 7 -or $w.Deadline.Seconds -ne 60)) { $rcBad += "reconciled wait: exit $($p.ExitCode), deadline $($w.Deadline.Seconds) s" }
-        if (-not $p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
-    }
-    # STATIC: the runner reports exactly the count it budgets the item with; the wrapper hands the path to the elevated child and waits through it
-    $ciT = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1')); $elT2 = [System.IO.File]::ReadAllText($ElevPath)
-    if ($ciT -notmatch 'Write-AvbObservedInventory -Path \$env:AVB_ELEVATED_INVENTORY_FILE -AdapterCount \$enumeratedAdapters') { $rcBad += 'the runner does not report its enumeration' }
-    if ($elT2 -notmatch 'Wait-AvbElevatedChild -Process \$childProc') { $rcBad += 'the wrapper does not wait through the reconciliation' }
-    $cmdI = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -Suite 'HardwareUnit' -ResultsJson '' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1' -InventoryFile "C:\l\it's.txt"
-    if ($cmdI -notmatch [regex]::Escape("`$env:AVB_ELEVATED_INVENTORY_FILE = 'C:\l\it''s.txt'; ")) { $rcBad += 'the path is not handed to the elevated child' }
 }
-tc_check 'TEST-LOCALSUITES-037-an-unknown-outer-adapter-count-is-reconciled-with-the-runners-enumeration' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
+'@
+    Add-Type -TypeDefinition $cs -OutputAssembly (Join-Path $t 'build\tools\avb_test\x64\Debug\fx_argv.exe') -OutputType ConsoleApplication
+    $inv = { param([string]$Key, [string[]]$A, [object[]]$Suites) [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
+        executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } } }
+    $in = { param([string]$S, [int]$O) [ordered]@{ suiteId = $S; disposition = 'scheduled'; order = $O } }
+    # FxBudget (declared only here, 2 s default): script, executable, long script in that order; FxTimeout: one 60 s run;
+    # Unit: two variants of the executable (a named variant starts only itself).
+    $reg = [ordered]@{ schemaVersion = 1
+        suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'Integration'; defaultTimeoutSeconds = 120 }, [ordered]@{ id = 'HardwareUnit'; defaultTimeoutSeconds = 300 },
+                   [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxBudget'; defaultTimeoutSeconds = 2 }, [ordered]@{ id = 'FxTimeout'; defaultTimeoutSeconds = 2 })
+        programs = @(
+            [ordered]@{ id = 'tests/fx/fx_args.ps1'; kind = 'script'; script = 'tests/fx/fx_args.ps1'; invocations = @(
+                (& $inv 'ps1:tests/fx/fx_args.ps1 order' @('-Label', 'two words') @((& $in 'FxBudget' 1)))) }
+            [ordered]@{ id = 'fx_argv'; kind = 'executable'; artifact = [ordered]@{ id = 'fx_argv'; fileName = 'fx_argv.exe'; buildTargetId = 'fx_argv'; classification = $null }
+                build = [ordered]@{ targets = @([ordered]@{ id = 'fx_argv'; properties = [ordered]@{ Name = 'fx_argv'; Type = 'cl'; Source = 'tests/fx/fx_argv.c'; Output = 'fx_argv.exe'; Includes = ''; Description = 'TEST-LOCALSUITES fixture' } }) }
+                invocations = @((& $inv 'fx_argv --order' @('--order', 'with space') @((& $in 'FxBudget' 2))),
+                                (& $inv 'fx_argv --variant a' @('--variant', 'a') @((& $in 'Unit' 1))),
+                                (& $inv 'fx_argv --variant b' @('--variant', 'b') @((& $in 'Unit' 2)))) }
+            [ordered]@{ id = 'tests/fx/fx_long.ps1'; kind = 'script'; script = 'tests/fx/fx_long.ps1'; invocations = @(
+                (& $inv 'ps1:tests/fx/fx_long.ps1 budget' @('-Label', 'over budget') @((& $in 'FxBudget' 3))),
+                (& $inv 'ps1:tests/fx/fx_long.ps1 hang' @('-Label', 'past the deadline', '-Seconds', '60') @((& $in 'FxTimeout' 1)))) }) }
+    [System.IO.File]::WriteAllText((Join-Path $t 'tests\Registry.json'), (ConvertTo-Json -InputObject $reg -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    # The executor as Run-Tests.ps1 loads it (fresh module, no exported function), in its own process without CI variables.
+    @('param([string]$Suite, [string]$Policy, [string]$Results)',
+      'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
+      '$ErrorActionPreference = ''Stop''',
+      '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
+      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = (Join-Path $PSScriptRoot "logs\$Policy"); ResultsJson = $Results; LocalDiagnostic = $true',
+      '        WaitForProcessEnd = ($Policy -eq ''local''); Producer = ''tests/unit/ci/test_local_suites.ps1 fixture'' }',
+      '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
+      'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $t 'run-executor.ps1') -Encoding UTF8
+    return $t
+}
+function Invoke-AvbFxExecutor([string]$Tree, [string]$Suite, [string]$Policy) {
+    $res = Join-Path $Tree "results-$Policy.json"
+    $log = Join-Path $Tree 'tests\fx\fx-long.log'; $ord = Join-Path $Tree 'tests\fx\order.log'; Remove-Item -LiteralPath $log, $ord -ErrorAction SilentlyContinue
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $Tree 'run-executor.ps1') -Suite $Suite -Policy $Policy -Results $res 2>&1 | Out-String
+    $ec = $LASTEXITCODE
+    $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
+    $rec = @(if ($doc) { $doc.records | Where-Object { $_.executed } })
+    $marks = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log })
+    return @{ Exit = $ec; Out = $out; Records = $rec; Marks = $marks; Seconds = $sw.Elapsed.TotalSeconds; Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord }) }
+}
+$rcBad = @()
+$libP = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'
+$libT = [System.IO.File]::ReadAllText($libP); $rtT = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1')); $ciT = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'))
+if ($libT -notmatch '(?s)if \(\$WaitForProcessEnd\) \{.{0,600}?\$script:itemTimeoutSeconds = \[double\]::PositiveInfinity') { $rcBad += 'the executor does not lift the item timeout when WaitForProcessEnd is requested' }
+if ($libT -notmatch 'Invoke-AvbTestProcess [^\r\n]*-TimeoutSeconds \$itemTimeoutSeconds') { $rcBad += 'the executor does not start the test with the item timeout' }
+if ($rtT -notmatch '\$options = @\{[^}]*WaitForProcessEnd = \$true') { $rcBad += 'Run-Tests.ps1 does not request WaitForProcessEnd' }
+if ($ciT -match 'WaitForProcessEnd') { $rcBad += 'Run-Tests-CI.ps1 requests WaitForProcessEnd (its timeout policy stays)' }
+foreach ($f in @($libP, (Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), (Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), $ElevPath, (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1'))) {
+    $t = [System.IO.File]::ReadAllText($f)
+    foreach ($tok in 'AVB_ELEVATED_INVENTORY_FILE', 'Write-AvbObservedInventory', 'Read-AvbObservedInventory') { if ($t -match $tok) { $rcBad += "$([System.IO.Path]::GetFileName($f)) still names $tok" } }
+}
+$fx37 = New-AvbFxTree 'fx37'
+if (Test-Path -LiteralPath (Join-Path $fx37 'tools\test\Run-Tests-CI.ps1')) { $rcBad += 'the fixture contains Run-Tests-CI.ps1' }
+$loc = Invoke-AvbFxExecutor $fx37 'FxBudget' 'local'
+$st = @($loc.Marks | Where-Object { $_ -like 'START *' }); $en = @($loc.Marks | Where-Object { $_ -like 'END *' })
+$dur = if ($st.Count -eq 1 -and $en.Count -eq 1) { ([datetime]::Parse(($en[0] -split ' ')[-1]) - [datetime]::Parse(($st[0] -split ' ')[-1])).TotalSeconds } else { -1 }
+$order37 = 'SCRIPT [-Label]|[two words] / EXE [--order]|[with space] / LONG [over budget]'
+if ($loc.Exit -ne 0 -or $loc.Records.Count -ne 3 -or @($loc.Records | Where-Object { $_.verdict -ne 'PASSED' -or $_.exitCode -ne 0 }).Count -ne 0 -or ($loc.Order -join ' / ') -cne $order37 -or
+    $en.Count -ne 1 -or $en[0] -notlike 'END `[over budget`] *' -or $dur -lt 4 -or
+    $loc.Out -notmatch 'registry budget 2s not enforced') {
+    $rcBad += "local policy: exit $($loc.Exit), started [$($loc.Order -join ' / ')], records $(@($loc.Records | ForEach-Object { "$($_.entry)=$($_.verdict)/$($_.exitCode)" }) -join ','), marks [$($loc.Marks -join ' | ')], test ran $([Math]::Round($dur, 1)) s; $((($loc.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 6) -join ' | ')"
+}
+$ci = Invoke-AvbFxExecutor $fx37 'FxBudget' 'ci'
+if ($ci.Exit -eq 0 -or $ci.Records.Count -ne 3 -or @($ci.Records | Where-Object { $_.entry -like '*fx_long*' -and $_.verdict -eq 'FAILED(TIMEOUT)' }).Count -ne 1 -or
+    @($ci.Records | Where-Object { $_.entry -notlike '*fx_long*' -and $_.verdict -eq 'PASSED' }).Count -ne 2 -or @($ci.Marks | Where-Object { $_ -like 'END *' }).Count -ne 0) {
+    $rcBad += "CI policy: exit $($ci.Exit), records $(@($ci.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','), marks [$($ci.Marks -join ' | ')]"
+}
+tc_check 'TEST-LOCALSUITES-037-a-registry-budget-never-ends-a-local-run-and-no-budget-is-reported' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
 
 # --- 025 (STATIC): FullSuite.ps1 dispatches the canonical suite sequence through the runner gates -------------------
 # Defects in FullSuite_20261103_063836.log: a bare Run-Tests-CI.ps1 call (default Unit/Debug in both configurations),
@@ -863,9 +936,9 @@ tc_check 'TEST-LOCALSUITES-035-fullsuite-skips-only-identified-exceptions-shows-
 # before it builds the command and keeps owning (starting, stopping, evaluating) its DbgView instance.
 $b39 = @()
 $logQ = "C:\l\dbgview_it's_20261210.log"
-$cmdA = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1' -DbgViewLog $logQ
-$cmdB = New-AvbElevatedCommand -Configuration 'Release' -TestName 'Test-DebugLevelVerbosity.ps1' -TestArgs '-SkipReload' -TestExecutable '' -Full $false -LogFile 'C:\l\t.log' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1' -DbgViewLog $logQ
-$cmdC = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1'
+$cmdA = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -RunTestsScript 'C:\t\a.ps1' -DbgViewLog $logQ
+$cmdB = New-AvbElevatedCommand -Configuration 'Release' -TestName 'Test-DebugLevelVerbosity.ps1' -TestArgs '-SkipReload' -TestExecutable '' -Full $false -LogFile 'C:\l\t.log' -RunTestsScript 'C:\t\a.ps1' -DbgViewLog $logQ
+$cmdC = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -RunTestsScript 'C:\t\a.ps1'
 $want = "`$env:AVB_DBGVIEW_LOG = 'C:\l\dbgview_it''s_20261210.log'; "
 foreach ($c in @(@('test_x', $cmdA), @('Test-DebugLevelVerbosity.ps1', $cmdB))) {
     if ($c[1] -notmatch [regex]::Escape($want)) { $b39 += "$($c[0]): capture log not handed to the child: $($c[1])" }
@@ -880,10 +953,189 @@ if ($elT39 -notmatch 'New-AvbElevatedCommand[^\r\n]*(\r?\n[^\r\n]*)?-DbgViewLog 
 if ($elT39 -notmatch 'Stop-DbgViewCapture\.ps1') { $b39 += 'the wrapper no longer stops its own capture' }
 tc_check 'TEST-LOCALSUITES-039-the-wrapper-hands-its-capture-log-to-the-child-as-run-context' ($b39.Count -eq 0) ($b39 -join ' ### ')
 
+# --- 040 (#486, Q 2026-12-10): the local production path never reaches Run-Tests-CI.ps1 ------------------------------------
+# Closure: Run-Tests-Elevated.ps1 and Run-Tests.ps1 plus every script their code names (by leaf name, found under tools\ except
+# the archive, .github\skills\DbgView and tests\verification), followed transitively.  In that code (comments excluded) no
+# string - also no constant '+' concatenation and no wildcard that matches it - names Run-Tests-CI, and nothing parses a
+# script into a syntax tree (System.Management.Automation.Language.Parser): direct, indirect and AST-reconstructed access
+# fail.  Each rule is shown on a synthetic mutation first; the behaviour without the CI file is 037 / 041.
+function Get-AvbCiAccess([System.Management.Automation.Language.Ast]$Ast) {
+    $hits = @()
+    $fold = $null
+    $fold = { param($a)
+        if ($a -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return $a.Value }
+        if ($a -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return $a.Value }
+        if ($a -is [System.Management.Automation.Language.ParenExpressionAst]) { $pe = $a.Pipeline.PipelineElements; if (@($pe).Count -eq 1 -and $pe[0] -is [System.Management.Automation.Language.CommandExpressionAst]) { return (& $fold $pe[0].Expression) } }
+        if ($a -is [System.Management.Automation.Language.BinaryExpressionAst] -and $a.Operator -eq 'Plus') { $l = & $fold $a.Left; $r = & $fold $a.Right; if ($null -ne $l -and $null -ne $r) { return "$l$r" } }
+        return $null }
+    foreach ($s in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -or
+                                               ($x -is [System.Management.Automation.Language.BinaryExpressionAst] -and $x.Operator -eq 'Plus') }, $true))) {
+        $v = & $fold $s
+        if ($null -eq $v) { continue }
+        if ($v -match '(?i)Run-Tests-CI') { $hits += "line $($s.Extent.StartLineNumber): names it: $v" }
+        elseif ($v -match '[*?]' -and $v -match '(?i)run|ci' -and 'Run-Tests-CI.ps1' -like $v) { $hits += "line $($s.Extent.StartLineNumber): wildcard matches it: $v" }
+    }
+    foreach ($m in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $x.Expression.Extent.Text -match '(?i)Language\.Parser\]$' }, $true))) {
+        $hits += "line $($m.Extent.StartLineNumber): parses a script: $($m.Extent.Text)"
+    }
+    return @($hits | Select-Object -Unique)
+}
+$b40 = @()
+$mut40 = [ordered]@{
+    'direct call'            = "& (Join-Path `$PSScriptRoot 'Run-Tests-CI.ps1') -Suite Unit"
+    'bareword command'       = 'Run-Tests-CI.ps1 -Suite Unit'
+    'expandable path'        = '$p = "$PSScriptRoot\Run-Tests-CI.ps1"'
+    'constant concatenation' = "`$n = 'Run-Tests' + '-CI' + '.ps1'; & (Join-Path `$PSScriptRoot `$n)"
+    'wildcard lookup'        = "Get-ChildItem `$PSScriptRoot -Filter 'Run-Tests-C*.ps1' | ForEach-Object { & `$_.FullName }"
+    'syntax tree'            = "`$a = [System.Management.Automation.Language.Parser]::ParseFile(`$f, [ref]`$null, [ref]`$null)" }
+foreach ($k in $mut40.Keys) { if (@(Get-AvbCiAccess ([System.Management.Automation.Language.Parser]::ParseInput($mut40[$k], [ref]$null, [ref]$null))).Count -eq 0) { $b40 += "mutation '$k' not detected" } }
+if (@(Get-AvbCiAccess ([System.Management.Automation.Language.Parser]::ParseInput("# Run-Tests-CI.ps1 is the CI entry point`n& (Join-Path `$PSScriptRoot 'Run-Tests.ps1') -Suite Unit; Get-ChildItem -Filter '*.exe'", [ref]$null, [ref]$null))).Count -ne 0) { $b40 += 'a comment, the local executor or an unrelated wildcard is reported' }
+$roots40 = @(@(Get-ChildItem (Join-Path $RepoRoot 'tools') -Recurse -File -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '\\tools\\archive\\' }) +
+             @(Get-ChildItem (Join-Path $RepoRoot '.github\skills\DbgView') -File -Filter '*.ps1') + @(Get-ChildItem (Join-Path $RepoRoot 'tests\verification') -Recurse -File -Filter '*.ps1'))
+$byLeaf40 = @{}; foreach ($f in $roots40) { if (-not $byLeaf40.ContainsKey($f.Name)) { $byLeaf40[$f.Name] = @() }; $byLeaf40[$f.Name] += $f.FullName }
+$queue40 = New-Object System.Collections.Queue; $seen40 = @{}
+foreach ($e in 'tools\test\Run-Tests-Elevated.ps1', 'tools\test\Run-Tests.ps1') { $queue40.Enqueue((Join-Path $RepoRoot $e)) }
+while ($queue40.Count -gt 0) {
+    $f = [string]$queue40.Dequeue(); if ($seen40.ContainsKey($f)) { continue }; $seen40[$f] = $true
+    $pe = $null; $a = [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$pe)
+    if (@($pe).Count) { $b40 += "$($f.Substring($RepoRoot.Length + 1)): does not parse"; continue }
+    foreach ($h in @(Get-AvbCiAccess $a)) { $b40 += "$($f.Substring($RepoRoot.Length + 1)) $h" }
+    # Followed: a script name the code executes - an argument of Join-Path (every dot-source, '&', New-Module and -File target
+    # here is built with it) or a value of a hashtable (Run-Tests.ps1's verification map).  Names in messages or data lists
+    # (e.g. the build-input roots of SourceDigest.ps1) are not part of the path.
+    foreach ($s in @($a.FindAll({ param($x) if ($x -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return $false }
+                                  $p = $x.Parent; for ($i = 0; $i -lt 8 -and $p; $i++) {
+                                      if (($p -is [System.Management.Automation.Language.CommandAst] -and $p.GetCommandName() -eq 'Join-Path') -or $p -is [System.Management.Automation.Language.HashtableAst]) { return $true }
+                                      $p = $p.Parent }
+                                  return $false }, $true))) {
+        $leaf = [regex]::Match(([string]$s.Value).Trim(), '(?i)(?<=^|[\\/])[\w.-]+\.ps1$').Value
+        if ($leaf -match '(?i)^[\w.-]+\.ps1$' -and $byLeaf40.ContainsKey($leaf)) { foreach ($x in $byLeaf40[$leaf]) { if (-not $seen40.ContainsKey($x)) { $queue40.Enqueue($x) } } }
+    }
+}
+$cl40 = @($seen40.Keys | ForEach-Object { $_.Substring($RepoRoot.Length + 1) } | Sort-Object)
+foreach ($need in 'tools\lib\AvbTestExecution.ps1', 'tools\lib\NativeExit.ps1', 'tools\lib\AvbTestRegistry.ps1', 'tools\test\Convert-Logs-To-JUnit.ps1') { if ($cl40 -notcontains $need) { $b40 += "closure misses $need (follows: $($cl40 -join ', '))" } }
+Write-Host "    local production path (040): $($cl40.Count) scripts: $($cl40 -join ', ')" -ForegroundColor DarkGray
+tc_check 'TEST-LOCALSUITES-040-STATIC-the-local-production-path-never-names-parses-or-composes-run-tests-ci' ($b40.Count -eq 0) ($b40 -join ' ### ')
+
+# --- 041 (#486, Q 2026-12-10): the real entry points in the same fixture without Run-Tests-CI.ps1 ------------------------
+# Run-Tests-Elevated.ps1 -> Run-Tests.ps1 -> registered process, copied into the fixture of 037 (New-AvbFxTree): no CI
+# runner exists there.  Run-Tests.ps1 needs an elevated session (the wrapper itself elevates with RunAs); DebugView is a
+# stand-in that writes a start line and a heartbeat into the capture log until the wrapper stops it.
+#   (a) -TestName fx_argv -TestArgs '--variant b': only that variant starts, with its exact arguments.
+#   (b) -Suite FxBudget -CaptureDbgView, no -TimeoutSeconds: script, executable, long script in the declared order with
+#       their argument vectors (one with a space); the long test exceeds its 2 s registry budget and reaches its completion
+#       marker; wrapper exit 0, every record PASSED with exit 0, the transcript holds the whole run to its last line, the
+#       capture spans the test and ends STOPPED/CAPTURED, no process of the fixture remains.
+#   (c) -Suite FxTimeout -CaptureDbgView -TimeoutSeconds 15: the 60 s test is running when the one deadline expires; the
+#       existing timeout path ends the call: exit 1, TIMEOUT with verified termination, no completion marker, capture
+#       STOPPED/CAPTURED with deadline 'explicit', no process of the fixture remains.
+# What the DebugView stand-in proves, from its own log (a first line, then a heartbeat every 500 ms until it is stopped):
+# the wrapper's capture orchestration only - the capture is started and confirmed before the elevated child starts (its
+# first line precedes the test's START), it records through the whole test ((b) a heartbeat after the test's END; (c)
+# heartbeats while the test runs toward the deadline), and the wrapper stops exactly that process after the child ended
+# or was terminated (no line after the record's stoppedUtc, stop STOPPED, log CAPTURED).  It proves NOTHING about
+# DebugView itself: neither that Dbgview.exe starts, nor that kernel DbgPrint output or markers are captured.
+# Acceptance mode only (-Acceptance): the operator's elevated run gives this verdict.
+if ($Acceptance) {
+$b41 = @()
+$admin41 = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin41) { $b41 += 'NOT RUN: Run-Tests.ps1 requires Administrator; the acceptance mode runs only elevated' }
+else {
+    $fx41 = New-AvbFxTree 'fx41'
+    if (Test-Path -LiteralPath (Join-Path $fx41 'tools\test\Run-Tests-CI.ps1')) { $b41 += 'the fixture contains Run-Tests-CI.ps1' }
+    Set-Content (Join-Path $fx41 '.github\skills\DbgView\Start-DbgViewCapture.ps1') -Encoding UTF8 -Value @'
+param([string]$LogFile)
+$q = $LogFile.Replace("'", "''")
+$cmd = "Add-Content -LiteralPath '$q' -Value ('DBGVIEW-STANDIN START ' + (Get-Date).ToUniversalTime().ToString('o')); while (`$true) { Start-Sleep -Milliseconds 500; Add-Content -LiteralPath '$q' -Value ('HEARTBEAT ' + (Get-Date).ToUniversalTime().ToString('o')) }"
+return (Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $cmd -PassThru -WindowStyle Hidden)
+'@
+    Set-Content (Join-Path $fx41 '.github\skills\DbgView\Stop-DbgViewCapture.ps1') -Encoding UTF8 -Value 'param([int]$ProcessId) Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue'
+    $run41 = { param([string]$Name, [string[]]$WArgs)
+        foreach ($f in 'order.log', 'fx-long.log') { Remove-Item -LiteralPath (Join-Path $fx41 "tests\fx\$f") -ErrorAction SilentlyContinue }
+        $log = Join-Path $fx41 "logs\$Name.log"
+        $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', (Join-Path $fx41 'tools\test\Run-Tests-Elevated.ps1')) + $WArgs + @('-LogFile', $log)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'; $psi.Arguments = (@($all | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $p = [System.Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync(); $p.WaitForExit()
+        $left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($fx41) } | ForEach-Object { "$($_.ProcessId) $($_.Name)" })
+        $cap = @(Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1)
+        return @{ Exit = $p.ExitCode; Out = $o.Result + "`n" + $e.Result; Seconds = $sw.Elapsed.TotalSeconds; Left = $left
+                  Order = @(if (Test-Path -LiteralPath (Join-Path $fx41 'tests\fx\order.log')) { Get-Content -LiteralPath (Join-Path $fx41 'tests\fx\order.log') })
+                  Long = @(if (Test-Path -LiteralPath (Join-Path $fx41 'tests\fx\fx-long.log')) { Get-Content -LiteralPath (Join-Path $fx41 'tests\fx\fx-long.log') })
+                  Log = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+                  Capture = $(if ($cap.Count) { Get-Content -LiteralPath $cap[0].FullName -Raw | ConvertFrom-Json } else { $null })
+                  CaptureFile = $(if ($cap.Count) { $cap[0].FullName } else { '' }) } }
+    $tail41 = { param($r) ((($r.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' | ') }
+    $ts41 = { param([string]$s) [datetime]::Parse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }
+    # The stand-in's own log: first line, its time, the time of its last line.
+    $sl41 = { param($cap)
+        if ($null -eq $cap -or -not [string]$cap.dbgViewLog -or -not (Test-Path -LiteralPath ([string]$cap.dbgViewLog))) { return $null }
+        $l = @(Get-Content -LiteralPath ([string]$cap.dbgViewLog) | Where-Object { $_ -match '^(DBGVIEW-STANDIN START|HEARTBEAT) \S+$' })
+        if ($l.Count -eq 0) { return $null }
+        return @{ First = $l[0]; FirstAt = (& $ts41 (($l[0] -split ' ')[-1])); LastAt = (& $ts41 (($l[-1] -split ' ')[-1])); Lines = $l.Count } }
+    # (a)
+    $ra = & $run41 'variant' @('-Configuration', 'Debug', '-TestName', 'fx_argv', '-TestArgs', '--variant b')
+    if ($ra.Exit -ne 0 -or ($ra.Order -join ' / ') -cne 'EXE [--variant]|[b]' -or $ra.Left.Count) { $b41 += "(a) -TestName variant: exit $($ra.Exit), started [$($ra.Order -join ' / ')], left [$($ra.Left -join ', ')]; $(& $tail41 $ra)" }
+    # (b)
+    $res41 = Join-Path $fx41 'logs\fxbudget-results.json'
+    Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Remove-Item -Force
+    $rb = & $run41 'budget' @('-Configuration', 'Debug', '-Suite', 'FxBudget', '-ResultsJson', $res41, '-CaptureDbgView')
+    $doc41 = $null; try { $doc41 = Get-Content -LiteralPath $res41 -Raw | ConvertFrom-Json } catch { }
+    $recs41 = @(if ($doc41) { $doc41.records | Where-Object { $_.executed } })
+    $st41 = @($rb.Long | Where-Object { $_ -like 'START *' }); $en41 = @($rb.Long | Where-Object { $_ -like 'END *' })
+    $cb = $rb.Capture
+    if ($rb.Exit -ne 0) { $b41 += "(b) wrapper exit $($rb.Exit); $(& $tail41 $rb)" }
+    if (($rb.Order -join ' / ') -cne 'SCRIPT [-Label]|[two words] / EXE [--order]|[with space] / LONG [over budget]') { $b41 += "(b) started [$($rb.Order -join ' / ')]" }
+    if ($recs41.Count -ne 3 -or @($recs41 | Where-Object { $_.verdict -ne 'PASSED' -or $_.exitCode -ne 0 }).Count) { $b41 += "(b) records $(@($recs41 | ForEach-Object { "$($_.entry)=$($_.verdict)/$($_.exitCode)" }) -join ', ')" }
+    if ($st41.Count -ne 1 -or $en41.Count -ne 1) { $b41 += "(b) completion marker: [$($rb.Long -join ' | ')]" }
+    elseif (([datetime]::Parse(($en41[0] -split ' ')[-1]) - [datetime]::Parse(($st41[0] -split ' ')[-1])).TotalSeconds -lt 4) { $b41 += "(b) the long test did not run past its 2 s budget: [$($rb.Long -join ' | ')]" }
+    foreach ($m in 'FX-LONG-END [over budget]', 'registry budget 2s not enforced', 'Test Suite Complete!') { if (-not $rb.Log.Contains($m)) { $b41 += "(b) transcript lacks '$m'" } }
+    if ($rb.Out -notmatch 'Deadline: none') { $b41 += '(b) the wrapper did not announce that it waits for the end' }
+    if ($null -eq $cb) { $b41 += '(b) no capture record' }
+    elseif ($cb.outcome -ne 'COMPLETED' -or $cb.testExitCode -ne 0 -or $cb.stop -ne 'STOPPED' -or $cb.logStatus -ne 'CAPTURED' -or $cb.deadline -ne 'none' -or $null -ne $cb.timeoutSeconds) {
+        $b41 += "(b) capture: outcome $($cb.outcome), exit $($cb.testExitCode), stop $($cb.stop), log $($cb.logStatus), deadline $($cb.deadline)/$($cb.timeoutSeconds)" }
+    elseif ($en41.Count -eq 1 -and [datetime]::Parse($cb.stoppedUtc).ToUniversalTime() -lt [datetime]::Parse(($en41[0] -split ' ')[-1]).ToUniversalTime()) { $b41 += '(b) the capture stopped before the test ended' }
+    if ($rb.Left.Count) { $b41 += "(b) processes of the fixture left: $($rb.Left -join ', ')" }
+    $sb = & $sl41 $cb
+    if ($null -eq $sb) { $b41 += '(b) the DbgView stand-in log holds no line' }
+    elseif ($st41.Count -eq 1 -and $en41.Count -eq 1 -and $null -ne $cb) {
+        $tS = & $ts41 (($st41[0] -split ' ')[-1]); $tE = & $ts41 (($en41[0] -split ' ')[-1]); $tStop = & $ts41 ([string]$cb.stoppedUtc)
+        if ($sb.First -notlike 'DBGVIEW-STANDIN START *' -or $sb.FirstAt -gt $tS) { $b41 += "(b) the capture did not start before the test: first line '$($sb.First)', test START $($tS.ToString('o'))" }
+        if ($sb.LastAt -lt $tE) { $b41 += "(b) the capture stopped recording before the test ended: last line $($sb.LastAt.ToString('o')), test END $($tE.ToString('o'))" }
+        if ($sb.LastAt -gt $tStop) { $b41 += "(b) the capture recorded after the wrapper stopped it: last line $($sb.LastAt.ToString('o')), stoppedUtc $($tStop.ToString('o'))" }
+    }
+    # (c)
+    Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Remove-Item -Force
+    $rc = & $run41 'deadline' @('-Configuration', 'Debug', '-Suite', 'FxTimeout', '-CaptureDbgView', '-TimeoutSeconds', '15')
+    $cc = $rc.Capture
+    if ($rc.Exit -ne 1 -or $rc.Out -notmatch '\[TIMEOUT\][^\r\n]*explicit deadline of 15s[^\r\n]*terminated and verified') { $b41 += "(c) exit $($rc.Exit), no verified TIMEOUT; $(& $tail41 $rc)" }
+    if (@($rc.Long | Where-Object { $_ -like 'START *' }).Count -ne 1 -or @($rc.Long | Where-Object { $_ -like 'END *' }).Count -ne 0) { $b41 += "(c) the test was not running when the deadline expired, or it completed: [$($rc.Long -join ' | ')]" }
+    if ($null -eq $cc) { $b41 += '(c) no capture record' }
+    elseif ($cc.outcome -ne 'TIMEOUT' -or $cc.terminationVerified -ne $true -or $cc.stop -ne 'STOPPED' -or $cc.logStatus -ne 'CAPTURED' -or $cc.deadline -ne 'explicit' -or $cc.timeoutSeconds -ne 15) {
+        $b41 += "(c) capture: outcome $($cc.outcome), termination $($cc.terminationVerified), stop $($cc.stop), log $($cc.logStatus), deadline $($cc.deadline)/$($cc.timeoutSeconds)" }
+    if ($rc.Seconds -ge 45) { $b41 += "(c) the call took $([Math]::Round($rc.Seconds)) s" }
+    if ($rc.Left.Count) { $b41 += "(c) processes of the fixture left: $($rc.Left -join ', ')" }
+    $sc = & $sl41 $cc
+    $stc = @($rc.Long | Where-Object { $_ -like 'START *' })
+    if ($null -eq $sc) { $b41 += '(c) the DbgView stand-in log holds no line' }
+    elseif ($stc.Count -eq 1 -and $null -ne $cc) {
+        $tS = & $ts41 (($stc[0] -split ' ')[-1]); $tStop = & $ts41 ([string]$cc.stoppedUtc)
+        if ($sc.First -notlike 'DBGVIEW-STANDIN START *' -or $sc.FirstAt -gt $tS) { $b41 += "(c) the capture did not start before the test: first line '$($sc.First)', test START $($tS.ToString('o'))" }
+        if (($sc.LastAt - $tS).TotalSeconds -lt 5) { $b41 += "(c) the capture did not record while the test ran toward the deadline: last line $($sc.LastAt.ToString('o')), test START $($tS.ToString('o'))" }
+        if ($sc.LastAt -gt $tStop) { $b41 += "(c) the capture recorded after the wrapper stopped it: last line $($sc.LastAt.ToString('o')), stoppedUtc $($tStop.ToString('o'))" }
+    }
+}
+tc_check 'TEST-LOCALSUITES-041-real-entry-points-without-the-ci-runner-wait-for-the-end-and-a-given-timeout-ends-the-call' ($b41.Count -eq 0) ($b41 -join ' ### ')
+} else {
+    Write-Host "  [INFO] TEST-LOCALSUITES-041 (acceptance mode, -Acceptance) is not part of this run; its verdict comes from the elevated acceptance run" -ForegroundColor Yellow
+}
+
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
-Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total) -ForegroundColor Cyan
+Write-Host ("  Summary: {0} passed, {1} failed of {2} tests ({3})" -f $passed, $failed, $total, $(if ($Acceptance) { 'acceptance mode, with TEST-LOCALSUITES-041' } else { 'default mode, without the acceptance case TEST-LOCALSUITES-041' })) -ForegroundColor Cyan
 if ($failed -gt 0) { Write-Host "[FAIL] TEST-LOCALSUITES: local orchestration contract violated" -ForegroundColor Red; exit 1 }
 Write-Host "[PASS] TEST-LOCALSUITES: local orchestration contract holds" -ForegroundColor Green
 exit 0

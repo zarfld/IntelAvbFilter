@@ -20,6 +20,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
 $RunCIPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$ExecLibPath = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # the shared executor Run-Tests-CI.ps1 and Run-Tests.ps1 load (#486)
 
 $total = 0; $passed = 0; $failed = 0
 function tc_pass { param([string]$n) $script:total++; $script:passed++; Write-Host ("  [PASS] {0}" -f $n) -ForegroundColor Green }
@@ -32,11 +33,12 @@ Write-Host "TEST-HILGATE: HIL safety gate + state integrity in Run-Tests-CI.ps1"
 # ---------------------------------------------------------------------------------------------------------
 # Static: registry coverage (parsed from the runner AST, nothing executed)
 # ---------------------------------------------------------------------------------------------------------
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
+# The runner's tables and functions live in the shared executor it loads (#486); its run state is module script scope.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($ExecLibPath, [ref]$null, [ref]$null)
 function Get-RunnerList([string]$name) {
     $as = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
                          $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq $name }, $true) | Select-Object -First 1
+                         ($x.Left.VariablePath.UserPath -replace '^script:', '') -eq $name }, $true) | Select-Object -First 1
     if ($null -eq $as) { return $null }
     return @($as.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
 }
@@ -166,7 +168,7 @@ foreach ($e in $tsnEntries) {
         if ($d.Action -ne 'Run') { $holdBad += "${e}: target='$tgt' -> $($d.Action) $($d.Reason)" }
     }
 }
-$holdVars = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.VariablePath.UserPath -match '^(HilHazardHolds|Hold\d+\w*)$' }, $true))
+$holdVars = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.VariablePath.UserPath -match '^(script:)?(HilHazardHolds|Hold\d+\w*)$' }, $true))
 if ($holdVars.Count -gt 0) { $holdBad += "runner keeps a hazard-hold table: $(@($holdVars | ForEach-Object { '$' + $_.VariablePath.UserPath + ' line ' + $_.Extent.StartLineNumber }) -join ', ')" }
 tc_check 'TEST-HILGATE-081-tsn-configuration-entries-are-listed-and-dispatched-with-no-hazard-hold-table' ($holdBad.Count -eq 0) ($holdBad -join '; ')
 
@@ -295,7 +297,7 @@ tc_check 'TEST-HILGATE-003-nic-admin-tests-stay-unsafe-and-are-dispatched-withou
     ("not dispatched or with a reason: {0}; not classified Unsafe: {1}" -f ($unsafeNotRun -join ', '), ($needUnsafe -join ', '))
 
 # The runner must never change adapter administration state (it only observes).
-$runnerCode = [regex]::Replace([System.IO.File]::ReadAllText($RunCIPath), '(?m)#.*$', '')
+$runnerCode = [regex]::Replace([System.IO.File]::ReadAllText($RunCIPath) + "`n" + [System.IO.File]::ReadAllText($ExecLibPath), '(?m)#.*$', '')   # runner + its executor (#486)
 $adminRx = '\b(Enable-PnpDevice|Disable-PnpDevice|Enable-NetAdapter|Disable-NetAdapter|Restart-NetAdapter|Enable-NetAdapterBinding|Disable-NetAdapterBinding|Set-NetAdapter\w*|Reset-NetAdapter\w*|pnputil|devcon|CM_Enable_DevNode|CM_Disable_DevNode|Restart-Service|Start-Service|Stop-Service)\b'
 $adminHits = @([regex]::Matches($runnerCode, $adminRx) | ForEach-Object { $_.Value } | Sort-Object -Unique)
 tc_check 'TEST-HILGATE-004-runner-contains-no-adapter-or-service-administration' ($adminHits.Count -eq 0) ("found: {0}" -f ($adminHits -join ', '))
@@ -643,9 +645,9 @@ tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-w
 #      regular runtimes up to 83.7 s and 64 s; no CI timeout observed); the Unit entry that keeps the 60 s default is
 #      test_native_exit_codes.ps1 (no own budget).
 $toBad = @()
-$toAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$HilTestTimeoutSeconds' }, $true) | Select-Object -First 1
+$toAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilTestTimeoutSeconds', '$script:HilTestTimeoutSeconds') }, $true) | Select-Object -First 1
 $toFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
-$paAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$HilTestTimeoutPerAdapter' }, $true) | Select-Object -First 1
+$paAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilTestTimeoutPerAdapter', '$script:HilTestTimeoutPerAdapter') }, $true) | Select-Object -First 1
 if (-not $toAsg -or -not $toFn -or -not $paAsg) { $toBad += 'timeout table, per-adapter table or Get-AvbTestTimeoutSeconds missing' }
 else {
     $toCheck = [scriptblock]::Create(('$script:IsSandbox = $false; $HilTestTimeoutSeconds = ' + $toAsg.Right.Extent.Text + "`n" +
@@ -937,8 +939,8 @@ $o
     if ([int]$pa['hold@6'] -ne 6030) { $paBad += "test_tas_activate --hold with six adapters: $($pa['hold@6']) s, expected 6030 s (unchanged by --metadata-events)" }
     if ([int]$pa['gate@9'] -ne 1800) { $paBad += "test_hil_safety_gate.ps1 depends on the adapter count ($($pa['gate@9']) s)" }
     if ([int]$pa['other@9'] -ne 300) { $paBad += "an unlisted entry depends on the adapter count ($($pa['other@9']) s)" }
-    $runnerText = [System.IO.File]::ReadAllText($RunCIPath)
-    if ($runnerText -notmatch '\$enumeratedAdapters\s*=\s*if\s*\(\s*\$script:HilBaseline\s+-and\s+\$script:HilBaseline\.ClockOk\s*\)\s*\{\s*@\(\$script:HilBaseline\.Clock\)\.Count\s*\}\s*else\s*\{\s*-1\s*\}' -or
+    $runnerText = [System.IO.File]::ReadAllText($RunCIPath) + "`n" + [System.IO.File]::ReadAllText($ExecLibPath)   # runner + its executor (#486)
+    if ($runnerText -notmatch '\$(script:)?enumeratedAdapters\s*=\s*if\s*\(\s*\$script:HilBaseline\s+-and\s+\$script:HilBaseline\.ClockOk\s*\)\s*\{\s*@\(\$script:HilBaseline\.Clock\)\.Count\s*\}\s*else\s*\{\s*-1\s*\}' -or
         $runnerText -notmatch 'Get-AvbTestTimeoutSeconds\s+-Entry\s+\$TestName\s+-SuiteSeconds\s+\$TestTimeoutSeconds\s+-AdapterCount\s+\$enumeratedAdapters') {
         $paBad += 'dispatch does not pass the enumerated adapter count of the latest observed state (static check)'
     }
@@ -991,6 +993,7 @@ Copy-Item (Join-Path $RepoRoot 'tools\lib\TestVerdict.ps1') (Join-Path $Tree 'to
 Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $Tree 'tools\lib\NativeExit.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $Tree 'tools\lib\SourceDigest.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1') (Join-Path $Tree 'tools\lib\ArtifactProvenance.ps1')   # build provenance (Run-Tests-CI dot-sources it, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1') (Join-Path $Tree 'tools\lib\AvbTestExecution.ps1')   # the executor the runner loads (#486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $Tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $Tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (D1)
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
@@ -1147,7 +1150,7 @@ $behavioralIds = @('010-disabled-supported-adapter-blocked-not-enabled', '011-un
     '036-hardware-suite-without-a-pass-fails', '039-init-runs-unattended-and-attended',
     '096-mutating-target-without-an-exact-target-is-dispatched-once-without-target-env',
     '097-dispatched-mutating-functional-and-cleanup-failures-stay-nonpassing-class-kept')
-if ([System.IO.File]::ReadAllText($TreeRunner) -notmatch '\$env:AVB_TEST_SANDBOX\b') {
+if (([System.IO.File]::ReadAllText($TreeRunner) + [System.IO.File]::ReadAllText((Join-Path $Tree 'tools\lib\AvbTestExecution.ps1'))) -notmatch '\$env:AVB_TEST_SANDBOX\b') {   # runner + its executor (#486)
     foreach ($id in $behavioralIds) { tc_fail "TEST-HILGATE-$id" 'runner has no sandbox mode - behavioral case NOT executed (it would open the real device)' }
     Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total) -ForegroundColor Cyan
@@ -1474,10 +1477,10 @@ tc_check 'TEST-HILGATE-046-unverified-restoration-never-blocks-remaining-targets
 # exactly ADAPTER, TIMINCA, TSAUXC itself (anything else needs a new independent check, never a declaration).
 $mmBad = @()
 $vocab = @('ADAPTER', 'TIMINCA', 'TSAUXC', 'PHC_TIME', 'PHC_RATE', 'TAS', 'FP', 'PTM', 'QAV', 'PFC', 'EEE', 'VLAN', 'MDIO', 'TS_CONTROL', 'TARGET_TIME', 'DRIVER_LIFECYCLE')
-$vsAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$HilVerifiableState' }, $true) | Select-Object -First 1
+$vsAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilVerifiableState', '$script:HilVerifiableState') }, $true) | Select-Object -First 1
 $vs = if ($vsAst) { @($vsAst.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }) } else { @() }
 if (($vs -join ',') -ne 'ADAPTER,TIMINCA,TSAUXC') { $mmBad += "runner-verifiable state is [$($vs -join ',')], expected [ADAPTER,TIMINCA,TSAUXC]" }
-$msAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$HilMutatedState' }, $true) | Select-Object -First 1
+$msAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilMutatedState', '$script:HilMutatedState') }, $true) | Select-Object -First 1
 if ($null -eq $msAst) { $mmBad += '$HilMutatedState missing' }
 else {
     $msHt = $msAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
@@ -2014,18 +2017,18 @@ tc_check 'TEST-HILGATE-072-timed-out-readonly-child-processes-are-terminated-and
 $tRoSlow = New-Fake 'test_sbfake_roslow' 'Start-Sleep -Seconds 6'
 $rTo4 = Invoke-Sandbox 'runTO4' @($tRoSlow, $tRoSlp) -Timeout 3 -AllSupportedEnabled -ExtraEnv @{ AVB_TEST_SANDBOX_TIMEOUTS = 'test_sbfake_roslow=30' }
 $toAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'HilTestTimeoutSeconds' }, $true) | Select-Object -First 1
+                        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and ($x.Left.VariablePath.UserPath -replace '^script:', '') -eq 'HilTestTimeoutSeconds' }, $true) | Select-Object -First 1
 # Q 2026-12-09 (HIL run 48060678136, six I226-V: atdecc ended by its 420 s during adapter processing): the 420 s stays the lower
 # bound and the budget scales with the enumerated adapters (160 s each, at most MAX_ADAPTERS 8).  Productive resolution in
 # HardwareUnit: the runner's own suite default, tables and Get-AvbTestTimeoutSeconds from its syntax tree.  Without the scaling
 # six adapters would get 420 s; without the lower bound one adapter would get the 300 s suite default.
 $atRes = @{}
 $atPa  = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'HilTestTimeoutPerAdapter' }, $true) | Select-Object -First 1
+                        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and ($x.Left.VariablePath.UserPath -replace '^script:', '') -eq 'HilTestTimeoutPerAdapter' }, $true) | Select-Object -First 1
 $atFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
 $atDef = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestTimeoutSeconds -eq 0' }, $true)
 if ($toAst -and $atPa -and $atFn -and $atDef) {
-    $atRes = & ([scriptblock]::Create('$script:IsSandbox = $false; $Suite = ''HardwareUnit''; $TestTimeoutSeconds = 0' + "`n" + $atDef.Extent.Text + "`n" +
+    $atRes = & ([scriptblock]::Create('$script:IsSandbox = $false; $Suite = ''HardwareUnit''; $TestTimeoutSeconds = 0' + "`n" + ($atDef.Extent.Text -replace '\$script:', '$') + "`n" +   # executor run state is module script scope (#486): evaluated locally here
         '$HilTestTimeoutSeconds = ' + $toAst.Right.Extent.Text + "`n" + '$HilTestTimeoutPerAdapter = ' + $atPa.Right.Extent.Text + "`n" + $atFn.Extent.Text + "`n" +
         '$r = @{ suite = $TestTimeoutSeconds; table = $HilTestTimeoutSeconds[''test_atdecc_aen_protocol''] }; foreach ($n in 1, 6, 8, 9) { $r["$n"] = Get-AvbTestTimeoutSeconds -Entry ''test_atdecc_aen_protocol'' -SuiteSeconds $TestTimeoutSeconds -AdapterCount $n }; $r'))
 }

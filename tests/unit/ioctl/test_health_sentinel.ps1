@@ -82,6 +82,7 @@ Copy-Item (Join-Path $RepoRoot 'tools\lib\TestVerdict.ps1') (Join-Path $tree 'to
 Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $tree 'tools\lib\NativeExit.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $tree 'tools\lib\SourceDigest.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1') (Join-Path $tree 'tools\lib\ArtifactProvenance.ps1')   # build provenance (Run-Tests-CI dot-sources it, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1') (Join-Path $tree 'tools\lib\AvbTestExecution.ps1')   # the executor the runner loads (#486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (Run-Tests-CI dot-sources it)
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
@@ -234,9 +235,9 @@ if ($xmlFiles.Count -eq 0) {
 }
 
 # TEST-SENTINEL-005: IsMandatorySuite by Suite alone
-$src = Get-Content $RunCIPath -Raw
+$src = Get-Content (Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1') -Raw   # the run selection of both runners (#486)
 # Q 2026-11-03: both hardware suites are mandatory verification; still decided by $Suite alone, never by -Tests.
-$decoupled = $src -match '(?ms)\$IsMandatorySuite\s*=\s*\(\$Suite\s*-in\s*@\(''HardwareUnit'',\s*''HardwareIntegration''\)\)'
+$decoupled = $src -match '(?ms)\$(script:)?IsMandatorySuite\s*=\s*\(\$Suite\s*-in\s*@\(''HardwareUnit'',\s*''HardwareIntegration''\)\)'
 if ($decoupled) {
     tc_pass "TEST-SENTINEL-005: IsMandatorySuite determined by Suite alone (not gated on -Tests override)"
 } else {

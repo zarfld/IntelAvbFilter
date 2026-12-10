@@ -35,7 +35,7 @@ $Tree = Join-Path $Tmp 'checkout'
 try {
     foreach ($d in 'tools\test', 'tools\lib', 'tests\probe', 'src', 'include') { New-Item -ItemType Directory -Path (Join-Path $Tree $d) -Force | Out-Null }
     foreach ($f in 'Run-Tests-CI.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $Tree "tools\test\$f") }
-    foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestRegistry.ps1') {
+    foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestRegistry.ps1', 'AvbTestExecution.ps1') {
         Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f")
     }
     # The lifecycle snapshot queries the installed driver; the isolated checkout has none to observe.
@@ -187,9 +187,12 @@ try {
     $polA.executionPolicy = [ordered]@{ safetyClass = 'Unsafe'; fixedTimeoutSeconds = 97; perAdapterTimeout = $null }
     $polB.executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = [ordered]@{ Seconds = 83; MaxAdapters = 2 } }
     Write-IsoRegistry @($polA, $polB) @([ordered]@{ id = 'PolProbe'; defaultTimeoutSeconds = 45 })
-    $ciAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Tree 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-    $stm = @(foreach ($n in 'RegistryRead', 'HilTestSafety', 'HilTestTimeoutSeconds', 'HilTestTimeoutPerAdapter') {
-        @($ciAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq "`$$n" }) | ForEach-Object { $_.Extent.Text } })
+    # The statements are direct statements of the run start (Start-AvbTestRun) of the shared executor both runners load
+    # (#486); there they set the run's module script scope, in the probe below its script scope.
+    $ciAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Tree 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)
+    $startFn = $ciAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Start-AvbTestRun' }, $true)
+    $stm = @(if ($startFn) { foreach ($n in 'RegistryRead', 'HilTestSafety', 'HilTestTimeoutSeconds', 'HilTestTimeoutPerAdapter') {
+        @($startFn.Body.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq "`$script:$n" }) | ForEach-Object { $_.Extent.Text } } })
     $probe19 = Join-Path $Tmp 'policy19.ps1'
     $out19 = Join-Path $Tmp 'policy19.json'
     @('$ErrorActionPreference = ''Stop''', ('. ''{0}''' -f (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1').Replace("'", "''"))) + $stm + @(

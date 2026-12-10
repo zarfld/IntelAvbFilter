@@ -103,7 +103,10 @@ function Wait-AvbStreamCapture {
 }
 
 # Starts one test program and waits for it, bounded by -TimeoutSeconds (#486: extracted from Run-Tests-CI.ps1, so every
-# entry point starts a test the same way; tests/unit/build/test_native_exit_codes.ps1 TEST-NATIVE-EXIT-020..027).
+# entry point starts a test the same way; tests/unit/build/test_native_exit_codes.ps1 TEST-NATIVE-EXIT-020..028).
+#   -TimeoutSeconds  the executor time limit of the CI runner (registry and suite budgets).  [double]::PositiveInfinity
+#                means none: the local executor (Run-Tests.ps1 through tools/lib/AvbTestExecution.ps1, #486) waits for
+#                the real end of the test process; the user's Ctrl+C still ends the run.
 #   -Script      powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File "<Path>" <ArgumentText>;
 #                otherwise <Path> itself with <ArgumentText> as its command line, verbatim.
 #   stdout and stderr are redirected and captured incrementally while polling.  AVB_HIL_TARGET_DID is removed from the

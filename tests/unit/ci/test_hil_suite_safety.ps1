@@ -144,7 +144,7 @@ function Get-EntryFacts([string]$Root, [string[]]$Sources, $Helpers, [bool]$IsPs
 # ---------------------------------------------------------------------------------------------------------
 # Real gate decision (extracted from Run-Tests-CI.ps1)
 # ---------------------------------------------------------------------------------------------------------
-$RunCIPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$RunCIPath = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # the gate of both runners (shared executor, #486)
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
 $gateFn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbHilGateDecision' }, $false)
 if ($null -eq $gateFn) { tc_fail 'TEST-HILSUITE-000-gate-decision-available' 'Get-AvbHilGateDecision not found'; exit 1 }

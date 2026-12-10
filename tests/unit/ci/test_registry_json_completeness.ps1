@@ -294,7 +294,9 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
 }
 
 $buildText = [System.IO.File]::ReadAllText($buildPath, [System.Text.Encoding]::UTF8)
-$ciText    = [System.IO.File]::ReadAllText($ciPath, [System.Text.Encoding]::UTF8)
+# The CI runner's code: Run-Tests-CI.ps1 and the shared executor it loads (tools/lib/AvbTestExecution.ps1, #486), which holds
+# the entry-key rule and the argument quoting.
+$ciText    = [System.IO.File]::ReadAllText($ciPath, [System.Text.Encoding]::UTF8) + "`n" + [System.IO.File]::ReadAllText((Join-Path $root 'tools\lib\AvbTestExecution.ps1'), [System.Text.Encoding]::UTF8)
 # Build-target preservation reference after the #486 migration: the effective build definitions of Build-Tests.ps1 at
 # 68e74d5 (last revision with $AllTests), extracted once from the git blob named in the file; never regenerated.
 $targetsFixture = Join-Path $PSScriptRoot 'fixtures\build-targets-pre-migration.json'
@@ -934,6 +936,8 @@ if ($BaselineRef) {
         # A revision whose Build-Tests.ps1 builds from the registry (#486) has its build definitions in its tests/Registry.json.
         $reg0 = if ($bt0 -notmatch '(?m)^\s*\$AllTests\s*=') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
         $ci0 = Invoke-GitText @('show', "${sha}:tools/test/Run-Tests-CI.ps1")
+        # From #486 the runner loads the shared executor; a revision before it has none (its runner holds everything).
+        $ci0 += "`n" + $(try { Invoke-GitText @('show', "${sha}:tools/lib/AvbTestExecution.ps1") } catch { '' })
         # A revision whose Run-Tests-CI.ps1 selects from the registry (#486) has its suite entries in its tests/Registry.json.
         $suites0 = if ($ci0 -notmatch '(?m)^\$UnitTests\s*=') { Invoke-GitText @('show', "${sha}:tests/Registry.json") } else { '' }
         # A revision whose Run-Tests-CI.ps1 reads its policy from the registry (#486) has it in its tests/Registry.json.

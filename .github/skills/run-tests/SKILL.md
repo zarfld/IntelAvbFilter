@@ -48,14 +48,14 @@ Invocation mechanics only. What a verdict **means**, which tests apply, multi-ad
 
 | Parameter | Notes |
 |---|---|
-| `-Suite HardwareUnit\|HardwareIntegration` | routes through `Run-Tests-CI.ps1 -LocalDiagnostic` with all gates: with `-TestName` that one entry, without it every registered entry of the suite |
+| `-Suite <suite>` | a suite of `tests/Registry.json` (HardwareUnit, HardwareIntegration, Unit, ...; an undeclared suite fails closed, nothing runs): runs `Run-Tests.ps1 -Suite` (shared executor `tools/lib/AvbTestExecution.ps1`, `LOCAL_DIAGNOSTIC`, all gates): with `-TestName` that one entry, without it every registered entry of the suite. Every selection of the wrapper runs through `Run-Tests.ps1`; `Run-Tests-CI.ps1` is the CI entry point only (#486) |
 | `-TestName <entry>` | with `-Suite`: the runner entry; without: the program through `Run-Tests.ps1` (`.exe` appended if missing). A program named without arguments runs all its registered modes, each once (#473) |
 | `-TestArgs <args>` | appended to the entry |
 | `-Configuration Debug\|Release` | default `Debug` |
 | `-ResultsJson <path>` | with `-Suite` only |
 | `-PriorResultsDir <dir>` | with `-Suite` only: earlier results documents of the same run, reported as evidence by the runner, never a veto (#458) |
 | `-CaptureDbgView` | DebugView kernel capture; the test does not run if the capture cannot be confirmed |
-| `-TimeoutSeconds <n>` | bound for the elevated child; default 0 = the computed budget of what will run (entries x per-adapter budgets + overhead, #480); an explicit shorter value is announced; expiry = TIMEOUT |
+| `-TimeoutSeconds <n>` | not given (default): no time limit - the wrapper waits for the end of `Run-Tests.ps1`, and registry budgets never end a local test (reported, not enforced); abort manually if needed. Given with n > 0: one deadline for the whole call, counted from the start of the wait and never restarted between tests; expiry terminates and verifies the elevated process tree, reports TIMEOUT (exit 1) and still stops and evaluates a DbgView capture. Given with n <= 0: no deadline (Q 2026-12-10, #486) |
 | `-LogFile <path>` | default `logs\<TestName>_<timestamp>.log` |
 | `-Full` | legacy `Run-Tests.ps1 -Full` (no HIL gates) |
 
@@ -65,7 +65,7 @@ Invocation mechanics only. What a verdict **means**, which tests apply, multi-ad
 
 `tools/build/Build-Tests.ps1` — `-Configuration`, `-TestName <target>`, `-ShowDetails`, `-BuildDiagnosticTools`, `-RequireDriverSha256`.
 
-`tools/test/Run-Tests.ps1` (front end) — `-Configuration`, `-Quick`, `-Full`, `-SkipHardwareCheck`, `-CollectLogs`, `-TestExecutable`, `-TestArgs`, `-HardwareOnly`, `-SecureBootCheck`. It starts no test itself: every entry runs through `Run-Tests-CI.ps1 -LocalDiagnostic`.
+`tools/test/Run-Tests.ps1` (local executor) — `-Configuration`, `-Quick`, `-Full`, `-SkipHardwareCheck`, `-CollectLogs`, `-TestExecutable`, `-TestArgs`, `-HardwareOnly`, `-SecureBootCheck`, `-Suite`, `-ResultsJson`, `-PriorResultsDir`. It selects through the registry reader and runs every entry through the shared executor `tools/lib/AvbTestExecution.ps1` (`LOCAL_DIAGNOSTIC`, all gates; the process start is `Invoke-AvbTestProcess`), never through `Run-Tests-CI.ps1`. It waits for the real end of every test process: a registry budget is reported, never enforced (Q 2026-12-10, #486).
 
 ## Commands
 

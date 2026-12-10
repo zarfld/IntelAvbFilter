@@ -238,6 +238,7 @@ tc_check 'TEST-NATIVE-EXIT-019-build-driver-test-build-failure-exits-nonzero' ($
 # directly, stdout/stderr redirected and captured incrementally, AVB_HIL_TARGET_DID only for the named target, a
 # per-item timeout with verified termination (or the caller's OnTimeout disposition), bounded EOF waits.  Real child
 # processes (powershell.exe once, cmd.exe/ping otherwise, for the 60 s Unit budget); nothing is installed.
+# 028 (#486): -TimeoutSeconds [double]::PositiveInfinity, the local executor's value, sets no time limit at all.
 # ---------------------------------------------------------------------------------------------------------
 $tpIds = '020-script-runs-through-powershell-file-with-argument-boundaries-stderr-after-stdout',
          '021-target-did-is-never-inherited-and-set-only-when-named',
@@ -246,7 +247,8 @@ $tpIds = '020-script-runs-through-powershell-file-with-argument-boundaries-stder
          '024-timeout-disposition-of-the-caller-leaves-the-tree-running-with-bounded-eof-waits',
          '025-child-holding-the-pipe-after-exit-keeps-output-and-notes-the-missing-eof',
          '026-default-eof-waits-are-the-runner-values-30000-5000-and-3000-1000',
-         '027-run-tests-ci-starts-tests-only-through-the-shared-library'
+         '027-run-tests-ci-starts-tests-only-through-the-shared-library',
+         '028-unbounded-wait-runs-the-test-to-its-own-end'
 if (-not (Get-Command -Name 'Invoke-AvbTestProcess' -CommandType Function -ErrorAction SilentlyContinue)) {
     foreach ($id in $tpIds) { tc_fail "TEST-NATIVE-EXIT-$id" 'Invoke-AvbTestProcess missing in tools/lib/NativeExit.ps1' }
 } else {
@@ -315,15 +317,25 @@ exit 7
     tc_check "TEST-NATIVE-EXIT-$($tpIds[6])" ($tpParams['OutEofMs'] -eq '30000' -and $tpParams['ErrEofMs'] -eq '5000' -and
         $tpParams['TimedOutOutEofMs'] -eq '3000' -and $tpParams['TimedOutErrEofMs'] -eq '1000') (($tpParams.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
 
-    # Static (AST): one start implementation - the CI runner defines no stream capture of its own, starts no process
-    # in its per-item path, and calls the shared Invoke-AvbTestProcess.
-    $ciAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-    $ciOwn = @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -match '^(New|Update|Wait)-AvbStreamCapture$|^Invoke-AvbTestProcess$' }, $true) | ForEach-Object { $_.Name })
-    $ciStart = @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $x.Member.Extent.Text -eq 'Start' -and
-                                  $x.Expression.Extent.Text -match 'System\.Diagnostics\.Process\]$' }, $true) | ForEach-Object { "line $($_.Extent.StartLineNumber)" })
-    $ciCalls = @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-AvbTestProcess' }, $true)).Count
+    # Static (AST): one start implementation - the CI runner (Run-Tests-CI.ps1), the local executor (Run-Tests.ps1) and the
+    # shared executor library both load (#486) define no stream capture of their own and start no process themselves;
+    # the library calls the shared Invoke-AvbTestProcess.
+    $ciOwn = @(); $ciStart = @(); $ciCalls = 0
+    foreach ($rel in 'tools\test\Run-Tests-CI.ps1', 'tools\test\Run-Tests.ps1', 'tools\lib\AvbTestExecution.ps1') {
+        $ciAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot $rel), [ref]$null, [ref]$null)
+        $ciOwn += @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -match '^(New|Update|Wait)-AvbStreamCapture$|^Invoke-AvbTestProcess$' }, $true) | ForEach-Object { "${rel}: $($_.Name)" })
+        $ciStart += @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $x.Member.Extent.Text -eq 'Start' -and
+                                       $x.Expression.Extent.Text -match 'System\.Diagnostics\.Process\]$' }, $true) | ForEach-Object { "$rel line $($_.Extent.StartLineNumber)" })
+        if ($rel -like 'tools\lib\*') { $ciCalls = @($ciAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-AvbTestProcess' }, $true)).Count }
+    }
     tc_check "TEST-NATIVE-EXIT-$($tpIds[7])" ($ciOwn.Count -eq 0 -and $ciStart.Count -eq 0 -and $ciCalls -ge 1) `
-        ("own definitions: [$($ciOwn -join ',')] Process.Start calls: [$($ciStart -join ',')] Invoke-AvbTestProcess calls: $ciCalls")
+        ("own definitions: [$($ciOwn -join ',')] Process.Start calls: [$($ciStart -join ',')] Invoke-AvbTestProcess calls in the executor library: $ciCalls")
+
+    # 028: no time limit - a real ~3 s cmd.exe/ping tree runs to its own end, exit code and output intact, nothing terminated.
+    $t6 = Invoke-AvbTestProcess -Path $cmdExe -ArgumentText '/d /c "ping -n 4 -w 1000 127.0.0.1 >nul & echo TP-UNBOUNDED-END & exit 5"' -TimeoutSeconds ([double]::PositiveInfinity)
+    tc_check "TEST-NATIVE-EXIT-$($tpIds[8])" (-not $t6.TimedOut -and $null -eq $t6.Termination -and $t6.ExitCode -eq 5 -and $t6.ProcessExit -eq 5 -and
+        $t6.Output -match 'TP-UNBOUNDED-END' -and $t6.OutEof -and $t6.DurationSeconds -ge 2.5) `
+        ("to=$($t6.TimedOut) exit=$($t6.ExitCode) dur=$($t6.DurationSeconds) out=$($t6.Output -replace '\s+', ' ')")
 }
 
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue

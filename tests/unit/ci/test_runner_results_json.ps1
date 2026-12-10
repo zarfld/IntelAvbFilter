@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
-$RunCIPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$RunCIPath = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # statuses, verdict map, results document: the shared executor (#486)
 
 $total = 0; $passed = 0; $failed = 0
 function tc_pass { param([string]$n) $script:total++; $script:passed++; Write-Host ("  [PASS] {0}" -f $n) -ForegroundColor Green }
@@ -38,7 +38,7 @@ $Tmp = Join-Path $env:TEMP ("resjson_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 
 # ---------------------------------------------------------------------------------------------------------
-# Unit: real functions (AST-extracted; never executes Run-Tests-CI.ps1 here)
+# Unit: real functions (AST-extracted from the shared executor tools/lib/AvbTestExecution.ps1; never executed here)
 # ---------------------------------------------------------------------------------------------------------
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
 $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'ConvertTo-AvbRunnerVerdict' }, $true)
@@ -86,7 +86,7 @@ foreach ($d in (Join-Path $Tree 'tools\test'), (Join-Path $Tree 'tools\lib'), (J
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 foreach ($f in 'Run-Tests-CI.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $Tree "tools\test\$f") }
-foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f") }
+foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestExecution.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f") }
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
 # valid registry, #486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1')
@@ -301,7 +301,7 @@ if ($fnId) {
     if (-not ($rA.Doc -and $rA.Doc.PSObject.Properties['installedDriver'] -and $rA.Doc.installedDriver.PSObject.Properties['identifiedAs'])) { $idBad += 'results document has no installedDriver.identifiedAs' }
     tc_check 'TEST-RESULTSJSON-027-installed-driver-configuration-is-identified-by-hash-without-installing' ($idBad.Count -eq 0) ($idBad -join ' ### ')
 } else {
-    tc_fail 'TEST-RESULTSJSON-027-installed-driver-configuration-is-identified-by-hash-without-installing' 'Get-AvbInstalledDriverIdentity missing in tools/test/Run-Tests-CI.ps1'
+    tc_fail 'TEST-RESULTSJSON-027-installed-driver-configuration-is-identified-by-hash-without-installing' 'Get-AvbInstalledDriverIdentity missing in tools/lib/AvbTestExecution.ps1'
 }
 
 # --- Run D: -CaptureDbgView is rejected, nothing executes ---------------------------------------------------
