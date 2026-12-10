@@ -8753,7 +8753,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": 1200,
+            "fixedTimeoutSeconds": 1800,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
