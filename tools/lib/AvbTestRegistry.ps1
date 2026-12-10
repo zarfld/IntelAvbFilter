@@ -14,6 +14,8 @@
 #                                    entries and the argument vector of every registered entry
 #   Get-AvbTestSetSelection          one informational set of a valid model: its members in set order, each with its
 #                                    argument vector, safety class and suite memberships
+#   Get-AvbTestInvocation            one invocation of a valid model by its exact runnerKey, with its argument vector,
+#                                    safety class and suite memberships ($null when none has that key)
 #
 # The model is the parsed JSON exactly as written: every program, invocation, suite and property, the order of every
 # array and every argument boundary.  The reader never repairs, omits, defaults, sorts or merges data, and it carries no
@@ -314,6 +316,26 @@ function Get-AvbTestSetSelection {
     }
     $members = @($rows | Sort-Object -Property Order, Position | Select-Object -Property RunnerKey, Kind, Program, Script, Arguments, SafetyClass, Suites, Order)
     return [pscustomobject]@{ Set = $Set; Members = $members }
+}
+
+# One invocation of a VALID parsed model by its exact runnerKey (ordinal; a membership spelling is no key here), or $null.
+# Pure query of registry data (#486, Q 2026-12-10: a local entry point that names an invocation without a suite membership
+# starts it from this validated record).
+#   RunnerKey; Kind (executable | script); Program (program id); Script (repository-relative script path, scripts only);
+#   Arguments (string[], exactly as registered); SafetyClass ($null when none); Suites (string[], its membership suite ids)
+function Get-AvbTestInvocation {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$RunnerKey)
+    foreach ($p in @($Registry.programs)) {
+        foreach ($v in @($p.invocations)) {
+            if ($null -eq $v -or [string]$v.runnerKey -cne $RunnerKey) { continue }
+            return [pscustomobject]@{ RunnerKey = [string]$v.runnerKey; Kind = [string]$p.kind; Program = [string]$p.id
+                Script = $(if ([string]$p.kind -ceq 'script') { [string]$p.script } else { $null })
+                Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } })
+                SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null })
+                Suites = [string[]]@(foreach ($s in @($v.suiteMemberships)) { if ($null -ne $s) { [string]$s.suiteId } }) }
+        }
+    }
+    return $null
 }
 
 # One execution-policy table of a VALID parsed model, keyed by the invocation's runnerKey, in registry order (#486, ADR

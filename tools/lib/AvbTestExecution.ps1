@@ -1496,11 +1496,12 @@ function Start-AvbTestRun {
     # The run's inputs, as the runner's parameters were: script scope, defaults of the former runner parameters.
     $defaults = [ordered]@{ Configuration = 'Debug'; Suite = 'Unit'; Tests = @(); FailFast = $false; TestTimeoutSeconds = 0; LogsDir = ''; ResultsJson = ''
                             PriorResultsDir = ''; HilLockWaitSeconds = 60; LocalDiagnostic = $false; EnforceProvenance = $false; Producer = ''
-                            Title = 'Test Runner'; SummaryTitle = 'Test Summary'; WaitForProcessEnd = $false }
+                            Title = 'Test Runner'; SummaryTitle = 'Test Summary'; WaitForProcessEnd = $false; NamedInvocations = @() }
     foreach ($k in @($Options.Keys)) { if (-not $defaults.Contains($k)) { throw "Start-AvbTestRun: unknown option '$k'" } }
     foreach ($k in @($defaults.Keys)) { Set-Variable -Scope Script -Name $k -Value $(if ($Options.ContainsKey($k)) { $Options[$k] } else { $defaults[$k] }) }
     $script:Tests = [string[]]@($script:Tests | Where-Object { $null -ne $_ })
     $script:WaitForProcessEnd = [bool]$script:WaitForProcessEnd
+    $script:NamedInvocations = [string[]]@($script:NamedInvocations | Where-Object { $null -ne $_ -and [string]$_ })
     $script:LocalDiagnostic = [switch][bool]$script:LocalDiagnostic; $script:EnforceProvenance = [switch][bool]$script:EnforceProvenance; $script:FailFast = [switch][bool]$script:FailFast
     # The entry point names itself (results document producer, lock label, banner); this library names none.
     if (-not $script:Producer) { throw 'Start-AvbTestRun: option Producer (the repository path of the calling entry point) is required' }
@@ -1549,6 +1550,23 @@ function Start-AvbTestRun {
         Write-Host "[FAIL] -Suite '$Suite' is not declared in the test registry $($RegistryRead.Path) (declared: $((@($RegistryRead.Registry.suites) | ForEach-Object { $_.id }) -join ', ')) --- no test executed" -ForegroundColor Red
         $script:AvbRunExitCode = 1; return
     }
+    # Named invocations (#486, Q 2026-12-10): registered invocations the LOCAL entry point resolved by their exact name
+    # (Run-Tests.ps1 -TestExecutable) that are no member of this suite.  Only a local run may pass them (never CI evidence);
+    # each must be a validated invocation of the registry and selected in -Tests, else nothing runs.  They join the
+    # registered set of this run; one without a safety class counts as registered on the hardware-independent path.  Every
+    # other gate - hardware need, provenance, safety class, state and cleanup checks - is unchanged.
+    if ($NamedInvocations.Count -gt 0) {
+        $namedBad = @()
+        if (-not $LocalDiagnostic -or $env:GITHUB_ACTIONS -eq 'true' -or $env:AVB_HIL_EXPECTED_REVISION) { $namedBad += 'named invocations are a local selection only (refused under CI and with -EnforceProvenance)' }
+        foreach ($n in $NamedInvocations) {
+            if ($null -eq (Get-AvbTestInvocation -Registry $RegistryRead.Registry -RunnerKey $n)) { $namedBad += "'$n' is no registered invocation of $($RegistryRead.Path)" }
+            elseif (@($Tests) -cnotcontains $n) { $namedBad += "'$n' is named but not selected in -Tests" }
+        }
+        if ($namedBad.Count -gt 0) {
+            Write-Host "[FAIL] named invocations refused: $($namedBad -join '; ') --- no test executed" -ForegroundColor Red
+            $script:AvbRunExitCode = 1; return
+        }
+    }
     # Hardware need from validated registry metadata, not from suite names (PR #551 review r4854548116, r4854548502): an
     # invocation with a safety class (executionPolicy.safetyClass) needs hardware wherever it is selected.  Documented offline
     # exception: an invocation scheduled in the established hardware-independent suites Unit or Integration (test_ioctl_abi:
@@ -1560,6 +1578,7 @@ function Start-AvbTestRun {
         $exception = @(foreach ($id in 'Unit', 'Integration') { if ($sel.Contains($id)) { foreach ($e in @($sel[$id].Scheduled)) { $SuiteSelection.Index[$e].RunnerKey } } })
         foreach ($id in $sel.Keys) { foreach ($e in @($sel[$id].Scheduled)) { $i = $SuiteSelection.Index[$e]; if ($null -eq $i.SafetyClass -or $exception -ccontains $i.RunnerKey) { $e } } }
     } | Select-Object -Unique)
+    $script:NonHardwareSuiteEntries = @(@($NonHardwareSuiteEntries) + @($NamedInvocations | Where-Object { $null -eq (Get-AvbTestInvocation -Registry $RegistryRead.Registry -RunnerKey $_).SafetyClass }) | Select-Object -Unique)
     $script:NonHardwareRunnerKeys = @($NonHardwareSuiteEntries | ForEach-Object { $SuiteSelection.Index[$_].RunnerKey } | Select-Object -Unique)
     # The established hardware-independent suites (FullSuite.ps1 $OfflineSuites, and All derived from them): their runs stay
     # offline whatever they are asked for; a hardware invocation requested there is BLOCKED (TEST-HILGATE-029).
@@ -1613,8 +1632,8 @@ function Start-AvbTestRun {
     # gap, attended-only), for any other suite every entry scheduled in a hardware-independent suite.
     if ($Tests.Count -gt 0) {
         $script:TestList = @(Expand-AvbBareProgram -Names $Tests -Classified @($HilTestSafety.Keys) -Registered $(if ($Suite -like 'Hardware*') {
-            @($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) } else {
-            @(@($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) + @($NonHardwareSuiteEntries) | Select-Object -Unique) }))
+            @($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) + @($NamedInvocations) } else {
+            @(@($SuiteSelection.Scheduled) + @($SuiteSelection.CoverageGaps.Keys) + @($SuiteSelection.AttendedOnly.Keys) + @($NonHardwareSuiteEntries) + @($NamedInvocations) | Select-Object -Unique) }))
         # $IsMandatorySuite is determined solely by $Suite, even when -Tests overrides the list (the behavioral sentinel
         # test injects a custom list while exercising the hardware-suite control flow).
     } else {

@@ -333,8 +333,21 @@ Write-Host "policy reference: $($B.PolicySource), $(if ($B.PolicyExact) { 'exact
 # text is passable then.  Without that function the runner passes the text after the program unquoted.
 $RunnerQuotesArguments = $null -ne ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)).Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertTo-AvbArgumentText' }, $true)
 Write-Host "build-target reference: $($B.TargetsSource), $($B.Targets.Count) target(s), $(if ($B.TargetsExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
-# The checks below use the working tree's runner functions (Get-HilBinName).
-foreach ($def in @(Get-RunnerKeyFunctions ([System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)) 'working tree')) { . ([scriptblock]::Create($def)) }
+# The checks below use the working tree's runner functions (Get-HilBinName, ConvertTo-AvbArgumentText).
+$wtRunnerAst = [System.Management.Automation.Language.Parser]::ParseInput($ciText, $ciPath, [ref]$null, [ref]$null)
+foreach ($def in @(Get-RunnerKeyFunctions $wtRunnerAst 'working tree')) { . ([scriptblock]::Create($def)) }
+$argTextDef = $wtRunnerAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertTo-AvbArgumentText' }, $true)
+if (-not $argTextDef) { throw 'the working tree runner defines no ConvertTo-AvbArgumentText (the canonical runner key needs the argument text rule the runner starts tests with)' }
+. ([scriptblock]::Create($argTextDef.Extent.Text))
+# Canonical runnerKey of a script variant (#486, Q 2026-12-10), formed like the key of an executable variant ('<program>
+# <arguments>', checked for executables by invocation-arguments): 'ps1:<script>', then - when the argument vector is not
+# empty - one space and that vector's command-line text as the runner passes it (ConvertTo-AvbArgumentText).  The key names
+# the vector; the vector the runner starts the test with stays the registry's arguments, read through the shared reader.
+function Get-AvbCanonicalRunnerKey([string]$Program, [object[]]$Arguments) {
+    $a = [string[]]@(foreach ($x in @($Arguments)) { if ($null -ne $x) { [string]$x } })
+    if ($a.Count -eq 0) { return $Program }
+    return "$Program $(ConvertTo-AvbArgumentText -Arguments $a)"
+}
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Checks over one registry object.  $Validation is the shared reader's validation of that object (Read-AvbTestRegistry
@@ -385,7 +398,10 @@ function Invoke-RegistryChecks($R, $Validation) {
             if (-not $sp.StartsWith('tests/') -or $sp -notmatch '\.ps1$' -or $sp.Contains('\') -or $sp -match '(^|/)\.\.(/|$)') { $res['registry-dispatch-paths'].Add("script '$sp' is no repository-relative tests/ PowerShell test") }
             elseif (-not (Test-Path -LiteralPath (Join-Path $root $sp))) { $res['registry-dispatch-paths'].Add("script '$sp' does not exist") }
             if ($DispatcherLeaves -contains [System.IO.Path]::GetFileName($sp)) { $res['registry-dispatch-paths'].Add("script '$sp' is a dispatcher entry point, never a registered test") }
-            foreach ($v in @(Get-P $p 'invocations')) { if ([string](Get-P $v 'runnerKey') -cne "ps1:$sp") { $res['registry-dispatch-paths'].Add("invocation '$(Get-P $v 'runnerKey')' of script program '$sp' is not 'ps1:$sp'") } }
+            foreach ($v in @(Get-P $p 'invocations')) {
+                $rk = [string](Get-P $v 'runnerKey'); $ck = Get-AvbCanonicalRunnerKey "ps1:$sp" @(Get-P $v 'arguments')
+                if ($rk -cne $ck) { $res['registry-dispatch-paths'].Add("invocation '$rk' of script program '$sp' is not its canonical key '$ck' (script and arguments)") }
+            }
         } else {
             $art = Get-P $p 'artifact'
             if ($art -and [string](Get-P $art 'fileName') -match '[\\/:]') { $res['registry-dispatch-paths'].Add("program '$pid_': artifact fileName '$(Get-P $art 'fileName')' is not a bare file name in the test output directory") }
@@ -665,6 +681,19 @@ if ($selfCheck -and $script:failed -eq 0) {
                 id = $k; runnerKey = $k; arguments = @(); suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 100000 })
                 executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }) })
             return 'tools/test/Run-Tests.ps1' } },
+        # Script variants (#486, Q 2026-12-10): the canonical key of the script and its argument vector, as for executables.
+        @{ Name = 'script-variant-argument-with-space'; Expect = @(if ($B.SuitesExact) { 'invocations-complete' }); Mutate = {
+            param($r)   # a valid variant of the first script program: arguments [-Label][two words], key with the quoted text
+            $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]; $k = "ps1:$($p.script) -Label ""two words"""
+            $p.invocations = @(@($p.invocations) + [pscustomobject]@{ id = $k; runnerKey = $k; arguments = @('-Label', 'two words'); suiteMemberships = @()
+                executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } })
+            return $k } },
+        @{ Name = 'script-variant-key-arguments-mismatch'; Expect = @(@('registry-dispatch-paths') + @(if ($B.SuitesExact) { 'invocations-complete' })); Mutate = {
+            param($r)   # the same key with the vector split at the space: [-Label][two][words] is not the vector the key names
+            $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]; $k = "ps1:$($p.script) -Label ""two words"""
+            $p.invocations = @(@($p.invocations) + [pscustomobject]@{ id = $k; runnerKey = $k; arguments = @('-Label', 'two', 'words'); suiteMemberships = @()
+                executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } })
+            return $k } },
         @{ Name = 'workflow-dispatch-data'; Expect = @('registry-schema'); Mutate = {
             param($r)   # workflow / dispatch-route data on a test program (#486 Finding 5)
             $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]

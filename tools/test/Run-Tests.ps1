@@ -202,7 +202,23 @@ function Resolve-AvbRunnerEntry {
             if ($modes.Count -gt 0) { $groups[$s] = $modes; $taken += $modes }
         }
     }
-    return @{ Entry = $key; Suite = (@($groups.Keys) | Select-Object -First 1); Groups = $groups }
+    $suite = @($groups.Keys) | Select-Object -First 1
+    # A registered invocation without a membership in these suites, named exactly (with its arguments as registered; #486,
+    # Q 2026-12-10): the reader's validated invocation.  Suite stays empty, so a list selection (-Quick) is unchanged; only
+    # the explicit -TestExecutable call starts it (Named), alone: on the hardware path (HardwareUnit: hardware, provenance
+    # and cleanup checks) when it declares a safety class - which is no reason to refuse it - else on the
+    # hardware-independent path (Unit).  The argument vector the test is started with is the registry's (executor).
+    $named = $null
+    if (-not $suite) {
+        if (-not (Get-Command Get-AvbTestInvocation -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+        if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) { $script:AvbTestRegistryRead = Read-AvbTestRegistry }
+        $read = $script:AvbTestRegistryRead
+        $regProblems = @(foreach ($k in @($read.Problems.Keys)) { foreach ($m in @($read.Problems[$k])) { "${k}: $m" } })
+        if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($read.Path) is invalid ($($regProblems.Count) problem(s)); '$Name' was not resolved: $($regProblems -join '; ')" }
+        $inv = Get-AvbTestInvocation -Registry $read.Registry -RunnerKey $key
+        if ($null -ne $inv) { $named = [pscustomobject]@{ RunnerKey = $inv.RunnerKey; Suite = $(if ($null -ne $inv.SafetyClass) { 'HardwareUnit' } else { 'Unit' }); SafetyClass = $inv.SafetyClass; Arguments = $inv.Arguments } }
+    }
+    return @{ Entry = $key; Suite = $suite; Groups = $groups; Named = $named }
 }
 
 # One run of the shared executor, loaded into a module of its own per run (fresh run state; none of its functions is
@@ -211,7 +227,7 @@ function Resolve-AvbRunnerEntry {
 # LOCAL_DIAGNOSTIC (provenance reported, not enforced; refused under CI).  WaitForProcessEnd: no executor timeout, every
 # test process runs to its real end (Q 2026-12-10).
 function Invoke-AvbLocalRun {
-    param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir, [string]$ResultsDocument = '')
+    param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir, [string]$ResultsDocument = '', [string[]]$NamedInvocations = @())
     $logs = Join-Path $ReportDir $Suite
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
     $json = if ($ResultsDocument) { $ResultsDocument } else { Join-Path $ReportDir ("results-{0}-{1}-{2}.json" -f $Suite, $Configuration, (Get-Date -Format 'HHmmss')) }
@@ -219,7 +235,7 @@ function Invoke-AvbLocalRun {
     Write-Host ("`n  => {0}: suite {1}{2} (shared executor, waits for the end of every test process)" -f $Label, $Suite, $(if (@($Entries).Count) { ' -- ' + (@($Entries) -join ', ') } else { '' })) -ForegroundColor Cyan
     $exec = New-Module -Name AvbTestExecution -ArgumentList $executorLib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
     $options = @{ Configuration = $Configuration; Suite = $Suite; Tests = @($Entries); LogsDir = $logs; ResultsJson = $json; PriorResultsDir = $prior
-                  LocalDiagnostic = $true; WaitForProcessEnd = $true; Producer = 'tools/test/Run-Tests.ps1'
+                  LocalDiagnostic = $true; WaitForProcessEnd = $true; Producer = 'tools/test/Run-Tests.ps1'; NamedInvocations = @($NamedInvocations)
                   Title = 'Local Test Executor (Run-Tests.ps1)'; SummaryTitle = 'Local Test Summary (Run-Tests.ps1)' }
     $ec = $null
     # A run that throws is recorded as a failure of this suite; the next suite still runs (#458).
@@ -580,6 +596,7 @@ if ($Suite) {
     $r = Resolve-AvbRunnerEntry -Name $TestExecutable -Arguments $TestArgs -Registry $runnerRegistry
     # One run per suite: it runs the entries one after another, a failing one never stops the next (#473)
     if ($r.Suite) { foreach ($s in @($r.Groups.Keys)) { Invoke-AvbLocalRun -Label $r.Entry -Suite $s -Entries @($r.Groups[$s]) -ReportDir $ReportDir } }
+    elseif ($r.Named) { Invoke-AvbLocalRun -Label $r.Entry -Suite $r.Named.Suite -Entries @($r.Entry) -NamedInvocations @($r.Entry) -ReportDir $ReportDir }
     else { Add-AvbUnregistered $r.Entry }
 } elseif ($Quick) {
     Write-Step "Running Quick Verification Tests -- PARTIAL / SMOKE RUN (never satisfies HIL coverage)"

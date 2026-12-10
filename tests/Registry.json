@@ -9016,6 +9016,25 @@
           "traceability": {
             "issueRefs": []
           }
+        },
+        {
+          "id": "ps1:tests/unit/ci/test_local_suites.ps1 -Acceptance",
+          "runnerKey": "ps1:tests/unit/ci/test_local_suites.ps1 -Acceptance",
+          "arguments": [
+            "-Acceptance"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },

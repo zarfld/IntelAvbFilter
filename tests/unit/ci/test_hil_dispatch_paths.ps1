@@ -680,7 +680,8 @@ if ($feBad.Count -eq 0) {
     $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
     if (-not $tl) { $mdBad += 'executor library: no -Tests resolution statement' }
     else {
-        $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests)' + "`n" + (($tables + $fnText + ($tl.Extent.Text -replace '\$script:', '$')) -join "`n") + "`n" + '@($TestList)')
+        # NamedInvocations: the executor's default @() - no CI run passes one (a local -TestExecutable option, #486).
+        $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests, [string[]]$NamedInvocations = @())' + "`n" + (($tables + $fnText + ($tl.Extent.Text -replace '\$script:', '$')) -join "`n") + "`n" + '@($TestList)')
         $ciCases = @(
             @('HardwareIntegration', @('test_tas_activate'), ($want -join '|')),
             @('HardwareIntegration', @('test_tas_activate.exe'), ($want -join '|')),
