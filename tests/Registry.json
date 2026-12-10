@@ -8813,7 +8813,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 120,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -8981,7 +8981,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 90,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],

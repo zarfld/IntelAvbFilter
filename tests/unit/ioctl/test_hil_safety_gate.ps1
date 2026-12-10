@@ -639,6 +639,9 @@ tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-w
 #      its Get-AvbTestTimeoutSeconds, from its syntax tree.
 #      Q 2026-11-20 (#493 / PR #494): test_ci_driver_deploy.ps1 receives 180 s; a larger suite timeout is never lowered;
 #      every other table entry keeps its budget (explicit snapshot).
+#      Q 2026-12-10 (#486): test_runner_results_json.ps1 receives 120 s and test_artifact_completeness.ps1 90 s (local
+#      regular runtimes up to 83.7 s and 64 s; no CI timeout observed); the Unit entry that keeps the 60 s default is
+#      test_native_exit_codes.ps1 (no own budget).
 $toBad = @()
 $toAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$HilTestTimeoutSeconds' }, $true) | Select-Object -First 1
 $toFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
@@ -648,18 +651,23 @@ else {
     $toCheck = [scriptblock]::Create(('$script:IsSandbox = $false; $HilTestTimeoutSeconds = ' + $toAsg.Right.Extent.Text + "`n" +
         '$HilTestTimeoutPerAdapter = ' + $paAsg.Right.Extent.Text + "`n" + $toFn.Extent.Text + "`n" +
         'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 60' + "`n" +
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_artifact_completeness.ps1" -SuiteSeconds 60' + "`n" +
+        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/build/test_native_exit_codes.ps1" -SuiteSeconds 60' + "`n" +
         # #493 / PR #494: the deployment-orchestration test's own measured budget, and a larger suite timeout never lowered.
         'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_ci_driver_deploy.ps1" -SuiteSeconds 60' + "`n" +
         'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_ci_driver_deploy.ps1" -SuiteSeconds 300' + "`n" +
         # A caller (suite) value above the gate's own budget: 2400 s > 1800 s (was 1500 s > 1200 s).
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 2400'))
+        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 2400' + "`n" +
+        # Q 2026-12-10 (#486): own budgets above the 60 s Unit default.
+        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_runner_results_json.ps1" -SuiteSeconds 60' + "`n" +
+        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_artifact_completeness.ps1" -SuiteSeconds 60'))
     $toVals = @(& $toCheck)
-    if ($toVals.Count -ne 5 -or [int]$toVals[0] -ne 1800) { $toBad += "test_hil_safety_gate.ps1 selects $($toVals[0]) s, expected 1800 s" }
-    if ($toVals.Count -ne 5 -or [int]$toVals[1] -ne 60) { $toBad += "another Unit entry selects $($toVals[1]) s, expected the 60 s suite timeout" }
-    if ($toVals.Count -ne 5 -or [int]$toVals[2] -ne 180) { $toBad += "test_ci_driver_deploy.ps1 selects $($toVals[2]) s with the 60 s Unit default, expected 180 s" }
-    if ($toVals.Count -ne 5 -or [int]$toVals[3] -ne 300) { $toBad += "a 300 s suite timeout was lowered to $($toVals[3]) s for test_ci_driver_deploy.ps1" }
-    if ($toVals.Count -ne 5 -or [int]$toVals[4] -ne 2400) { $toBad += "a 2400 s suite timeout (above its 1800 s) was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[0] -ne 1800) { $toBad += "test_hil_safety_gate.ps1 selects $($toVals[0]) s, expected 1800 s" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[1] -ne 60) { $toBad += "another Unit entry (test_native_exit_codes.ps1) selects $($toVals[1]) s, expected the 60 s suite timeout" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[2] -ne 180) { $toBad += "test_ci_driver_deploy.ps1 selects $($toVals[2]) s with the 60 s Unit default, expected 180 s" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[3] -ne 300) { $toBad += "a 300 s suite timeout was lowered to $($toVals[3]) s for test_ci_driver_deploy.ps1" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[4] -ne 2400) { $toBad += "a 2400 s suite timeout (above its 1800 s) was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[5] -ne 120) { $toBad += "test_runner_results_json.ps1 selects $($toVals[5]) s with the 60 s Unit default, expected 120 s" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[6] -ne 90) { $toBad += "test_artifact_completeness.ps1 selects $($toVals[6]) s with the 60 s Unit default, expected 90 s" }
     # Every other budget is unchanged and nothing is added or removed silently: snapshots of BOTH tables
     # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).  #458 / PR #542 review
     # r4775645368: the five test_tas_isolated_arm entries moved from the fixed table to the per-adapter table (TEST-HILGATE-098).
@@ -673,6 +681,9 @@ else {
         # (DebugLevel: 2 x (2 x 600 s deployments + 20 s) + 60 s, TEST-DBGLVL-LC-018; probe: 15 s polling, 17.6 s offline).
         'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1' = 2500
         'ps1:tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1' = 60
+        # Q 2026-12-10 (#486): local regular runtimes up to 83.7 s and 64 s against the 60 s Unit default.
+        'ps1:tests/unit/ci/test_runner_results_json.ps1' = 120
+        'ps1:tests/unit/ci/test_artifact_completeness.ps1' = 90
     }
     # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
     # the shared reader; the runner keeps no literal table).
