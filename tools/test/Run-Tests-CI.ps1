@@ -1494,35 +1494,8 @@ function Write-AvbObservedInventory {
     catch { Write-Host "  [WARN] adapter count $AdapterCount not reported to the elevated wrapper ($($_.Exception.Message)): its deadline may be shorter than this runner's budget" -ForegroundColor Yellow }
 }
 
-# Incremental capture of one redirected stream (#458, PR #485 r4629829999), plain PowerShell (no compiled helper: a
-# per-process Add-Type cost about 250 ms in every runner start).  One ReadAsync is outstanding per stream; the runner
-# collects completed reads while it polls the process (Update-AvbStreamCapture) and waits for EOF only for a bounded
-# time (Wait-AvbStreamCapture).  A surviving timed-out tree (or a child that inherited the pipe) keeps the stream open,
-# so EOF may never come; the output received until then is kept - never replaced.
-function New-AvbStreamCapture {
-    param([System.IO.TextReader]$Reader)
-    return [pscustomobject]@{ Reader = $Reader; Text = [System.Text.StringBuilder]::new(); Chunk = (New-Object char[] 4096); Task = $null; Eof = $false }
-}
-function Update-AvbStreamCapture {
-    param($Capture)
-    while (-not $Capture.Eof) {
-        if ($null -eq $Capture.Task) { $Capture.Task = $Capture.Reader.ReadAsync($Capture.Chunk, 0, $Capture.Chunk.Length) }
-        if (-not $Capture.Task.IsCompleted) { return }
-        $n = if ($Capture.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { $Capture.Task.Result } else { 0 }
-        $Capture.Task = $null
-        if ($n -le 0) { $Capture.Eof = $true } else { [void]$Capture.Text.Append($Capture.Chunk, 0, $n) }
-    }
-}
-function Wait-AvbStreamCapture {
-    param($Capture, [int]$Milliseconds)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($true) {
-        Update-AvbStreamCapture $Capture
-        if ($Capture.Eof -or $sw.ElapsedMilliseconds -ge $Milliseconds) { return $Capture.Eof }
-        Start-Sleep -Milliseconds 20
-    }
-}
-
+# Process start, incremental stdout/stderr capture (New-/Update-/Wait-AvbStreamCapture, #458), per-item timeout and
+# bounded EOF waits: Invoke-AvbTestProcess in tools/lib/NativeExit.ps1 (#486, shared with the local executor).
 # Stop-AvbProcessTree (timed-out test + every descendant, verified): tools/lib/NativeExit.ps1, shared with
 # Run-Tests-Elevated.ps1.
 
@@ -2444,84 +2417,38 @@ foreach ($WorkItem in $WorkItems) {
     # --- Lifecycle snapshot BEFORE ---
     $lcyBefore = if ($IsSandbox) { $null } else { Get-AvbLifecycleSnapshot }
 
-    # Run the test.  PowerShell scripts use powershell.exe; .exe binaries use Start-Process.
-    if ($isPsTest) {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName  = 'powershell.exe'
-        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$psScriptPath`"$(if ($testArgs) { " $testArgs" })"
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError  = $true
-        $psi.UseShellExecute = $false
-    } else {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName  = $exePath
-        $psi.Arguments = $testArgs
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError  = $true
-        $psi.UseShellExecute = $false
-    }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError  = $true
-    $psi.UseShellExecute = $false
-    # Exact target only for Mutating:Target work items; never inherited by any other test.
-    $psi.EnvironmentVariables.Remove('AVB_HIL_TARGET_DID')
-    if ($targetDid) { $psi.EnvironmentVariables['AVB_HIL_TARGET_DID'] = $targetDid }
-    $script:AvbItem.Sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
-    $script:AvbItem.LogPath = $logFile
-    $script:AvbItem.StartedUtc = (Get-Date).ToUniversalTime().ToString('o')
-    $avbStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $script:AvbItem.Executed = $true
-
-    # Capture stdout and stderr incrementally (asynchronous reads collected while polling, New-AvbStreamCapture): what arrives is kept even if
-    # EOF never comes; written to the log and the console below.
-    $outCap = New-AvbStreamCapture -Reader $proc.StandardOutput
-    $errCap = New-AvbStreamCapture -Reader $proc.StandardError
-
-    $timedOut  = $false
-    # Adapters the driver enumerated in the latest observed state (-1: not observed), for per-adapter budgets (PR #397 R14)
+    # Adapters the driver enumerated in the latest observed state (-1: not observed), for per-adapter budgets (PR #397 R14).
+    # Inventory and budget are resolved before the start (#486; they do not depend on the test process).
     $enumeratedAdapters = if ($script:HilBaseline -and $script:HilBaseline.ClockOk) { @($script:HilBaseline.Clock).Count } else { -1 }
     Write-AvbObservedInventory -Path $env:AVB_ELEVATED_INVENTORY_FILE -AdapterCount $enumeratedAdapters
     $itemTimeoutSeconds = Get-AvbTestTimeoutSeconds -Entry $TestName -SuiteSeconds $TestTimeoutSeconds -AdapterCount $enumeratedAdapters
     if ($itemTimeoutSeconds -ne $TestTimeoutSeconds) { Write-Note "$exeName per-test timeout ${itemTimeoutSeconds}s (suite ${TestTimeoutSeconds}s)" }
     if ($HilTestTimeoutPerAdapter.Contains($TestName)) { Write-Note "$exeName timeout budget per adapter, enumerated adapters: $enumeratedAdapters" }
-    $timeoutMs = $itemTimeoutSeconds * 1000
-    # Wait for exit while collecting output incrementally (bounded by the item timeout).
-    $waitSw = [System.Diagnostics.Stopwatch]::StartNew(); $exited = $false
-    while (-not ($exited = $proc.WaitForExit(50))) {
-        Update-AvbStreamCapture $outCap; Update-AvbStreamCapture $errCap
-        if ($waitSw.ElapsedMilliseconds -ge $timeoutMs) { break }
-    }
-    if (-not $exited) {
-        # Sandbox only (tests/unit/ioctl/test_hil_safety_gate.ps1, #458): AVB_TEST_SANDBOX_LEAVE_RUNNING names fakes whose
-        # timed-out tree is LEFT RUNNING - a real live process standing in for a tree that did not terminate (the test kills
-        # it afterwards).  Every other item is terminated and verified by Stop-AvbProcessTree.
-        if ($IsSandbox -and @(([string]$env:AVB_TEST_SANDBOX_LEAVE_RUNNING) -split ';' | ForEach-Object { $_.Trim() }) -contains (Get-HilBinName $TestName)) {
-            $script:AvbItem.Termination = @{ Ok = $false; Detail = "sandbox: timed-out process tree left running (root pid $($proc.Id))"; Alive = @($proc.Id) }
-        } else {
-            $script:AvbItem.Termination = Stop-AvbProcessTree -Process $proc
-        }
-        $timedOut = $true
+    # Sandbox only (tests/unit/ioctl/test_hil_safety_gate.ps1, #458): AVB_TEST_SANDBOX_LEAVE_RUNNING names fakes whose
+    # timed-out tree is LEFT RUNNING - a real live process standing in for a tree that did not terminate (the test kills
+    # it afterwards).  Every other item is terminated and verified by Stop-AvbProcessTree (the default of Invoke-AvbTestProcess).
+    $onTimeout = if ($IsSandbox -and @(([string]$env:AVB_TEST_SANDBOX_LEAVE_RUNNING) -split ';' | ForEach-Object { $_.Trim() }) -contains (Get-HilBinName $TestName)) {
+        { param($p) @{ Ok = $false; Detail = "sandbox: timed-out process tree left running (root pid $($p.Id))"; Alive = @($p.Id) } }
+    } else { $null }
+    $script:AvbItem.Sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+    $script:AvbItem.LogPath = $logFile
+    $script:AvbItem.StartedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    # Run the test (tools/lib/NativeExit.ps1 Invoke-AvbTestProcess, #486): a script through powershell.exe -File, an .exe
+    # directly; AVB_HIL_TARGET_DID only for Mutating:Target work items, never inherited by any other test; stdout and
+    # stderr captured incrementally (kept even if EOF never comes), bounded by the item timeout and bounded EOF waits.
+    $run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid `
+               -OnStarted { $script:AvbItem.Executed = $true } -OnTimeout $onTimeout
+    $timedOut = $run.TimedOut
+    if ($timedOut) {
+        $script:AvbItem.Termination = $run.Termination
         Write-Fail "$exeName TIMEOUT after ${itemTimeoutSeconds}s --- $($script:AvbItem.Termination.Detail)"
     }
-    # Bounded waits for EOF (#458, PR #485 r4629829999): a surviving timed-out tree, or a child that inherited the pipes
-    # after the test exited, keeps them open.  The output received until then is kept as is (stdout and stderr) and the
-    # missing EOF is noted after it - never a placeholder instead of the evidence.
-    $outEof = Wait-AvbStreamCapture $outCap $(if ($timedOut) { 3000 } else { 30000 })
-    $errEof = Wait-AvbStreamCapture $errCap $(if ($timedOut) { 1000 } else { 5000 })
-    $outText  = $outCap.Text.ToString()
-    $errText  = $errCap.Text.ToString()
-    if (-not ($outEof -and $errEof)) {
-        $held = (@($(if (-not $outEof) { 'stdout' }), $(if (-not $errEof) { 'stderr' })) | Where-Object { $_ }) -join ' and '
-        $outText += ("`n[runner] output capture incomplete: {0} still held open{1}; everything received until now is kept above" -f $held,
-                     $(if ($timedOut) { " by the timed-out process tree ($($script:AvbItem.Termination.Detail))" } else { ' after the test process exited (a child holds the pipe)' }))
-    }
-    $exitCode = if ($timedOut) { -999 } else { $proc.ExitCode }
+    $exitCode = $run.ExitCode
 
     # Write captured output to log and display on console.
-    $combined = if ($errText) { $outText + "`n" + $errText } else { $outText }
-    $script:AvbItem.ProcessExit = $(if ($timedOut) { $null } else { $proc.ExitCode })
-    $script:AvbItem.DurationSeconds = [Math]::Round($avbStopwatch.Elapsed.TotalSeconds, 3)
+    $combined = $run.Output
+    $script:AvbItem.ProcessExit = $run.ProcessExit
+    $script:AvbItem.DurationSeconds = $run.DurationSeconds
     $script:AvbItem.Output = $combined
     $combined | Out-File -FilePath $logFile -Encoding utf8
     $combined -split "`n" | ForEach-Object { Write-Host "    $_" }
