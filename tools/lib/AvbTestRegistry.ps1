@@ -12,6 +12,8 @@
 #   Test-AvbTestRegistry $Registry   validates one parsed registry model (for example a fixture mutated in memory)
 #   Get-AvbTestSuiteSelection        one suite of a valid model: its entries in run order, coverage gaps, attended-only
 #                                    entries and the argument vector of every registered entry
+#   Get-AvbTestSetSelection          one informational set of a valid model: its members in set order, each with its
+#                                    argument vector, safety class and suite memberships
 #
 # The model is the parsed JSON exactly as written: every program, invocation, suite and property, the order of every
 # array and every argument boundary.  The reader never repairs, omits, defaults, sorts or merges data, and it carries no
@@ -281,6 +283,37 @@ function Get-AvbTestSuiteSelection {
     }
     $result.Scheduled = [string[]]$scheduled.ToArray()
     return $result
+}
+
+# The members of one informational set (informationalMemberships[].setId) of a VALID parsed model, in set order: by
+# order value, equal values in registry order.  Set membership is independent of suite membership - a member may belong
+# to no suite - and the safety class is reported, never used to filter.  The set id is matched exactly (sets are not
+# declared in the model; there is no spelling to resolve).  Pure query of registry data: no set, test name or order of
+# its own.
+#   Set      the requested set id
+#   Members  rows @{ RunnerKey; Kind (executable | script); Program (program id); Script (repository-relative script path,
+#            scripts only); Arguments (string[], exactly as registered); SafetyClass ($null when none); Suites (string[],
+#            the suite ids of its memberships, informational); Order (the set order value) }
+function Get-AvbTestSetSelection {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Set)
+    $rows = [System.Collections.Generic.List[object]]::new(); $pos = 0
+    foreach ($p in @($Registry.programs)) {
+        foreach ($v in @($p.invocations)) {
+            if ($null -eq $v) { continue }
+            foreach ($m in @($v.informationalMemberships)) {
+                if ($null -eq $m -or [string]$m.setId -cne $Set) { continue }
+                $rows.Add([pscustomobject]@{ RunnerKey = [string]$v.runnerKey; Kind = [string]$p.kind; Program = [string]$p.id
+                    Script = $(if ([string]$p.kind -ceq 'script') { [string]$p.script } else { $null })
+                    Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } })
+                    SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null })
+                    Suites = [string[]]@(foreach ($s in @($v.suiteMemberships)) { if ($null -ne $s) { [string]$s.suiteId } })
+                    Order = [long]$m.order; Position = $pos })
+                $pos++
+            }
+        }
+    }
+    $members = @($rows | Sort-Object -Property Order, Position | Select-Object -Property RunnerKey, Kind, Program, Script, Arguments, SafetyClass, Suites, Order)
+    return [pscustomobject]@{ Set = $Set; Members = $members }
 }
 
 # One execution-policy table of a VALID parsed model, keyed by the invocation's runnerKey, in registry order (#486, ADR
