@@ -606,7 +606,9 @@ if ($feBad.Count -eq 0) {
         @('test_magic_numbers.exe', '', 'test_magic_numbers', 'Unit'),
         @('quick_diagnostics.exe', '', 'quick_diagnostics', $null),
         @('not_a_registered_program.exe', '', 'not_a_registered_program', $null),
-        @('Test-DebugLevelVerbosity.ps1', '', 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1', $null)
+        # registered 2026-12-09 (#486: Unsafe, informational set Quick, no suite): resolves to its entry and no suite
+        @('Test-DebugLevelVerbosity.ps1', '', 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1', $null),
+        @('not_a_registered_script.ps1', '', 'ps1:not_a_registered_script.ps1', $null)
     )
     foreach ($c in $cases) {
         $r = Resolve-AvbRunnerEntry -Name $c[0] -Arguments $c[1] -Registry $feReg

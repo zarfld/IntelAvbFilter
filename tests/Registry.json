@@ -9362,6 +9362,69 @@
           }
         }
       ]
+    },
+    {
+      "id": "tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1",
+      "kind": "script",
+      "script": "tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1",
+          "runnerKey": "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": "Unsafe",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [
+            {
+              "setId": "Quick",
+              "order": 13
+            }
+          ],
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/lifecycle/test_debuglevel_reload_lifecycle.ps1",
+      "kind": "script",
+      "script": "tests/unit/lifecycle/test_debuglevel_reload_lifecycle.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/unit/lifecycle/test_debuglevel_reload_lifecycle.ps1",
+          "runnerKey": "ps1:tests/unit/lifecycle/test_debuglevel_reload_lifecycle.ps1",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "Unit",
+              "disposition": "scheduled",
+              "order": 43
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
+        }
+      ]
     }
   ]
 }
