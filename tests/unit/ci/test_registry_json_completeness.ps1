@@ -17,7 +17,8 @@
 # classifications, the informational hardware list, each entry's issue references) likewise from
 # tests/unit/ci/fixtures/runner-policy-pre-migration.json - the tables of Run-Tests-CI.ps1 at e21acaf, the last revision
 # that kept them, extracted once from its git blob - as a preservation reference (a changed or lost policy fails, an added
-# one is a DELTA line; the runner reads its policy from the registry through the shared reader since #486); and, for a
+# one is a DELTA line, a change listed with its approval in $AuthorizedPolicyChanges is an AUTHORIZED line; the runner
+# reads its policy from the registry through the shared reader since #486); and, for a
 # runner that still keeps lists or tables, from the syntax tree of Run-Tests-CI.ps1 every runner
 # suite entry with its exact spelling, program, argument vector, suite, disposition (scheduled / coverage-gap / attended-only) and position; coverage-gap and
 # attended-only reasons; safety class; fixed and per-adapter timeouts; artifact classifications; the informational
@@ -312,6 +313,17 @@ $policyFixture = Join-Path $PSScriptRoot 'fixtures\runner-policy-pre-migration.j
 $policyText = if (Test-Path -LiteralPath $policyFixture) { [System.IO.File]::ReadAllText($policyFixture, [System.Text.Encoding]::UTF8) } else { '' }
 $policyOrigin = 'tests/unit/ci/fixtures/runner-policy-pre-migration.json'
 if ($policyText) { $px = ConvertFrom-Json $policyText; $policyOrigin += " (Run-Tests-CI.ps1 $($px.source.revision.Substring(0, 7)), blob $($px.source.gitBlob.Substring(0, 8)))" }
+# Authorized changes of a preserved policy value (#486).  The reference stays the historical fixture above; a preserved
+# value may differ from it only by a transition listed here - entry, field, the reference value it replaces and the
+# approved value.  Any other value, a lost policy or a change of another entry stays an execution-policy-parity finding.
+# An authorized transition is reported as an AUTHORIZED line, like a DELTA.
+$AuthorizedPolicyChanges = @(
+    @{ Key = 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1'; Field = 'fixedTimeoutSeconds'; From = '1200'; To = '1800'
+       Authority = 'Q 2026-12-10, #486: standalone runtimes 1086 s, 1200 s, 1305 s' }
+)
+function Get-AvbAuthorizedPolicyChange([string]$Key, [string]$Field) {
+    return @($AuthorizedPolicyChanges | Where-Object { $_.Key -ceq $Key -and $_.Field -ceq $Field })
+}
 $B = New-AvbRegistryBaseline $buildText $ciText 'working tree' $fixtureText $fixtureOrigin $suitesText $suitesOrigin $policyText $policyOrigin
 Write-Host "suite reference: $($B.SuitesSource), $(if ($B.SuitesExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
 Write-Host "policy reference: $($B.PolicySource), $(if ($B.PolicyExact) { 'exact parity' } else { 'preservation (additions are DELTA)' })"
@@ -413,7 +425,7 @@ function Invoke-RegistryChecks($R, $Validation) {
         if ($a.Count -ne 1) { $res['artifact-classification-parity'].Add("classified artifact '$k' has no artifact record") }
         elseif ([string](Get-P $a[0] 'classification') -cne $B.Classification[$k]) { $res['artifact-classification-parity'].Add("artifact '$k' classification differs") }
     }
-    $script:PolicyDeltas = @()
+    $script:PolicyDeltas = @(); $script:PolicyAuthorized = @()
     foreach ($a in $arts) { if ($null -ne (Get-P $a 'classification') -and -not $B.Classification.Contains([string](Get-P $a 'id'))) {
         if ($B.PolicyExact) { $res['artifact-classification-parity'].Add("artifact '$(Get-P $a 'id')' is classified, the runner table is not") } else { $script:PolicyDeltas += "artifact '$(Get-P $a 'id')': classification added" } } }
     # --- invocations: completeness, arguments, memberships, policies, informational sets, issue references -----------
@@ -441,14 +453,20 @@ function Invoke-RegistryChecks($R, $Validation) {
         $pol = Get-P $v 'executionPolicy'
         $es = if ($B.Safety.ContainsKey($k)) { $B.Safety[$k] } else { $null }
         if (-not $B.PolicyExact -and $null -eq $es -and $null -ne (Get-P $pol 'safetyClass')) { $script:PolicyDeltas += "${k}: safety class '$(Get-P $pol 'safetyClass')' added" }
-        elseif ([string](Get-P $pol 'safetyClass') -cne [string]$es -or ($null -eq $es) -ne ($null -eq (Get-P $pol 'safetyClass'))) { $res['execution-policy-parity'].Add("${k}: safety class '$(Get-P $pol 'safetyClass')' differs from the runner's '$es' (reference: $($B.PolicySource))") }
+        elseif ([string](Get-P $pol 'safetyClass') -cne [string]$es -or ($null -eq $es) -ne ($null -eq (Get-P $pol 'safetyClass'))) { $res['execution-policy-parity'].Add("${k}: safety class '$(Get-P $pol 'safetyClass')' differs from '$es' in $($B.PolicySource)") }
         $ef = if ($B.Fixed.ContainsKey($k)) { $B.Fixed[$k] } else { $null }; $af = Get-P $pol 'fixedTimeoutSeconds'
+        $authF = @(if (-not $B.PolicyExact) { Get-AvbAuthorizedPolicyChange $k 'fixedTimeoutSeconds' })
+        $authFOk = @($authF | Where-Object { $null -ne $ef -and $null -ne $af -and $_.From -ceq [string]$ef -and $_.To -ceq [string]$af })
         if (-not $B.PolicyExact -and $null -eq $ef -and $null -ne $af) { $script:PolicyDeltas += "${k}: fixed timeout $af added" }
-        elseif (($null -eq $ef) -ne ($null -eq $af) -or ($null -ne $ef -and [int]$af -ne $ef)) { $res['execution-policy-parity'].Add("${k}: fixed timeout '$af' differs from the runner's '$ef' (reference: $($B.PolicySource))") }
+        elseif ($authFOk.Count) { $script:PolicyAuthorized += "${k}: fixed timeout $ef -> $af ($($authFOk[0].Authority))" }
+        elseif (($null -eq $ef) -ne ($null -eq $af) -or ($null -ne $ef -and [int]$af -ne $ef)) {
+            $res['execution-policy-parity'].Add(("${k}: fixed timeout '$af' differs from '$ef' in $($B.PolicySource)" +
+                $(if ($authF.Count) { "; authorized is only $(@($authF | ForEach-Object { "$($_.From) -> $($_.To) ($($_.Authority))" }) -join ', ')" } else { '' })))
+        }
         $ep = if ($B.PerAdapter.ContainsKey($k)) { $B.PerAdapter[$k] } else { $null }; $ap = Get-P $pol 'perAdapterTimeout'
         $apText = if ($ap -is [System.Management.Automation.PSCustomObject]) { @($ap.PSObject.Properties | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';' } else { $null }
         if (-not $B.PolicyExact -and $null -eq $ep -and $null -ne $ap) { $script:PolicyDeltas += "${k}: per-adapter timeout '$apText' added" }
-        elseif ([string]$apText -cne [string]$ep -or ($null -eq $ep) -ne ($null -eq $ap)) { $res['execution-policy-parity'].Add("${k}: per-adapter timeout '$apText' differs from the runner's '$ep' (reference: $($B.PolicySource))") }
+        elseif ([string]$apText -cne [string]$ep -or ($null -eq $ep) -ne ($null -eq $ap)) { $res['execution-policy-parity'].Add("${k}: per-adapter timeout '$apText' differs from '$ep' in $($B.PolicySource)") }
         $actI = @(foreach ($m in @(Get-P $v 'informationalMemberships')) { if ($m) { "$(Get-P $m 'setId')|$(Get-P $m 'order')" } }); $expI = @(if ($B.Info.ContainsKey($k)) { $B.Info[$k] })
         if (-not $B.PolicyExact) {
             $lostI = @($expI | Where-Object { $actI -cnotcontains $_ }); foreach ($m in @($actI | Where-Object { $expI -cnotcontains $_ })) { $script:PolicyDeltas += "${k}: informational membership $m added" }
@@ -590,6 +608,7 @@ foreach ($id in $results.Keys) { Write-Check $id @($results[$id]) }
 foreach ($d in $script:BuildTargetDeltas) { Write-Host "  DELTA $d (against $($B.TargetsSource))" }
 foreach ($d in $script:SuiteDeltas) { Write-Host "  DELTA $d (against $($B.SuitesSource))" }
 foreach ($d in @(if (Get-Variable -Name PolicyDeltas -Scope Script -ErrorAction SilentlyContinue) { $script:PolicyDeltas })) { Write-Host "  DELTA $d (against $($B.PolicySource))" }
+foreach ($d in @(if (Get-Variable -Name PolicyAuthorized -Scope Script -ErrorAction SilentlyContinue) { $script:PolicyAuthorized })) { Write-Host "  AUTHORIZED $d (against $($B.PolicySource))" }
 
 # Build-Tests.ps1 keeps no build-target catalogue of its own (#486, ADR #552): it takes its build definitions from the
 # registry through the shared reader.  STATIC source check (the selection itself is exercised through the real build
@@ -707,7 +726,20 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'fixed-timeout-added'; Expect = @(); Delta = 'fixed timeout 77 added'; Mutate = {
             param($r)   # an invocation without any timeout policy gets a fixed timeout
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.executionPolicy -and $null -eq $_.executionPolicy.fixedTimeoutSeconds -and $null -eq $_.executionPolicy.perAdapterTimeout -and $null -ne $_.executionPolicy.safetyClass })[0]
-            $v.executionPolicy.fixedTimeoutSeconds = 77; return [string]$v.runnerKey } }
+            $v.executionPolicy.fixedTimeoutSeconds = 77; return [string]$v.runnerKey } },
+        # Authorized change (Q 2026-12-10, #486): only the listed transition 1200 -> 1800 of the safety gate test passes,
+        # reported as AUTHORIZED; another value or a removed policy of the same entry stays a finding naming the entry.
+        @{ Name = 'authorized-timeout-change'; Expect = @(); Authorized = 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1: fixed timeout 1200 -> 1800'; Mutate = {
+            param($r)   # unchanged registry: the approved value 1800 against the fixture's 1200
+            return 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' } },
+        @{ Name = 'authorized-timeout-other-value'; Expect = @('execution-policy-parity'); Mutate = {
+            param($r)   # the safety gate test with a value that was not approved
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { [string]$_.runnerKey -ceq 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' })[0]
+            $v.executionPolicy.fixedTimeoutSeconds = 2000; return [string]$v.runnerKey } },
+        @{ Name = 'authorized-timeout-removed'; Expect = @('execution-policy-parity'); Mutate = {
+            param($r)   # the safety gate test without its fixed timeout
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { [string]$_.runnerKey -ceq 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' })[0]
+            $v.executionPolicy.fixedTimeoutSeconds = $null; return [string]$v.runnerKey } }
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
@@ -719,6 +751,9 @@ if ($selfCheck -and $script:failed -eq 0) {
         foreach ($id in $f.Expect) { if (-not @($fr[$id] | Where-Object { $_.Contains($named) })) { $fxBad += "$($f.Name): $id does not name '$named'" } }
         $allDeltas = @(@($script:SuiteDeltas) + @(if (Get-Variable -Name PolicyDeltas -Scope Script -ErrorAction SilentlyContinue) { $script:PolicyDeltas }))
         if ($f.ContainsKey('Delta') -and -not @($allDeltas | Where-Object { $_.Contains($f.Delta) })) { $fxBad += "$($f.Name): no delta '$($f.Delta)' (deltas: $(@($allDeltas | Where-Object { $_ -like 'suite *' -or $_ -like '*added' }) -join '; '))"; continue }
+        $allAuthorized = @(if (Get-Variable -Name PolicyAuthorized -Scope Script -ErrorAction SilentlyContinue) { $script:PolicyAuthorized })
+        if ($f.ContainsKey('Authorized') -and -not @($allAuthorized | Where-Object { $_.StartsWith($f.Authorized) })) { $fxBad += "$($f.Name): no authorized change '$($f.Authorized)' (authorized: $($allAuthorized -join '; '))"; continue }
+        if (-not $f.ContainsKey('Authorized') -and @($allAuthorized | Where-Object { $_.StartsWith("$named`:") }).Count) { $fxBad += "$($f.Name): '$named' reported as an authorized change: $($allAuthorized -join '; ')"; continue }
         Write-Host ("  fixture {0}: {1} -> {2}" -f $f.Name, $named, (@($f.Expect | ForEach-Object { "$_ ($(@($fr[$_])[0]))" }) -join ' | '))
     }
     Write-Check 'fixtures-fail-exactly-their-check' $fxBad
