@@ -21,6 +21,10 @@
 #     evaluates the driver output of that section only.  Markers not found never block the reload: the case is executed,
 #     the bytes appended during it are saved, the unattributed section is named, and the verdict is [INCONCLUSIVE].
 #     TC-001 reads -DbgViewLogFile, else the run capture, never the newest log of an earlier run.
+#   - reading a growing run log with the library (019): every read state before END - empty file, exactly one line,
+#     BEGIN without END - is evaluated without throwing under StrictMode, and the marker probe
+#     (tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1) keeps polling until END arrives; it passes only with BEGIN,
+#     its payload line and END of the same nonce in this order.
 # The functions are extracted by syntax tree from the real script and run in this process against the fake; the marker
 # library tools/lib/DbgViewSection.ps1 is loaded as the script loads it.
 
@@ -327,6 +331,71 @@ if ($parseErrors.Count -gt 0) {
     if ($null -eq $fixed) { $bWhy += "no executionPolicy.fixedTimeoutSeconds registered for $rk" }
     elseif ([int]$fixed -lt $need) { $bWhy += "registered $fixed s < $need s (DEPLOY_TIMEOUT_SECONDS $DEPLOY_TIMEOUT_SECONDS, MARKER_WAIT_SECONDS $MARKER_WAIT_SECONDS)" }
     tc_check 'TEST-DBGLVL-LC-018-registered-budget-covers-the-longest-bounded-path' ($bWhy.Count -eq 0) ($bWhy -join '; ')
+
+    # 019: the marker probe's own polling loop and success condition (taken by syntax tree from
+    #      tests\integration\dbgview\Test-DbgViewMarkerProbe.ps1) run against the real library under StrictMode on a run log
+    #      that grows between polls: empty file -> exactly one line (the DebugView header) -> header + BEGIN -> complete
+    #      section, in the shape of the RED run 20261210_212712 (the probe threw PropertyNotFoundStrict at
+    #      DbgViewSection.ps1:48 on its first poll of the still empty log, although DebugView logged BEGIN, payload and END
+    #      of nonce 98bf5cd26917439c).  Start-Sleep is replaced in the loop's scope by the step to the next read state, so no
+    #      time passes; it records the END count the probe saw before each pause.
+    #      Every poll before END returns without throwing and keeps polling; with BEGIN, payload and END of one nonce in
+    #      this order the probe passes.  Counter-checks: an END of another nonce keeps it polling to its wait limit and it
+    #      does not pass; END before BEGIN does not pass; a payload line of another nonce does not pass.
+    $pWhy = @()
+    $probePath = Join-Path $RepoRoot 'tests\integration\dbgview\Test-DbgViewMarkerProbe.ps1'
+    $pErr = $null; $pAst = [System.Management.Automation.Language.Parser]::ParseFile($probePath, [ref]$null, [ref]$pErr)
+    $pTop = @($pAst.EndBlock.Statements); $pAssign = @{}
+    foreach ($s in $pTop) {
+        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(ID|MARKER_WAIT_SECONDS|payload|payloadHits)$') { $pAssign[$Matches[1]] = $s.Extent.Text }
+    }
+    $pLoop = @($pTop | Where-Object { $_ -is [System.Management.Automation.Language.ForStatementAst] -and $_.Extent.Text -match 'Get-AvbDbgSection' })
+    $pIf   = @($pTop | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match 'payloadHits' })
+    foreach ($k in 'ID', 'MARKER_WAIT_SECONDS', 'payload', 'payloadHits') { if (-not $pAssign.ContainsKey($k)) { $pWhy += "probe assignment `$$k not found" } }
+    if (@($pErr).Count -ne 0 -or $pLoop.Count -ne 1 -or $pIf.Count -ne 1) { $pWhy += "probe: $(@($pErr).Count) parse error(s), $($pLoop.Count) polling loop(s), $($pIf.Count) success condition(s) (1 each required)" }
+    if ($pWhy.Count -eq 0) {
+        $pDir = Join-Path $env:TEMP ('avb_dbglvl_probe_{0}' -f (Get-Random)); $null = New-Item -ItemType Directory -Path $pDir -Force
+        $probeRun = { param([string]$Kind)
+            $log = Join-Path $pDir "$Kind.log"; [System.IO.File]::WriteAllText($log, '')
+            $nonce = '98bf5cd26917439c'; $other = '0123456789abcdef'
+            . ([scriptblock]::Create($pAssign['ID'])); . ([scriptblock]::Create($pAssign['MARKER_WAIT_SECONDS'])); . ([scriptblock]::Create($pAssign['payload']))
+            $begin = Get-AvbDbgMarkerText -Kind BEGIN -Section $ID -Nonce $nonce
+            $end   = Get-AvbDbgMarkerText -Kind END -Section $ID -Nonce $(if ($Kind -eq 'end-other-nonce') { $other } else { $nonce })
+            $pl    = if ($Kind -eq 'payload-other-nonce') { $payload.Replace($nonce, $other) } else { $payload }
+            $body  = if ($Kind -eq 'end-first') { @($end, $pl, $begin) } else { @($begin, $pl, $end) }
+            $line  = @('[\\DESKTOP-RSUO2LV]'); for ($n = 0; $n -lt 3; $n++) { $line += ("{0:D8}`t21:27:27.17{1}`t{2}`t{3}" -f ($n + 1), $n, $PID, $body[$n]) }
+            $stages = @('', ($line[0] + "`r`n"), (($line[0..1] -join "`r`n") + "`r`n"), (($line -join "`r`n") + "`r`n"))
+            $st = @{ Stage = 0; Seen = @() }
+            function Start-Sleep { param([int]$Seconds)
+                $st.Seen += $(if ($null -ne $sec) { [string]$sec.EndCount } else { 'none' })
+                if ($st.Stage -lt $stages.Count - 1) { $st.Stage++ }
+                [System.IO.File]::WriteAllText($log, $stages[$st.Stage]) }
+            $read = $null; $sec = $null; $payloadHits = $null; $ok = $false; $threw = ''
+            try {
+                . ([scriptblock]::Create($pLoop[0].Extent.Text))
+                . ([scriptblock]::Create($pAssign['payloadHits']))
+                $ok = [bool](. ([scriptblock]::Create($pIf[0].Clauses[0].Item1.Extent.Text)))
+            } catch { $threw = "{0} (line {1} of {2})" -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber, (Split-Path -Leaf ([string]$_.InvocationInfo.ScriptName)) }
+            return @{ Ok = $ok; Threw = $threw; Seen = @($st.Seen); Sec = $sec; Hits = $payloadHits; Wait = $MARKER_WAIT_SECONDS; Payload = $payload }
+        }
+        $pr = $null; try { $pr = & $probeRun 'section' } catch { $pWhy += "section: harness threw $($_.Exception.Message)" }
+        if ($null -ne $pr) {
+            if ($pr.Threw) { $pWhy += "section: a read state threw: $($pr.Threw); END counts seen before each pause [$($pr.Seen -join ',')]" }
+            elseif (-not $pr.Ok -or ($pr.Seen -join ',') -ne '0,0,0' -or -not $pr.Sec.Attributed -or $pr.Sec.BeginLine -ne 2 -or $pr.Sec.EndLine -ne 4 -or
+                    @($pr.Sec.Lines).Count -ne 1 -or -not ([string]@($pr.Sec.Lines)[0]).EndsWith($pr.Payload)) {
+                $pWhy += "section: pass $($pr.Ok), END counts seen before each pause [$($pr.Seen -join ',')] (0,0,0 expected), $($pr.Sec.Detail)" }
+        }
+        foreach ($k in 'end-other-nonce', 'end-first', 'payload-other-nonce') {
+            $cr = $null; try { $cr = & $probeRun $k } catch { $pWhy += "${k}: harness threw $($_.Exception.Message)" }
+            if ($null -eq $cr) { continue }
+            if ($cr.Threw) { $pWhy += "${k}: threw: $($cr.Threw)" }
+            elseif ($cr.Ok) { $pWhy += "${k}: the probe passed ($($cr.Sec.Detail))" }
+            elseif ($k -eq 'end-other-nonce' -and ($cr.Seen.Count -ne $cr.Wait -or @($cr.Seen | Where-Object { $_ -ne '0' }).Count)) { $pWhy += "${k}: END counts seen before each pause [$($cr.Seen -join ',')] (polling to the limit of $($cr.Wait) pauses expected)" }
+            elseif ($k -eq 'payload-other-nonce' -and (-not $cr.Sec.Attributed -or $cr.Hits -ne 0)) { $pWhy += "${k}: attributed $($cr.Sec.Attributed), payload hits $($cr.Hits) (the payload check must refuse)" }
+        }
+        Remove-Item -LiteralPath $pDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    tc_check 'TEST-DBGLVL-LC-019-probe-polls-through-empty-one-line-and-begin-only-reads-and-passes-only-on-its-ordered-section' ($pWhy.Count -eq 0) ($pWhy -join ' || ')
 }
 
 Write-Host ""

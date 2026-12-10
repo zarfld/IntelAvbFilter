@@ -41,7 +41,10 @@ function Send-AvbDbgMarker {
 # Anything else is "not attributed" with the counts found; the lines are then empty.
 function Get-AvbDbgSection {
     param([string[]]$Lines, [string]$Section, [string]$Nonce)
-    $all = @($Lines)
+    # No line read yet is an empty log.  Windows PowerShell 5.1 passes a [string[]] $null through @() unchanged, and .Count of
+    # $null throws under StrictMode (run 20261210_212712: the probe's first poll of the still empty run log).
+    $all = [string[]]@()
+    if ($null -ne $Lines) { $all = $Lines }
     $rxBegin = [regex]::Escape((Get-AvbDbgMarkerText -Kind BEGIN -Section $Section -Nonce $Nonce)) + '(\s|$)'
     $rxEnd   = [regex]::Escape((Get-AvbDbgMarkerText -Kind END -Section $Section -Nonce $Nonce)) + '(\s|$)'
     $bi = @(); $ei = @()
@@ -52,7 +55,7 @@ function Get-AvbDbgSection {
     $r = @{ Attributed = $false; BeginCount = $bi.Count; EndCount = $ei.Count; BeginLine = 0; EndLine = 0; Lines = @(); LineCount = $all.Count; Detail = '' }
     if ($bi.Count -eq 1 -and $ei.Count -eq 1 -and $bi[0] -lt $ei[0]) {
         $r.Attributed = $true; $r.BeginLine = $bi[0] + 1; $r.EndLine = $ei[0] + 1
-        $r.Lines = if ($ei[0] - $bi[0] -gt 1) { @($all[($bi[0] + 1)..($ei[0] - 1)]) } else { @() }
+        if ($ei[0] - $bi[0] -gt 1) { $r.Lines = @($all[($bi[0] + 1)..($ei[0] - 1)]) }   # assigned, not an if value: one line stays an array
         $r.Detail = ('section {0} nonce={1}: log lines {2}..{3} ({4} lines between the markers)' -f $Section, $Nonce, $r.BeginLine, $r.EndLine, $r.Lines.Count)
     } else {
         $order = if ($bi.Count -eq 1 -and $ei.Count -eq 1) { '; END precedes BEGIN' } else { '' }
@@ -69,7 +72,9 @@ function Read-AvbDbgLog {
         $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
         try { $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true); $text = $sr.ReadToEnd() } finally { $fs.Dispose() }
         $ls = @($text -split "\r?\n")
-        if ($ls.Count -gt 0 -and $ls[$ls.Count - 1] -eq '') { $ls = if ($ls.Count -gt 1) { @($ls[0..($ls.Count - 2)]) } else { @() } }   # text after the last line end
+        # Text after the last line end.  Assigned in the branches, not as the value of an if statement: that value is
+        # enumerated, so an empty array became $null and a single line a string (no .Count under StrictMode in 5.1).
+        if ($ls.Count -gt 0 -and $ls[$ls.Count - 1] -eq '') { if ($ls.Count -gt 1) { $ls = @($ls[0..($ls.Count - 2)]) } else { $ls = @() } }
         return @{ Ok = $true; Lines = $ls; Error = '' }
     } catch {
         return @{ Ok = $false; Lines = @(); Error = "cannot read ${Path}: $($_.Exception.Message)" }
