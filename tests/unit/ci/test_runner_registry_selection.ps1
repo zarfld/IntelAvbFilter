@@ -35,7 +35,7 @@ $Tree = Join-Path $Tmp 'checkout'
 try {
     foreach ($d in 'tools\test', 'tools\lib', 'tests\probe', 'src', 'include') { New-Item -ItemType Directory -Path (Join-Path $Tree $d) -Force | Out-Null }
     foreach ($f in 'Run-Tests-CI.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $Tree "tools\test\$f") }
-    foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestRegistry.ps1') {
+    foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestRegistry.ps1') {
         Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f")
     }
     # The lifecycle snapshot queries the installed driver; the isolated checkout has none to observe.

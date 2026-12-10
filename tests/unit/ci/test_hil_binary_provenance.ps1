@@ -119,7 +119,8 @@ foreach ($cfg in 'Debug', 'Release') {
 }
 
 # ---------------------------------------------------------------------------------------------------------
-# Unit: real functions extracted by AST (never executes Build-Tests.ps1 or Run-Tests-CI.ps1 of this checkout; the
+# Unit: real functions extracted by AST, the runner's provenance functions from their library tools/lib/ArtifactProvenance.ps1
+# (never executes Build-Tests.ps1 or Run-Tests-CI.ps1 of this checkout; the
 # isolated-checkout cases TEST-HILPROV-073..075 run a byte copy of Build-Tests.ps1 in a throw-away repository)
 # ---------------------------------------------------------------------------------------------------------
 function Get-FunctionText([string]$Path, [string[]]$Names) {
@@ -137,9 +138,22 @@ try {
     . ([scriptblock]::Create((Get-FunctionText $BuildPath @('Get-TestBuildArtifactName', 'New-TestBuildManifest', 'Write-TestBuildManifest'))))
     . (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1')   # the runner's exit-code library (used by Get-AvbSourceIdentity)
     . (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') # build-input digest (local pre-commit provenance)
-    . ([scriptblock]::Create((Get-FunctionText $RunCIPath @('Get-AvbManifestProp', 'Read-AvbBuildManifest', 'Get-AvbHilProvenanceDecision', 'Test-AvbHilNeedsProvenance', 'Get-AvbSourceIdentity'))))
+    . (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1')   # the runner's provenance library (#486; was extracted from Run-Tests-CI.ps1)
 } catch { $fnMissing = $_.Exception.Message }
 tc_check 'TEST-HILPROV-019-provenance-functions-present' ($fnMissing -eq '') $fnMissing
+# 078 (#486, ADR #552): one provenance implementation for every entry point - tools/lib/ArtifactProvenance.ps1 defines the
+# five functions, Run-Tests-CI.ps1 dot-sources that library and defines none of them (static: syntax trees).
+$provFns = @('Get-AvbManifestProp', 'Read-AvbBuildManifest', 'Get-AvbHilProvenanceDecision', 'Test-AvbHilNeedsProvenance', 'Get-AvbSourceIdentity')
+$provLib = Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1'
+$provLibDefs = if (Test-Path -LiteralPath $provLib) {
+    @(([System.Management.Automation.Language.Parser]::ParseFile($provLib, [ref]$null, [ref]$null)).FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
+} else { @() }
+$provCiDefs = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $provFns -contains $x.Name }, $true) | ForEach-Object { $_.Name })
+$provCiDot = [regex]::IsMatch([System.IO.File]::ReadAllText($RunCIPath), "(?m)^\.\s*\(Join-Path \`$PSScriptRoot '\.\.\\lib\\ArtifactProvenance\.ps1'\)")
+$provLibMissing = @($provFns | Where-Object { $provLibDefs -notcontains $_ })
+tc_check 'TEST-HILPROV-078-provenance-functions-live-in-the-shared-library-and-nowhere-in-the-ci-runner' `
+    ($provLibMissing.Count -eq 0 -and $provCiDefs.Count -eq 0 -and $provCiDot) `
+    ("missing in tools/lib/ArtifactProvenance.ps1: [{0}]; defined in Run-Tests-CI.ps1: [{1}]; runner dot-sources the library: {2}" -f ($provLibMissing -join ','), ($provCiDefs -join ','), $provCiDot)
 
 if ($fnMissing -eq '') {
     $U = Join-Path $Tmp 'unit'; New-Item -ItemType Directory -Path $U -Force | Out-Null
@@ -319,6 +333,41 @@ if ($fnMissing -eq '') {
     $l6 = Get-AvbHilProvenanceDecision -ArtifactPath $exeStaleD -Manifest $rmL -Source $srcLocal
     tc_check 'TEST-HILPROV-047-local-mode-still-requires-same-head-and-a-current-enabled-build-entry' `
         (($l5.Action -eq 'Block') -and ($l5.Reason -match "built from revision 'rev-now'") -and ($l6.Action -eq 'Block')) ("rev: {0} {1} | stale/disabled: {2} {3}" -f $l5.Action, $l5.Reason, $l6.Action, $l6.Reason)
+
+    # 077 (#486, characterization before and after moving the provenance functions into a library): the exact decision
+    # and diagnostic of each manifest state - missing, unreadable, unsupported schema, other configuration, artifact not
+    # recorded, artifact SHA256 different from the manifest, and verified (Run, no reason).  Exact text (-ceq): the
+    # BLOCKED(PROVENANCE) line and the results document carry this reason verbatim.
+    $cU = Join-Path $U 'char077'; New-Item -ItemType Directory -Path $cU -Force | Out-Null
+    $cMissing = Join-Path $cU 'absent\test-build-manifest.json'
+    $cBadJson = Join-Path $cU 'unreadable.json'; Set-Content -LiteralPath $cBadJson -Value '{not json' -Encoding ASCII
+    $cSchema  = Join-Path $cU 'schema2.json';    Set-Content -LiteralPath $cSchema -Value '{"schemaVersion":2,"configuration":"Debug","entries":[]}' -Encoding ASCII
+    $cTamper  = Join-Path $cU 't_built.exe';     Set-Content -LiteralPath $cTamper -Value 'MZ synthetic built, changed after the build' -Encoding ASCII
+    $cUnknown = Join-Path $cU 'zz_unrecorded.exe'; Set-Content -LiteralPath $cUnknown -Value 'MZ never built' -Encoding ASCII
+    $cRows = [ordered]@{}
+    $rMiss = Read-AvbBuildManifest -Path $cMissing -Configuration 'Debug'
+    $cRows['missing']  = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest $rMiss -Source $srcOk)
+                            Want = "test build manifest not found: $cMissing (build with tools/build/Build-Tests.ps1 -Configuration Debug)" }
+    $rBad = Read-AvbBuildManifest -Path $cBadJson -Configuration 'Debug'
+    $cRows['unreadable'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest $rBad -Source $srcOk)
+                              # the parser message ends with the offending input, here including the file's line break
+                              WantRx = '(?s)^' + [regex]::Escape("test build manifest unreadable: $cBadJson (") + '.+\)$' }
+    $cRows['schema']   = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest (Read-AvbBuildManifest -Path $cSchema -Configuration 'Debug') -Source $srcOk)
+                            Want = "test build manifest has an unsupported schema: $cSchema" }
+    $cRows['config']   = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest (Read-AvbBuildManifest -Path $mp -Configuration 'Release') -Source $srcOk)
+                            Want = "test build manifest is for configuration 'Debug' but this run is 'Release': $mp" }
+    $cRows['unrecorded'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $cUnknown -Manifest $rm -Source $srcOk)
+                              Want = "artifact 'zz_unrecorded.exe' is not recorded in the test build manifest (not produced by the current build)" }
+    $cRows['mismatch'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $cTamper -Manifest $rm -Source $srcOk)
+                            Want = ("SHA256 mismatch for 't_built.exe': artifact {0}, manifest {1}" -f (Get-FileHash -LiteralPath $cTamper -Algorithm SHA256).Hash, $rm.ByArtifact['t_built.exe'].sha256) }
+    $cRows['verified'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest $rm -Source $srcOk); Want = ''; Action = 'Run' }
+    $cBad = @(foreach ($k in $cRows.Keys) {
+        $row = $cRows[$k]; $wantAction = if ($row.ContainsKey('Action')) { $row.Action } else { 'Block' }
+        $okReason = if ($row.ContainsKey('WantRx')) { [string]$row.D.Reason -cmatch $row.WantRx } else { [string]$row.D.Reason -ceq $row.Want }
+        if ($row.D.Action -cne $wantAction -or -not $okReason) { "${k}: $($row.D.Action) '$($row.D.Reason)'" }
+    })
+    tc_check 'TEST-HILPROV-077-decision-and-diagnostic-per-manifest-state-missing-unreadable-schema-config-unrecorded-mismatch-verified' `
+        ($cBad.Count -eq 0 -and -not $rMiss.Ok -and -not $rBad.Ok -and $rm.Ok) ($cBad -join ' | ')
     tc_check 'TEST-HILPROV-048-manifest-records-provenance-mode-digest-and-build-time' `
         (($mL.provenanceMode -eq 'local-worktree') -and ($mL.sourceDigest -eq $dg) -and ($mL.sourceDigestFiles -eq 7) -and ($mL.builtUtc -eq '2026-10-21T08:00:00.0000000Z') -and ((Get-Content -LiteralPath $BuildPath -Raw) -match '-BuiltUtc \(\(Get-Date\)\.ToUniversalTime\(\)') -and
          (@($mL.entries | Where-Object { $_.sourceDigest -ne $dg }).Count -eq 0) -and ($m.provenanceMode -eq 'clean-commit') -and ($mN.provenanceMode -eq 'unattributable')) `
@@ -527,6 +576,7 @@ New-Item -ItemType Directory -Path (Join-Path $Tree 'tools\lib') -Force | Out-Nu
 Copy-Item (Join-Path $RepoRoot 'tools\lib\TestVerdict.ps1') (Join-Path $Tree 'tools\lib\TestVerdict.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $Tree 'tools\lib\NativeExit.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $Tree 'tools\lib\SourceDigest.ps1')
+Copy-Item (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1') (Join-Path $Tree 'tools\lib\ArtifactProvenance.ps1')   # build provenance (Run-Tests-CI dot-sources it, #486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $Tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $Tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (Run-Tests-CI dot-sources it)
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
