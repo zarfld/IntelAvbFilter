@@ -49,6 +49,12 @@
     Exit codes (test program contract): 1 = a testcase FAILED, is BLOCKED or INCONCLUSIVE, 2 = nothing passed and a
     testcase was skipped (SKIP_ONLY), 0 = otherwise.
 
+    Time budget (tests/Registry.json executionPolicy.fixedTimeoutSeconds 2500, #486): the bounded waits of the longest
+    path are, per reload case, 2 deployments x DEPLOY_TIMEOUT_SECONDS (600; test package, then restoration - after
+    NEEDS_OPERATOR there is no second one) + 5 s own capture start + 5 s settle + MARKER_WAIT_SECONDS (10) = 1220 s,
+    2440 s for both cases; the remaining 60 s cover the unbounded short steps (driver identity, package hashes, log
+    reads of the run-scoped capture, TC-001).  TEST-DBGLVL-LC-018 keeps the budget at or above that sum.
+
 .PARAMETER DbgViewLogFile
     Path to an existing DbgView log file for TC-001 (offline mode); takes precedence over the run capture.
 

@@ -667,6 +667,10 @@ else {
         'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1200; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
         'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240   # Q 2026-12-09, PR #551 CI timeout
         'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 120   # PR #551 review cases 008-016, measured 2026-12-09
+        # Q 2026-12-10 (#486): entries without a suite need their own budget; both derived from the script's bounded waits
+        # (DebugLevel: 2 x (2 x 600 s deployments + 20 s) + 60 s, TEST-DBGLVL-LC-018; probe: 15 s polling, 17.6 s offline).
+        'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1' = 2500
+        'ps1:tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1' = 60
     }
     # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
     # the shared reader; the runner keeps no literal table).

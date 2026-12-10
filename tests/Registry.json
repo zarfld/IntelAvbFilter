@@ -9375,7 +9375,7 @@
           "suiteMemberships": [],
           "executionPolicy": {
             "safetyClass": "Unsafe",
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 2500,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [
@@ -9438,7 +9438,7 @@
           "suiteMemberships": [],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 60,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],

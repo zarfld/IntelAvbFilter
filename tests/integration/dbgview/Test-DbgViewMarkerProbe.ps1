@@ -22,6 +22,10 @@
 
     Exit codes: 1 = FAIL or BLOCKED, 0 = PASS.
 
+    Time budget (tests/Registry.json executionPolicy.fixedTimeoutSeconds 60, #486): the only bounded wait is
+    MARKER_WAIT_SECONDS (15 s) of polling; the rest is process start, Add-Type of OutputDebugStringW and log reads.  The
+    longest path (markers not found: full wait, then the save) took 17.6 s offline on 2026-12-10.
+
 .NOTES
     Traces to:  #486
     Run:        .\tools\test\Run-Tests-Elevated.ps1 -TestName Test-DbgViewMarkerProbe.ps1 -CaptureDbgView

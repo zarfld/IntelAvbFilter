@@ -314,6 +314,19 @@ if ($parseErrors.Count -gt 0) {
         Remove-Item -LiteralPath $tl, "$tl.saved" -Force -ErrorAction SilentlyContinue
     }
     tc_check 'TEST-DBGLVL-LC-017-real-system-members-resolve-their-library-functions' ($realWhy.Count -eq 0) ($realWhy -join '; ')
+
+    # 018: the registered time budget covers the longest path's bounded waits, taken from the script's own constants:
+    #      2 cases x (2 deployments x DEPLOY_TIMEOUT_SECONDS + 5 s capture start + 5 s settle + MARKER_WAIT_SECONDS) + 60 s
+    #      for the unbounded short steps.  Read through the shared reader, as an executor reads it.
+    $bWhy = @()
+    $regLib = Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1'; . $regLib
+    $rr = Read-AvbTestRegistry -Path (Join-Path $RepoRoot 'tests\Registry.json')
+    $rk = 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1'
+    $fixed = if ($null -ne $rr.Registry) { (Get-AvbTestPolicyTable -Registry $rr.Registry -Table FixedTimeout)[$rk] } else { $null }
+    $need = 2 * (2 * [int]$DEPLOY_TIMEOUT_SECONDS + 5 + 5 + [int]$MARKER_WAIT_SECONDS) + 60
+    if ($null -eq $fixed) { $bWhy += "no executionPolicy.fixedTimeoutSeconds registered for $rk" }
+    elseif ([int]$fixed -lt $need) { $bWhy += "registered $fixed s < $need s (DEPLOY_TIMEOUT_SECONDS $DEPLOY_TIMEOUT_SECONDS, MARKER_WAIT_SECONDS $MARKER_WAIT_SECONDS)" }
+    tc_check 'TEST-DBGLVL-LC-018-registered-budget-covers-the-longest-bounded-path' ($bWhy.Count -eq 0) ($bWhy -join '; ')
 }
 
 Write-Host ""
