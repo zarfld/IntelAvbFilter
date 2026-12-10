@@ -14,9 +14,15 @@
 #     again (not after NEEDS_OPERATOR: netcfg may still hold the INetCfg lock), and the ACTIVE identity afterwards is
 #     compared with the one found; the outcome is a separate cleanup report ([POST] ... restoration verified |
 #     [CLEANUP:FAILED] TC-... | [CLEANUP:NOT_VERIFIED] TC-...) that never changes the functional verdict;
-#   - exit code contract of a test program: 1 when a testcase FAILED or is BLOCKED, 2 when nothing passed and something
-#     was skipped (SKIP_ONLY), else 0.
-# The functions are extracted by syntax tree from the real script and run in this process against the fake.
+#   - exit code contract of a test program: 1 when a testcase FAILED, is BLOCKED or INCONCLUSIVE, 2 when nothing passed
+#     and something was skipped (SKIP_ONLY), else 0.
+#   - DebugView of the run (#486): with the run capture handed over by the wrapper (AVB_DBGVIEW_LOG) the reload case
+#     starts no capture of its own; it delimits its section of the run log with BEGIN/END markers carrying a nonce and
+#     evaluates the driver output of that section only.  Markers not found never block the reload: the case is executed,
+#     the bytes appended during it are saved, the unattributed section is named, and the verdict is [INCONCLUSIVE].
+#     TC-001 reads -DbgViewLogFile, else the run capture, never the newest log of an earlier run.
+# The functions are extracted by syntax tree from the real script and run in this process against the fake; the marker
+# library tools/lib/DbgViewSection.ps1 is loaded as the script loads it.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -47,11 +53,21 @@ if ($parseErrors.Count -eq 0) {
         . ([scriptblock]::Create($f.Extent.Text))
     }
     foreach ($s in @($ast.EndBlock.Statements)) {
-        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(DL_[A-Z]+|SENTINEL_PATTERN|DL_INFO_PATTERN)$') {
+        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(DL_[A-Z]+|SENTINEL_PATTERN|DL_INFO_PATTERN|DEBUG_REG_KEY|DEBUG_REG_VALUE|DEPLOY_TIMEOUT_SECONDS|MARKER_WAIT_SECONDS)$') {
             . ([scriptblock]::Create($s.Extent.Text))
         }
     }
-    $required = 'Invoke-VerbReloadCase', 'Get-VerbExitCode'
+    # The libraries exactly as the script loads them: its top-level dot-source statements (with $repoRoot = this
+    # repository), so the real-adapter case 017 proves the script's own loading, not one this test supplies.
+    $repoRoot = $RepoRoot
+    foreach ($s in @($ast.EndBlock.Statements)) {
+        if ($s -is [System.Management.Automation.Language.PipelineAst] -and @($s.PipelineElements).Count -eq 1 -and
+            $s.PipelineElements[0] -is [System.Management.Automation.Language.CommandAst] -and
+            $s.PipelineElements[0].InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot) {
+            . ([scriptblock]::Create($s.Extent.Text))
+        }
+    }
+    $required = 'Invoke-VerbReloadCase', 'Get-VerbExitCode', 'Test-VerbTC001'
     $missing = @($required | Where-Object { -not (Get-Command $_ -CommandType Function -ErrorAction SilentlyContinue) })
 }
 
@@ -67,9 +83,12 @@ function New-Pkg([hashtable]$Files, [string]$Cfg, [string]$Sha) {
 }
 function New-FakeSys {
     param([string]$Active, [hashtable]$Files, [object[]]$DeployQueue = @(), [object[]]$NetcfgQueue = @(), $Level = 5, [bool]$Elevated = $true,
-          [bool]$CaptureOk = $true, [string[]]$LogLines = @())
+          [bool]$CaptureOk = $true, [string[]]$LogLines = @(), [bool]$MarkersCaptured = $true, [string[]]$DeployLines = @())
+    # The log is one list: the lines already there, a marker line per captured marker, the driver lines of a DEPLOYED
+    # test package (the reload).  Offsets are character counts of the lines before (the fake log has no line ends).
+    $log = [System.Collections.Generic.List[string]]::new(); foreach ($l in $LogLines) { $log.Add($l) }
     $st = @{ Calls = [System.Collections.Generic.List[string]]::new(); Active = $Active; Files = $Files; Level = $Level
-             Deploy = [System.Collections.Generic.Queue[object]]::new(); Netcfg = [System.Collections.Generic.Queue[object]]::new(); LogLines = $LogLines }
+             Deploy = [System.Collections.Generic.Queue[object]]::new(); Netcfg = [System.Collections.Generic.Queue[object]]::new(); LogLines = $log }
     # The repository files every variant of the script may require: installer, DebugView start/stop scripts, repository INF.
     foreach ($p in "$FakeRoot\tools\setup\Install-Driver.ps1", "$FakeRoot\.github\skills\DbgView\Start-DbgViewCapture.ps1", "$FakeRoot\.github\skills\DbgView\Stop-DbgViewCapture.ps1", "$FakeRoot\IntelAvbFilter.inf") {
         if (-not $st.Files.ContainsKey($p)) { $st.Files[$p] = 'file' }
@@ -88,7 +107,7 @@ function New-FakeSys {
         Deploy       = { param([string]$Dir, [string]$Sha, [string]$Label)
                          $st.Calls.Add("DEPLOY $Dir $Sha")
                          $r = if ($st.Deploy.Count -gt 0) { $st.Deploy.Dequeue() } else { @{ ExitCode = 1; Outcome = 'FAILED'; Reason = 'fake: no scripted result'; Steps = @() } }
-                         if ($r.Outcome -eq 'DEPLOYED') { $st.Active = $Sha }
+                         if ($r.Outcome -eq 'DEPLOYED') { $st.Active = $Sha; if ($Label -eq 'test') { foreach ($l in $DeployLines) { $st.LogLines.Add($l) } } }
                          elseif (@($r.Steps | Where-Object { $_.step -eq 'netcfg-uninstall' -and $_.ok }).Count -gt 0) { $st.Active = $null }
                          return $r }.GetNewClosure()
         Netcfg       = { param([string[]]$A)
@@ -98,7 +117,13 @@ function New-FakeSys {
                          return $r }.GetNewClosure()
         StartCapture = { param([string]$Stem) $st.Calls.Add("CAPTURE-START $Stem"); if ($CaptureOk) { return @{ Ok = $true; Handle = 4242; Log = "R:\logs\${Stem}.log"; Error = '' } } return @{ Ok = $false; Handle = $null; Log = $null; Error = 'fake: Dbgview.exe not found' } }.GetNewClosure()
         StopCapture  = { param($Handle) $st.Calls.Add("CAPTURE-STOP $Handle") }.GetNewClosure()
-        ReadLog      = { param([string]$P) return $st.LogLines }.GetNewClosure()
+        ReadLog      = { param([string]$P) return @($st.LogLines) }.GetNewClosure()
+        EmitMarker   = { param([string]$T) $st.Calls.Add("MARKER $T"); if ($MarkersCaptured) { $st.LogLines.Add(("{0}`t0.0`t[4711] {1}" -f ($st.LogLines.Count + 1), $T)) } }.GetNewClosure()
+        LogLength    = { param([string]$P) $n = 0; foreach ($l in $st.LogLines) { $n += $l.Length }; return [long]$n }.GetNewClosure()
+        SaveRange    = { param([string]$P, [long]$From, [string]$Dest)
+                         $st.Calls.Add("SAVE $P $From $Dest")
+                         $at = 0; $kept = @(foreach ($l in $st.LogLines) { if ($at -ge $From) { $l }; $at += $l.Length })
+                         return @{ Ok = $true; Bytes = [long]($at - $From); From = $From; Lines = $kept; Error = '' } }.GetNewClosure()   # shape of Save-AvbDbgLogRange
         Sleep        = { param([int]$S) }
     }
     return $sys
@@ -111,13 +136,17 @@ $operator  = @{ ExitCode = 3; Outcome = 'NEEDS_OPERATOR'; Reason = 'netcfg -u di
 $loudLog   = @('1	0.0	IntelAvbFilter: DebugLevel loaded from registry: 8 (path: \Registry\Machine\...)', '2	0.1	IntelAvbFilter: AvbIsSupportedIntelController: Checking adapter: VID=0x8086')
 
 # One reload case against a fake: output lines, the fake's state and the returned record.
-function Invoke-Case($Sys, [string]$Cfg = 'Debug') {
-    $script:PassCount = 0; $script:FailCount = 0; $script:SkipCount = 0
+function Invoke-Case($Sys, [string]$Cfg = 'Debug', [string]$RunLog = '') {
+    $script:PassCount = 0; $script:FailCount = 0; $script:SkipCount = 0; $script:InconclusiveCount = 0
     $rec = $null
-    $out = & { $script:rec = Invoke-VerbReloadCase -Sys $Sys -Id 'TC-DEBUG-REG-VERB-002' -Level 8 -Expect 'present' -RepoRoot $FakeRoot -Configuration $Cfg } 6>&1 2>&1 | Out-String
-    return @{ Out = $out; St = $Sys.State; Rec = $script:rec; Pass = $script:PassCount; Fail = $script:FailCount; Skip = $script:SkipCount }
+    $a = @{ Sys = $Sys; Id = 'TC-DEBUG-REG-VERB-002'; Level = 8; Expect = 'present'; RepoRoot = $FakeRoot; Configuration = $Cfg }
+    if ($RunLog) { $a.RunCaptureLog = $RunLog }
+    # -Width: a verdict line is one line however long (Out-String wraps at the console width otherwise).
+    $out = & { try { $script:rec = Invoke-VerbReloadCase @a } catch { Write-Host "  [THREW] $($_.Exception.Message)" } } 6>&1 2>&1 | Out-String -Width 8192
+    return @{ Out = $out; St = $Sys.State; Rec = $script:rec; Pass = $script:PassCount; Fail = $script:FailCount; Skip = $script:SkipCount; Inc = $script:InconclusiveCount }
 }
-function Show($r) { return ("calls [{0}]; level {1}; active {2}; output: {3}" -f ($r.St.Calls -join ' | '), $(if ($null -eq $r.St.Level) { '<absent>' } else { $r.St.Level }), $r.St.Active, (($r.Out -split "`r?`n" | Where-Object { $_ -match '\[(PASS|FAIL|BLOCKED|SKIP|POST|CLEANUP:[A-Z_]+)\]' }) -join ' || ')) }
+function Show($r) { return ("calls [{0}]; level {1}; active {2}; output: {3}" -f ($r.St.Calls -join ' | '), $(if ($null -eq $r.St.Level) { '<absent>' } else { $r.St.Level }), $r.St.Active, (($r.Out -split "`r?`n" | Where-Object { $_ -match '\[(PASS|FAIL|BLOCKED|INCONCLUSIVE|SKIP|POST|CLEANUP:[A-Z_]+|THREW)\]' }) -join ' || ')) }
+function CallIndex($r, [string]$Like) { for ($i = 0; $i -lt $r.St.Calls.Count; $i++) { if ($r.St.Calls[$i] -like $Like) { return $i } }; return -1 }
 function Mutated($r) { return @($r.St.Calls | Where-Object { $_ -match '^(SETLEVEL|REMOVELEVEL|DEPLOY|NETCFG)' }).Count -gt 0 }
 
 if ($parseErrors.Count -gt 0) {
@@ -203,6 +232,88 @@ if ($parseErrors.Count -gt 0) {
     # 011: exit code contract.
     $codes = @((Get-VerbExitCode -Pass 0 -Fail 0 -Skip 2), (Get-VerbExitCode -Pass 0 -Fail 1 -Skip 0), (Get-VerbExitCode -Pass 1 -Fail 0 -Skip 1), (Get-VerbExitCode -Pass 2 -Fail 0 -Skip 0))
     tc_check 'TEST-DBGLVL-LC-011-exit-code-skip-only-is-2-failure-is-1' (($codes -join ',') -eq '2,1,0,0') ("got {0} (expected 2,1,0,0)" -f ($codes -join ','))
+
+    # ---- DebugView of the run (#486) ----------------------------------------------------------------------------------
+    $runLog = 'R:\logs\dbgview_Test-DebugLevelVerbosity.ps1_20261210_070000.log'
+    # An earlier driver load in the same run capture, before the case: its sentinel 4 must not decide the case.
+    $stale  = @('1	0.0	IntelAvbFilter: DebugLevel loaded from registry: 4 (path: \Registry\Machine\...)')
+
+    # 012: run capture handed over, markers captured -> no own capture; BEGIN before the DebugLevel write, END after the
+    #      reload and before the restoration; only the section between them is evaluated (the stale 4 before BEGIN is not).
+    $f = @{}; $null = New-Pkg $f 'Debug' 'DDD'; $f[$runLog] = 'log'
+    $r = Invoke-Case (New-FakeSys -Active 'DDD' -Files $f -DeployQueue @($deployed, $deployed) -Level 5 -LogLines $stale -DeployLines $loudLog) -RunLog $runLog
+    $iBegin = CallIndex $r 'MARKER *BEGIN*TC-DEBUG-REG-VERB-002*'; $iEnd = CallIndex $r 'MARKER *END*TC-DEBUG-REG-VERB-002*'
+    $iSet = CallIndex $r 'SETLEVEL 8'; $deploys = @(for ($i = 0; $i -lt $r.St.Calls.Count; $i++) { if ($r.St.Calls[$i] -like 'DEPLOY *') { $i } })
+    tc_check 'TEST-DBGLVL-LC-012-run-capture-section-between-markers-decides-no-own-capture' `
+        ((CallIndex $r 'CAPTURE-START *') -lt 0 -and $iBegin -ge 0 -and $iBegin -lt $iSet -and $deploys.Count -eq 2 -and $iEnd -gt $deploys[0] -and $iEnd -lt $deploys[1] -and
+         ($r.Out -match '(?m)^\s*\[PASS\] TC-DEBUG-REG-VERB-002\b.*sentinel 8') -and $null -ne $r.Rec -and $r.Rec.Functional -eq 'PASS' -and $r.Rec.Section -eq 'ATTRIBUTED' -and
+         ($r.Out -match '(?m)^\s*\[POST\] TC-DEBUG-REG-VERB-002\b.*verified')) (Show $r)
+
+    # 013: run capture handed over, markers NOT captured (DebugView did not log this process's OutputDebugString) -> the
+    #      reload is still executed and restored; the bytes appended since BEGIN are saved; the unattributed section is
+    #      named; verdict INCONCLUSIVE (not PASS, not FAIL, not BLOCKED); the driver output in the saved bytes is reported
+    #      separately as information.
+    $f = @{}; $null = New-Pkg $f 'Debug' 'DDD'; $f[$runLog] = 'log'
+    $r = Invoke-Case (New-FakeSys -Active 'DDD' -Files $f -DeployQueue @($deployed, $deployed) -Level 5 -LogLines $stale -DeployLines $loudLog -MarkersCaptured $false) -RunLog $runLog
+    $save = @($r.St.Calls | Where-Object { $_ -like 'SAVE *' })
+    $deploys = @($r.St.Calls | Where-Object { $_ -like 'DEPLOY *' })
+    tc_check 'TEST-DBGLVL-LC-013-markers-missing-executes-saves-section-and-is-inconclusive' `
+        ($deploys.Count -eq 2 -and $save.Count -eq 1 -and $save[0] -like ("SAVE {0} {1} *" -f $runLog, $stale[0].Length) -and
+         ($r.Out -match '(?m)^\s*\[INCONCLUSIVE\] TC-DEBUG-REG-VERB-002\b.*not attributed.*BEGIN.*END') -and
+         ($r.Out -match '(?m)\[INFO\].*unattributed.*sentinel 8') -and ($r.Out -notmatch '(?m)^\s*\[(PASS|FAIL|BLOCKED)\] TC-DEBUG-REG-VERB-002\b') -and
+         $null -ne $r.Rec -and $r.Rec.Functional -eq 'INCONCLUSIVE' -and $r.Rec.Section -eq 'NOT_ATTRIBUTED' -and $r.Inc -eq 1 -and
+         ($r.Out -match '(?m)^\s*\[POST\] TC-DEBUG-REG-VERB-002\b.*verified')) (Show $r)
+
+    # 014: run capture named but its log does not exist -> blocked before any change, no own capture started.
+    $f = @{}; $null = New-Pkg $f 'Debug' 'DDD'
+    $r = Invoke-Case (New-FakeSys -Active 'DDD' -Files $f -DeployQueue @($deployed, $deployed) -Level 5) -RunLog $runLog
+    tc_check 'TEST-DBGLVL-LC-014-run-capture-log-missing-blocks-before-any-change' `
+        ((-not (Mutated $r)) -and (CallIndex $r 'CAPTURE-START *') -lt 0 -and ($r.Out -match '(?m)^\s*\[BLOCKED\] TC-DEBUG-REG-VERB-002\b.*(AVB_DBGVIEW_LOG|run capture)')) (Show $r)
+
+    # 015: an INCONCLUSIVE testcase makes the program non-passing (exit 1).
+    $code = 'not called'; try { $code = Get-VerbExitCode -Pass 1 -Fail 0 -Skip 0 -Inconclusive 1 } catch { $code = "threw: $($_.Exception.Message)" }
+    tc_check 'TEST-DBGLVL-LC-015-exit-code-inconclusive-is-1' ("$code" -eq '1') "got $code (expected 1)"
+
+    # 016: TC-001 reads -DbgViewLogFile, else the run capture; without either it is BLOCKED - never the newest
+    #      logs\dbgview_*.log of an earlier run (planted here under the repository root the script would search).
+    $tmp = Join-Path $env:TEMP ('avb_dbglvl_tc001_{0}' -f (Get-Random)); $null = New-Item -ItemType Directory -Path (Join-Path $tmp 'logs') -Force
+    $sent = { param([int]$N) "1`t0.0`tIntelAvbFilter: DebugLevel loaded from registry: $N (path: x)" }
+    Set-Content -LiteralPath (Join-Path $tmp 'logs\dbgview_earlier_run.log') -Value (& $sent 6) -Encoding UTF8
+    $tc1Run = Join-Path $tmp 'run.log'; Set-Content -LiteralPath $tc1Run -Value (& $sent 8) -Encoding UTF8
+    $tc1Exp = Join-Path $tmp 'explicit.log'; Set-Content -LiteralPath $tc1Exp -Value (& $sent 4) -Encoding UTF8
+    # The script's own state when started without -DbgViewLogFile: repository root and an empty parameter.
+    $savedRoot = Get-Variable -Name repoRoot -Scope Script -ValueOnly -ErrorAction SilentlyContinue; $script:repoRoot = $tmp; $script:DbgViewLogFile = ''
+    $tc1 = { param([string]$L, [string]$R) $script:PassCount = 0; $script:FailCount = 0; $script:SkipCount = 0
+             & { try { Test-VerbTC001 -LogFile $L -RunCaptureLog $R } catch { Write-Host "  [THREW] $($_.Exception.Message)" } } 6>&1 2>&1 | Out-String }
+    $o1 = & $tc1 '' ''; $o2 = & $tc1 '' $tc1Run; $o3 = & $tc1 $tc1Exp $tc1Run; $o4 = & $tc1 '' (Join-Path $tmp 'missing.log')
+    $script:repoRoot = $savedRoot
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $tc1Why = @()
+    if ($o1 -notmatch '(?m)^\s*\[BLOCKED\] TC-DEBUG-REG-VERB-001\b.*(AVB_DBGVIEW_LOG|DbgViewLogFile)' -or $o1 -match 'registry: 6') { $tc1Why += "no log: $($o1.Trim())" }
+    if ($o2 -notmatch '(?m)^\s*\[PASS\] TC-DEBUG-REG-VERB-001\b.*registry: 8') { $tc1Why += "run capture: $($o2.Trim())" }
+    if ($o3 -notmatch '(?m)^\s*\[PASS\] TC-DEBUG-REG-VERB-001\b.*registry: 4') { $tc1Why += "explicit file: $($o3.Trim())" }
+    if ($o4 -notmatch '(?m)^\s*\[BLOCKED\] TC-DEBUG-REG-VERB-001\b.*(not found|does not exist)') { $tc1Why += "missing run log: $($o4.Trim())" }
+    tc_check 'TEST-DBGLVL-LC-016-tc001-reads-the-given-or-run-log-never-the-newest' ($tc1Why.Count -eq 0) ($tc1Why -join ' || ')
+
+    # 017: the REAL system adapter (not the fake): its members are called after New-VerbSystem has returned, as the reload
+    #      case calls them, and must still resolve the library functions they use.  Only members without a system change
+    #      are called: the active driver identity (registry read, module list, file hashes), the log length / read / save
+    #      on a temporary file, and one marker through OutputDebugString.
+    $realWhy = @(); $sysReal = $null
+    try { $sysReal = New-VerbSystem -RepoRoot $RepoRoot } catch { $realWhy += "New-VerbSystem threw: $($_.Exception.Message)" }
+    if ($null -ne $sysReal) {
+        foreach ($m in 'ActiveDriver', 'ReadLog', 'LogLength', 'SaveRange', 'EmitMarker') { if (-not $sysReal.ContainsKey($m) -or $sysReal[$m] -isnot [scriptblock]) { $realWhy += "member $m missing" } }
+        if ($sysReal.ContainsKey('ActiveDriver')) {
+            try { $id = & $sysReal.ActiveDriver; if ($null -eq $id -or -not ($id -is [hashtable]) -or -not $id.ContainsKey('Ok')) { $realWhy += 'ActiveDriver returned no identity record' } } catch { $realWhy += "ActiveDriver threw: $($_.Exception.Message)" }
+        }
+        $tl = Join-Path $env:TEMP ('avb_dbglvl_real_{0}.log' -f (Get-Random)); Set-Content -LiteralPath $tl -Value @('line one', 'line two') -Encoding UTF8
+        if ($sysReal.ContainsKey('LogLength')) { try { $n = & $sysReal.LogLength $tl; if ([long]$n -le 0) { $realWhy += "LogLength returned $n" } } catch { $realWhy += "LogLength threw: $($_.Exception.Message)" } }
+        if ($sysReal.ContainsKey('ReadLog')) { try { $rl = @(& $sysReal.ReadLog $tl); if ($rl.Count -ne 2) { $realWhy += "ReadLog returned $($rl.Count) lines" } } catch { $realWhy += "ReadLog threw: $($_.Exception.Message)" } }
+        if ($sysReal.ContainsKey('SaveRange')) { try { $sv = & $sysReal.SaveRange $tl 0 "$tl.saved"; if (-not $sv.Ok -or @($sv.Lines).Count -ne 2) { $realWhy += "SaveRange: ok=$($sv.Ok) lines=$(@($sv.Lines).Count) $($sv.Error)" } } catch { $realWhy += "SaveRange threw: $($_.Exception.Message)" } }
+        if ($sysReal.ContainsKey('EmitMarker')) { try { & $sysReal.EmitMarker 'AVB-DBGVIEW-SECTION BEGIN TEST-DBGLVL-LC-017 nonce=0000000000000017' } catch { $realWhy += "EmitMarker threw: $($_.Exception.Message)" } }
+        Remove-Item -LiteralPath $tl, "$tl.saved" -Force -ErrorAction SilentlyContinue
+    }
+    tc_check 'TEST-DBGLVL-LC-017-real-system-members-resolve-their-library-functions' ($realWhy.Count -eq 0) ($realWhy -join '; ')
 }
 
 Write-Host ""

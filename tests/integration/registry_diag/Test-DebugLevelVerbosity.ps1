@@ -11,7 +11,9 @@
     The driver emits "IntelAvbFilter: DebugLevel loaded from registry: N" when FilterReadDebugSettings() runs at load
     (src/flt_dbg.c, DBG builds only).
 
-      TC-001  parses the current DebugView log (or -DbgViewLogFile) for that sentinel; read-only.
+      TC-001  parses the DebugView log of this run for that sentinel; read-only.  The log is -DbgViewLogFile, else the
+              capture of the run handed over by the wrapper (AVB_DBGVIEW_LOG); without either it is BLOCKED - never the
+              newest log of an earlier run.  The run capture holds a sentinel only if a driver load happened during it.
       TC-002  DebugLevel DL_LOUD (8), driver reload: sentinel 8, DL_INFO messages present.
       TC-003  DebugLevel DL_WARN (4), driver reload: sentinel 4, DL_INFO messages absent.
 
@@ -23,7 +25,7 @@
       - a verified restoration package for exactly that driver: the build package build\x64\<cfg>\IntelAvbFilter\
         IntelAvbFilter whose IntelAvbFilter.sys has the active SHA-256 and that holds .inf/.sys/.man (exactly one);
       - the test package: the build package of the run configuration (AVB_DRIVER_BUILD, else Debug), complete;
-      - a started DebugView capture for the reload.
+      - a DebugView capture for the reload: the run capture (its log exists), else a started capture of its own.
     The reload is the canonical unattended deployment, tools/setup/Install-Driver.ps1 -NonInteractive -Reinstall
     -PackageDir -ExpectedSysSha256 (tools/lib/DriverDeploy.ps1: bounded netcfg -u / -l with their exit codes, adapter
     quiescing and restoration, post-state check); its outcome DEPLOYED / FAILED / NEEDS_OPERATOR and the netcfg steps of
@@ -35,14 +37,20 @@
       - [POST] TC-...: restoration verified  |  [CLEANUP:FAILED] TC-...  |  [CLEANUP:NOT_VERIFIED] TC-...
     Applicability: a Release driver (DBG=0) compiles DEBUGP and the sentinel out (src/flt_dbg.h, src/flt_dbg.c), so
     TC-002 / TC-003 are not applicable to the configuration Release (SKIP with that reason, nothing changed).
-    DebugView: TC-002 / TC-003 start their own capture (Start-DbgViewCapture.ps1) for the reload.  Whether a capture
-    started by Run-Tests-Elevated.ps1 -CaptureDbgView and this one both receive kernel output is UNVERIFIED.
+    DebugView (#486): with the run capture (Run-Tests-Elevated.ps1 -CaptureDbgView owns it and hands its log over as
+    AVB_DBGVIEW_LOG) TC-002 / TC-003 start no capture of their own.  Each delimits its section of the run log with
+    BEGIN / END markers (tools\lib\DbgViewSection.ps1: OutputDebugString, section = testcase id, nonce of this execution)
+    and evaluates the driver output of that section only.  That the run's DebugView logs these markers is UNVERIFIED;
+    markers not found never prevent the reload: the testcase is executed and cleaned up as always, the bytes appended
+    to the log since BEGIN are saved next to the log, the unattributed section is named, the driver output in the saved
+    bytes is reported as information, and the verdict is [INCONCLUSIVE] TC-....  Without a run capture each case starts
+    its own capture (Start-DbgViewCapture.ps1) and evaluates its whole log.
 
-    Exit codes (test program contract): 1 = a testcase FAILED or is BLOCKED, 2 = nothing passed and a testcase was
-    skipped (SKIP_ONLY), 0 = otherwise.
+    Exit codes (test program contract): 1 = a testcase FAILED, is BLOCKED or INCONCLUSIVE, 2 = nothing passed and a
+    testcase was skipped (SKIP_ONLY), 0 = otherwise.
 
 .PARAMETER DbgViewLogFile
-    Path to an existing DbgView log file for TC-001 (offline mode).
+    Path to an existing DbgView log file for TC-001 (offline mode); takes precedence over the run capture.
 
 .PARAMETER SkipReload
     Do not reload the driver: TC-002 / TC-003 are skipped (for example during VV-CORR-001 long-duration tests).
@@ -64,6 +72,7 @@ $ErrorActionPreference = 'Stop'
 $script:PassCount = 0
 $script:FailCount = 0
 $script:SkipCount = 0
+$script:InconclusiveCount = 0
 
 $repoRoot = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
 
@@ -88,6 +97,15 @@ $DL_INFO_PATTERN = "IntelAvbFilter:.*AvbIsSupportedIntelController"
 # holds the INetCfg write lock can corrupt the network configuration) and reported as NEEDS_OPERATOR.
 $DEPLOY_TIMEOUT_SECONDS = 600
 
+# After the END marker: how long the run log is polled for it (DebugView writes its log asynchronously).
+$MARKER_WAIT_SECONDS = 10
+
+# Libraries, loaded at script level: the system adapter's members run after New-VerbSystem has returned and resolve
+# these functions then (2026-12-10: dot-sourced inside New-VerbSystem, Test-AvbDriverIdentity's helpers were gone by
+# then - ActiveDriver threw "Get-AvbServiceImagePath not recognized"; TEST-DBGLVL-LC-017).
+. (Join-Path $repoRoot 'tools\lib\DriverIdentity.ps1')
+. (Join-Path $repoRoot 'tools\lib\DbgViewSection.ps1')
+
 # -----------------------------------------------------------------------------------------------------------------
 # Helpers
 # -----------------------------------------------------------------------------------------------------------------
@@ -98,6 +116,7 @@ function Write-TestResult {
         'PASS'    { Write-Host "  [PASS] $Message" -ForegroundColor Green;    $script:PassCount++ }
         'FAIL'    { Write-Host "  [FAIL] $Message" -ForegroundColor Red;      $script:FailCount++ }
         'BLOCKED' { Write-Host "  [BLOCKED] $Message" -ForegroundColor Red;   $script:FailCount++ }
+        'INCONCLUSIVE' { Write-Host "  [INCONCLUSIVE] $Message" -ForegroundColor Red; $script:InconclusiveCount++ }
         'SKIP'    { Write-Host "  [SKIP] $Message" -ForegroundColor Yellow;   $script:SkipCount++ }
         'INFO'    { Write-Host "  [INFO] $Message" -ForegroundColor Cyan }
     }
@@ -117,8 +136,8 @@ function Test-InfoMessagesPresent {
 }
 
 function Get-VerbExitCode {
-    param([int]$Pass, [int]$Fail, [int]$Skip)
-    if ($Fail -gt 0) { return 1 }
+    param([int]$Pass, [int]$Fail, [int]$Skip, [int]$Inconclusive = 0)
+    if ($Fail -gt 0 -or $Inconclusive -gt 0) { return 1 }
     if ($Pass -eq 0 -and $Skip -gt 0) { return 2 }
     return 0
 }
@@ -162,7 +181,8 @@ function New-VerbSystem {
     $installer = Join-Path $RepoRoot 'tools\setup\Install-Driver.ps1'
     $startCap  = Join-Path $RepoRoot '.github\skills\DbgView\Start-DbgViewCapture.ps1'
     $stopCap   = Join-Path $RepoRoot '.github\skills\DbgView\Stop-DbgViewCapture.ps1'
-    . (Join-Path $RepoRoot 'tools\lib\DriverIdentity.ps1')
+    # Members that call library functions (DriverIdentity.ps1, DbgViewSection.ps1, loaded at script level) are not
+    # closures: a closure's module scope does not see script-level functions.
     $regKey = $DEBUG_REG_KEY; $regValue = $DEBUG_REG_VALUE; $deployTimeout = $DEPLOY_TIMEOUT_SECONDS
     return @{
         IsElevated   = { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
@@ -202,26 +222,30 @@ function New-VerbSystem {
             return @{ Ok = $true; Handle = $proc.Id; Log = $log; Error = '' }
         }.GetNewClosure()
         StopCapture  = { param($Handle) if ($null -eq $Handle) { return }; if (Test-Path -LiteralPath $stopCap) { & $stopCap -ProcessId $Handle } else { Stop-Process -Id $Handle -Force -ErrorAction SilentlyContinue } }.GetNewClosure()
-        ReadLog      = { param([string]$P) if ($P -and (Test-Path -LiteralPath $P)) { return @(Get-Content -LiteralPath $P -Encoding UTF8 -ErrorAction SilentlyContinue) }; return @() }
+        ReadLog      = { param([string]$P) if ($P -and (Test-Path -LiteralPath $P)) { return @((Read-AvbDbgLog -Path $P).Lines) }; return @() }
+        LogLength    = { param([string]$P) return (Get-AvbDbgLogLength -Path $P) }
+        SaveRange    = { param([string]$P, [long]$From, [string]$Dest) return (Save-AvbDbgLogRange -Path $P -From $From -Destination $Dest) }
+        EmitMarker   = { param([string]$T) Send-AvbDbgMarker -Text $T }
         Sleep        = { param([int]$S) Start-Sleep -Seconds $S }
     }
 }
 
 # -----------------------------------------------------------------------------------------------------------------
-# TC-DEBUG-REG-VERB-001: sentinel in the current DbgView log (read-only)
+# TC-DEBUG-REG-VERB-001: sentinel in the DbgView log of this run (read-only)
+#   The log is -DbgViewLogFile ($LogFile), else the run capture ($RunCaptureLog = AVB_DBGVIEW_LOG); never another log.
 # -----------------------------------------------------------------------------------------------------------------
 function Test-VerbTC001 {
+    param([string]$LogFile, [string]$RunCaptureLog)
     $id = 'TC-DEBUG-REG-VERB-001'
-    Write-Host "`n=== ${id}: Sentinel in current DbgView log ===" -ForegroundColor White
-    $logPath = $DbgViewLogFile
-    if (-not $logPath) {
-        $logsDir = Join-Path $repoRoot 'logs'
-        $latest = if (Test-Path $logsDir) { Get-ChildItem -Path $logsDir -Filter 'dbgview_*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 } else { $null }
-        if ($latest) { $logPath = $latest.FullName }
-    }
-    if (-not $logPath) { Write-TestResult SKIP "${id}: no DbgView log found (start with -CaptureDbgView or pass -DbgViewLogFile)"; return }
-    Write-TestResult INFO "Parsing log: $logPath"
-    $lines = @(if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Encoding UTF8 -ErrorAction SilentlyContinue })
+    Write-Host "`n=== ${id}: Sentinel in the DbgView log of this run ===" -ForegroundColor White
+    $logPath = if ($LogFile) { $LogFile } else { $RunCaptureLog }
+    $source = if ($LogFile) { '-DbgViewLogFile' } else { 'run capture AVB_DBGVIEW_LOG' }
+    if (-not $logPath) { Write-TestResult BLOCKED "${id}: no DbgView log of this run: neither -DbgViewLogFile nor AVB_DBGVIEW_LOG is set (run through tools\test\Run-Tests-Elevated.ps1 -CaptureDbgView); no other log is used"; return }
+    if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { Write-TestResult BLOCKED "${id}: DbgView log not found: $logPath ($source)"; return }
+    $read = Read-AvbDbgLog -Path $logPath
+    if (-not $read.Ok) { Write-TestResult BLOCKED "${id}: $($read.Error) ($source)"; return }
+    Write-TestResult INFO "Parsing log: $logPath ($source, $(@($read.Lines).Count) lines)"
+    $lines = @($read.Lines)
     $level = Get-SentinelLevel -Lines $lines
     if ($null -ne $level) {
         Write-TestResult PASS "${id}: sentinel 'DebugLevel loaded from registry: $level' (DL_WARN=4, DL_INFO=6, DL_LOUD=8)"
@@ -234,11 +258,13 @@ function Test-VerbTC001 {
 
 # -----------------------------------------------------------------------------------------------------------------
 # TC-DEBUG-REG-VERB-002 / -003: DebugLevel, driver reload, verbosity in the reload's capture.
-#   Returns @{ Id; Functional = PASS | FAIL | BLOCKED; Cleanup = NOT_NEEDED | VERIFIED | FAILED | NOT_VERIFIED }.
+#   $RunCaptureLog: the run capture's log (AVB_DBGVIEW_LOG); empty = a capture of its own.
+#   Returns @{ Id; Functional = PASS | FAIL | BLOCKED | INCONCLUSIVE; Cleanup = NOT_NEEDED | VERIFIED | FAILED |
+#   NOT_VERIFIED; Section = ATTRIBUTED | NOT_ATTRIBUTED (run capture) | $null }.
 # -----------------------------------------------------------------------------------------------------------------
 function Invoke-VerbReloadCase {
-    param($Sys, [string]$Id, [int]$Level, [ValidateSet('present', 'absent')][string]$Expect, [string]$RepoRoot, [string]$Configuration)
-    $rec = @{ Id = $Id; Functional = $null; Cleanup = 'NOT_NEEDED' }
+    param($Sys, [string]$Id, [int]$Level, [ValidateSet('present', 'absent')][string]$Expect, [string]$RepoRoot, [string]$Configuration, [string]$RunCaptureLog = '')
+    $rec = @{ Id = $Id; Functional = $null; Cleanup = 'NOT_NEEDED'; Section = $null }
     $blocked = { param([string]$Why) Write-TestResult BLOCKED "${Id}: $Why --- nothing changed (no DebugLevel write, no driver reinstall)"; $rec.Functional = 'BLOCKED'; return $rec }
 
     # ---- preconditions: nothing is changed before all of them hold ----------------------------------------------
@@ -255,13 +281,23 @@ function Invoke-VerbReloadCase {
     if (-not $test.Complete) { return (& $blocked "test package of configuration $Configuration incomplete: $($test.Dir) missing $(@($test.Missing) -join ', ')") }
     Write-TestResult INFO "Test package: $Configuration $($test.Dir) (.sys $($test.Sha256))"
     $original = & $Sys.GetLevel
-    $cap = & $Sys.StartCapture "dbgview_verb_${Level}"
-    if (-not $cap.Ok) { return (& $blocked "DebugView capture for the reload not started: $($cap.Error)") }
-    Write-TestResult INFO "DebugView capture PID $($cap.Handle) -> $($cap.Log)"
+    $cap = $null; $nonce = $null; $from = [long]-1
+    if ($RunCaptureLog) {
+        # The run capture: owned and stopped by the wrapper; this case only delimits its section of the log.
+        if (-not (& $Sys.TestPath $RunCaptureLog)) { return (& $blocked "run capture log not found: $RunCaptureLog (AVB_DBGVIEW_LOG): no capture to evaluate the reload") }
+        $nonce = New-AvbDbgMarkerNonce
+        $from = [long](& $Sys.LogLength $RunCaptureLog)
+        Write-TestResult INFO "DebugView: run capture $RunCaptureLog (length $from bytes at BEGIN), section $Id nonce=$nonce"
+    } else {
+        $cap = & $Sys.StartCapture "dbgview_verb_${Level}"
+        if (-not $cap.Ok) { return (& $blocked "DebugView capture for the reload not started: $($cap.Error)") }
+        Write-TestResult INFO "DebugView capture PID $($cap.Handle) -> $($cap.Log)"
+    }
 
-    $deploy = $null; $capStopped = $false
+    $deploy = $null; $capStopped = $false; $endSent = $false
     try {
         # ---- stimulus --------------------------------------------------------------------------------------------
+        if ($nonce) { & $Sys.EmitMarker (Get-AvbDbgMarkerText -Kind BEGIN -Section $Id -Nonce $nonce) }
         & $Sys.SetLevel $Level
         Write-TestResult INFO "DebugLevel set to $Level"
         $deploy = & $Sys.Deploy $test.Dir $test.Sha256 'test'
@@ -271,24 +307,54 @@ function Invoke-VerbReloadCase {
             $rec.Functional = 'FAIL'
         } else {
             & $Sys.Sleep 5   # FilterAttach / FilterReadDebugSettings
-            & $Sys.StopCapture $cap.Handle; $capStopped = $true
-            $lines = @(& $Sys.ReadLog $cap.Log)
-            $lvl = Get-SentinelLevel -Lines $lines
-            $info = Test-InfoMessagesPresent -Lines $lines
-            $why = @()
-            if ($null -eq $lvl) { $why += "sentinel 'DebugLevel loaded from registry' not in $($cap.Log) ($($lines.Count) lines)" }
-            elseif ($lvl -ne $Level) { $why += "sentinel shows level $lvl, expected $Level" }
-            if ($Expect -eq 'absent' -and $info) { $why += "DL_INFO messages present at level $Level (verbosity not suppressed)" }
-            if ($Expect -eq 'present' -and -not $info) { Write-TestResult INFO "No DL_INFO messages: the driver may not have attached to an adapter during the capture" }
-            if ($why.Count -eq 0) { Write-TestResult PASS "${Id}: sentinel $lvl, DL_INFO messages $(if ($info) { 'present' } else { 'absent' }) as expected for level $Level"; $rec.Functional = 'PASS' }
-            else { Write-TestResult FAIL "${Id}: $($why -join '; ')"; $rec.Functional = 'FAIL' }
+            $lines = $null; $where = ''
+            if ($nonce) {
+                & $Sys.EmitMarker (Get-AvbDbgMarkerText -Kind END -Section $Id -Nonce $nonce); $endSent = $true
+                $sec = $null
+                for ($i = 0; $i -le $MARKER_WAIT_SECONDS; $i++) {
+                    $sec = Get-AvbDbgSection -Lines @(& $Sys.ReadLog $RunCaptureLog) -Section $Id -Nonce $nonce
+                    if ($sec.EndCount -gt 0) { break }
+                    if ($i -lt $MARKER_WAIT_SECONDS) { & $Sys.Sleep 1 }
+                }
+                if ($sec.Attributed) {
+                    $rec.Section = 'ATTRIBUTED'
+                    Write-TestResult INFO "DebugView $($sec.Detail)"
+                    $lines = @($sec.Lines); $where = "section $Id of $RunCaptureLog (log lines $($sec.BeginLine)..$($sec.EndLine))"
+                } else {
+                    # Executed, but its part of the run log cannot be told apart: save what was appended since BEGIN,
+                    # name the section, report the driver output in it as information only.
+                    $rec.Section = 'NOT_ATTRIBUTED'
+                    $dest = "$RunCaptureLog.$Id.$nonce.unattributed.log"
+                    $saved = & $Sys.SaveRange $RunCaptureLog $from $dest
+                    $savedText = if ($saved.Ok) { "bytes $($saved.From)..$($saved.From + $saved.Bytes) of the run log (appended since BEGIN, $(@($saved.Lines).Count) lines) saved to $dest" } else { "the bytes appended since BEGIN could not be saved: $($saved.Error)" }
+                    $lvlU = Get-SentinelLevel -Lines @($saved.Lines); $infoU = Test-InfoMessagesPresent -Lines @($saved.Lines)
+                    Write-TestResult INFO ("Driver output in the unattributed bytes (information, no verdict): sentinel {0}, DL_INFO messages {1}" -f $(if ($null -eq $lvlU) { 'not found' } else { $lvlU }), $(if ($infoU) { 'present' } else { 'absent' }))
+                    Write-TestResult INCONCLUSIVE "${Id}: executed (DebugLevel $Level set, reload $($deploy.Outcome)), its driver output not evaluated: $($sec.Detail); $savedText"
+                    $rec.Functional = 'INCONCLUSIVE'
+                }
+            } else {
+                & $Sys.StopCapture $cap.Handle; $capStopped = $true
+                $lines = @(& $Sys.ReadLog $cap.Log); $where = $cap.Log
+            }
+            if ($null -ne $lines) {
+                $lvl = Get-SentinelLevel -Lines $lines
+                $info = Test-InfoMessagesPresent -Lines $lines
+                $why = @()
+                if ($null -eq $lvl) { $why += "sentinel 'DebugLevel loaded from registry' not in $where ($($lines.Count) lines)" }
+                elseif ($lvl -ne $Level) { $why += "sentinel shows level $lvl, expected $Level" }
+                if ($Expect -eq 'absent' -and $info) { $why += "DL_INFO messages present at level $Level (verbosity not suppressed)" }
+                if ($Expect -eq 'present' -and -not $info) { Write-TestResult INFO "No DL_INFO messages: the driver may not have attached to an adapter during the capture" }
+                if ($why.Count -eq 0) { Write-TestResult PASS "${Id}: sentinel $lvl, DL_INFO messages $(if ($info) { 'present' } else { 'absent' }) as expected for level $Level"; $rec.Functional = 'PASS' }
+                else { Write-TestResult FAIL "${Id}: $($why -join '; ')"; $rec.Functional = 'FAIL' }
+            }
         }
     } catch {
         Write-TestResult FAIL "${Id}: $($_.Exception.Message)"
         $rec.Functional = 'FAIL'
     } finally {
         # ---- cleanup (separate report; never changes the functional verdict) --------------------------------------
-        if (-not $capStopped) { try { & $Sys.StopCapture $cap.Handle } catch { Write-TestResult INFO "capture stop: $($_.Exception.Message)" } }
+        if ($nonce -and -not $endSent) { try { & $Sys.EmitMarker (Get-AvbDbgMarkerText -Kind END -Section $Id -Nonce $nonce) } catch { Write-TestResult INFO "END marker: $($_.Exception.Message)" } }
+        if ($null -ne $cap -and -not $capStopped) { try { & $Sys.StopCapture $cap.Handle } catch { Write-TestResult INFO "capture stop: $($_.Exception.Message)" } }
         $levelNote = ''
         try { if ($null -eq $original) { & $Sys.RemoveLevel } else { & $Sys.SetLevel ([int]$original) } } catch { $levelNote = "restore threw: $($_.Exception.Message)" }
         $now = & $Sys.GetLevel
@@ -337,8 +403,11 @@ if ($env:AVB_DRIVER_BUILD) {
 }
 Write-Host "[INFO] Configuration: $Configuration ($(if ($env:AVB_DRIVER_BUILD) { 'run context AVB_DRIVER_BUILD' } else { 'default' }))" -ForegroundColor Cyan
 if ($DbgViewLogFile) { Write-Host "[INFO] Offline mode: using log file '$DbgViewLogFile'" -ForegroundColor Cyan }
+# DebugView capture of this run, owned by the wrapper (Run-Tests-Elevated.ps1 -CaptureDbgView), if any.
+$runCaptureLog = if ($env:AVB_DBGVIEW_LOG) { $env:AVB_DBGVIEW_LOG } else { '' }
+Write-Host "[INFO] Run capture: $(if ($runCaptureLog) { "$runCaptureLog (AVB_DBGVIEW_LOG)" } else { 'none (AVB_DBGVIEW_LOG not set): TC-002 / TC-003 start their own capture' })" -ForegroundColor Cyan
 
-Test-VerbTC001
+Test-VerbTC001 -LogFile $DbgViewLogFile -RunCaptureLog $runCaptureLog
 
 $cases = @(@('TC-DEBUG-REG-VERB-002', $DL_LOUD, 'present', 'DL_LOUD (8): INFO messages present'), @('TC-DEBUG-REG-VERB-003', $DL_WARN, 'absent', 'DL_WARN (4): INFO messages absent'))
 foreach ($c in $cases) {
@@ -346,7 +415,7 @@ foreach ($c in $cases) {
     if ($SkipReload) { Write-TestResult SKIP "$($c[0]): -SkipReload set (no driver reload)"; continue }
     if ($Configuration -ne 'Debug') { Write-TestResult SKIP "$($c[0]): not applicable to configuration ${Configuration}: DBG=0 compiles DEBUGP and the DebugLevel sentinel out (src/flt_dbg.h, src/flt_dbg.c); nothing changed"; continue }
     $sys = New-VerbSystem -RepoRoot $repoRoot
-    $null = Invoke-VerbReloadCase -Sys $sys -Id $c[0] -Level $c[1] -Expect $c[2] -RepoRoot $repoRoot -Configuration $Configuration
+    $null = Invoke-VerbReloadCase -Sys $sys -Id $c[0] -Level $c[1] -Expect $c[2] -RepoRoot $repoRoot -Configuration $Configuration -RunCaptureLog $runCaptureLog
 }
 
 Write-Host "`n========================================================================" -ForegroundColor White
@@ -354,7 +423,8 @@ Write-Host " Summary" -ForegroundColor White
 Write-Host "========================================================================" -ForegroundColor White
 Write-Host "  Pass: $($script:PassCount)" -ForegroundColor Green
 Write-Host "  Fail (incl. BLOCKED): $($script:FailCount)" -ForegroundColor Red
+Write-Host "  Inconclusive: $($script:InconclusiveCount)" -ForegroundColor Red
 Write-Host "  Skip: $($script:SkipCount)" -ForegroundColor Yellow
-$code = Get-VerbExitCode -Pass $script:PassCount -Fail $script:FailCount -Skip $script:SkipCount
+$code = Get-VerbExitCode -Pass $script:PassCount -Fail $script:FailCount -Skip $script:SkipCount -Inconclusive $script:InconclusiveCount
 Write-Host ("`nRESULT: {0}" -f $(switch ($code) { 0 { 'SUCCESS' } 1 { 'FAILURE' } 2 { 'SKIP_ONLY (nothing passed)' } })) -ForegroundColor $(if ($code -eq 0) { 'Green' } else { 'Red' })
 exit $code

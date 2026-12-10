@@ -9425,6 +9425,30 @@
           }
         }
       ]
+    },
+    {
+      "id": "tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1",
+      "kind": "script",
+      "script": "tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1",
+          "runnerKey": "ps1:tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
     }
   ]
 }

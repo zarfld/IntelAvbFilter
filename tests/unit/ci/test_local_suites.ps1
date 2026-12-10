@@ -857,6 +857,29 @@ foreach ($cfg in 'Debug', 'Release') {
 if ($r35.Exit -ne 1) { $b35 += "exit $($r35.Exit), expected 1 (not executed exceptions keep the run nonpassing)" }
 tc_check 'TEST-LOCALSUITES-035-fullsuite-skips-only-identified-exceptions-shows-their-reason-and-runs-every-other-program' ($b35.Count -eq 0) (($b35 -join ' ### ') + ' -- ' + (Format-Orch $r35))
 
+# --- 039 (#486): the wrapper hands the log of ITS DbgView capture to the elevated child as run context ---------------
+# AVB_DBGVIEW_LOG = the capture log of this run, set in the child command exactly when -CaptureDbgView is requested; the
+# same for every selection (no test name decides it); never set without a capture.  The wrapper determines the path
+# before it builds the command and keeps owning (starting, stopping, evaluating) its DbgView instance.
+$b39 = @()
+$logQ = "C:\l\dbgview_it's_20261210.log"
+$cmdA = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1' -DbgViewLog $logQ
+$cmdB = New-AvbElevatedCommand -Configuration 'Release' -TestName 'Test-DebugLevelVerbosity.ps1' -TestArgs '-SkipReload' -TestExecutable '' -Full $false -LogFile 'C:\l\t.log' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1' -DbgViewLog $logQ
+$cmdC = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -LegacyScript 'C:\t\a.ps1' -RunCiScript 'C:\t\b.ps1'
+$want = "`$env:AVB_DBGVIEW_LOG = 'C:\l\dbgview_it''s_20261210.log'; "
+foreach ($c in @(@('test_x', $cmdA), @('Test-DebugLevelVerbosity.ps1', $cmdB))) {
+    if ($c[1] -notmatch [regex]::Escape($want)) { $b39 += "$($c[0]): capture log not handed to the child: $($c[1])" }
+    elseif ($c[1].IndexOf($want) -gt $c[1].IndexOf('try {')) { $b39 += "$($c[0]): AVB_DBGVIEW_LOG set after the test command starts" }
+}
+if ($cmdC -match 'AVB_DBGVIEW_LOG') { $b39 += "without a capture the child command names AVB_DBGVIEW_LOG: $cmdC" }
+# STATIC: the wrapper passes the path of its own capture, computed before the command, only when -CaptureDbgView is set
+$elT39 = [System.IO.File]::ReadAllText($ElevPath)
+$iLog = $elT39.IndexOf('$dbgLog = Join-Path $logsDir'); $iCmd = $elT39.IndexOf('$command = New-AvbElevatedCommand')
+if ($iLog -lt 0 -or $iCmd -lt 0 -or $iLog -gt $iCmd) { $b39 += 'the capture log path is not determined before the child command is built' }
+if ($elT39 -notmatch 'New-AvbElevatedCommand[^\r\n]*(\r?\n[^\r\n]*)?-DbgViewLog \$\(if \(\$CaptureDbgView\) \{ \$dbgLog \} else \{ '''' \}\)') { $b39 += 'the wrapper does not pass its capture log (only with -CaptureDbgView) to New-AvbElevatedCommand' }
+if ($elT39 -notmatch 'Stop-DbgViewCapture\.ps1') { $b39 += 'the wrapper no longer stops its own capture' }
+tc_check 'TEST-LOCALSUITES-039-the-wrapper-hands-its-capture-log-to-the-child-as-run-context' ($b39.Count -eq 0) ($b39 -join ' ### ')
+
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ""

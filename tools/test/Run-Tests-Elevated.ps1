@@ -72,7 +72,7 @@ function Get-AvbElevatedAuthorization {
 function New-AvbElevatedCommand {
     param([string]$Configuration, [string]$TestName, [string]$TestArgs, [string]$TestExecutable, [bool]$Full,
           [string]$LogFile, [string]$Suite, [string]$ResultsJson, [string]$PriorResultsDir = '', [string]$LegacyScript, [string]$RunCiScript,
-          [string]$AuthorizeUnsafe = '', [string]$InventoryFile = '')
+          [string]$AuthorizeUnsafe = '', [string]$InventoryFile = '', [string]$DbgViewLog = '')
     $command = if ($LogFile) { "Start-Transcript -Path $(ConvertTo-AvbPsLiteral $LogFile) -Force | Out-Null; " } else { '' }
     $command += "`$_innerCode = 1; `$global:LASTEXITCODE = `$null; "
     # -Verb RunAs builds a new environment.  An operator-set compatibility value is carried across it unchanged; it has no
@@ -80,6 +80,9 @@ function New-AvbElevatedCommand {
     if ($AuthorizeUnsafe) { $command += "`$env:AVB_HIL_AUTHORIZE_UNSAFE = $(ConvertTo-AvbPsLiteral $AuthorizeUnsafe); " }
     # Where the runner reports the adapter count it budgets with (#480).
     if ($InventoryFile) { $command += "`$env:AVB_ELEVATED_INVENTORY_FILE = $(ConvertTo-AvbPsLiteral $InventoryFile); " }
+    # The log of this run's DbgView capture (#486), when one was requested: run context for every test this run starts,
+    # the same for every selection.  The wrapper keeps owning the capture (starts, stops and evaluates it).
+    if ($DbgViewLog) { $command += "`$env:AVB_DBGVIEW_LOG = $(ConvertTo-AvbPsLiteral $DbgViewLog); " }
     if ($Suite) {
         $command += "try { & $(ConvertTo-AvbPsLiteral $RunCiScript) -Suite $Suite -Configuration $Configuration"
         if ($TestName) {
@@ -243,8 +246,14 @@ if (-not $LogFile) {
 $inventoryFile = if ($LogFile) { "$LogFile.adapters.txt" } else { Join-Path $env:TEMP "avb_elevated_adapters_$PID.txt" }
 if (Test-Path -LiteralPath $inventoryFile) { Remove-Item -LiteralPath $inventoryFile -Force }   # never a count of an earlier run
 $authorizeUnsafe = Get-AvbElevatedAuthorization -Existing $env:AVB_HIL_AUTHORIZE_UNSAFE -TestName $TestName -TestArgs $TestArgs
+# The capture log of this run is named before the child command is built (the child receives it as AVB_DBGVIEW_LOG).
+$dbgLog = $null
+if ($CaptureDbgView) {
+    $stem = if ($TestName) { "dbgview_$TestName" } elseif ($Suite) { "dbgview_${Suite}_$Configuration" } elseif ($Full) { 'dbgview_full_test_suite' } else { 'dbgview_tests' }
+    $dbgLog = Join-Path $logsDir ((("{0}_{1}" -f $stem, $timestamp) -replace '[^\w.\-]', '_') + '.log')
+}
 $command = New-AvbElevatedCommand -Configuration $Configuration -TestName $TestName -TestArgs $TestArgs -TestExecutable $TestExecutable `
-               -Full ([bool]$Full) -LogFile $LogFile -Suite $Suite -ResultsJson $ResultsJson -PriorResultsDir $PriorResultsDir -AuthorizeUnsafe $authorizeUnsafe -InventoryFile $inventoryFile -LegacyScript $scriptPath -RunCiScript $runCiPath
+               -Full ([bool]$Full) -LogFile $LogFile -Suite $Suite -ResultsJson $ResultsJson -PriorResultsDir $PriorResultsDir -AuthorizeUnsafe $authorizeUnsafe -InventoryFile $inventoryFile -DbgViewLog $(if ($CaptureDbgView) { $dbgLog } else { '' }) -LegacyScript $scriptPath -RunCiScript $runCiPath
 $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command)
 if ($authorizeUnsafe) { Write-Host "Forwarding AVB_HIL_AUTHORIZE_UNSAFE=$authorizeUnsafe to the elevated runner (compatibility only: no dispatch effect, #458)" -ForegroundColor Cyan }
 
@@ -262,12 +271,9 @@ if ($deadline.Warning) { Write-Host "[WARN] $($deadline.Warning)" -ForegroundCol
 
 # -- Optional: DebugView kernel capture, confirmed BEFORE the test starts --------
 $dbgViewProc = $null
-$dbgLog = $null
 $capture = $null
 if ($CaptureDbgView) {
     $dbgViewScript = Join-Path $repoRoot '.github\skills\DbgView\Start-DbgViewCapture.ps1'
-    $stem = if ($TestName) { "dbgview_$TestName" } elseif ($Suite) { "dbgview_${Suite}_$Configuration" } elseif ($Full) { 'dbgview_full_test_suite' } else { 'dbgview_tests' }
-    $dbgLog = Join-Path $logsDir ((("{0}_{1}" -f $stem, $timestamp) -replace '[^\w.\-]', '_') + '.log')
     $started = @{ Ok = $false; Error = "start script not found at '$dbgViewScript'" }
     if (Test-Path $dbgViewScript) {
         Write-Host "[DbgView] Starting kernel capture -> $dbgLog" -ForegroundColor Cyan
