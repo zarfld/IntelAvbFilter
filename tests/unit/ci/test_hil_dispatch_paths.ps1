@@ -77,6 +77,47 @@ $EnumAllRx = '(?s)Get-ChildItem\s+[^\r\n]*-Filter\s+"?\*\.exe"?(?=[\s)]|$).*&\s*
 $DispatchScripts = @('Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Run-Tests-CI.ps1')
 # Delegation = a dispatch-script name inside an actual command (invocation, Join-Path, Start-Process, ...),
 # not inside a message (Write-*/Out-*) or a throw statement.  .bat: any non-comment mention.
+# A call of a local message callback is no command of its own (#486): '& $v ...' / '. $v ...' where the file binds $v
+# only by assignments of script block literals whose commands are all Write-*/Out-* (the commands this scan treats as
+# output) and never as a parameter or loop variable.  Its arguments are text for that output.  Any other binding, or a
+# callback body with another command or an invocation operator, keeps the call scanned like every other command.
+$script:CallbackCache = @{}
+function Get-MessageCallbackNames($Ast) {
+    # Keyed by the syntax tree object itself (reference identity; Get-ParsedAst returns one tree per file).
+    if ($script:CallbackCache.ContainsKey($Ast)) { return $script:CallbackCache[$Ast] }
+    $ok = @{}; $bad = @{}
+    $nodes = $Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -or
+                                      $x -is [System.Management.Automation.Language.ParameterAst] -or $x -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)
+    foreach ($x in $nodes) {
+        if ($x -is [System.Management.Automation.Language.ParameterAst]) { $bad[$x.Name.VariablePath.UserPath.ToLowerInvariant()] = $true; continue }
+        if ($x -is [System.Management.Automation.Language.ForEachStatementAst]) { $bad[$x.Variable.VariablePath.UserPath.ToLowerInvariant()] = $true; continue }
+        $left = $x.Left; if ($left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
+        if ($left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+        $n = $left.VariablePath.UserPath.ToLowerInvariant()
+        # The value: a script block literal, written as '$v = { }' (CommandExpressionAst) or inside a one-element pipeline.
+        $r = $x.Right
+        if ($r -is [System.Management.Automation.Language.PipelineAst] -and $r.PipelineElements.Count -eq 1) { $r = $r.PipelineElements[0] }
+        $sb = if ($x.Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and $r -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                  $r.Expression -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $r.Expression.ScriptBlock } else { $null }
+        $pure = ($null -ne $sb)
+        if ($pure) {
+            foreach ($c in @($sb.FindAll({ param($y) $y -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                if ([string]$c.GetCommandName() -notmatch '^(Write-|Out-)') { $pure = $false; break }
+            }
+        }
+        if ($pure) { $ok[$n] = $true } else { $bad[$n] = $true }
+    }
+    $names = @{}; foreach ($n in $ok.Keys) { if (-not $bad.ContainsKey($n)) { $names[$n] = $true } }
+    $script:CallbackCache[$Ast] = $names
+    return $names
+}
+function Test-MessageCallbackCall($Cmd, $Ast) {
+    if ($Cmd.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Ampersand -and
+        $Cmd.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Dot) { return $false }
+    $e0 = $Cmd.CommandElements[0]
+    if ($e0 -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+    return (Get-MessageCallbackNames $Ast).ContainsKey($e0.VariablePath.UserPath.ToLowerInvariant())
+}
 function Get-DelegationTargets([string]$Path) {
     if ($Path -match '\.(bat|cmd)$') {
         $c = Get-CodeText $Path
@@ -84,7 +125,7 @@ function Get-DelegationTargets([string]$Path) {
     }
     $ast = Get-ParsedAst $Path
     $cmds = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)
-    $texts = @($cmds | Where-Object { $_.GetCommandName() -notmatch '^(Write-|Out-)' } | ForEach-Object { $_.Extent.Text })
+    $texts = @($cmds | Where-Object { $_.GetCommandName() -notmatch '^(Write-|Out-)' -and -not (Test-MessageCallbackCall $_ $ast) } | ForEach-Object { $_.Extent.Text })
     return @($DispatchScripts | Where-Object { $n = $_; @($texts | Where-Object { [regex]::IsMatch($_, '(?<![-\w])' + [regex]::Escape($n)) }).Count -gt 0 })
 }
 
@@ -180,6 +221,7 @@ function Get-PsLaunches([string]$Path) {
     foreach ($c in $cmdNodes) {
         $n = [string]$c.GetCommandName()
         if ($n -match '^(Write-|Out-)') { continue }
+        if (Test-MessageCallbackCall $c $ast) { continue }
         $refs += $c.Extent.Text
         $t = $null
         if ($c.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown) { $t = $c.CommandElements[0].Extent.Text }
@@ -285,6 +327,13 @@ $fixtures = [ordered]@{
     'benign_build.cmd' = @('none', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`nnmake -f tools\avb_test\avb_diagnostic.mak`r`ndir ""build\tools\avb_test\x64\Debug\*.exe""")
     'bat_after_build.bat' = @('direct', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`navb_test_i219.exe")
     'benign_ci.ps1'    = @('none', '& (Join-Path $PSScriptRoot ''Run-Tests-CI.ps1'') -Suite HardwareUnit -Tests @(''test_ptp_freq'')')
+    # #486: a local message callback handed the wrapper name as text is no delegation; the same name invoked, directly
+    # or through a callback that starts what it is given (or calls anything besides Write-*/Out-*), is one.
+    'callback_msg.ps1'    = @('nodelegation', '$blocked = { param([string]$Why) Write-Host "blocked: $Why" }; & $blocked ''run through tools\test\Run-Tests-Elevated.ps1''')
+    'wrapper_call.ps1'    = @('delegates', '& ''.\tools\test\Run-Tests-Elevated.ps1'' -TestName x')
+    'callback_launch.ps1' = @('delegates', '$run = { param([string]$P) & $P -TestName x }; & $run ''.\tools\test\Run-Tests-Elevated.ps1''')
+    'callback_fn.ps1'     = @('delegates', '$cb = { param([string]$P) Invoke-Thing $P }; & $cb ''.\tools\test\Run-Tests-Elevated.ps1''')
+    'callback_rebound.ps1' = @('delegates', '$cb = { param([string]$M) Write-Host $M }; $cb = { param([string]$P) & $P }; & $cb ''.\tools\test\Run-Tests-Elevated.ps1''')
 }
 $fxBad = @()
 foreach ($k in $fixtures.Keys) {
@@ -296,6 +345,13 @@ foreach ($k in $fixtures.Keys) {
     if ($want -eq 'direct' -and @($f.Direct).Count -eq 0) { $fxBad += "${k}: launch not detected" }
     if ($want -ne 'direct' -and @($f.Direct).Count -gt 0) { $fxBad += "${k}: false launch: $(@($f.Direct) -join ' | ')" }
     if ($want -eq 'delegates' -and @($dl | Where-Object { $_ -ne 'Run-Tests-CI.ps1' }).Count -eq 0) { $fxBad += "${k}: delegation not detected" }
+    if ($want -eq 'delegates' -and @($f.Refs | Where-Object { $_ -match 'Run-Tests(-Elevated)?\.ps1' }).Count -eq 0) { $fxBad += "${k}: delegating command missing from the delegation-graph references" }
+    # Delegation reaches the result through both channels: Get-DelegationTargets and the reference texts of the graph.
+    if ($want -eq 'nodelegation') {
+        if (@($dl).Count -gt 0) { $fxBad += "${k}: false delegation: $(@($dl) -join ',')" }
+        $nameRefs = @($f.Refs | Where-Object { $r = $_; @($DispatchScripts | Where-Object { $r.Contains($_) }).Count -gt 0 })
+        if ($nameRefs.Count -gt 0) { $fxBad += "${k}: false delegation-graph reference: $($nameRefs -join ' | ')" }
+    }
 }
 Remove-Item -LiteralPath $FxDir -Recurse -Force -ErrorAction SilentlyContinue
 tc_check 'TEST-HILPATH-011-launch-detector-recognises-every-fixture-form' ($fxBad.Count -eq 0) ($fxBad -join '; ')

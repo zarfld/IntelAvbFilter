@@ -332,7 +332,107 @@ foreach ($p in @($RegistryRead.Registry.programs)) {
         if (-not $buildMap.ContainsKey($nm)) { $buildMap[$nm] = $srcs }
     }
 }
+# Registered PowerShell scripts (#486): a script entry has no build target - its program source is the file named by
+# the 'script' field of its validated registry program record (runner key 'ps1:<script>'), read with the PowerShell
+# parser.  A missing file, a parse error or a file with nothing but comments and whitespace is no reviewable source
+# (TEST-HILGATE-092).  The C patterns of 005-008 (IOCTL macros, target-selection helpers) are not applied to a script:
+# their absence there says nothing either way.  A script is checked with PowerShell rules over its syntax tree:
+#   administration  netcfg, pnputil, devcon, bcdedit, shutdown, sc / net service control, reg writes, *-Service,
+#                   *-NetAdapter*, *-PnpDevice, Restart-/Stop-Computer, Install-Driver.ps1 - NIC / driver / machine
+#                   administration: Unsafe only (009)
+#   state write     registry writes under HKLM (*-Item / *-ItemProperty cmdlets, .NET RegistryKey writes)
+#   target          a read of AVB_HIL_TARGET_DID (the runner's exact-target variable)
+# Rules: ReadOnly and Init contain no recognised administration or state write (006 / 007); Mutating and Mutating:Target
+# contain at least one recognised one (008); Mutating:Target reads AVB_HIL_TARGET_DID (005); administration outside
+# Unsafe is 009 (also the C list $nicRx over the text).  Not recognised (residual blind spots, like every static scan):
+# operations inside started programs or compiled helpers, Add-Type code, commands built at run time.  A class never
+# blocks or skips execution - these are static findings.
+function Get-GateScriptMap($Read) {
+    $m = @{}
+    foreach ($p in @($Read.Registry.programs)) { if ([string]$p.kind -ceq 'script' -and [string]$p.script) { $m['ps1:' + [string]$p.script] = [string]$p.script } }
+    return $m
+}
+function Get-GateScriptSource([string]$Root, [string]$Rel, [bool]$KeepStrings) {
+    $full = Join-Path $Root ($Rel -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return @{ Ok = $false; Code = $null; Ast = $null; Error = "script '$Rel' not found under $Root" } }
+    $tokens = $null; $errs = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($full, [ref]$tokens, [ref]$errs)
+    if (@($errs).Count -gt 0) {
+        $first = @(@($errs) | Select-Object -First 3 | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join ' | '
+        return @{ Ok = $false; Code = $null; Ast = $null; Error = "script '$Rel' does not parse ($(@($errs).Count) PowerShell parse error(s): $first)" }
+    }
+    $sb = New-Object System.Text.StringBuilder; $any = $false
+    foreach ($t in @($tokens)) {
+        $kind = [string]$t.Kind
+        if ($kind -eq 'Comment') { continue }
+        if ($kind -eq 'NewLine' -or $kind -eq 'EndOfInput' -or $kind -eq 'LineContinuation') { [void]$sb.Append("`n"); continue }
+        $any = $true
+        if (-not $KeepStrings -and $t -is [System.Management.Automation.Language.StringToken]) { [void]$sb.Append('"" '); continue }
+        [void]$sb.Append($t.Text).Append(' ')
+    }
+    if (-not $any) { return @{ Ok = $false; Code = $null; Ast = $null; Error = "script '$Rel' contains only comments and whitespace: no program text to review" } }
+    return @{ Ok = $true; Code = $sb.ToString(); Ast = $ast; Error = '' }
+}
+# Recognised operations of a parsed script: @{ Admin = @(text); Write = @(text); Target = bool }.
+function Get-GateScriptOperations($Ast) {
+    $defs = @{}
+    foreach ($a in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+        $k = $a.Left.Extent.Text.ToLowerInvariant() -replace '^\[[^\]]+\]\s*', ''
+        if (-not $defs.ContainsKey($k)) { $defs[$k] = @() }; $defs[$k] += $a.Right.Extent.Text
+    }
+    $expand = { param([string]$t) $out = $t; foreach ($m in [regex]::Matches($t, '\$\{?(\w+)')) { $k = ('$' + $m.Groups[1].Value).ToLowerInvariant(); if ($defs.ContainsKey($k)) { $out += ' ' + ($defs[$k] -join ' ') } }; return $out }
+    $hklm = '(?i)HKLM:|HKEY_LOCAL_MACHINE|Registry::HKLM'
+    $admin = @(); $write = @()
+    foreach ($c in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+        $name = [string]$c.GetCommandName()
+        if (-not $name -and $c.CommandElements[0] -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $name = $c.CommandElements[0].Value }
+        $leaf = if ($name) { [System.IO.Path]::GetFileNameWithoutExtension(($name -replace '/', '\').Split('\')[-1]).ToLowerInvariant() } else { '' }
+        $argText = (@($c.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text }) -join ' ')
+        $line = "line $($c.Extent.StartLineNumber): $(($c.Extent.Text -split "`n")[0].Trim())"
+        if ($leaf -in @('netcfg', 'pnputil', 'devcon', 'bcdedit', 'shutdown') -or
+            ($leaf -eq 'sc' -and $argText -match '(?i)^\s*(\\\\\S+\s+)?(config|stop|start|delete|create|failure|pause|continue)\b') -or
+            ($leaf -eq 'net' -and $argText -match '(?i)^\s*(stop|start|pause|continue)\b') -or
+            ($leaf -eq 'reg' -and $argText -match '(?i)^\s*(add|delete|import|restore|copy|load|unload)\b') -or
+            $name -match '(?i)^(Start|Stop|Restart|Set|New|Remove|Suspend|Resume)-Service$' -or
+            $name -match '(?i)^(Disable|Enable|Restart|Rename|Reset|Set)-NetAdapter' -or
+            $name -match '(?i)^(Disable|Enable)-PnpDevice$' -or $name -match '(?i)^(Restart|Stop)-Computer$' -or
+            $c.Extent.Text -match '(?i)Install-Driver\.ps1') { $admin += $line; continue }
+        if ($name -match '(?i)^(Set|New|Remove|Rename|Clear|Copy|Move)-Item(Property)?$' -and (& $expand $argText) -match $hklm) { $write += $line }
+    }
+    foreach ($m in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))) {
+        if ($m.Member.Extent.Text -match '^(?i)(SetValue|DeleteValue|DeleteSubKey|DeleteSubKeyTree|CreateSubKey)$' -and
+            (& $expand $m.Expression.Extent.Text) -match '(?i)LocalMachine|RegistryKey|Win32\.Registry') { $write += "line $($m.Extent.StartLineNumber): $($m.Extent.Text)" }
+    }
+    $target = [bool]$Ast.Find({ param($x) ($x -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.VariablePath.UserPath -ieq 'env:AVB_HIL_TARGET_DID') -or
+                                          ($x -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $x.Value -ceq 'AVB_HIL_TARGET_DID') }, $true)
+    return @{ Admin = @($admin); Write = @($write); Target = $target }
+}
+# Findings of one classified script entry, by gate case ('092', '005' ... '009'); empty lists = nothing to report.
+function Get-GateScriptFindings([string]$Key, [string]$Class, [string]$Root, [string]$Rel, $NicExceptions) {
+    $f = [ordered]@{ '092' = @(); '005' = @(); '006' = @(); '007' = @(); '008' = @(); '009' = @() }
+    $src = Get-GateScriptSource $Root $Rel $false
+    if (-not $src.Ok) { $f['092'] += "${Key}: $($src.Error)"; return $f }
+    $ops = Get-GateScriptOperations $src.Ast
+    $changes = @($ops.Admin) + @($ops.Write)
+    switch ($Class) {
+        'ReadOnly'        { if ($changes.Count -gt 0) { $f['006'] += "${Key}: ReadOnly script changes state: $($changes -join ' | ')" } }
+        'Init'            { if ($changes.Count -gt 0) { $f['007'] += "${Key}: Init script changes state beyond device init: $($changes -join ' | ')" } }
+        'Mutating'        { if ($changes.Count -eq 0) { $f['008'] += "${Key}: Mutating script without a recognised state-changing PowerShell operation" } }
+        'Mutating:Target' {
+            if ($changes.Count -eq 0) { $f['008'] += "${Key}: Mutating:Target script without a recognised state-changing PowerShell operation" }
+            if (-not $ops.Target) { $f['005'] += "${Key}: Mutating:Target script never reads AVB_HIL_TARGET_DID (no exact-target selection)" }
+        }
+    }
+    if ($Class -ne 'Unsafe' -and -not $NicExceptions.ContainsKey($Key)) {
+        $srcS = Get-GateScriptSource $Root $Rel $true
+        $hits = @(@([regex]::Matches($srcS.Code, $nicRx) | ForEach-Object { $_.Value }) + @($ops.Admin) | Sort-Object -Unique)
+        if ($hits.Count -gt 0) { $f['009'] += "${Key}: NIC / driver administration outside Unsafe: $($hits -join ' | ')" }
+    }
+    return $f
+}
+$scriptMap = Get-GateScriptMap $RegistryRead
 function Get-StrippedSource([string]$bin, [bool]$keepStrings) {
+    if ($scriptMap.ContainsKey($bin)) { $s = Get-GateScriptSource $RepoRoot $scriptMap[$bin] $keepStrings; return $(if ($s.Ok) { $s.Code } else { '' }) }
     if (-not $buildMap.ContainsKey($bin)) { return $null }
     $queue = [System.Collections.Generic.List[string]]::new()
     foreach ($s in $buildMap[$bin]) { if ($s -notmatch 'avb_test_common\.c$') { $queue.Add((Join-Path $RepoRoot ($s -replace '/', '\'))) } }
@@ -398,6 +498,11 @@ foreach ($k in @($registry.Keys)) {
     $cls = $registry[$k]
     if ($cls -eq 'Unknown') { continue }
     $bin = ($k -split '\s+', 2)[0]
+    if ($scriptMap.ContainsKey($bin)) {   # a registered script: its own source, script rules (092 reports an unreviewable one)
+        $sf = Get-GateScriptFindings $k $cls $RepoRoot $scriptMap[$bin] $nicExceptions
+        $bad005 += $sf['005']; $bad006 += $sf['006']; $bad007 += $sf['007']; $bad008 += $sf['008']; $bad009 += $sf['009']
+        continue
+    }
     $code = Get-StrippedSource $bin $false
     $codeS = Get-StrippedSource $bin $true
     if ($null -eq $code) { $bad008 += "${k}: no build entry"; continue }
@@ -422,16 +527,98 @@ foreach ($k in @($registry.Keys)) {
 # 092: a class is only as good as the source it was checked against.  Every classified entry must resolve to
 #      reviewable program text with an entry point - an empty source set (e.g. an nmake target whose makefile was
 #      not read) would let 006 pass a ReadOnly label without inspecting anything.
+#      Scope (#486): every invocation of tests/Registry.json with a safety class (the reader's SafetyClass table), with or
+#      without a suite membership - a class registered only for a local selection (e.g. the informational set Quick) is
+#      reviewed like a Hardware* entry.  The reviewed scripts are listed with their memberships, so the evidence shows
+#      which registry entries the check reached.
+$reviewed = New-Object System.Collections.Generic.List[string]
 $noSrc = @(foreach ($k in @($registry.Keys)) {
     if ($registry[$k] -eq 'Unknown') { continue }
-    $c = Get-StrippedSource (($k -split '\s+', 2)[0]) $false
+    $reviewed.Add($k)
+    $b = ($k -split '\s+', 2)[0]
+    if ($scriptMap.ContainsKey($b)) { @((Get-GateScriptFindings $k $registry[$k] $RepoRoot $scriptMap[$b] $nicExceptions)['092']); continue }
+    $c = Get-StrippedSource $b $false
     if ([string]::IsNullOrWhiteSpace($c) -or -not [regex]::IsMatch($c, '\b(w?main|_tmain)\s*\(|\b(BEGIN_)?TEST_METHOD\s*\(')) { $k }
 })
-tc_check 'TEST-HILGATE-092-every-classified-entry-is-checked-against-real-program-source' ($noSrc.Count -eq 0) ("no reviewable program source: {0}" -f ($noSrc -join ', '))
+$classifiedInv = @(foreach ($p in @($RegistryRead.Registry.programs)) { foreach ($v in @($p.invocations)) {
+    if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass -and [string]$v.executionPolicy.safetyClass -cne 'Unknown') { $v } } })
+$notReached = @($classifiedInv | Where-Object { -not $reviewed.Contains([string]$_.runnerKey) } | ForEach-Object { [string]$_.runnerKey })
+foreach ($v in @($classifiedInv | Where-Object { $scriptMap.ContainsKey((([string]$_.runnerKey) -split '\s+', 2)[0]) })) {
+    $sm = @(@($v.suiteMemberships) | Where-Object { $_ } | ForEach-Object { "$($_.suiteId)/$($_.disposition)" }) -join ','
+    $im = @(@($v.informationalMemberships) | Where-Object { $_ } | ForEach-Object { "$($_.setId)#$($_.order)" }) -join ','
+    Write-Host ("  [INFO] TEST-HILGATE-092 reviewed script {0} class={1} suites=[{2}] sets=[{3}]" -f $v.runnerKey, $v.executionPolicy.safetyClass, $sm, $im)
+}
+tc_check 'TEST-HILGATE-092-every-classified-entry-is-checked-against-real-program-source' ($noSrc.Count -eq 0 -and $notReached.Count -eq 0 -and $reviewed.Count -gt 0) `
+    ("no reviewable program source: {0}; classified registry entries not reached: {1}" -f ($noSrc -join ', '), ($notReached -join ', '))
 tc_check 'TEST-HILGATE-005-target-aware-entries-select-the-exact-target' ($registry.Count -gt 0 -and $bad005.Count -eq 0) ("not exact-target-aware: {0}" -f ($bad005 -join ', '))
 tc_check 'TEST-HILGATE-006-readonly-entries-contain-no-mutating-ioctl' ($registry.Count -gt 0 -and $bad006.Count -eq 0) ("mutating code in ReadOnly: {0}" -f ($bad006 -join ', '))
 tc_check 'TEST-HILGATE-007-init-entries-only-init' ($registry.Count -gt 0 -and $bad007.Count -eq 0) ("Init misclassified: {0}" -f ($bad007 -join ', '))
 tc_check 'TEST-HILGATE-008-mutating-entries-really-mutate' ($registry.Count -gt 0 -and $bad008.Count -eq 0) ("Mutating without mutating code: {0}" -f ($bad008 -join ', '))
+
+# 120 (#486): registered scripts are reviewed from their own source with PowerShell rules - an isolated tree whose
+#      registry (read and validated by the shared reader) schedules only scripts in a Hardware suite.  Each fixture has
+#      an exact expected set of findings: a script without any build target is found as program source; a valid
+#      ReadOnly / Init / Mutating / Mutating:Target / Unsafe script passes; missing file, parse error and comment-only
+#      file are 092 with their cause; a recognised state write or administration in ReadOnly is 006 (administration
+#      also 009); Mutating without a recognised change is 008; Mutating:Target without AVB_HIL_TARGET_DID is 005.
+#      Fixture files are written, never executed.
+$sfxBad = @()
+$sfxRoot = Join-Path $env:TEMP ("hilgate_script_fx_{0}" -f (Get-Random))
+try {
+    New-Item -ItemType Directory -Path (Join-Path $sfxRoot 'tests\fx') -Force | Out-Null
+    $hk = 'HKLM:\SYSTEM\CurrentControlSet\Services\IntelAvbFilter\Parameters'
+    # file -> class, source (null = not written), expected findings (case -> text it contains)
+    $sfxCases = [ordered]@{
+        'ok.ps1'       = @('Unsafe', "param([string]`$Mode = 'x')`r`n# a comment`r`nWrite-Host ('[PASS] TC-FX-001: ' + `$Mode)`r`nexit 0`r`n", @{})
+        'missing.ps1'  = @('Unsafe', $null, @{ '092' = 'not found' })
+        'parse.ps1'    = @('Unsafe', "if (`$true) {`r`n    Write-Host 'unterminated'`r`n", @{ '092' = 'does not parse' })
+        'comments.ps1' = @('Unsafe', "# only a comment`r`n<# a block`r`n   comment #>`r`n   `r`n", @{ '092' = 'only comments and whitespace' })
+        'ro_ok.ps1'    = @('ReadOnly', "`$p = '$hk'`r`n`$v = Get-ItemProperty -Path `$p -Name DebugLevel -ErrorAction SilentlyContinue`r`n& sc.exe query IntelAvbFilter | Out-Null`r`nGet-NetAdapter | Out-Null`r`nWrite-Host `"[PASS] TC-FX-RO: `$v`"`r`n", @{})
+        'ro_write.ps1' = @('ReadOnly', "`$p = '$hk'`r`nSet-ItemProperty -Path `$p -Name DebugLevel -Value 8`r`n", @{ '006' = 'Set-ItemProperty' })
+        'ro_admin.ps1' = @('ReadOnly', "& netcfg.exe -u MS_IntelAvbFilter`r`n", @{ '006' = 'netcfg'; '009' = 'netcfg' })
+        'init_ok.ps1'  = @('Init', "Write-Host 'device init through a compiled helper'`r`n", @{})
+        'mut_ok.ps1'   = @('Mutating', "New-ItemProperty -Path 'HKLM:\SOFTWARE\AvbFx' -Name X -Value 1 -Force | Out-Null`r`n", @{})
+        'mut_none.ps1' = @('Mutating', "Get-Item -LiteralPath 'C:\x' | Out-Null`r`n", @{ '008' = 'without a recognised' })
+        'nic.ps1'      = @('Mutating', "Disable-NetAdapter -Name 'Ethernet 9' -Confirm:`$false`r`n", @{ '009' = 'Disable-NetAdapter' })
+        'tgt_ok.ps1'   = @('Mutating:Target', "`$did = `$env:AVB_HIL_TARGET_DID`r`nSet-ItemProperty -Path `"HKLM:\SOFTWARE\AvbFx\`$did`" -Name X -Value 1`r`n", @{})
+        'tgt_no.ps1'   = @('Mutating:Target', "Set-ItemProperty -Path 'HKLM:\SOFTWARE\AvbFx' -Name X -Value 1`r`n", @{ '005' = 'AVB_HIL_TARGET_DID' })
+    }
+    foreach ($n in $sfxCases.Keys) { if ($null -ne $sfxCases[$n][1]) { [System.IO.File]::WriteAllText((Join-Path $sfxRoot "tests\fx\$n"), $sfxCases[$n][1]) } }
+    $names = @($sfxCases.Keys)
+    $sfxPrograms = @(for ($i = 0; $i -lt $names.Count; $i++) {
+        $rel = "tests/fx/$($names[$i])"
+        [ordered]@{ id = $rel; kind = 'script'; script = $rel; invocations = @([ordered]@{
+            id = "ps1:$rel"; runnerKey = "ps1:$rel"; arguments = @()
+            suiteMemberships = @([ordered]@{ suiteId = 'HardwareIntegration'; disposition = 'scheduled'; order = ($i + 1) })
+            executionPolicy = [ordered]@{ safetyClass = $sfxCases[$names[$i]][0]; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }
+            informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }) }
+    })
+    $sfxJson = [ordered]@{ schemaVersion = 1; suites = @([ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }); programs = $sfxPrograms } | ConvertTo-Json -Depth 12
+    [System.IO.File]::WriteAllText((Join-Path $sfxRoot 'tests\Registry.json'), $sfxJson)
+    $sfxRead = Read-AvbTestRegistry -Path (Join-Path $sfxRoot 'tests\Registry.json')
+    $sfxProblems = @(foreach ($pk in @($sfxRead.Problems.Keys)) { foreach ($m in @($sfxRead.Problems[$pk])) { "${pk}: $m" } })
+    if ($sfxProblems.Count -gt 0) { $sfxBad += "fixture registry invalid: $($sfxProblems -join '; ')" }
+    else {
+        $sfxMap = Get-GateScriptMap $sfxRead
+        $sfxClass = Get-AvbTestPolicyTable -Registry $sfxRead.Registry -Table SafetyClass
+        $sfxHw = @((Get-AvbTestSuiteSelection -Registry $sfxRead.Registry -Suite 'HardwareIntegration').Scheduled)
+        if ($sfxHw.Count -ne $names.Count) { $sfxBad += "fixture suite schedules $($sfxHw.Count) of $($names.Count) scripts" }
+        $okSrc = Get-GateScriptSource $sfxRoot $sfxMap['ps1:tests/fx/ok.ps1'] $true
+        if (-not $okSrc.Ok -or $okSrc.Code -notmatch 'Write-Host' -or $okSrc.Code -match 'a comment') { $sfxBad += "ok.ps1 not read as program source without comments: ok=$($okSrc.Ok) $($okSrc.Error)" }
+        foreach ($k in $sfxHw) {
+            $n = ($k -split '/')[-1]
+            $got = Get-GateScriptFindings $k $sfxClass[$k] $sfxRoot $sfxMap[($k -split '\s+', 2)[0]] @{}
+            $exp = $sfxCases[$n][2]
+            $gotCases = @(@($got.Keys) | Where-Object { @($got[$_]).Count -gt 0 } | Sort-Object)
+            $expCases = @(@($exp.Keys) | Sort-Object)
+            $text = @(foreach ($c in $gotCases) { foreach ($m in @($got[$c])) { "$c=$m" } }) -join ' | '
+            if (($gotCases -join ',') -ne ($expCases -join ',')) { $sfxBad += "${n} ($($sfxCases[$n][0])): findings in [$($gotCases -join ',')], expected [$($expCases -join ',')]: $text" ; continue }
+            foreach ($c in $expCases) { if (@($got[$c] | Where-Object { $_ -like "*$($exp[$c])*" }).Count -ne 1) { $sfxBad += "${n}: $c finding lacks '$($exp[$c])': $text" } }
+        }
+    }
+} catch { $sfxBad += "fixture error: $($_.Exception.Message)" }
+finally { Remove-Item -LiteralPath $sfxRoot -Recurse -Force -ErrorAction SilentlyContinue }
+tc_check 'TEST-HILGATE-120-registered-scripts-are-reviewed-from-their-own-source' ($sfxBad.Count -eq 0) ($sfxBad -join '; ')
 # 093: derived from the source, not from a fixed name list (081), Q 2026-11-22: every classified entry whose program
 #      can issue SETUP_TAS / SETUP_FP / SETUP_PTM is dispatched by the gate (no target) - no hold, no block, so a newly
 #      registered TSN configuration program executes and reproduces #328 instead of hiding it.
