@@ -10,6 +10,13 @@
 #   - Quick-Test-Debug.bat   -> Run-Tests.ps1 -Configuration Debug -Quick
 #   - Quick-Test-Release.bat -> Run-Tests.ps1 -Configuration Release -Quick
 #   - Run-Full-Tests.bat     -> Run-Tests.ps1 -Full
+#
+# Local executor (#486, ADR #552): every selection (-TestExecutable, -Suite, -Quick, -HardwareOnly, -Full, no switch) is
+# resolved through the registry reader (tools/lib/AvbTestRegistry.ps1) and run by the shared executor
+# tools/lib/AvbTestExecution.ps1, whose process start is tools/lib/NativeExit.ps1 Invoke-AvbTestProcess (the registered
+# script or program with its registered arguments).  It waits for the real end of every test process: a registry budget
+# never ends a local test (Q 2026-12-10); the operator can still abort the run.  This script never calls or reads
+# tools/test/Run-Tests-CI.ps1, the CI entry point.
 
 param(
     [Parameter(Mandatory=$false)]
@@ -38,7 +45,20 @@ param(
     [switch]$HardwareOnly,
     
     [Parameter(Mandatory=$false)]
-    [switch]$SecureBootCheck
+    [switch]$SecureBootCheck,
+
+    # Run one suite of tests/Registry.json: every registered entry, or with -TestExecutable [-TestArgs] that entry of it.
+    [Parameter(Mandatory=$false)]
+    [string]$Suite = '',
+
+    # With -Suite: the results document of the run (schema avb-runner-results/1).
+    [Parameter(Mandatory=$false)]
+    [string]$ResultsJson = '',
+
+    # Results documents of earlier suites of the same run, so a state-integrity halt carries forward (as in hil.yml);
+    # without it, the report directory of this run.
+    [Parameter(Mandatory=$false)]
+    [string]$PriorResultsDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,15 +98,15 @@ function Write-Info {
 . (Join-Path $PSScriptRoot '..\lib\Lib-AvbLifecycle.ps1')
 
 # ===========================
-# Authoritative dispatch (TEST-HILPATH-001, Q decision 1 2026-10-29)
+# Gated execution (TEST-HILPATH-001, Q decision 1 2026-10-29; #486)
 # ===========================
-# This script never starts a test program itself.  Every test runs through tools\test\Run-Tests-CI.ps1: machine lock,
-# build provenance, HIL safety class, exact-target fan-out, adapter baseline, post-test state check
-# and results document.  An entry the runner registry does not know fails closed (inventory gap, TEST-COMPLETE).
-$runCi = Join-Path $PSScriptRoot 'Run-Tests-CI.ps1'
-$script:DispatchRuns = @()
+# Every test runs through the shared executor tools\lib\AvbTestExecution.ps1, the code the CI runner runs as well: machine
+# lock, build provenance, HIL safety class, exact-target fan-out, adapter baseline, post-test state check, cleanup records,
+# verdicts and results document.  An entry the registry does not know fails closed (inventory gap, TEST-COMPLETE).
+$executorLib = Join-Path $PSScriptRoot '..\lib\AvbTestExecution.ps1'
+$script:LocalRuns = @()
 
-# Same normalization as Run-Tests-CI.ps1 ConvertTo-AvbHilEntryKey: 'x.exe args' -> 'x args'; ps1: entries unchanged.
+# Same normalization as the executor's ConvertTo-AvbHilEntryKey, trimmed first: 'x.exe args' -> 'x args'; ps1: unchanged.
 function ConvertTo-AvbEntryKey([string]$Entry) {
     if ($Entry.StartsWith('ps1:')) { return $Entry }
     $p = $Entry.Trim() -split '\s+', 2
@@ -95,11 +115,11 @@ function ConvertTo-AvbEntryKey([string]$Entry) {
     return $b
 }
 
-# Runner registry: suite -> the entry keys the dispatcher Run-Tests-CI.ps1 selects for it, from tests/Registry.json through
+# Runner registry: suite -> the entry keys a run of that suite selects, from tests/Registry.json through
 # the shared reader and its suite selection (#486, ADR #552): scheduled entries, declared coverage gaps and attended-only
 # entries.  Suite preference order of this front end; only two hardware suites exist (Q 2026-11-03).  An invalid registry
 # resolves nothing: fail closed with the findings.  The registry is read once per process; the reader is loaded here
-# because this function is also extracted from this script and run on its own (Run-Tests-Elevated.ps1 budget, offline tests).
+# because this function is also extracted from this script and run on its own (offline tests).
 function Get-AvbRunnerRegistry {
     # The reader's functions are loaded into this function's scope whenever they are not visible here: an earlier caller
     # may have cached the read result while its own dot-sourced functions went out of scope with it.
@@ -117,17 +137,29 @@ function Get-AvbRunnerRegistry {
     return $reg
 }
 
-# Build targets that are deliberately NOT runner entries ($TestArtifactClassification in Run-Tests-CI.ps1, parsed, never
-# executed): name -> 'Diagnostic: ...' | 'Supporting: ...' | 'Obsolete: ...'.
+# Build targets that are deliberately NOT runner entries, never executed: artifact id -> 'Diagnostic: ...' |
+# 'Supporting: ...' | 'Obsolete: ...', the artifact.classification of tests/Registry.json through the shared reader
+# (#486, ADR #552: a local entry point does not parse the CI runner).  An invalid registry resolves nothing: fail closed
+# with the findings.  The registry is read once per process; the reader is loaded here like in Get-AvbRunnerRegistry.
+# Registry contract (closed schema, checked by the reader): only an executable record has the property artifact, and its
+# value may be null; an artifact object always has the property classification, and its value may be null.  Both are read
+# through PSObject.Properties, so a caller under Set-StrictMode -Version Latest reads a script record or a null artifact
+# without error.
 function Get-AvbArtifactClassification {
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($runCi, [ref]$null, [ref]$null)
-    $a = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$TestArtifactClassification' }, $true) | Select-Object -First 1
+    if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Command Read-AvbTestRegistry -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+        $script:AvbTestRegistryRead = Read-AvbTestRegistry
+    }
+    $read = $script:AvbTestRegistryRead
+    $regProblems = @(foreach ($k in @($read.Problems.Keys)) { foreach ($m in @($read.Problems[$k])) { "${k}: $m" } })
+    if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($read.Path) is invalid ($($regProblems.Count) problem(s)); no artifact classification was read: $($regProblems -join '; ')" }
     $cls = [ordered]@{}
-    if ($a) {
-        foreach ($kv in $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true).KeyValuePairs) {
-            $s = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)
-            $cls[$kv.Item1.Value] = if ($s) { $s.Value } else { $kv.Item2.Extent.Text }
-        }
+    foreach ($p in @($read.Registry.programs)) {
+        $pa = $p.PSObject.Properties['artifact']
+        if ($null -eq $pa -or $null -eq $pa.Value) { continue }
+        $pc = $pa.Value.PSObject.Properties['classification']
+        if ($null -eq $pc -or $null -eq $pc.Value) { continue }
+        $cls[[string]$pa.Value.id] = [string]$pc.Value
     }
     return $cls
 }
@@ -140,14 +172,18 @@ function Resolve-AvbRunnerEntry {
     param([string]$Name, [string]$Arguments, $Registry)
     $n = $Name.Trim()
     if ($n -match '(?i)\.ps1$' -and -not $n.StartsWith('ps1:')) {
-        $f = Get-ChildItem -Path (Join-Path $repoRoot 'tests') -Filter ([System.IO.Path]::GetFileName($n)) -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        $n = if ($f) { 'ps1:' + $f.FullName.Substring($repoRoot.Length + 1).Replace('\', '/') } else { "ps1:$n" }
+        # The path below tests\ as the enumeration itself reports it (-Name: relative to the searched folder), never cut
+        # out of FullName by the length of $repoRoot: Windows PowerShell 5.1 reports the long FullName of a file below an
+        # 8.3 short root (C:\Users\RUNNER~1\... on the CI runner), so the cut moved into the root (CI 2026-12-10,
+        # TEST-LOCALSUITES-042 (c): 'ps1:87508366/fx42/tests/fx/fx_args.ps1 -Acceptance').
+        $rel = Get-ChildItem -Path (Join-Path $repoRoot 'tests') -Filter ([System.IO.Path]::GetFileName($n)) -Recurse -File -Name -ErrorAction SilentlyContinue | Select-Object -First 1
+        $n = if ($rel) { 'ps1:tests/' + ([string]$rel).Replace('\', '/') } else { "ps1:$n" }
     } elseif (-not $n.StartsWith('ps1:')) {
         $base = $n -replace '(?i)\.exe$', ''
         # An output executable name (artifact.fileName) stands for its build target (artifact.buildTargetId), from
         # tests/Registry.json.  An invalid registry resolves nothing: fail closed with the findings.  The registry is read
         # once per process; the shared reader is loaded here because this function is also extracted from this script
-        # and run on its own (Run-Tests-Elevated.ps1 budget, offline tests).
+        # and run on its own (offline tests).
         if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) {
             if (-not (Get-Command Read-AvbTestRegistry -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
             $script:AvbTestRegistryRead = Read-AvbTestRegistry
@@ -170,23 +206,45 @@ function Resolve-AvbRunnerEntry {
             if ($modes.Count -gt 0) { $groups[$s] = $modes; $taken += $modes }
         }
     }
-    return @{ Entry = $key; Suite = (@($groups.Keys) | Select-Object -First 1); Groups = $groups }
+    $suite = @($groups.Keys) | Select-Object -First 1
+    # A registered invocation without a membership in these suites, named exactly (with its arguments as registered; #486,
+    # Q 2026-12-10): the reader's validated invocation.  Suite stays empty, so a list selection (-Quick) is unchanged; only
+    # the explicit -TestExecutable call starts it (Named), alone: on the hardware path (HardwareUnit: hardware, provenance
+    # and cleanup checks) when it declares a safety class - which is no reason to refuse it - else on the
+    # hardware-independent path (Unit).  The argument vector the test is started with is the registry's (executor).
+    $named = $null
+    if (-not $suite) {
+        if (-not (Get-Command Get-AvbTestInvocation -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
+        if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) { $script:AvbTestRegistryRead = Read-AvbTestRegistry }
+        $read = $script:AvbTestRegistryRead
+        $regProblems = @(foreach ($k in @($read.Problems.Keys)) { foreach ($m in @($read.Problems[$k])) { "${k}: $m" } })
+        if ($regProblems.Count -gt 0) { throw "Run-Tests: the test registry $($read.Path) is invalid ($($regProblems.Count) problem(s)); '$Name' was not resolved: $($regProblems -join '; ')" }
+        $inv = Get-AvbTestInvocation -Registry $read.Registry -RunnerKey $key
+        if ($null -ne $inv) { $named = [pscustomobject]@{ RunnerKey = $inv.RunnerKey; Suite = $(if ($null -ne $inv.SafetyClass) { 'HardwareUnit' } else { 'Unit' }); SafetyClass = $inv.SafetyClass; Arguments = $inv.Arguments } }
+    }
+    return @{ Entry = $key; Suite = $suite; Groups = $groups; Named = $named }
 }
 
-# One Run-Tests-CI.ps1 invocation (in-process, like LocalSuites): results document + logs under $ReportDir; earlier
-# suites of this run are prior evidence (-PriorResultsDir), so a halt carries forward as in hil.yml.  Manually started:
-# -LocalDiagnostic (provenance reported, not enforced; evidence LOCAL_DIAGNOSTIC; refused by the runner under CI).
-function Invoke-AvbDispatch {
-    param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir)
+# One run of the shared executor, loaded into a module of its own per run (fresh run state; none of its functions is
+# exported into this script): results document + logs under $ReportDir; earlier suites of this run are prior evidence
+# (-PriorResultsDir, else this run's report directory), so a halt carries forward as in hil.yml.  Manually started:
+# LOCAL_DIAGNOSTIC (provenance reported, not enforced; refused under CI).  WaitForProcessEnd: no executor timeout, every
+# test process runs to its real end (Q 2026-12-10).
+function Invoke-AvbLocalRun {
+    param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir, [string]$ResultsDocument = '', [string[]]$NamedInvocations = @())
     $logs = Join-Path $ReportDir $Suite
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
-    $json = Join-Path $ReportDir ("results-{0}-{1}-{2}.json" -f $Suite, $Configuration, (Get-Date -Format 'HHmmss'))
-    $ciArgs = @{ Suite = $Suite; Configuration = $Configuration; LogsDir = $logs; ResultsJson = $json; PriorResultsDir = $ReportDir; LocalDiagnostic = $true }
-    if (@($Entries).Count -gt 0) { $ciArgs.Tests = @($Entries) }
-    Write-Host ("`n  => Run-Tests-CI.ps1 -Suite {0}{1} -LocalDiagnostic" -f $Suite, $(if (@($Entries).Count) { ' -Tests ' + (@($Entries) -join ', ') } else { '' })) -ForegroundColor Cyan
-    $global:LASTEXITCODE = $null
-    & $runCi @ciArgs
-    $ec = $global:LASTEXITCODE
+    $json = if ($ResultsDocument) { $ResultsDocument } else { Join-Path $ReportDir ("results-{0}-{1}-{2}.json" -f $Suite, $Configuration, (Get-Date -Format 'HHmmss')) }
+    $prior = if ($PriorResultsDir) { $PriorResultsDir } else { $ReportDir }
+    Write-Host ("`n  => {0}: suite {1}{2} (shared executor, waits for the end of every test process)" -f $Label, $Suite, $(if (@($Entries).Count) { ' -- ' + (@($Entries) -join ', ') } else { '' })) -ForegroundColor Cyan
+    $exec = New-Module -Name AvbTestExecution -ArgumentList $executorLib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+    $options = @{ Configuration = $Configuration; Suite = $Suite; Tests = @($Entries); LogsDir = $logs; ResultsJson = $json; PriorResultsDir = $prior
+                  LocalDiagnostic = $true; WaitForProcessEnd = $true; Producer = 'tools/test/Run-Tests.ps1'; NamedInvocations = @($NamedInvocations)
+                  Title = 'Local Test Executor (Run-Tests.ps1)'; SummaryTitle = 'Local Test Summary (Run-Tests.ps1)' }
+    $ec = $null
+    # A run that throws is recorded as a failure of this suite; the next suite still runs (#458).
+    try { $ec = (& $exec { param($o) Invoke-AvbTestRun -Options $o } $options).ExitCode }
+    catch { Write-Failure "${Label}: suite $Suite stopped by an executor error: $($_.Exception.Message)" }
     if ($null -eq $ec) { $ec = 1 }   # no exit code = failure
     $script:totalTests++
     # A dispatch whose results document shows no started process failed without a functional result: NOT_STARTED.
@@ -194,8 +252,8 @@ function Invoke-AvbDispatch {
     try { if (Test-Path -LiteralPath $json) { $executed = [int](Get-Content -LiteralPath $json -Raw | ConvertFrom-Json).executedCount } } catch { $executed = $null }
     $st = if ($ec -eq 0) { 'PASSED' } elseif ($executed -eq 0) { 'NOT_STARTED' } else { 'FAILED' }
     if ($ec -eq 0) { $script:passedTests++ } else { $script:failedTests++ }
-    $script:testResults += [PSCustomObject]@{ Name = "$Label [Run-Tests-CI $Suite]"; Status = $st; ExitCode = $ec }
-    $script:DispatchRuns += [PSCustomObject]@{ Label = $Label; Suite = $Suite; Exit = $ec; Results = $json }
+    $script:testResults += [PSCustomObject]@{ Name = "$Label [$Suite]"; Status = $st; ExitCode = $ec }
+    $script:LocalRuns += [PSCustomObject]@{ Label = $Label; Suite = $Suite; Exit = $ec; Results = $json }
 }
 
 # Hardware-independent static verification scripts (no test program; CI runs them as workflow steps too).
@@ -240,6 +298,10 @@ $toolsDir = Split-Path $scriptDir -Parent  # tools
 $repoRoot = Split-Path $toolsDir -Parent  # repository root
 $logsDir = Join-Path $repoRoot "logs"
 $testExeDir = Join-Path $repoRoot "build\tools\avb_test\x64\$Configuration"
+
+# Run context of every test this script starts (#486, ADR #552): the build configuration, the same variable the shared
+# executor sets for each run.  Generic, never per test; a test that depends on the configuration reads it.
+$env:AVB_DRIVER_BUILD = $Configuration
 
 # Test execution tracking
 $script:totalTests = 0
@@ -314,9 +376,9 @@ if ($SecureBootCheck) {
 if ($HardwareOnly) {
     # Legacy: compiled tests\device_specific\i219\avb_test_i219.c with /DHARDWARE_ONLY=1 into the repository root and
     # started it directly.  The source never references HARDWARE_ONLY (checked 2026-10-29): the program is the
-    # registered entry avb_test_i219 (Mutating:Target, one run per supported adapter), run in Test 5 through
-    # Run-Tests-CI.ps1 before the selected mode.
-    Write-Step "Hardware-Only test requested: registered entry avb_test_i219 (runs in Test 5 through Run-Tests-CI.ps1)"
+    # registered entry avb_test_i219 (Mutating:Target, one run per supported adapter), run in Test 5 through the shared
+    # executor before the selected mode.
+    Write-Step "Hardware-Only test requested: registered entry avb_test_i219 (runs in Test 5 through the shared executor)"
 }
 
 # ===========================
@@ -489,8 +551,10 @@ foreach ($test in $availableTests) {
 }
 
 # ===========================
-# Test 5: Execute Tests -- through tools\test\Run-Tests-CI.ps1 only
+# Test 5: Execute Tests -- through the shared executor tools\lib\AvbTestExecution.ps1 only
 # ===========================
+#   -Suite S [-TestExecutable X [-TestArgs A]]  the registered suite S of tests/Registry.json, all its entries or the entry
+#                                    'X A' of it (-ResultsJson names the results document, -PriorResultsDir earlier ones)
 #   -TestExecutable X [-TestArgs A]  the registered runner entry 'X A' in the suite that lists or declares it; an
 #                                    unregistered program fails closed (inventory gap, TEST-COMPLETE) and never runs
 #   -Quick                           PARTIAL / SMOKE run: the legacy quick list as registered entries, per suite in
@@ -505,7 +569,7 @@ $ReportDir = Join-Path $logsDir ("RunTests_{0}_{1}" -f $Configuration, (Get-Date
 New-Item -ItemType Directory -Path $ReportDir -Force | Out-Null
 $runnerRegistry = Get-AvbRunnerRegistry
 $suiteOrder = @('Unit', 'HardwareUnit', 'HardwareIntegration')
-Write-Info "Dispatcher: $runCi   Report: $ReportDir"
+Write-Info "Executor: $executorLib   Report: $ReportDir"
 
 function Add-AvbUnregistered([string]$Entry) {
     # A classified non-test program (e.g. a Diagnostic tool) is not an inventory gap: report its classification.
@@ -513,23 +577,30 @@ function Add-AvbUnregistered([string]$Entry) {
     $c = (Get-AvbArtifactClassification)[(($Entry -split '\s+')[0])]
     if ($c) {
         $kind = ($c -split ':')[0].Trim().ToUpperInvariant()
-        Write-Failure "[NOT_EXECUTED] '$Entry' is classified '$c' (`$TestArtifactClassification in tools\test\Run-Tests-CI.ps1): not a test program, never executed by the runners"
+        Write-Failure "[NOT_EXECUTED] '$Entry' is classified '$c' (artifact.classification in tests\Registry.json): not a test program, never executed by the runners"
         $status = "NOT_EXECUTED($kind)"
     } else {
-        Write-Failure "[BLOCKED] '$Entry' is not a registered runner entry (no suite list, coverage gap or attended-only table in tools\test\Run-Tests-CI.ps1) - inventory gap, not executed"
+        Write-Failure "[BLOCKED] '$Entry' is not a registered runner entry (no scheduled, coverage-gap or attended-only suite membership in tests\Registry.json) - inventory gap, not executed"
         $status = 'BLOCKED(UNREGISTERED)'
     }
     $script:totalTests++; $script:failedTests++
     $script:testResults += [PSCustomObject]@{ Name = $Entry; Status = $status; ExitCode = 'N/A' }
 }
 
-if ($HardwareOnly) { Invoke-AvbDispatch -Label 'hardware-only' -Suite 'HardwareIntegration' -Entries @('avb_test_i219') -ReportDir $ReportDir }
+if ($HardwareOnly) { Invoke-AvbLocalRun -Label 'hardware-only' -Suite 'HardwareIntegration' -Entries @('avb_test_i219') -ReportDir $ReportDir }
 
-if ($TestExecutable) {
-    Write-Step "Running Specific Test: $TestExecutable $TestArgs (Run-Tests-CI.ps1)"
+if ($Suite) {
+    # The suite as registered; an explicitly named entry is passed with its arguments as given and resolved by the run
+    # against the suite's own memberships (a bare program stands for all its registered modes of the suite).
+    $suiteEntries = @(if ($TestExecutable) { ("$TestExecutable $TestArgs").Trim() })
+    Write-Step "Running Suite $Suite$(if ($suiteEntries.Count) { ': ' + $suiteEntries[0] }) (shared executor)"
+    Invoke-AvbLocalRun -Label $(if ($suiteEntries.Count) { $suiteEntries[0] } else { 'suite' }) -Suite $Suite -Entries $suiteEntries -ReportDir $ReportDir -ResultsDocument $ResultsJson
+} elseif ($TestExecutable) {
+    Write-Step "Running Specific Test: $TestExecutable $TestArgs (shared executor)"
     $r = Resolve-AvbRunnerEntry -Name $TestExecutable -Arguments $TestArgs -Registry $runnerRegistry
-    # One runner call per suite: it runs the entries one after another, a failing one never stops the next (#473)
-    if ($r.Suite) { foreach ($s in @($r.Groups.Keys)) { Invoke-AvbDispatch -Label $r.Entry -Suite $s -Entries @($r.Groups[$s]) -ReportDir $ReportDir } }
+    # One run per suite: it runs the entries one after another, a failing one never stops the next (#473)
+    if ($r.Suite) { foreach ($s in @($r.Groups.Keys)) { Invoke-AvbLocalRun -Label $r.Entry -Suite $s -Entries @($r.Groups[$s]) -ReportDir $ReportDir } }
+    elseif ($r.Named) { Invoke-AvbLocalRun -Label $r.Entry -Suite $r.Named.Suite -Entries @($r.Entry) -NamedInvocations @($r.Entry) -ReportDir $ReportDir }
     else { Add-AvbUnregistered $r.Entry }
 } elseif ($Quick) {
     Write-Step "Running Quick Verification Tests -- PARTIAL / SMOKE RUN (never satisfies HIL coverage)"
@@ -549,14 +620,14 @@ if ($TestExecutable) {
             $bySuite[$s] += @($r.Groups[$s])
         }
     }
-    foreach ($s in $suiteOrder) { if ($bySuite.Contains($s)) { Invoke-AvbDispatch -Label 'quick (partial)' -Suite $s -Entries $bySuite[$s] -ReportDir $ReportDir } }
+    foreach ($s in $suiteOrder) { if ($bySuite.Contains($s)) { Invoke-AvbLocalRun -Label 'quick (partial)' -Suite $s -Entries $bySuite[$s] -ReportDir $ReportDir } }
     Write-Host "`n  [PARTIAL] Quick run only - HIL coverage requires the full run (-Full: Unit + all four hardware suites)" -ForegroundColor Yellow
 } else {
     Write-Step "Running Full Test Suite: static verification + Unit + HardwareUnit, HardwareIntegration"
     Invoke-AvbStaticVerification -Ids @('TEST-SSOT-001', 'TEST-SSOT-003', 'TEST-SSOT-004', 'TEST-REGS-001', 'TEST-REGS-003')
-    foreach ($s in $suiteOrder) { Invoke-AvbDispatch -Label 'full' -Suite $s -ReportDir $ReportDir }
+    foreach ($s in $suiteOrder) { Invoke-AvbLocalRun -Label 'full' -Suite $s -ReportDir $ReportDir }
 }
-foreach ($d in $script:DispatchRuns) { Write-Info ("Run-Tests-CI {0} [{1}] exit {2}: {3}" -f $d.Suite, $d.Label, $d.Exit, $d.Results) }
+foreach ($d in $script:LocalRuns) { Write-Info ("Suite {0} [{1}] exit {2}: {3}" -f $d.Suite, $d.Label, $d.Exit, $d.Results) }
 
 # ===========================
 # Optional: Collect Logs

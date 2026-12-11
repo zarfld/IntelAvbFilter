@@ -47,7 +47,7 @@ tc_check 'TEST-TXPROBE-006-probe-is-non-destructive-by-construction' `
 # 007: the documented command line (-TargetDids 0x125B,0x1533,0x15BB, unquoted) must target exactly those devices.
 #      2026-10-22 12:45 HIL run: PowerShell bound the numeric literals to [string[]] as '4699','5427','5563' and
 #      ConvertTo-AvbDid read them as hex -> 0x4699/0x5427/0x5563, so every target was BLOCKED (tx-probe-20261022_124541.json).
-$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
+$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)   # the runner's state functions (#486)
 foreach ($n in 'Format-AvbDid', 'ConvertTo-AvbDid') {
     . ([scriptblock]::Create($runnerAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
 }
