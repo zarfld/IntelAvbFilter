@@ -31,6 +31,13 @@
 # per executable or script with its artifact, build definition and all invocations.  Rules about which execution paths are
 # admissible stay in this test and in tests/unit/ci/test_hil_dispatch_paths.ps1; they are no registry data.
 #
+# The table comparisons above cannot see what never was in a frozen table: an unregistered .c probe passed them at
+# 3f35b02.  Independently of the tables (#486 AC-08/09, Q 2026-12-11), source-inventory and program-modes derive from the
+# checkout itself which files below tests/ and which directly selectable arguments must be registered (section "Source
+# inventory and selectable arguments"); source-accounting-fixtures (synthetic, one per reach rule and parser form) and
+# source-accounting-real-tree (an argument added to a registered program's own source) prove that what is introduced
+# after the snapshots is named by them while every table comparison stays green.
+#
 # -RegistryPath checks another file (fixture runs).  Without it, the registry under tests/ is checked and then mutated in
 # memory into one fixture per defect class; each fixture must fail exactly its own check with a diagnostic that names the
 # mutated record.  A green run is characterization evidence only: the test runners do not read the registry yet, so it
@@ -347,6 +354,424 @@ function Get-AvbCanonicalRunnerKey([string]$Program, [object[]]$Arguments) {
     $a = [string[]]@(foreach ($x in @($Arguments)) { if ($null -ne $x) { [string]$x } })
     if ($a.Count -eq 0) { return $Program }
     return "$Program $(ConvertTo-AvbArgumentText -Arguments $a)"
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Source inventory and selectable arguments from the checkout, independent of the registry tables (#486 AC-08/09)
+# ---------------------------------------------------------------------------------------------------------------------
+# The parity checks compare the registry with frozen runner and build tables; a source or an argument that never was in
+# those tables passes them unseen (#486: an unregistered .c probe passed this test at 3f35b02).  These two checks derive
+# what has to be registered from the checkout itself - git ls-files --cached --others --exclude-standard -- tests, the
+# committed and new files git does not ignore (a tracked file deleted from the working tree is no part of the checkout) -
+# never from a list kept in this test.
+#
+# source-inventory: a file below tests/ is accounted for when the build or run definition of a registered program reaches
+#   it: the build inputs of a registered executable (Source, ExtraSources, Makefile, and every .c/.cpp/.h/.rc/.def file
+#   its makefile names, after the makefile's own NAME = value macros, from the makefile's folder); the script of a
+#   registered script program; and, from a reached file, what that file names - a C/C++ file its #include "..." (from its
+#   folder, then the -I folders of the registered build targets) and every repository path in its string literals, a
+#   script every repository path in its strings, a makefile every source it names (paths from the file's folder, then the
+#   repository root).  Comments account for nothing.  A file reached from nothing is a finding that names it and its kind
+#   (C/C++ source with main(), C/C++ source without main(), header, script, makefile, other file); a build input of a
+#   registered executable that does not exist is a finding naming the program.
+# program-modes: every argument a registered program makes directly selectable must be one of the arguments of one of its
+#   registered invocations.  Executables: the C/C++ files reached through #include from its own build inputs, scanned for
+#   the comparisons main() selects with (strcmp, strncmp, _stricmp, _strnicmp, wcscmp, _wcsicmp, _wcsnicmp and their
+#   variants, either operand order) of an argv element, or of a variable assigned from an argv element (a selector such as
+#   selected_case), with a string literal, a #define'd string constant, or the field of a case table (TABLE[k].field: the
+#   field's value in every row).  Comparisons joined by ||  (A == 0 || B == 0) are alternatives of one argument; any of them
+#   registers it.  An argument whose condition or branch takes a further command-line value is named a parameter, a
+#   compared selector value a selector value, the others a mode; each must be registered (exactly; case-insensitively for
+#   the i-variants; as a prefix for the n-variants).  Scripts: every [switch] parameter (-Name) and ValidateSet value of
+#   the param() block (case-insensitively).  A comparison of an argument with anything else is a finding (form not
+#   recognized).  Further argument forms are listed as ARGFORM lines and not judged, because the registry has no record
+#   for them yet (#486 AC-16/17): a numeric conversion of an argv element (positional value), a script parameter that takes
+#   a free value, and an environment variable read with getenv / GetEnvironmentVariable.
+function Read-AvbTextFile([string]$Path) {
+    $head = New-Object byte[] 8000; $fsx = [System.IO.File]::OpenRead($Path)
+    try { $n = $fsx.Read($head, 0, $head.Length) } finally { $fsx.Dispose() }
+    if ($n -ge 2 -and (($head[0] -eq 0xFF -and $head[1] -eq 0xFE) -or ($head[0] -eq 0xFE -and $head[1] -eq 0xFF))) { return [System.IO.File]::ReadAllText($Path) }
+    if ([Array]::IndexOf($head, [byte]0, 0, $n) -ge 0) { return $null }   # binary: a NUL byte in the first 8000 bytes
+    $t = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($Path)); if ($t.Length -gt 0 -and $t[0] -eq [char]0xFEFF) { $t = $t.Substring(1) }
+    return $t
+}
+# Ordered map repository path (as git writes it) -> text ($null for a binary file) of the checkout below tests/.
+function Get-AvbCheckoutTestFiles {
+    $out = [ordered]@{}
+    $names = @((Invoke-GitText @('ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'tests')) -split "`0" | Where-Object { $_ } | Sort-Object -Unique)
+    foreach ($n in $names) {
+        $full = Join-Path $root $n
+        if (Test-Path -LiteralPath $full -PathType Leaf) { $out[$n] = Read-AvbTextFile $full }
+    }
+    return $out
+}
+# Repository-relative path with '/' of $Rel seen from folder $Base ('' = repository root); $null outside the repository.
+function Resolve-AvbTreePath([string]$Base, [string]$Rel) {
+    $p = $Rel.Trim().Trim('"').Replace('\', '/')
+    if (-not $p -or $p -match '^[A-Za-z]:' -or $p.StartsWith('/') -or $p.Contains('$') -or $p.Contains('*')) { return $null }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($s in @(@($Base.Split('/')) + @($p.Split('/')))) {
+        if ($s -eq '' -or $s -eq '.') { continue }
+        if ($s -eq '..') { if ($parts.Count -eq 0) { return $null }; $parts.RemoveAt($parts.Count - 1) } else { $parts.Add($s) }
+    }
+    return ($parts -join '/')
+}
+function Get-AvbTreeDir([string]$Path) { $i = $Path.LastIndexOf('/'); if ($i -lt 0) { return '' }; return $Path.Substring(0, $i) }
+$script:CStripRx = [regex]'"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*''|//[^\r\n]*|/\*[\s\S]*?\*/'
+$script:CStringRx = [regex]'L?"((?:\\.|[^"\\\r\n])*)"'
+$script:PathTokenRx = [regex]'[\w.\-]+(?:[\\/]+[\w.\-]+)*\.[A-Za-z0-9]{1,8}'
+$script:CmpRx = [regex]'\b(_?str(?:n)?i?cmpi?|_?wcs(?:n)?i?cmp|lstrcmpi?[AW]?)\s*\('
+$script:MainRx = [regex]'(?m)^[ \t]*(?:(?:static|extern)\s+)?(?:int|void|INT|DWORD)\s+(?:__cdecl\s+|WINAPI\s+|APIENTRY\s+)?(?:main|wmain|_tmain|WinMain|wWinMain|_tWinMain)\s*\('
+$script:SourceCache = @{}
+# The C text without comments, every line kept (string and character literals unchanged).
+function Remove-AvbCComments([string]$Text) {
+    return $script:CStripRx.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator]{ param($m)
+        $v = $m.Value; if ($v[0] -eq '"' -or $v[0] -eq "'") { $v } elseif ($v.StartsWith('//')) { '' } else { $v -replace '[^\n]', '' } })
+}
+# Arguments of the call whose '(' is at $Open: @{ Args (top-level comma split, trimmed); End (index after ')') }, or $null.
+function Split-AvbCCall([string]$S, [int]$Open) {
+    $depth = 0; $list = New-Object System.Collections.Generic.List[string]; $start = $Open + 1; $inStr = $false; $q = [char]0
+    for ($i = $Open; $i -lt $S.Length; $i++) {
+        $c = $S[$i]
+        if ($inStr) { if ($c -eq [char]'\') { $i++ } elseif ($c -eq $q) { $inStr = $false }; continue }
+        if ($c -eq [char]'"' -or $c -eq [char]"'") { $inStr = $true; $q = $c; continue }
+        if ($c -eq [char]'(' -or $c -eq [char]'[' -or $c -eq [char]'{') { $depth++; continue }
+        if ($c -eq [char]')' -or $c -eq [char]']' -or $c -eq [char]'}') {
+            $depth--; if ($depth -eq 0) { $list.Add($S.Substring($start, $i - $start).Trim()); return @{ Args = $list.ToArray(); End = $i + 1 } }; continue
+        }
+        if ($c -eq [char]',' -and $depth -eq 1) { $list.Add($S.Substring($start, $i - $start).Trim()); $start = $i + 1 }
+    }
+    return $null
+}
+$script:NewlineRx = [regex]'\n'
+function Get-AvbCLine([string]$S, [int]$Index) { return $script:NewlineRx.Matches($S.Substring(0, $Index)).Count + 1 }
+# The analysis of one C/C++ file, cached for the same text: main(), includes, string literals, defines, selector variables,
+# argument comparisons (grouped into alternatives, with a value-taking flag), numeric argv conversions, environment reads.
+function Get-AvbCAnalysis([string]$Path, [string]$Text) {
+    $c = $script:SourceCache[$Path]
+    if ($c -and [object]::ReferenceEquals($c.Text, $Text)) { return $c }
+    $s = Remove-AvbCComments $Text
+    $st = $s
+    $mm = $script:MainRx.Match($s); $mainArgs = $false
+    if ($mm.Success) { $sp = Split-AvbCCall $s ($mm.Index + $mm.Length - 1); $mainArgs = ($null -ne $sp -and $sp.Args.Count -ge 1 -and $sp.Args[0] -and $sp.Args[0] -ne 'void') }
+    $a = @{ Text = $Text; Stripped = $s; HasMain = $mm.Success; MainArgs = $mainArgs
+            Includes = @([regex]::Matches($s, '(?m)^[ \t]*#[ \t]*include[ \t]*(["<])([^">]+)[">]') | ForEach-Object { @{ Angle = ($_.Groups[1].Value -eq '<'); Name = $_.Groups[2].Value } })
+            StringText = ''
+            Defines = @{}; Selectors = @(); Groups = @(); NumArgv = @(); Env = @() }
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($m in $script:CStringRx.Matches($s)) { [void]$sb.Append($m.Groups[1].Value).Append("`n") }
+    $a.StringText = $sb.ToString().Replace('\\', '\')
+    foreach ($m in [regex]::Matches($s, '(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+(L?"(?:\\.|[^"\\\r\n])*")[ \t\r]*$')) { $a.Defines[$m.Groups[1].Value] = $m.Groups[2].Value }
+    # selector variables: the variable a statement assigns when its right-hand side reads an argv element
+    $selSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($m in [regex]::Matches($s, '\b\w*argv\s*\[')) {
+        $b0 = $s.LastIndexOfAny([char[]]@([char]';', [char]'{', [char]'}'), [Math]::Max(0, $m.Index - 1)) + 1
+        $sm = [regex]::Match($s.Substring($b0, $m.Index - $b0), '\b([A-Za-z_]\w*)\s*=(?!=)')
+        if ($sm.Success -and $sm.Groups[1].Value -notin 'argv', 'argc') { [void]$selSet.Add($sm.Groups[1].Value) }
+    }
+    $a.Selectors = @($selSet)
+    $a.NumArgv = @([regex]::Matches($s, '\b(atoi|atol|_atoi64|strtoul|strtol|strtoull|strtoll|_wtoi|sscanf)\s*\(\s*\w*argv\s*\[([^\]]*)\]') | ForEach-Object { @{ Line = (Get-AvbCLine $st $_.Index); Form = "$($_.Groups[1].Value)(argv[$($_.Groups[2].Value)])" } })
+    $a.Env = @([regex]::Matches($s, '\b(getenv|_wgetenv|GetEnvironmentVariable[AW]?)\s*\(\s*(L?"[^"]*"|\w+)') | ForEach-Object { @{ Line = (Get-AvbCLine $st $_.Index); Name = $_.Groups[2].Value } })
+    # comparisons in text order; a comparison joined to the previous one by "== 0 ||" is its alternative
+    $calls = New-Object System.Collections.Generic.List[object]
+    foreach ($m in $script:CmpRx.Matches($s)) {
+        $sp = Split-AvbCCall $s ($m.Index + $m.Length - 1)
+        if ($null -eq $sp -or $sp.Args.Count -lt 2) { continue }
+        $fn = $m.Groups[1].Value
+        $calls.Add(@{ Index = $m.Index; End = $sp.End; A = $sp.Args[0]; B = $sp.Args[1]; Insensitive = ($fn -match 'icmp|cmpi'); Prefix = ($fn -match '^_?(str|wcs)n'); Line = (Get-AvbCLine $st $m.Index) })
+    }
+    $groups = New-Object System.Collections.Generic.List[object]
+    for ($k = 0; $k -lt $calls.Count; $k++) {
+        $cl = $calls[$k]
+        if ($k -gt 0 -and $cl.Index -ge $calls[$k - 1].End -and $s.Substring($calls[$k - 1].End, $cl.Index - $calls[$k - 1].End) -match '^\s*==\s*0\s*\)*\s*\|\|\s*\(*\s*$') { $groups[$groups.Count - 1].Calls += $cl }
+        else { $groups.Add(@{ Calls = @($cl) }) }
+    }
+    foreach ($g in $groups) {
+        $g.Need = 0; $g.Next = $false
+        if (-not @($g.Calls | Where-Object { $_.A.Contains('argv') -or $_.B.Contains('argv') }).Count) { continue }   # only an argv comparison uses them
+        $first = $g.Calls[0]; $last = $g.Calls[-1]
+        $ls = $s.LastIndexOf("`n", [Math]::Max(0, $first.Index - 1)) + 1
+        $d = $s.IndexOfAny([char[]]@([char]'{', [char]';'), $last.End); if ($d -lt 0) { $d = $s.Length }
+        $win = $s.Substring($ls, $d - $ls); $body = ''
+        if ($d -lt $s.Length -and $s[$d] -eq [char]'{') { $sp = Split-AvbCCall $s $d; $body = if ($sp) { $s.Substring($d, $sp.End - $d) } else { $s.Substring($d, [Math]::Min(2000, $s.Length - $d)) } }
+        $need = 0
+        foreach ($m in [regex]::Matches($win, '\bargc\s*(==|>=|>)\s*(\d+)')) { $n = [int]$m.Groups[2].Value + $(if ($m.Groups[1].Value -eq '>') { 1 } else { 0 }); if ($n -gt $need) { $need = $n } }
+        $g.Need = $need
+        $g.Window = $win; $g.Body = $body
+        $g.Next = ($win -match '\b\w+\s*\+\s*1\s*<\s*argc\b|\bargc\s*>\s*\w+\s*\+\s*1\b') -or ($body -match '\bargv\s*\[\s*\+\+\s*\w+\s*\]|\bargv\s*\[\s*\w+\s*\+\s*1\s*\]')
+    }
+    $a.Groups = $groups.ToArray()
+    $script:SourceCache[$Path] = $a
+    return $a
+}
+# The value(s) one comparison operand stands for: @{ Kind = argv|selector|literal|tokens|other; Index; Values; Form }.
+function Get-AvbCOperand([string]$E, $Prog) {
+    $x = $E.Trim()
+    while ($x -match '^\(\s*(?:const\s+)?(?:unsigned\s+)?\w+\s*\**\s*\)\s*(\S.*)$') { $x = $Matches[1].Trim() }
+    if ($x -match '^\((.*)\)$' -and $x.Substring(1, $x.Length - 2) -notmatch '[()]') { $x = $Matches[1].Trim() }
+    if ($x -match '^\w*argv\s*\[\s*([^\]]*?)\s*\]$') { $ixText = $Matches[1]; $ix = $null; if ($ixText -match '^\d+$') { $ix = [int]$ixText }; return @{ Kind = 'argv'; Index = $ix } }
+    if ($Prog.Selectors -ccontains $x) { return @{ Kind = 'selector'; Name = $x } }
+    if ($x -match '^L?"((?:\\.|[^"\\])*)"$') { return @{ Kind = 'tokens'; Values = @($Matches[1]); Form = 'literal' } }
+    if ($x -match '^[A-Za-z_]\w*$' -and $Prog.Defines.ContainsKey($x) -and $Prog.Defines[$x] -match '^L?"((?:\\.|[^"\\])*)"$') { return @{ Kind = 'tokens'; Values = @($Matches[1]); Form = "constant $x" } }
+    if ($x -match '^([A-Za-z_]\w*)\s*\[[^\]]*\]\s*(?:\.|->)\s*([A-Za-z_]\w*)$') {
+        $t = Get-AvbCaseTable $Prog $Matches[1] $Matches[2]
+        return @{ Kind = $(if ($null -ne $t.Values) { 'tokens' } else { 'other' }); Values = $t.Values; Form = "case table $($Matches[1]).$($Matches[2]) ($($t.Where))" }
+    }
+    return @{ Kind = 'other'; Form = $x }
+}
+# The values of field $Field in every row of the static table $Table of one program; Values $null when the form is not one
+# of: rows { v0, v1, ... } of a struct declared as "struct tag { ... }" or "typedef struct { ... } T;" with a string literal
+# in the field's position.
+function Get-AvbCaseTable($Prog, [string]$Table, [string]$Field) {
+    foreach ($f in $Prog.Files) {
+        $s = $f.A.Stripped
+        $m = [regex]::Match($s, "(?:struct\s+(\w+)|\b(\w+))\s+$Table\s*\[\s*\w*\s*\]\s*=\s*\{")
+        if (-not $m.Success) { continue }
+        $where = "$($f.Path):$(Get-AvbCLine $f.A.Stripped $m.Index)"
+        $body = $null
+        foreach ($g in $Prog.Files) {
+            $ts = $g.A.Stripped
+            $sm = if ($m.Groups[1].Success) { [regex]::Match($ts, "struct\s+$($m.Groups[1].Value)\s*\{([^{}]*)\}") } else { [regex]::Match($ts, "typedef\s+struct\s*\w*\s*\{([^{}]*)\}\s*$($m.Groups[2].Value)\s*;") }
+            if ($sm.Success) { $body = $sm.Groups[1].Value; break }
+        }
+        if ($null -eq $body) { return @{ Values = $null; Where = "$where, member list not found" } }
+        $names = @($body.Split(';') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { if ($_ -match '\(\s*\*\s*(\w+)\s*\)') { $Matches[1] } elseif ($_ -match '(\w+)\s*(\[[^\]]*\])?\s*$') { $Matches[1] } })
+        $pos = [array]::IndexOf([string[]]$names, $Field)
+        if ($pos -lt 0) { return @{ Values = $null; Where = "$where, no field $Field" } }
+        $outer = Split-AvbCCall $s ($m.Index + $m.Length - 1)
+        if ($null -eq $outer) { return @{ Values = $null; Where = "$where, rows not parsed" } }
+        $vals = @()
+        foreach ($row in $outer.Args) {
+            if (-not $row) { continue }
+            $r = $row.Trim(); if (-not $r.StartsWith('{')) { return @{ Values = $null; Where = "$where, row '$r' is no { ... } initializer" } }
+            $cells = (Split-AvbCCall $r 0).Args
+            if ($pos -ge $cells.Count -or $cells[$pos] -notmatch '^L?"((?:\\.|[^"\\])*)"$') { return @{ Values = $null; Where = "$where, row '$r' has no string literal as $Field" } }
+            $vals += $Matches[1]
+        }
+        return @{ Values = $vals; Where = $where }
+    }
+    return @{ Values = $null; Where = "table $Table not found in the program's sources" }
+}
+$script:RefCache = @{}
+$script:KindByExt = @{ '.c' = 'code'; '.cpp' = 'code'; '.h' = 'code'; '.hpp' = 'code'; '.inl' = 'code'; '.rc' = 'code'; '.def' = 'code'; '.ps1' = 'script'; '.psm1' = 'script'; '.mak' = 'makefile' }
+# Kind of a file for the reach rules: code (.c/.cpp/.h/.hpp/.inl/.rc/.def), script (.ps1/.psm1), makefile, other.
+function Get-AvbFileKind([string]$Path) {
+    $k = $script:KindByExt[[System.IO.Path]::GetExtension($Path).ToLowerInvariant()]
+    if ($k) { return $k }; if ([System.IO.Path]::GetFileName($Path) -ieq 'makefile') { return 'makefile' }; return 'other'
+}
+function Get-AvbLeaf([string]$Name) { $n = $Name.Replace('\', '/'); $i = $n.LastIndexOf('/'); if ($i -ge 0) { return $n.Substring($i + 1) }; return $n }
+# What one file names, cached for the same text, unresolved: Includes (@{ Name; Angle }, C/C++), DotSourced (paths in
+# the first element of a dot-source and in the arguments of Import-Module, scripts), MakeSources (.c/.cpp/.h/.rc/.def
+# names after the makefile's own macros), Mentions (path tokens in string literals, each @(token, leaf), unique), Params
+# (param() block of a script: @{ Name; Switch; Set; Line }).
+function Get-AvbFileRefs([string]$Path, [string]$Text) {
+    $c = $script:RefCache[$Path]
+    if ($c -and [object]::ReferenceEquals($c.Text, $Text)) { return $c }
+    $kind = Get-AvbFileKind $Path
+    $r = @{ Text = $Text; Includes = @(); DotSourced = @(); MakeSources = @(); Mentions = @(); Params = @() }
+    $raw = New-Object System.Collections.Generic.List[string]
+    if ($kind -eq 'code') {
+        $a = Get-AvbCAnalysis $Path $Text; $r.Includes = $a.Includes
+        foreach ($m in $script:PathTokenRx.Matches($a.StringText)) { $raw.Add($m.Value) }
+    } elseif ($kind -eq 'script') {
+        $tok = $null; $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tok, [ref]$null)
+        # one pass over the token stream: the text of every string and bare-word token (for named paths), and separately
+        # that of a dot-source or Import-Module statement (a statement that starts with the dot operator, or the command
+        # Import-Module, up to the end of its line); comments are tokens of their own and contribute nothing
+        $kNl = [System.Management.Automation.Language.TokenKind]::NewLine; $kSemi = [System.Management.Automation.Language.TokenKind]::Semi
+        $kEnd = [System.Management.Automation.Language.TokenKind]::EndOfInput; $kDot = [System.Management.Automation.Language.TokenKind]::Dot
+        $kLc = [System.Management.Automation.Language.TokenKind]::LCurly; $kGen = [System.Management.Automation.Language.TokenKind]::Generic
+        $sbp = New-Object System.Text.StringBuilder; $sbd = New-Object System.Text.StringBuilder
+        $prev = $kNl; $inDot = $false
+        foreach ($k in $tok) {
+            $kk = $k.Kind
+            if ($kk -eq $kNl -or $kk -eq $kSemi -or $kk -eq $kEnd) { $inDot = $false; $prev = $kk; continue }
+            if ($kk -eq $kDot) { if ($prev -eq $kNl -or $prev -eq $kSemi -or $prev -eq $kLc) { $inDot = $true } }
+            elseif ($kk -eq $kGen -and $k.Text -eq 'Import-Module') { $inDot = $true }
+            $prev = $kk
+            if ($k -is [System.Management.Automation.Language.StringToken]) { $v = $k.Value } elseif ($kk -eq $kGen) { $v = $k.Text } else { continue }
+            [void]$sbp.Append($v).Append("`n"); if ($inDot) { [void]$sbd.Append($v).Append("`n") }
+        }
+        $r.DotSourced = @(foreach ($m in $script:PathTokenRx.Matches(($sbd.ToString() -replace '\$\{[^}\n]*\}|\$\([^)\n]*\)|\$[\w:]+', '|'))) { $m.Value })
+        foreach ($m in $script:PathTokenRx.Matches(($sbp.ToString() -replace '\$\{[^}\n]*\}|\$\([^)\n]*\)|\$[\w:]+', '|'))) { $raw.Add($m.Value) }
+        $r.Params = @(foreach ($prm in @(if ($ast.ParamBlock) { $ast.ParamBlock.Parameters })) {
+            @{ Name = [string]$prm.Name.VariablePath.UserPath; Switch = ($prm.StaticType -eq [System.Management.Automation.SwitchParameter]); Line = $prm.Extent.StartLineNumber
+               Set = @($prm.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | ForEach-Object { $_.PositionalArguments } | ForEach-Object { [string]$_.Value }) } })
+    } elseif ($kind -eq 'makefile') {
+        $mt = ($Text -split "`r?`n" | ForEach-Object { $_ -replace '#.*$', '' }) -join "`n"
+        $macros = @{}; foreach ($m in [regex]::Matches($mt, '(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(.*?)[ \t\r]*$')) { $macros[$m.Groups[1].Value] = $m.Groups[2].Value }
+        for ($n = 0; $n -lt 5 -and $mt -match '\$\((\w+)\)'; $n++) { $mt = [regex]::Replace($mt, '\$\((\w+)\)', { param($m) if ($macros.ContainsKey($m.Groups[1].Value)) { $macros[$m.Groups[1].Value] } else { '|' } }) }
+        $r.MakeSources = @([regex]::Matches($mt, '[\w.\-]+(?:[\\/]+[\w.\-]+)*\.(?:c|cpp|h|rc|def)\b') | ForEach-Object { $_.Value })
+    }
+    $uniq = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $ml = New-Object System.Collections.Generic.List[object]
+    foreach ($v in $raw) { if ($uniq.Add($v)) { $n = $v.Replace('\', '/'); $i = $n.LastIndexOf('/'); $ml.Add([object[]]@($v, $(if ($i -ge 0) { $n.Substring($i + 1) } else { $n }))) } }
+    $r.Mentions = $ml.ToArray()
+    $script:RefCache[$Path] = $r
+    return $r
+}
+# The checkout file $Name names, seen from the folders $Bases in order; $null when it names none.
+function Find-AvbTreeFile($Idx, [string[]]$Bases, [string]$Name) {
+    foreach ($b in $Bases) { $rp = Resolve-AvbTreePath $b $Name; if ($rp -and $Idx.ContainsKey($rp)) { return $Idx[$rp] } }
+    return $null
+}
+# Both checks over one registry object and one checkout map.  Returns @{ Inventory; Modes; Info; Consumers }.
+# Runtime: the fixture runs call this once per fixture with the same checkout map; what depends only on the map (file
+# index, what each file names) and what depends only on a program's own source texts (its selectable arguments) is kept
+# for the same map object and the same texts (reference identity), so only the registry-dependent part is recomputed.
+$script:FileState = $null; $script:EdgeState = $null; $script:ModeCache = @{}
+function Get-AvbSourceAccounting($R, $Files) {
+    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]
+    $cons = New-Object System.Collections.Generic.List[string]
+    $fs = $script:FileState
+    if (-not ($fs -and [object]::ReferenceEquals($fs.Files, $Files) -and $fs.Count -eq $Files.Count)) {
+        $fs = @{ Files = $Files; Count = $Files.Count; Idx = @{}; Leaves = @{}; Kinds = @{}; Targets = @{} }   # case-insensitive, as the file system
+        foreach ($k in $Files.Keys) { $fs.Idx[$k] = $k; $fs.Leaves[(Get-AvbLeaf $k)] = $true; $fs.Kinds[$k] = Get-AvbFileKind $k }
+        $script:FileState = $fs
+    }
+    $idx = $fs.Idx; $leaves = $fs.Leaves; $kinds = $fs.Kinds
+    $programs = @(Get-P $R 'programs' | Where-Object { $null -ne $_ })
+    $incDirs = New-Object System.Collections.Generic.List[string]
+    $seeds = New-Object System.Collections.Generic.List[object]   # @(path, program id)
+    $byProg = @{}
+    foreach ($p in $programs) {
+        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind'); $mine = New-Object System.Collections.Generic.List[string]; $byProg[$pid_] = $mine
+        if ($kind -eq 'script') { $sp = Resolve-AvbTreePath '' ([string](Get-P $p 'script')); if ($sp -and $idx.ContainsKey($sp)) { $seeds.Add(@($idx[$sp], $pid_)); $mine.Add($idx[$sp]) }; continue }
+        if ($kind -ne 'executable') { continue }
+        foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) {
+            $pr = Get-P $t 'properties'; if ($null -eq $pr) { continue }
+            $incl = [string](Get-P $pr 'Includes'); $tv = @{ Source = (Get-P $pr 'Source'); ExtraSources = (Get-P $pr 'ExtraSources'); Makefile = (Get-P $pr 'Makefile') }
+            # the resolution of one target's build inputs depends only on their text and the checkout: kept per checkout map
+            $tkey = "$incl`n$(@($tv.Source) -join '|')`n$(@($tv.ExtraSources) -join '|')`n$(@($tv.Makefile) -join '|')"
+            $tr = $fs.Targets[$tkey]
+            if ($null -eq $tr) {
+                $tr = @{ Inc = New-Object System.Collections.Generic.List[string]; Found = New-Object System.Collections.Generic.List[string]; Missing = New-Object System.Collections.Generic.List[string] }
+                if ($incl) { foreach ($m in [regex]::Matches($incl, '-I\s*(?:"([^"]+)"|(\S+))')) { $d = Resolve-AvbTreePath '' ($m.Groups[1].Value + $m.Groups[2].Value); if ($null -ne $d) { $tr.Inc.Add($d) } } }
+                foreach ($prop in 'Source', 'ExtraSources', 'Makefile') {
+                    if ($null -eq $tv[$prop]) { continue }
+                    foreach ($one in @($tv[$prop])) {
+                        foreach ($v in ([string]$one -split '[,;\s]+')) {
+                            if (-not $v) { continue }
+                            $rp = Resolve-AvbTreePath '' $v
+                            if ($rp -and $idx.ContainsKey($rp)) { $tr.Found.Add($idx[$rp]) }
+                            elseif (-not $rp -or -not (Test-Path -LiteralPath (Join-Path $root $rp) -PathType Leaf)) { $tr.Missing.Add("$prop '$v' does not exist") }
+                        }
+                    }
+                }
+                $fs.Targets[$tkey] = $tr
+            }
+            foreach ($d in $tr.Inc) { if (-not $incDirs.Contains($d)) { $incDirs.Add($d) } }
+            foreach ($x in $tr.Found) { $seeds.Add(@($x, $pid_)); $mine.Add($x) }
+            foreach ($m in $tr.Missing) { $inv.Add("program '$pid_' build target '$(Get-P $t 'id')': $m") }
+        }
+    }
+    $incBases = $incDirs.ToArray(); $incKey = $incBases -join '|'
+    $es = $script:EdgeState
+    if (-not ($es -and [object]::ReferenceEquals($es.Files, $Files) -and $es.Count -eq $Files.Count -and $es.IncKey -ceq $incKey)) { $es = @{ Files = $Files; Count = $Files.Count; IncKey = $incKey; Edges = @{}; Closures = @{} }; $script:EdgeState = $es }
+    $edges = $es.Edges
+    # What one reached file accounts for, as @(path, how).  A path written in a string accounts only for an 'other' file:
+    # a source, header, script or makefile is accounted for only by a build definition, an #include, a makefile or a
+    # dot-source (a test script another script merely names or starts is a program of its own).
+    function Get-Edges([string]$Path) {
+        if ($edges.ContainsKey($Path)) { return ,$edges[$Path] }
+        $out = New-Object System.Collections.Generic.List[object]; $t = $Files[$Path]
+        if ($null -ne $t) {
+            $refs = Get-AvbFileRefs $Path $t; $dir = Get-AvbTreeDir $Path
+            $own = [string[]]@($dir, ''); $withInc = [string[]](@($dir, '') + $incBases)
+            foreach ($i in $refs.Includes) { if ($leaves.ContainsKey((Get-AvbLeaf $i.Name))) { $f = Find-AvbTreeFile $idx $withInc $i.Name; if ($f) { $out.Add(@($f, "#include in $Path")) } } }
+            foreach ($n in $refs.MakeSources) { if ($leaves.ContainsKey((Get-AvbLeaf $n))) { $f = Find-AvbTreeFile $idx $withInc $n; if ($f) { $out.Add(@($f, "named in makefile $Path")) } } }
+            foreach ($n in $refs.DotSourced) { if ($leaves.ContainsKey((Get-AvbLeaf $n))) { $f = Find-AvbTreeFile $idx $own $n; if ($f) { $out.Add(@($f, "dot-sourced by $Path")) } } }
+            foreach ($m in $refs.Mentions) { if ($leaves.ContainsKey($m[1])) { $f = Find-AvbTreeFile $idx $own $m[0]; if ($f -and $kinds[$f] -eq 'other') { $out.Add(@($f, "named in $Path")) } } }
+        }
+        $edges[$Path] = $out
+        return ,$out
+    }
+    $reached = @{}; $queue = New-Object System.Collections.Generic.Queue[string]
+    foreach ($sd in $seeds) { if (-not $reached.ContainsKey($sd[0])) { $reached[$sd[0]] = "build or run definition of program '$($sd[1])'"; $queue.Enqueue($sd[0]) } }
+    while ($queue.Count -gt 0) { foreach ($e in (Get-Edges $queue.Dequeue())) { if (-not $reached.ContainsKey($e[0])) { $reached[$e[0]] = $e[1]; $queue.Enqueue($e[0]) } } }
+    foreach ($k in $Files.Keys) {
+        if ($reached.ContainsKey($k)) { if ([System.IO.Path]::GetExtension($k) -in '.h', '.hpp', '.inl') { $cons.Add("$k <- $($reached[$k])") }; continue }
+        $ext = [System.IO.Path]::GetExtension($k).ToLowerInvariant(); $t = $Files[$k]; $kd = $kinds[$k]
+        $what = if ($ext -in '.c', '.cpp') { if ($null -ne $t -and (Get-AvbCAnalysis $k $t).HasMain) { 'C/C++ source with main()' } else { 'C/C++ source without main()' } }
+                elseif ($kd -eq 'code') { 'header' } elseif ($kd -eq 'script') { 'script' } elseif ($kd -eq 'makefile') { 'makefile' } else { 'other file' }
+        $inv.Add("${k}: $what reached from no registered program")
+    }
+    # selectable arguments per registered program
+    foreach ($p in $programs) {
+        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
+        $mine = $byProg[$pid_]; if ($null -eq $mine -or $mine.Count -eq 0) { continue }
+        # the program's own files: a script, or its build inputs, the sources its makefile names, and what they #include
+        $ckey = "$kind`n$($mine -join '|')"; $pf = $es.Closures[$ckey]
+        if ($null -eq $pf) {
+        $pf = New-Object System.Collections.Generic.List[string]; $seen = @{}; $q2 = New-Object System.Collections.Generic.Queue[string]
+        foreach ($x in $mine) { if (-not $seen.ContainsKey($x)) { $seen[$x] = $true; $q2.Enqueue($x) } }
+        while ($q2.Count -gt 0) {
+            $x = $q2.Dequeue(); $kd = $kinds[$x]
+            if ($null -eq $Files[$x]) { continue }
+            if ($kind -eq 'script') { if ($kd -eq 'script') { $pf.Add($x) }; continue }
+            if ($kd -notin 'code', 'makefile') { continue }
+            if ($kd -eq 'code') { $pf.Add($x) }
+            foreach ($e in (Get-Edges $x)) { if (($e[1].StartsWith('#include') -or $e[1].StartsWith('named in makefile')) -and $kinds[$e[0]] -eq 'code' -and -not $seen.ContainsKey($e[0])) { $seen[$e[0]] = $true; $q2.Enqueue($e[0]) } }
+        }
+        $es.Closures[$ckey] = $pf
+        }
+        $mc = $script:ModeCache[$pid_]; $valid = $mc -and $mc.Paths.Count -eq $pf.Count -and $mc.Kind -eq $kind
+        for ($i = 0; $valid -and $i -lt $pf.Count; $i++) { $valid = $mc.Paths[$i] -ceq $pf[$i] -and [object]::ReferenceEquals($mc.Texts[$i], $Files[$pf[$i]]) }
+        if (-not $valid) {
+            $found = [ordered]@{}; $pinfo = New-Object System.Collections.Generic.List[string]; $unrec = New-Object System.Collections.Generic.List[string]
+            if ($kind -eq 'script') {
+                foreach ($sp in $pf) {
+                    foreach ($prm in (Get-AvbFileRefs $sp ([string]$Files[$sp])).Params) {
+                        $n = $prm.Name; $where = "${sp}:$($prm.Line)"
+                        if ($prm.Switch) { $found["-$n"] = @{ Kind = 'switch'; Alternatives = @("-$n"); Where = $where; Insensitive = $true; Prefix = $false } }
+                        elseif (@($prm.Set).Count) { foreach ($x in $prm.Set) { $found["-$n $x"] = @{ Kind = "value of -$n"; Alternatives = @($x); Where = $where; Insensitive = $true; Prefix = $false } } }
+                        else { $pinfo.Add("${pid_}: script parameter -$n takes a free value ($where)") }
+                    }
+                }
+            } else {
+                $prog = @{ Files = @(foreach ($x in $pf) { @{ Path = $x; A = (Get-AvbCAnalysis $x $Files[$x]) } }); Defines = @{}; Selectors = @() }
+                $cli = $false
+                foreach ($f in $prog.Files) { foreach ($k in $f.A.Defines.Keys) { $prog.Defines[$k] = $f.A.Defines[$k] }; $prog.Selectors += $f.A.Selectors; if ($f.A.MainArgs) { $cli = $true } }   # main() without parameters selects nothing
+                foreach ($f in $prog.Files) {
+                    foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line))") }
+                    foreach ($n in $f.A.Env) { $pinfo.Add("${pid_}: environment variable $($n.Name) ($($f.Path):$($n.Line))") }
+                    if (-not $cli) { continue }
+                    foreach ($g in $f.A.Groups) {
+                        $alts = @(); $gk = $null; $gIns = $false; $gPre = $false; $line = $g.Calls[0].Line; $form = 'literal'
+                        foreach ($cl in $g.Calls) {
+                            $oa = Get-AvbCOperand $cl.A $prog; $ob = Get-AvbCOperand $cl.B $prog
+                            $sel = $null; $val = $null
+                            if ($oa.Kind -in 'argv', 'selector') { $sel = $oa; $val = $ob } elseif ($ob.Kind -in 'argv', 'selector') { $sel = $ob; $val = $oa }
+                            if ($null -eq $sel -or $val.Kind -in 'argv', 'selector') { continue }
+                            if ($val.Kind -ne 'tokens') { $unrec.Add("program '$pid_': comparison of an argument with '$($val.Form)' not recognized ($($f.Path):$($cl.Line))"); continue }
+                            $form = $val.Form; $alts += $val.Values; $gIns = $gIns -or $cl.Insensitive; $gPre = $gPre -or $cl.Prefix
+                            $gk = if ($sel.Kind -eq 'selector') { 'selector value' }
+                                  elseif ($g.Next -or ($null -ne $sel.Index -and $g.Need -gt $sel.Index + 1)) { 'parameter' } else { 'mode' }
+                        }
+                        if (-not $alts.Count) { continue }
+                        if ($form -like 'case table*') { foreach ($x in $alts) { if (-not $found.Contains($x)) { $found[$x] = @{ Kind = $gk; Alternatives = @($x); Where = "$($f.Path):$line, $form"; Insensitive = $gIns; Prefix = $gPre } } } }
+                        elseif (-not $found.Contains($alts[0])) { $found[$alts[0]] = @{ Kind = $gk; Alternatives = $alts; Where = "$($f.Path):$line"; Insensitive = $gIns; Prefix = $gPre } }
+                    }
+                }
+            }
+            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Unrecognized = $unrec.ToArray() }
+            $script:ModeCache[$pid_] = $mc
+        }
+        foreach ($m in $mc.Info) { $info.Add($m) }
+        foreach ($m in $mc.Unrecognized) { $modes.Add($m) }
+        if ($mc.Found.Count -eq 0) { continue }
+        $args_ = @(foreach ($v in @(Get-P $p 'invocations')) { foreach ($x in @(Get-P $v 'arguments')) { if ($null -ne $x) { [string]$x } } })
+        foreach ($key in $mc.Found.Keys) {
+            $e = $mc.Found[$key]; $hit = $false
+            $cmpT = if ($e.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+            foreach ($alt in $e.Alternatives) { foreach ($x in $args_) { if (($e.Prefix -and $x.StartsWith($alt, $cmpT)) -or ((-not $e.Prefix) -and $x.Equals($alt, $cmpT))) { $hit = $true; break } }; if ($hit) { break } }
+            if (-not $hit) {
+                $alt = if (@($e.Alternatives).Count -gt 1) { " (alternatives $((@($e.Alternatives) | ForEach-Object { "'$_'" }) -join ', '))" } else { '' }
+                $modes.Add("program '$pid_': $($e.Kind) '$key'$alt ($($e.Where)) is selectable but no registered invocation has it")
+            }
+        }
+    }
+    return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object) }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -790,6 +1215,152 @@ if ($selfCheck -and $script:failed -eq 0) {
     Write-Check 'fixtures-fail-exactly-their-check' $fxBad
 } elseif ($selfCheck) {
     Write-Host '[SKIP] TEST-REGISTRY-JSON-001-fixtures-fail-exactly-their-check (not run: the registry under test already fails)'
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Source inventory and selectable arguments from the checkout (independent of the registry tables, #486 AC-08/09).  They
+# run here, after the registry fixtures (whose gate counts the registry checks only, as before), and in their own fixtures
+# below - not in every registry fixture: they do not read the tables those fixtures mutate, and one accounting per
+# registry fixture would cost the Unit budget about 10 s.
+# ---------------------------------------------------------------------------------------------------------------------
+$script:CheckoutFiles = Get-AvbCheckoutTestFiles
+$mainAccounting = Get-AvbSourceAccounting $R $script:CheckoutFiles
+Write-Check 'source-inventory' @($mainAccounting.Inventory)
+Write-Check 'program-modes' @($mainAccounting.Modes)
+foreach ($d in @($mainAccounting.Consumers)) { Write-Host "  CONSUMER $d" }
+foreach ($d in @($mainAccounting.Info)) { Write-Host "  ARGFORM $d (not judged: no registry record for it yet, #486 AC-16/17)" }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Source accounting fixtures (#486 AC-08/09): a synthetic registry and checkout in which every parser form, reach rule and
+# registration is present once and accounted for (no finding).  Each fixture changes the checkout or the registry in
+# memory and must fail exactly its own check (source-inventory or program-modes) with a diagnostic naming the source or
+# argument it introduced; a fixture with Expect @() must stay free of findings.  Independent of the real registry's state.
+# ---------------------------------------------------------------------------------------------------------------------
+if ($selfCheck) {
+    function New-FxSourceBase {
+        $files = [ordered]@{}
+        $files['tests/fx/app.c'] = @'
+#include <string.h>
+#include "fx_cases.h"
+#define FX_ID "TC-FX-002"
+/* strcmp(argv[i], "--in-a-comment") == 0 is no argument */
+int main(int argc, char *argv[])
+{
+    const char *selected = NULL;
+    int i;
+    unsigned k;
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--flag") == 0 || strcmp(argv[i], "-f") == 0) { }
+        else if (strcmp(argv[i], "--case") == 0 && i + 1 < argc) { selected = argv[++i]; }
+        else if (_stricmp(argv[i], "sub") == 0) { }
+        for (k = 0; k < 1; k++) { if (strcmp(argv[i], g_fx_cases[k].arg) == 0) { } }
+    }
+    if (selected && strcmp(selected, "TC-FX-001") == 0) { }
+    if (argc == 3 && strcmp(argv[1], "--id") == 0 && strcmp(argv[2], FX_ID) == 0) { }
+    return 0;
+}
+'@
+        $files['tests/fx/fx_cases.h'] = @'
+typedef struct {
+    const char *arg;
+    int mode;
+} FX_CASE;
+static const FX_CASE g_fx_cases[] = {
+    { "--table-a", 1 },
+};
+'@
+        $files['tests/fx/Test-Fx.ps1'] = @'
+param([switch]$Deep, [ValidateSet('A', 'B')][string]$Mode, [string]$Free)
+. (Join-Path $PSScriptRoot 'lib\fx_lib.ps1')
+$data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
+'@
+        $files['tests/fx/lib/fx_lib.ps1'] = "function Get-Fx { 1 }`n"
+        $files['tests/fx/data/fx.json'] = "{}`n"
+        $pol = { [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null } }
+        $inv = { param([string]$Key, [string[]]$A) [pscustomobject]@{ id = $Key; runnerKey = $Key; arguments = $A; suiteMemberships = @(); executionPolicy = (& $pol); informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } } }
+        $reg = [pscustomobject]@{ schemaVersion = 1; suites = @(); programs = @(
+            [pscustomobject]@{ id = 'fx_app'; kind = 'executable'; artifact = [pscustomobject]@{ id = 'fx_app'; fileName = 'fx_app.exe'; buildTargetId = 'fx_app' }
+                build = [pscustomobject]@{ targets = @([pscustomobject]@{ id = 'fx_app'; properties = [pscustomobject]@{ Name = 'fx_app'; Type = 'cl'; Source = 'tests/fx/app.c'; Includes = '-I include' } }) }
+                invocations = @((& $inv 'fx_app.exe' @()), (& $inv 'fx_app.exe --flag' @('--flag')), (& $inv 'fx_app.exe --case TC-FX-001' @('--case', 'TC-FX-001')),
+                                (& $inv 'fx_app.exe sub' @('sub')), (& $inv 'fx_app.exe --id TC-FX-002' @('--id', 'TC-FX-002')), (& $inv 'fx_app.exe --table-a' @('--table-a'))) },
+            [pscustomobject]@{ id = 'tests/fx/Test-Fx.ps1'; kind = 'script'; script = 'tests/fx/Test-Fx.ps1'
+                invocations = @((& $inv 'ps1:tests/fx/Test-Fx.ps1' @()), (& $inv 'ps1:tests/fx/Test-Fx.ps1 -Deep' @('-Deep')), (& $inv 'ps1:tests/fx/Test-Fx.ps1 -Mode A' @('-Mode', 'A')), (& $inv 'ps1:tests/fx/Test-Fx.ps1 -Mode B' @('-Mode', 'B'))) }) }
+        return @{ R = $reg; F = $files }
+    }
+    function Edit-FxText($F, [string]$Path, [string]$Old, [string]$New) { if (-not $F[$Path].Contains($Old)) { throw "fixture text '$Old' not in $Path" }; $F[$Path] = $F[$Path].Replace($Old, $New) }
+    $sfx = @(
+        @{ Name = 'base'; Expect = @(); Mutate = { param($r, $f) 'base' } },
+        @{ Name = 'c-source-with-main-unregistered'; Expect = @('source-inventory'); Mutate = { param($r, $f)   # the .c probe that passed at 3f35b02
+            $f['tests/fx/zz_probe/test_zz_unregistered.c'] = "int main(int argc, char *argv[]) { (void)argc; (void)argv; return 0; }`n"; 'tests/fx/zz_probe/test_zz_unregistered.c' } },
+        @{ Name = 'c-source-without-main-unreached'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz_helper.c'] = "int zz(void) { return 0; }`n"; 'tests/fx/zz_helper.c: C/C++ source without main()' } },
+        @{ Name = 'header-not-included'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz.h'] = "#define ZZ 1`n"; 'tests/fx/zz.h: header' } },
+        @{ Name = 'header-included'; Expect = @(); Mutate = { param($r, $f) $f['tests/fx/zz.h'] = "#define ZZ 1`n"; Edit-FxText $f 'tests/fx/app.c' '#include "fx_cases.h"' "#include `"fx_cases.h`"`n#include `"zz.h`""; 'zz.h' } },
+        @{ Name = 'header-named-only-in-a-comment'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz.h'] = "#define ZZ 1`n"; Edit-FxText $f 'tests/fx/app.c' '#include "fx_cases.h"' "#include `"fx_cases.h`"`n/* #include `"zz.h`" */"; 'tests/fx/zz.h' } },
+        @{ Name = 'script-unregistered'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/Test-Zz.ps1'] = "'zz'`n"; 'tests/fx/Test-Zz.ps1: script' } },
+        @{ Name = 'script-started-by-a-registered-script'; Expect = @('source-inventory'); Mutate = { param($r, $f)   # a started test script is a program of its own
+            $f['tests/fx/Test-Zz.ps1'] = "'zz'`n"; $f['tests/fx/Test-Fx.ps1'] += "`n& (Join-Path `$PSScriptRoot 'Test-Zz.ps1')`n"; 'tests/fx/Test-Zz.ps1' } },
+        @{ Name = 'script-dot-sourced'; Expect = @(); Mutate = { param($r, $f) $f['tests/fx/lib/zz_lib.ps1'] = "function Get-Zz { 1 }`n"; $f['tests/fx/Test-Fx.ps1'] += "`n. (Join-Path `$PSScriptRoot 'lib\zz_lib.ps1')`n"; 'zz_lib.ps1' } },
+        @{ Name = 'other-file-unnamed'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/data/zz.txt'] = "zz`n"; 'tests/fx/data/zz.txt: other file' } },
+        @{ Name = 'other-file-named'; Expect = @(); Mutate = { param($r, $f) $f['tests/fx/data/zz.txt'] = "zz`n"; $f['tests/fx/Test-Fx.ps1'] += "`n`$zz = Join-Path `$PSScriptRoot 'data\zz.txt'`n"; 'zz.txt' } },
+        @{ Name = 'makefile-unreferenced'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz.mak'] = "SOURCES = app.c`n"; 'tests/fx/zz.mak: makefile' } },
+        @{ Name = 'build-input-missing'; Expect = @('source-inventory'); Mutate = { param($r, $f) $r.programs[0].build.targets[0].properties.Source = 'tests/fx/zz_missing.c'; "program 'fx_app' build target 'fx_app': Source 'tests/fx/zz_missing.c' does not exist" } },
+        # a newly introduced, directly selectable argument in each parser form; none is in any runner snapshot
+        @{ Name = 'new-option'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-new") == 0) { }'; "program 'fx_app': mode '--zz-new'" } },
+        @{ Name = 'new-option-taking-a-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { i++; }'; "program 'fx_app': parameter '--zz-count'" } },
+        @{ Name = 'new-subcommand'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 2 && _stricmp(argv[1], `"zz-sub`") == 0) { }`n    return 0;"; "program 'fx_app': mode 'zz-sub'" } },
+        @{ Name = 'new-selector-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (selected && strncmp(selected, `"TC-FX-ZZ`", 8) == 0) { }`n    return 0;"; "program 'fx_app': selector value 'TC-FX-ZZ'" } },
+        @{ Name = 'new-constant'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 3 && strcmp(argv[1], `"--id`") == 0 && strcmp(argv[2], FX_ZZ) == 0) { }`n    return 0;"
+            Edit-FxText $f 'tests/fx/app.c' '#define FX_ID "TC-FX-002"' "#define FX_ID `"TC-FX-002`"`r`n#define FX_ZZ `"TC-FX-ZZC`""; "program 'fx_app': mode 'TC-FX-ZZC'" } },
+        @{ Name = 'new-case-table-row'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/fx_cases.h' '    { "--table-a", 1 },' "    { `"--table-a`", 1 },`n    { `"--table-zz`", 2 },"; "program 'fx_app': mode '--table-zz'" } },
+        @{ Name = 'new-script-switch'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' 'param([switch]$Deep,' 'param([switch]$Deep, [switch]$ZzNew,'; "switch '-ZzNew'" } },
+        @{ Name = 'new-script-set-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' "ValidateSet('A', 'B')" "ValidateSet('A', 'B', 'Zz')"; "value of -Mode '-Mode Zz'" } },
+        @{ Name = 'comparison-form-not-recognized'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (strcmp(argv[1], zz_name()) == 0) { }`n    return 0;"; "comparison of an argument with 'zz_name()' not recognized" } },
+        @{ Name = 'registered-variant-removed'; Expect = @('program-modes'); Mutate = { param($r, $f) $r.programs[0].invocations = @($r.programs[0].invocations | Where-Object { $_.runnerKey -ne 'fx_app.exe --case TC-FX-001' }); "selector value 'TC-FX-001'" } },
+        @{ Name = 'alternative-registers-the-argument'; Expect = @(); Mutate = { param($r, $f) $r.programs[0].invocations[1].arguments = @('-f'); '-f' } },
+        @{ Name = 'main-without-command-line'; Expect = @(); Mutate = { param($r, $f)   # the case table's comparison in a helper is no command line of a main(void)
+            Edit-FxText $f 'tests/fx/app.c' 'int main(int argc, char *argv[])' "static int zz_helper(int argc, char *argv[]) { return argc > 1 && strcmp(argv[1], `"--zz-helper`") == 0; }`nint main(void)"
+            Edit-FxText $f 'tests/fx/app.c' '    const char *selected = NULL;' "    int argc = 0; char *argv[1] = { 0 };`n    const char *selected = NULL;"; '--zz-helper' } }
+    )
+    $sfBad = @()
+    foreach ($fx in $sfx) {
+        $b = New-FxSourceBase
+        $named = & $fx.Mutate $b.R $b.F
+        $sa = Get-AvbSourceAccounting $b.R $b.F
+        $got = [ordered]@{ 'source-inventory' = @($sa.Inventory); 'program-modes' = @($sa.Modes) }
+        $failing = @($got.Keys | Where-Object { $got[$_].Count -gt 0 })
+        if ((@($failing | Sort-Object) -join ',') -cne (@($fx.Expect | Sort-Object) -join ',')) { $sfBad += "$($fx.Name): failing [$($failing -join ',')], expected [$($fx.Expect -join ',')]: $((@($got['source-inventory']) + @($got['program-modes'])) -join ' | ')"; continue }
+        foreach ($id in $fx.Expect) { if (-not @($got[$id] | Where-Object { $_.Contains($named) })) { $sfBad += "$($fx.Name): $id does not name '$named': $($got[$id] -join ' | ')" } }
+        Write-Host ("  source fixture {0}: {1}" -f $fx.Name, $(if ($fx.Expect.Count) { @($fx.Expect | ForEach-Object { "$_ ($(@($got[$_])[0]))" }) -join ' | ' } else { 'no finding' }))
+    }
+    Write-Check 'source-accounting-fixtures' $sfBad
+    # Real tree (#486, Q 2026-12-11): a newly introduced, directly selectable argument in the own source of a registered
+    # program - in no runner snapshot and in no registered invocation - passes every registry check (they compare tables
+    # and cannot see it) and is named by program-modes alone.  Needs a checkout without source findings.
+    if (@($mainAccounting.Inventory).Count -eq 0 -and @($mainAccounting.Modes).Count -eq 0) {
+        $rt = @(); $probe = '--zz-ac09-real'
+        $copy = (Read-AvbTestRegistry -Path $RegistryPath).Registry
+        $src = $null; $prog = $null
+        foreach ($p in @($copy.programs | Where-Object { $_.kind -eq 'executable' })) {
+            $sp = Resolve-AvbTreePath '' ([string](Get-P (Get-P (@($p.build.targets)[0]) 'properties') 'Source'))
+            if ($sp -and $script:CheckoutFiles.Contains($sp) -and [string]$script:CheckoutFiles[$sp] -match '\bint\s+main\s*\(\s*int\s+argc') { $src = $sp; $prog = [string]$p.id; break }
+        }
+        $snapshot = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\runner-suites-pre-migration.json'))
+        if ($null -eq $src) { $rt += 'no registered executable with main(int argc, ...) in its Source' }
+        elseif ($snapshot.Contains($probe) -or @($copy.programs | ForEach-Object { @($_.invocations) } | ForEach-Object { @($_.arguments) } | Where-Object { $_ -eq $probe }).Count) { $rt += "probe argument $probe is not new" }
+        else {
+            $fc = [ordered]@{}; foreach ($k in $script:CheckoutFiles.Keys) { $fc[$k] = $script:CheckoutFiles[$k] }
+            $fc[$src] = [string]$fc[$src] + "`nstatic int zz_ac09_probe(int argc, char *argv[]) { return argc > 1 && strcmp(argv[1], `"$probe`") == 0; }`n"
+            $rr = Invoke-RegistryChecks $copy (Test-AvbTestRegistry $copy)
+            foreach ($id in $rr.Keys) { if ($rr[$id].Count) { $rt += "registry check $id fails: $($rr[$id] -join ' | ')" } }
+            $sa = Get-AvbSourceAccounting $copy $fc
+            if (@($sa.Inventory).Count) { $rt += "source-inventory fails: $($sa.Inventory -join ' | ')" }
+            if (@($sa.Modes).Count -ne 1 -or -not @($sa.Modes)[0].Contains("program '$prog': mode '$probe'")) { $rt += "program-modes does not name exactly program '$prog' mode '$probe': $(@($sa.Modes) -join ' | ')" }
+            else { Write-Host "  real-tree fixture new-argument-variant ($src): registry checks pass, program-modes ($(@($sa.Modes)[0]))" }
+        }
+        Write-Check 'source-accounting-real-tree' $rt
+    } else {
+        Write-Host '[SKIP] TEST-REGISTRY-JSON-001-source-accounting-real-tree (not run: the checkout already has source findings)'
+    }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
