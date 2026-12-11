@@ -172,8 +172,12 @@ function Resolve-AvbRunnerEntry {
     param([string]$Name, [string]$Arguments, $Registry)
     $n = $Name.Trim()
     if ($n -match '(?i)\.ps1$' -and -not $n.StartsWith('ps1:')) {
-        $f = Get-ChildItem -Path (Join-Path $repoRoot 'tests') -Filter ([System.IO.Path]::GetFileName($n)) -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        $n = if ($f) { 'ps1:' + $f.FullName.Substring($repoRoot.Length + 1).Replace('\', '/') } else { "ps1:$n" }
+        # The path below tests\ as the enumeration itself reports it (-Name: relative to the searched folder), never cut
+        # out of FullName by the length of $repoRoot: Windows PowerShell 5.1 reports the long FullName of a file below an
+        # 8.3 short root (C:\Users\RUNNER~1\... on the CI runner), so the cut moved into the root (CI 2026-12-10,
+        # TEST-LOCALSUITES-042 (c): 'ps1:87508366/fx42/tests/fx/fx_args.ps1 -Acceptance').
+        $rel = Get-ChildItem -Path (Join-Path $repoRoot 'tests') -Filter ([System.IO.Path]::GetFileName($n)) -Recurse -File -Name -ErrorAction SilentlyContinue | Select-Object -First 1
+        $n = if ($rel) { 'ps1:tests/' + ([string]$rel).Replace('\', '/') } else { "ps1:$n" }
     } elseif (-not $n.StartsWith('ps1:')) {
         $base = $n -replace '(?i)\.exe$', ''
         # An output executable name (artifact.fileName) stands for its build target (artifact.buildTargetId), from

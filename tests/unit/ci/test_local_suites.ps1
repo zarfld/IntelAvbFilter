@@ -634,6 +634,12 @@ $if = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.IfStat
                  @($x.Clauses | Where-Object { $_.Item1.Extent.Text -eq '$TestExecutable' }).Count -eq 1 }, $true)
 if ($null -eq $if) { throw 'the -Suite / -TestExecutable statement was not found in Run-Tests.ps1' }
 $body = @($if.Clauses | Where-Object { $_.Item1.Extent.Text -eq "`$$Clause" })[0].Item2
+# The path pieces of a script name's resolution, as this process sees them: the root, the file found under tests\ and the
+# entry key it gives (CI 2026-12-10: the key of fx_args.ps1 did not match its registration).
+if ($Clause -eq 'TestExecutable' -and $Name -match '(?i)\.ps1$') {
+    $pf = Get-ChildItem -Path (Join-Path $repoRoot 'tests') -Filter ([System.IO.Path]::GetFileName($Name)) -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    'PATHS repoRoot [' + $repoRoot + '] | file [' + $(if ($pf) { $pf.FullName }) + '] | key [' + (Resolve-AvbRunnerEntry -Name $Name -Arguments $TestArgs -Registry $runnerRegistry).Entry + ']'
+}
 . ([scriptblock]::Create($body.Extent.Text.Substring(1, $body.Extent.Text.Length - 2)))
 'RESULTS ' + ((@($script:testResults | ForEach-Object { "$($_.Name)=$($_.Status)" })) -join ' / ')
 'RUNS ' + ((@($script:LocalRuns | ForEach-Object { "$($_.Suite):$($_.Exit)" })) -join ' / ')
@@ -671,7 +677,7 @@ exit 0
         $started = (@(if (Test-Path -LiteralPath $ord42) { Get-Content -LiteralPath $ord42 }) -join ' / ')
         $res = & $line42 $o 'RESULTS'; $runs = & $line42 $o 'RUNS'
         if ($started -cne $c[3] -or $res -cne $c[4] -or $runs -cne $c[5]) {
-            $b42 += "(c) $($c[0]) '$($c[1]) $($c[2])': started [$started], results [$res], runs [$runs]; expected [$($c[3])], [$($c[4])], [$($c[5])]; $((@($o) | Where-Object { $_ -match 'FAIL|BLOCKED|threw|Exception' } | Select-Object -First 3) -join ' | ')" }
+            $b42 += "(c) $($c[0]) '$($c[1]) $($c[2])': started [$started], results [$res], runs [$runs]; expected [$($c[3])], [$($c[4])], [$($c[5])]; $(if ($c[0] -eq 'TestExecutable') { (& $line42 $o 'PATHS') + '; ' })$((@($o) | Where-Object { $_ -match 'FAIL|BLOCKED|threw|Exception' } | Select-Object -First 3) -join ' | ')" }
     }
 } catch { $b42 += "threw: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-042-the-acceptance-call-reaches-the-registered-variant-and-starts-it-with-its-argument-vector' ($b42.Count -eq 0) ($b42 -join ' ### ')
