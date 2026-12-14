@@ -98,7 +98,10 @@ tc_check 'TEST-HILGATE-001-every-hardware-entry-classified' (($registry.Count -g
 
 $badClass = @($registry.Keys | Where-Object { $validClasses -notcontains $registry[$_] } | ForEach-Object { "$_=$($registry[$_])" })
 $hwKeys0  = @($hwEntries | ForEach-Object { if ($fnKey) { ConvertTo-AvbHilEntryKey $_ } else { $_ } })
-$stale    = @($registry.Keys | Where-Object { ($hwKeys0 -notcontains $_) -and ($gapEntries -notcontains $_) -and ($registry[$_] -ne 'Unsafe') })
+# HardwareManualExecution (#486 E4, Q 2026-12-14): hand calls on hardware, started only by exact name and never by an
+# automatic plan; a classified key scheduled there is listed, not stale.  The automatic hardware suites stay the two above.
+$manualKeys = @((Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite 'HardwareManualExecution').Scheduled | ForEach-Object { if ($fnKey) { ConvertTo-AvbHilEntryKey $_ } else { $_ } })
+$stale    = @($registry.Keys | Where-Object { ($hwKeys0 -notcontains $_) -and ($manualKeys -notcontains $_) -and ($gapEntries -notcontains $_) -and ($registry[$_] -ne 'Unsafe') })
 tc_check 'TEST-HILGATE-002-registry-values-valid-no-stale-keys' (($registry.Count -gt 0) -and $badClass.Count -eq 0 -and $stale.Count -eq 0) `
     ("invalid: {0}; stale (not in any Hardware list or coverage-gap table): {1}" -f ($badClass -join ', '), ($stale -join ', '))
 
@@ -459,7 +462,13 @@ $mutRx  = '\bIOCTL_AVB_(WRITE_REGISTER|SET_TIMESTAMP|SETUP_TAS|SETUP_FP|SETUP_PT
 $nicRx  = 'CM_Disable_DevNode|CM_Enable_DevNode|CM_Reenumerate_DevNode|SetupDiCallClassInstaller|DIF_PROPERTYCHANGE|SetSuspendState|ControlService|\bdevcon\b|\bpnputil\b|Disable-NetAdapter|Enable-NetAdapter|Restart-NetAdapter'
 # Documented exceptions (each states why the hit is not executed by the registered entry).
 $roExceptions  = @{ 'test_ioctl_abi' = 'sizeof/code checks only'; 'test_ptp_phc_stability' = 'no args runs UT-CORR-007/008 only; 005/006/009 need --case'
-                    'test_ioctl_routing' = 'IOCTL_AVB_INIT_DEVICE only as a case label of GetIoctlName(); never passed to DeviceIoControl' }
+                    'test_ioctl_routing' = 'IOCTL_AVB_INIT_DEVICE only as a case label of GetIoctlName(); never passed to DeviceIoControl'
+                    # #486 E2/E4 (HardwareManualExecution): the mutating IOCTLs are reached only by the cases these keys do not select
+                    'test_ptp_phc_stability --case UT-CORR-007' = 'runs UT-CORR-007 only; SET_TIMESTAMP / ADJUST_FREQUENCY are UT-CORR-005/006'
+                    'test_ptp_phc_stability --case UT-CORR-008' = 'runs UT-CORR-008 only; SET_TIMESTAMP / ADJUST_FREQUENCY are UT-CORR-005/006'
+                    'test_ptp_phc_stability --case UT-CORR-009' = 'runs no case: UT-CORR-009 is test_ptp_phc_lifecycle, tc_blocked only'
+                    'test_ptp_phc_stability --allow-lifecycle' = 'runs UT-CORR-007/008 like no args (run_005/006 need --case); UT-CORR-009 tc_blocked only'
+                    'test_ptp_corr_extended --no-ts-disable' = 'skips UT-CORR-010, the only SET_HW_TIMESTAMPING caller' }
 $nicExceptions = @{ 'test_dev_lifecycle' = 'devcon appears only in a SKIP message; CM_Disable_DevNode / CM_Enable_DevNode only in --init-retry-fault and --init-concurrent (Unsafe entries), which the default run does not execute'; 'test_statistics_counters' = 'devcon appears only in a SKIP message'
                     'test_dev_lifecycle --init-contract' = 'devcon appears only in a SKIP message of the default run and CM_Disable_DevNode / CM_Enable_DevNode only in --init-retry-fault and --init-concurrent; --init-contract executes neither'
                     'test_ptp_phc_stability' = 'ControlService/system only in UT-CORR-009 (--case UT-CORR-009 / --allow-lifecycle)'
@@ -644,6 +653,8 @@ tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-w
 #      Q 2026-12-10 (#486): test_runner_results_json.ps1 receives 120 s and test_artifact_completeness.ps1 90 s (local
 #      regular runtimes up to 83.7 s and 64 s; no CI timeout observed); the Unit entry that keeps the 60 s default is
 #      test_native_exit_codes.ps1 (no own budget).
+#      Q 2026-12-14 (#486 Increment 2): test_registry_json_completeness.ps1 receives a 300 s CI watchdog (local
+#      sequential runtimes 46.8 s to 65.3 s against the 60 s Unit default; local runs keep no enforced timeout).
 $toBad = @()
 $toAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilTestTimeoutSeconds', '$script:HilTestTimeoutSeconds') }, $true) | Select-Object -First 1
 $toFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
@@ -686,6 +697,8 @@ else {
         # Q 2026-12-10 (#486): local regular runtimes up to 83.7 s and 64 s against the 60 s Unit default.
         'ps1:tests/unit/ci/test_runner_results_json.ps1' = 120
         'ps1:tests/unit/ci/test_artifact_completeness.ps1' = 90
+        # Q 2026-12-14 (#486 Increment 2): CI watchdog, local sequential runtimes 46.8 s to 65.3 s.
+        'ps1:tests/unit/ci/test_registry_json_completeness.ps1' = 300
     }
     # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
     # the shared reader; the runner keeps no literal table).

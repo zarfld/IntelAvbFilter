@@ -27,6 +27,21 @@
 # from the build target's Output.  Every finding names the record it concerns.  Whether the registry matches the build
 # and runner scripts is not the reader's question: completeness tests compare it with independently discovered sources.
 #
+# Files without a program of their own (#486 decision E1, Q 2026-12-14).  A file a registered program needs but no build
+# input or run definition expresses is a supportingFiles entry of that program ({ path, reason }).  A file whose only
+# consumer is outside the registry (IntelAvbFilter.vcxproj) or whose role is historical, documentation, or a test the
+# runners cannot start yet is a program of kind source: { id, kind, path, role (build-input | documentation |
+# historical | test), consumer ({ path, relation (ClCompile | ClInclude | None) } or null), reason, traceability,
+# invocations (always empty: a source starts nothing) }.  Whether the file and its consumer relation exist is checked
+# against the checkout by tests/unit/ci/test_registry_json_completeness.ps1, not here.
+#
+# Options of a diagnostic program that are no test variant (#486 decision E3, Q 2026-12-14: no blanket exemption by
+# classification).  An executable whose artifact is classified Diagnostic may account for such an option with a
+# diagnosticOptions entry { argument, usage, reason, traceability }: argument as the program's source compares it, usage
+# the exact command form with its free values as placeholders (none is invented), reason what the option does.  It is
+# no invocation: nothing starts it.  Whether the source selects the argument, and that no invocation has it as well, is
+# checked by tests/unit/ci/test_registry_json_completeness.ps1.
+#
 # Read-AvbTestRegistry reports problems; it does not stop the caller.  A build or dispatch consumer must refuse to work
 # from a result with any problem (#486: "actionable validation failure before affected build or dispatch work").
 
@@ -74,7 +89,9 @@ function Test-AvbTestRegistry($Registry) {
     $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
         root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom')
-        executable = @('id', 'kind', 'artifact', 'build', 'invocations'); script = @('id', 'kind', 'script', 'invocations')
+        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles')
+        diagnostic = @('argument', 'usage', 'reason', 'traceability')
+        source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
         artifact = @('id', 'fileName', 'buildTargetId', 'classification'); build = @('targets'); target = @('id', 'properties')
         invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
         membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
@@ -105,10 +122,65 @@ function Test-AvbTestRegistry($Registry) {
         $q = $null; if ($isObj) { $q = $pr['kind'] }; $x = if ($null -ne $q) { $q.Value } else { $null }; $kind = [string]$x
         $qa = $null; if ($isObj) { $qa = $pr['artifact'] }; $art = if ($null -ne $qa) { $qa.Value } else { $null }
         $q = $null; if ($isObj) { $q = $pr['build'] }; $bld = if ($null -ne $q) { $q.Value } else { $null }
-        $kindBad = $kind -notin @('executable', 'script')
-        if ($kindBad) { $queue.Add("program '$pid_': kind '$kind' is neither executable nor script") }
+        $kindBad = $kind -notin @('executable', 'script', 'source')
+        if ($kindBad) { $queue.Add("program '$pid_': kind '$kind' is neither executable, script nor source") }
+        elseif ($kind -eq 'source') {
+            # a file without a program of its own (#486 E1): every property required; it starts nothing
+            $queue.Add([object[]]@($p, 'source', "program '$pid_'", [string[]]$schema['source']))
+            $q = $null; if ($isObj) { $q = $pr['path'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            if ($null -ne $q -and ($x -isnot [string] -or -not $x)) { $queue.Add("program '$pid_': path must be a non-empty string") }
+            $q = $null; if ($isObj) { $q = $pr['role'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            if ($null -ne $q -and @('build-input', 'documentation', 'historical', 'test') -cnotcontains [string]$x) { $queue.Add("program '$pid_': role '$x' is none of build-input, documentation, historical, test") }
+            $role = [string]$x
+            $q = $null; if ($isObj) { $q = $pr['reason'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            if ($null -ne $q -and ($x -isnot [string] -or -not $x.Trim())) { $queue.Add("program '$pid_': reason must be a non-empty string") }
+            $q = $null; if ($isObj) { $q = $pr['consumer'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            if ($null -ne $x) {
+                $queue.Add([object[]]@($x, 'consumer', "program '$pid_' consumer", [string[]]$schema['consumer']))
+                if ($x -is $pso) {
+                    $cr = $x.PSObject.Properties['relation']; $crv = if ($null -ne $cr) { $cr.Value } else { $null }
+                    if ($null -ne $cr -and @('ClCompile', 'ClInclude', 'None') -cnotcontains [string]$crv) { $queue.Add("program '$pid_' consumer: relation '$crv' is none of ClCompile, ClInclude, None") }
+                    $cp = $x.PSObject.Properties['path']; $cpv = if ($null -ne $cp) { $cp.Value } else { $null }
+                    if ($null -ne $cp -and ($cpv -isnot [string] -or -not $cpv)) { $queue.Add("program '$pid_' consumer: path must be a non-empty string") }
+                }
+            } elseif ($null -ne $q -and $role -ceq 'build-input') { $queue.Add("program '$pid_': a build-input source needs its consumer") }
+            $q = $null; if ($isObj) { $q = $pr['traceability'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
+            if ($null -ne $q) { $queue.Add([object[]]@($x, 'traceability', "program '$pid_' traceability", [string[]]$schema['traceability'])) }
+            $q = $null; if ($isObj) { $q = $pr['invocations'] }
+            if ($null -ne $q -and ($q.Value -isnot [System.Array] -or $q.Value.Count -ne 0)) { $queue.Add("program '$pid_': a source starts nothing, its invocations must be an empty array") }
+            continue
+        }
         else {
-            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]$schema[$kind]))
+            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions') })))
+            # files the program needs that no build input or run definition names (#486 E1): optional, each { path, reason }
+            $q = $null; if ($isObj) { $q = $pr['supportingFiles'] }
+            if ($null -ne $q) {
+                if ($q.Value -isnot [System.Array]) { $queue.Add("program '$pid_': supportingFiles must be an array") }
+                else {
+                    foreach ($sf in $q.Value) {
+                        $queue.Add([object[]]@($sf, 'supporting', "program '$pid_' supporting file", [string[]]$schema['supporting']))
+                        if ($sf -is $pso) { foreach ($n in 'path', 'reason') { $sp = $sf.PSObject.Properties[$n]; if ($null -ne $sp -and ($sp.Value -isnot [string] -or -not ([string]$sp.Value).Trim())) { $queue.Add("program '$pid_' supporting file: $n must be a non-empty string") } } }
+                    }
+                }
+            }
+            # options of a diagnostic program that are no test variant (#486 E3): optional, executables only, each
+            # { argument, usage, reason, traceability }, and only for an artifact classified Diagnostic
+            $q = $null; if ($isObj -and $kind -eq 'executable') { $q = $pr['diagnosticOptions'] }
+            if ($null -ne $q) {
+                $ac = $null; if ($art -is $pso) { $acp = $art.PSObject.Properties['classification']; if ($null -ne $acp) { $ac = $acp.Value } }
+                if (-not ($ac -is [string] -and $ac.StartsWith('Diagnostic:'))) { $queue.Add("program '$pid_': diagnosticOptions need an artifact classified Diagnostic") }
+                if ($q.Value -isnot [System.Array]) { $queue.Add("program '$pid_': diagnosticOptions must be an array") }
+                else {
+                    $seenOpt = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+                    foreach ($do in $q.Value) {
+                        $queue.Add([object[]]@($do, 'diagnostic', "program '$pid_' diagnostic option", [string[]]$schema['diagnostic']))
+                        if ($do -isnot $pso) { continue }
+                        foreach ($n in 'argument', 'usage', 'reason') { $dp = $do.PSObject.Properties[$n]; if ($null -ne $dp -and ($dp.Value -isnot [string] -or -not ([string]$dp.Value).Trim())) { $queue.Add("program '$pid_' diagnostic option: $n must be a non-empty string") } }
+                        $dp = $do.PSObject.Properties['argument']; if ($null -ne $dp -and $dp.Value -is [string] -and $dp.Value -and -not $seenOpt.Add($dp.Value)) { $queue.Add("program '$pid_': diagnostic option '$($dp.Value)' recorded twice") }
+                        $dp = $do.PSObject.Properties['traceability']; if ($null -ne $dp) { $queue.Add([object[]]@($dp.Value, 'traceability', "program '$pid_' diagnostic option traceability", [string[]]$schema['traceability'])) }
+                    }
+                }
+            }
             if ($kind -eq 'executable') {
                 if ($null -ne $art) { $queue.Add([object[]]@($art, 'artifact', "program '$pid_' artifact", [string[]]$schema['artifact'])) }
                 $queue.Add([object[]]@($bld, 'build', "program '$pid_' build", [string[]]@('targets')))

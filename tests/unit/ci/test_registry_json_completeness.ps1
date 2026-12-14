@@ -35,8 +35,10 @@
 # 3f35b02.  Independently of the tables (#486 AC-08/09, Q 2026-12-11), source-inventory and program-modes derive from the
 # checkout itself which files below tests/ and which directly selectable arguments must be registered (section "Source
 # inventory and selectable arguments"); source-accounting-fixtures (synthetic, one per reach rule and parser form) and
-# source-accounting-real-tree (an argument added to a registered program's own source) prove that what is introduced
-# after the snapshots is named by them while every table comparison stays green.
+# source-accounting-real-tree (on a copy of the checkout: a new test source with main(), a new row of the
+# test_ioctl_tas case table, a new mode in tas_gate_investigation, a program classified Diagnostic, and a --help
+# alternative added to a registered program, which must stay without finding)
+# prove that what is introduced after the snapshots is named by them while every table comparison stays green.
 #
 # -RegistryPath checks another file (fixture runs).  Without it, the registry under tests/ is checked and then mutated in
 # memory into one fixture per defect class; each fixture must fail exactly its own check with a diagnostic that names the
@@ -374,6 +376,14 @@ function Get-AvbCanonicalRunnerKey([string]$Program, [object[]]$Arguments) {
 #   repository root).  Comments account for nothing.  A file reached from nothing is a finding that names it and its kind
 #   (C/C++ source with main(), C/C++ source without main(), header, script, makefile, other file); a build input of a
 #   registered executable that does not exist is a finding naming the program.
+#   Two registry records account for a file no build or run definition names (#486 E1, Q 2026-12-14), each checked here
+#   and each only for a file not reached otherwise (no double record of one relation): a supportingFiles entry of a
+#   registered program (a makefile or helper script that names one of the program's own leaves - a build input, its
+#   script or its artifact file name), and a kind:source record - a build input of an external consumer (a
+#   <ClCompile|ClInclude|None Include="..."> item of that file; ClCompile must not be ExcludedFromBuild, and a None item
+#   accounts for no build input), a documentation file, or a historical file whose role the reason names.  A source of
+#   role test names a test the executor cannot start (no .exe or .ps1 program); it is listed as an OPEN-TEST line: an
+#   open test registration of AC-08, never a pass of it.
 # program-modes: every argument a registered program makes directly selectable must be one of the arguments of one of its
 #   registered invocations.  Executables: the C/C++ files reached through #include from its own build inputs, scanned for
 #   the comparisons main() selects with (strcmp, strncmp, _stricmp, _strnicmp, wcscmp, _wcsicmp, _wcsnicmp and their
@@ -387,6 +397,22 @@ function Get-AvbCanonicalRunnerKey([string]$Program, [object[]]$Arguments) {
 #   recognized).  Further argument forms are listed as ARGFORM lines and not judged, because the registry has no record
 #   for them yet (#486 AC-16/17): a numeric conversion of an argv element (positional value), a script parameter that takes
 #   a free value, and an environment variable read with getenv / GetEnvironmentVariable.
+#   Not judged, each listed as a NOT-JUDGED line with its reason (#486 E2-E5, Q 2026-12-14): a parameter - an argument
+#   that takes a free value (duration, interval, adapter, register address or data) is an open AC-16/17 parameter, for
+#   which no invented value is registered; a help word (--help, -h, /?, ...; with the case sensitivity of its
+#   comparison), which prints the command-line help - only the help word itself: another alternative of the same
+#   comparison and another row of the same case table stay judged, so a help word conceals no test mode;
+#   the argument of a default branch (argc < 2 || ...) of a program registered without arguments, because that call runs
+#   it already; the -Configuration parameter of a script (build configuration of the run); and a script [switch] that is
+#   unused, or whose every use is an if condition with only output commands in its branches (no exit, throw, return,
+#   mutating member or variable read afterwards).  A free script parameter compared with -eq / -ieq / -ceq against a
+#   string makes that string a selectable value (except its default value), which must be registered as
+#   -Name value.  A selector value of a free argument (--case TC-...) is a selector value as above, never a parameter.
+#   A Diagnostic classification accounts for no argument (#486 E3, Q 2026-12-14: blanket exemption rejected): an option of
+#   a diagnostic program that is no test variant is accounted for by a diagnosticOptions record of that program in the
+#   registry, matched like an invocation argument.  A record whose argument no comparison of the program's source
+#   selects is a finding (no stale record), and so is a record whose argument a registered invocation has as well (one
+#   record per argument).
 function Read-AvbTextFile([string]$Path) {
     $head = New-Object byte[] 8000; $fsx = [System.IO.File]::OpenRead($Path)
     try { $n = $fsx.Read($head, 0, $head.Length) } finally { $fsx.Dispose() }
@@ -423,6 +449,7 @@ $script:PathTokenRx = [regex]'[\w.\-]+(?:[\\/]+[\w.\-]+)*\.[A-Za-z0-9]{1,8}'
 $script:CmpRx = [regex]'\b(_?str(?:n)?i?cmpi?|_?wcs(?:n)?i?cmp|lstrcmpi?[AW]?)\s*\('
 $script:MainRx = [regex]'(?m)^[ \t]*(?:(?:static|extern)\s+)?(?:int|void|INT|DWORD)\s+(?:__cdecl\s+|WINAPI\s+|APIENTRY\s+)?(?:main|wmain|_tmain|WinMain|wWinMain|_tWinMain)\s*\('
 $script:SourceCache = @{}
+$script:HelpArgs = @('--help', '-help', '-h', '/h', '/?', '-?', 'help', '/help', '--usage')
 # The C text without comments, every line kept (string and character literals unchanged).
 function Remove-AvbCComments([string]$Text) {
     return $script:CStripRx.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator]{ param($m)
@@ -487,7 +514,7 @@ function Get-AvbCAnalysis([string]$Path, [string]$Text) {
         else { $groups.Add(@{ Calls = @($cl) }) }
     }
     foreach ($g in $groups) {
-        $g.Need = 0; $g.Next = $false
+        $g.Need = 0; $g.Next = $false; $g.Default = $false
         if (-not @($g.Calls | Where-Object { $_.A.Contains('argv') -or $_.B.Contains('argv') }).Count) { continue }   # only an argv comparison uses them
         $first = $g.Calls[0]; $last = $g.Calls[-1]
         $ls = $s.LastIndexOf("`n", [Math]::Max(0, $first.Index - 1)) + 1
@@ -497,6 +524,9 @@ function Get-AvbCAnalysis([string]$Path, [string]$Text) {
         $need = 0
         foreach ($m in [regex]::Matches($win, '\bargc\s*(==|>=|>)\s*(\d+)')) { $n = [int]$m.Groups[2].Value + $(if ($m.Groups[1].Value -eq '>') { 1 } else { 0 }); if ($n -gt $need) { $need = $n } }
         $g.Need = $need
+        # the branch the program takes without any argument as well (if (argc < 2 || strcmp(argv[1], "all") == 0)): the
+        # registered call without arguments starts it (#486 E4: registering the name again would reinterpret nothing)
+        $g.Default = $s.Substring($ls, $first.Index - $ls) -match '\bargc\s*(?:<\s*2|<=\s*1|==\s*1)\s*\|\|\s*\(*\s*$'
         $g.Window = $win; $g.Body = $body
         $g.Next = ($win -match '\b\w+\s*\+\s*1\s*<\s*argc\b|\bargc\s*>\s*\w+\s*\+\s*1\b') -or ($body -match '\bargv\s*\[\s*\+\+\s*\w+\s*\]|\bargv\s*\[\s*\w+\s*\+\s*1\s*\]')
     }
@@ -568,7 +598,7 @@ function Get-AvbFileRefs([string]$Path, [string]$Text) {
     $c = $script:RefCache[$Path]
     if ($c -and [object]::ReferenceEquals($c.Text, $Text)) { return $c }
     $kind = Get-AvbFileKind $Path
-    $r = @{ Text = $Text; Includes = @(); DotSourced = @(); MakeSources = @(); Mentions = @(); Params = @() }
+    $r = @{ Text = $Text; Includes = @(); DotSourced = @(); MakeSources = @(); Mentions = @(); Params = @(); Compares = @(); SwitchUse = @{} }
     $raw = New-Object System.Collections.Generic.List[string]
     if ($kind -eq 'code') {
         $a = Get-AvbCAnalysis $Path $Text; $r.Includes = $a.Includes
@@ -596,7 +626,76 @@ function Get-AvbFileRefs([string]$Path, [string]$Text) {
         foreach ($m in $script:PathTokenRx.Matches(($sbp.ToString() -replace '\$\{[^}\n]*\}|\$\([^)\n]*\)|\$[\w:]+', '|'))) { $raw.Add($m.Value) }
         $r.Params = @(foreach ($prm in @(if ($ast.ParamBlock) { $ast.ParamBlock.Parameters })) {
             @{ Name = [string]$prm.Name.VariablePath.UserPath; Switch = ($prm.StaticType -eq [System.Management.Automation.SwitchParameter]); Line = $prm.Extent.StartLineNumber
-               Set = @($prm.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | ForEach-Object { $_.PositionalArguments } | ForEach-Object { [string]$_.Value }) } })
+               Set = @($prm.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | ForEach-Object { $_.PositionalArguments } | ForEach-Object { [string]$_.Value })
+               Default = $(if ($prm.DefaultValue -is [System.Management.Automation.Language.StringConstantExpressionAst]) { [string]$prm.DefaultValue.Value } else { $null }) } })
+        # a parameter compared with a string: $P -eq 'v' / -ieq / -ceq, either operand order (#486: TEST-SCRIPTS-CONSOLIDATE-001
+        # selects TC-SCRIPTS-nnn so); @{ Var; Value; Sensitive; Line }
+        $kIeq = [System.Management.Automation.Language.TokenKind]::Ieq; $kCeq = [System.Management.Automation.Language.TokenKind]::Ceq
+        $cmp = New-Object System.Collections.Generic.List[object]
+        for ($i = 1; $i -lt $tok.Count - 1; $i++) {
+            $op = $tok[$i]; if ($op.Kind -ne $kIeq -and $op.Kind -ne $kCeq) { continue }
+            $l = $tok[$i - 1]; $rt = $tok[$i + 1]; $var = $null; $str = $null
+            if ($l -is [System.Management.Automation.Language.VariableToken] -and $rt -is [System.Management.Automation.Language.StringToken] -and $rt -isnot [System.Management.Automation.Language.StringExpandableToken]) { $var = $l; $str = $rt }
+            elseif ($rt -is [System.Management.Automation.Language.VariableToken] -and $l -is [System.Management.Automation.Language.StringToken] -and $l -isnot [System.Management.Automation.Language.StringExpandableToken]) { $var = $rt; $str = $l }
+            elseif ($l -is [System.Management.Automation.Language.VariableToken] -and $rt -is [System.Management.Automation.Language.StringExpandableToken] -and -not $rt.NestedTokens) { $var = $l; $str = $rt }
+            if ($null -eq $var) { continue }
+            $cmp.Add(@{ Var = [string]$var.Name; Value = [string]$str.Value; Sensitive = ($op.Kind -eq $kCeq); Line = $op.Extent.StartLineNumber })
+        }
+        $r.Compares = $cmp.ToArray()
+        # what each switch does (#486 E5): 'output' when every use is the condition of an if statement all of whose branches
+        # only write output (Write-*, Out-*, Format-*, Select-/Sort-/Where-/ForEach-Object; no assignment, call of a method,
+        # exit, throw, return, break or continue, no call of another command, no state-changing method such as Add / Remove /
+        # Set* / Write*, and assignments only to plain variables read nowhere outside that if statement); 'unused' when
+        # nothing reads it (neither $Name nor $PSBoundParameters); 'effect' otherwise
+        $r.SwitchUse = @{}
+        $sw = @($r.Params | Where-Object { $_.Switch } | ForEach-Object { $_.Name })
+        if ($sw.Count) {
+            $pb = $ast.ParamBlock
+            $vars = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) | Where-Object { -not ($pb -and $_.Extent.StartOffset -ge $pb.Extent.StartOffset -and $_.Extent.EndOffset -le $pb.Extent.EndOffset) })
+            $bound = $Text -match 'PSBoundParameters|BoundParameters'
+            $outCmd = '^(Write-(Host|Verbose|Output|Information|Debug)|Out-(Host|String|Default|Null)|Format-\w+|(Select|Sort|Where|ForEach|Group|Measure)-Object)$'
+            $mutMember = '^(Add|AddRange|Remove|RemoveAt|RemoveAll|Clear|Insert|Push|Pop|Enqueue|Dequeue|Set\w*|Delete|Kill|Start|Stop|Write\w*|Append\w*|Dispose|Close)$'
+            foreach ($n in $sw) {
+                $uses = @($vars | Where-Object { $_.VariablePath.UserPath -ieq $n })
+                if ($uses.Count -eq 0) { $r.SwitchUse[$n] = $(if ($bound) { 'effect' } else { 'unused' }); continue }
+                $kind_ = 'output'
+                foreach ($u in $uses) {
+                    $ifs = $null; $x = $u.Parent
+                    while ($x) {
+                        if ($x -is [System.Management.Automation.Language.IfStatementAst] -and @($x.Clauses | Where-Object { $u.Extent.StartOffset -ge $_.Item1.Extent.StartOffset -and $u.Extent.EndOffset -le $_.Item1.Extent.EndOffset }).Count) { $ifs = $x; break }
+                        $x = $x.Parent
+                    }
+                    if ($null -eq $ifs) { $kind_ = 'effect'; break }
+                    $bodies = @(@($ifs.Clauses | ForEach-Object { $_.Item2 }) + @($ifs.ElseClause) | Where-Object { $_ })
+                    foreach ($bd in $bodies) {
+                        $bad = $false
+                        foreach ($m in $bd.FindAll({ param($q) $q -is [System.Management.Automation.Language.StatementAst] -or $q -is [System.Management.Automation.Language.CommandAst] -or $q -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+                            $bad = $false
+                            if ($m -is [System.Management.Automation.Language.ExitStatementAst] -or $m -is [System.Management.Automation.Language.ThrowStatementAst] -or $m -is [System.Management.Automation.Language.ReturnStatementAst] -or
+                                $m -is [System.Management.Automation.Language.BreakStatementAst] -or $m -is [System.Management.Automation.Language.ContinueStatementAst]) { $bad = $true }
+                            elseif ($m -is [System.Management.Automation.Language.CommandAst]) { $bad = [string]$m.GetCommandName() -notmatch $outCmd }
+                            elseif ($m -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) { $bad = [string]$m.Member.Extent.Text -match $mutMember }
+                            elseif ($m -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+                                # a plain variable no later code reads leaves no state behind: read nowhere after this if
+                                # statement, nor anywhere outside it when the statement can run again (in a loop or function)
+                                $lv = $m.Left; if ($lv -is [System.Management.Automation.Language.ConvertExpressionAst]) { $lv = $lv.Child }
+                                if ($lv -isnot [System.Management.Automation.Language.VariableExpressionAst] -or -not $lv.VariablePath.IsUnqualified) { $bad = $true }
+                                else {
+                                    $again = $false; $y = $ifs.Parent
+                                    while ($y) { if ($y -is [System.Management.Automation.Language.LoopStatementAst] -or $y -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $again = $true; break }; $y = $y.Parent }
+                                    $vn = $lv.VariablePath.UserPath
+                                    $bad = @($vars | Where-Object { $_.VariablePath.UserPath -ieq $vn -and ($_.Extent.StartOffset -gt $ifs.Extent.EndOffset -or ($again -and $_.Extent.EndOffset -lt $ifs.Extent.StartOffset)) }).Count -gt 0
+                                }
+                            }
+                            if ($bad) { break }
+                        }
+                        if ($bad) { $kind_ = 'effect'; break }
+                    }
+                    if ($kind_ -ne 'output') { break }
+                }
+                $r.SwitchUse[$n] = $kind_
+            }
+        }
     } elseif ($kind -eq 'makefile') {
         $mt = ($Text -split "`r?`n" | ForEach-Object { $_ -replace '#.*$', '' }) -join "`n"
         $macros = @{}; foreach ($m in [regex]::Matches($mt, '(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(.*?)[ \t\r]*$')) { $macros[$m.Groups[1].Value] = $m.Groups[2].Value }
@@ -622,10 +721,10 @@ function Find-AvbTreeFile($Idx, [string[]]$Bases, [string]$Name) {
 $script:FileState = $null; $script:EdgeState = $null; $script:ModeCache = @{}
 function Get-AvbSourceAccounting($R, $Files) {
     $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]
-    $cons = New-Object System.Collections.Generic.List[string]
+    $cons = New-Object System.Collections.Generic.List[string]; $openTests = New-Object System.Collections.Generic.List[string]
     $fs = $script:FileState
     if (-not ($fs -and [object]::ReferenceEquals($fs.Files, $Files) -and $fs.Count -eq $Files.Count)) {
-        $fs = @{ Files = $Files; Count = $Files.Count; Idx = @{}; Leaves = @{}; Kinds = @{}; Targets = @{} }   # case-insensitive, as the file system
+        $fs = @{ Files = $Files; Count = $Files.Count; Idx = @{}; Leaves = @{}; Kinds = @{}; Targets = @{}; Outside = @{} }   # case-insensitive, as the file system
         foreach ($k in $Files.Keys) { $fs.Idx[$k] = $k; $fs.Leaves[(Get-AvbLeaf $k)] = $true; $fs.Kinds[$k] = Get-AvbFileKind $k }
         $script:FileState = $fs
     }
@@ -633,10 +732,10 @@ function Get-AvbSourceAccounting($R, $Files) {
     $programs = @(Get-P $R 'programs' | Where-Object { $null -ne $_ })
     $incDirs = New-Object System.Collections.Generic.List[string]
     $seeds = New-Object System.Collections.Generic.List[object]   # @(path, program id)
-    $byProg = @{}
+    $byProg = @{}; $progLeaves = @{}
     foreach ($p in $programs) {
-        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind'); $mine = New-Object System.Collections.Generic.List[string]; $byProg[$pid_] = $mine
-        if ($kind -eq 'script') { $sp = Resolve-AvbTreePath '' ([string](Get-P $p 'script')); if ($sp -and $idx.ContainsKey($sp)) { $seeds.Add(@($idx[$sp], $pid_)); $mine.Add($idx[$sp]) }; continue }
+        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind'); $mine = New-Object System.Collections.Generic.List[string]; $byProg[$pid_] = $mine; $progLeaves[$pid_] = @()
+        if ($kind -eq 'script') { $sp = Resolve-AvbTreePath '' ([string](Get-P $p 'script')); $progLeaves[$pid_] += @(Get-AvbLeaf ([string](Get-P $p 'script'))); if ($sp -and $idx.ContainsKey($sp)) { $seeds.Add(@($idx[$sp], $pid_)); $mine.Add($idx[$sp]) }; continue }
         if ($kind -ne 'executable') { continue }
         foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) {
             $pr = Get-P $t 'properties'; if ($null -eq $pr) { continue }
@@ -645,16 +744,23 @@ function Get-AvbSourceAccounting($R, $Files) {
             $tkey = "$incl`n$(@($tv.Source) -join '|')`n$(@($tv.ExtraSources) -join '|')`n$(@($tv.Makefile) -join '|')"
             $tr = $fs.Targets[$tkey]
             if ($null -eq $tr) {
-                $tr = @{ Inc = New-Object System.Collections.Generic.List[string]; Found = New-Object System.Collections.Generic.List[string]; Missing = New-Object System.Collections.Generic.List[string] }
+                $tr = @{ Inc = New-Object System.Collections.Generic.List[string]; Found = New-Object System.Collections.Generic.List[string]; Missing = New-Object System.Collections.Generic.List[string]
+                         Outside = New-Object System.Collections.Generic.List[string]; Leaves = New-Object System.Collections.Generic.List[string] }
                 if ($incl) { foreach ($m in [regex]::Matches($incl, '-I\s*(?:"([^"]+)"|(\S+))')) { $d = Resolve-AvbTreePath '' ($m.Groups[1].Value + $m.Groups[2].Value); if ($null -ne $d) { $tr.Inc.Add($d) } } }
                 foreach ($prop in 'Source', 'ExtraSources', 'Makefile') {
                     if ($null -eq $tv[$prop]) { continue }
                     foreach ($one in @($tv[$prop])) {
                         foreach ($v in ([string]$one -split '[,;\s]+')) {
                             if (-not $v) { continue }
+                            $tr.Leaves.Add((Get-AvbLeaf $v))
                             $rp = Resolve-AvbTreePath '' $v
                             if ($rp -and $idx.ContainsKey($rp)) { $tr.Found.Add($idx[$rp]) }
                             elseif (-not $rp -or -not (Test-Path -LiteralPath (Join-Path $root $rp) -PathType Leaf)) { $tr.Missing.Add("$prop '$v' does not exist") }
+                            else {
+                                # a build input outside tests/ (devices/intel_i210_impl.c): no inventory file, but what it
+                                # #includes from tests/ through the target's -I folders is reached (tests/unit/host_shim)
+                                $tr.Outside.Add($rp); if (-not $fs.Outside.ContainsKey($rp)) { $fs.Outside[$rp] = Read-AvbTextFile (Join-Path $root $rp) }
+                            }
                         }
                     }
                 }
@@ -662,6 +768,9 @@ function Get-AvbSourceAccounting($R, $Files) {
             }
             foreach ($d in $tr.Inc) { if (-not $incDirs.Contains($d)) { $incDirs.Add($d) } }
             foreach ($x in $tr.Found) { $seeds.Add(@($x, $pid_)); $mine.Add($x) }
+            foreach ($x in $tr.Outside) { $seeds.Add(@($x, $pid_)) }
+            foreach ($x in $tr.Leaves) { $progLeaves[$pid_] += @($x) }
+            $o = [string](Get-P (Get-P $p 'artifact') 'fileName'); if ($o) { $progLeaves[$pid_] += @($o) }
             foreach ($m in $tr.Missing) { $inv.Add("program '$pid_' build target '$(Get-P $t 'id')': $m") }
         }
     }
@@ -675,6 +784,7 @@ function Get-AvbSourceAccounting($R, $Files) {
     function Get-Edges([string]$Path) {
         if ($edges.ContainsKey($Path)) { return ,$edges[$Path] }
         $out = New-Object System.Collections.Generic.List[object]; $t = $Files[$Path]
+        if ($null -eq $t -and $fs.Outside.ContainsKey($Path)) { $t = $fs.Outside[$Path] }
         if ($null -ne $t) {
             $refs = Get-AvbFileRefs $Path $t; $dir = Get-AvbTreeDir $Path
             $own = [string[]]@($dir, ''); $withInc = [string[]](@($dir, '') + $incBases)
@@ -688,6 +798,44 @@ function Get-AvbSourceAccounting($R, $Files) {
     }
     $reached = @{}; $queue = New-Object System.Collections.Generic.Queue[string]
     foreach ($sd in $seeds) { if (-not $reached.ContainsKey($sd[0])) { $reached[$sd[0]] = "build or run definition of program '$($sd[1])'"; $queue.Enqueue($sd[0]) } }
+    while ($queue.Count -gt 0) { foreach ($e in (Get-Edges $queue.Dequeue())) { if (-not $reached.ContainsKey($e[0])) { $reached[$e[0]] = $e[1]; $queue.Enqueue($e[0]) } } }
+    # Files without a program of their own (#486 E1, Q 2026-12-14).  One relation is recorded once: a supporting file or
+    # source the build and run definitions already reach is a finding.  A supporting file must name one of its program's
+    # build inputs or its output (a makefile building its source, a helper starting its makefile).  A source needs the
+    # checkout file it names; a consumer relation must exist in the consumer project as that item type (ClCompile not
+    # excluded from build; a None item compiles nothing, so it does not carry a build-input).  Recorded files are reached,
+    # with what they include or name.
+    $pending = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $programs) {
+        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
+        foreach ($sf in @(Get-P $p 'supportingFiles' | Where-Object { $null -ne $_ })) {
+            $v = [string](Get-P $sf 'path'); $rp = Resolve-AvbTreePath '' $v
+            if (-not $rp -or -not $idx.ContainsKey($rp)) { $inv.Add("program '$pid_': supporting file '$v' is no file of the checkout below tests/"); continue }
+            $rp = $idx[$rp]
+            if ($reached.ContainsKey($rp)) { $inv.Add("program '$pid_': supporting file '$rp' is already reached ($($reached[$rp])): one relation is recorded once"); continue }
+            $txt = [string]$Files[$rp]; $named = @($progLeaves[$pid_] | Where-Object { $_ -and $txt.IndexOf($_, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
+            if (-not $named.Count) { $inv.Add("program '$pid_': supporting file '$rp' names none of the program's build inputs or its output ($((@($progLeaves[$pid_]) | Sort-Object -Unique) -join ', '))"); continue }
+            $pending.Add(@($rp, "supporting file of program '$pid_' (names $($named[0]))"))
+        }
+        if ($kind -ne 'source') { continue }
+        $v = [string](Get-P $p 'path'); $rp = Resolve-AvbTreePath '' $v
+        if (-not $rp -or -not $idx.ContainsKey($rp)) { $inv.Add("source '$pid_': path '$v' is no file of the checkout below tests/"); continue }
+        $rp = $idx[$rp]
+        if ($reached.ContainsKey($rp)) { $inv.Add("source '$pid_': '$rp' is already reached ($($reached[$rp])): one relation is recorded once"); continue }
+        $role = [string](Get-P $p 'role'); $c = Get-P $p 'consumer'
+        if ($null -ne $c) {
+            $cp = [string](Get-P $c 'path'); $rel = [string](Get-P $c 'relation'); $cfull = Join-Path $root $cp
+            if (-not $cp -or -not (Test-Path -LiteralPath $cfull -PathType Leaf)) { $inv.Add("source '$pid_': consumer '$cp' does not exist"); continue }
+            if (-not $fs.Outside.ContainsKey($cp)) { $fs.Outside[$cp] = [System.IO.File]::ReadAllText($cfull) }
+            $item = [regex]::Match($fs.Outside[$cp], '<' + $rel + '\s+Include="' + [regex]::Escape($rp.Replace('/', '\')) + '"\s*(/>|>([\s\S]*?)</' + $rel + '>)', 'IgnoreCase')
+            if (-not $item.Success) { $inv.Add("source '$pid_': $cp has no <$rel Include=`"$($rp.Replace('/', '\'))`"> item"); continue }
+            if ($rel -eq 'ClCompile' -and $item.Groups[2].Value -match '<ExcludedFromBuild[^>]*>\s*true\s*<') { $inv.Add("source '$pid_': $cp excludes $rp from the build, so it is not compiled"); continue }
+            if ($role -eq 'build-input' -and $rel -eq 'None') { $inv.Add("source '$pid_': a None item of $cp compiles nothing, it is no build-input"); continue }
+        }
+        if ($role -eq 'test') { $openTests.Add("${rp}: $([string](Get-P $p 'reason'))") }
+        $pending.Add(@($rp, "source record '$pid_' ($role$(if ($null -ne $c) { ", $([string](Get-P $c 'relation')) item of $([string](Get-P $c 'path'))" }))"))
+    }
+    foreach ($x in $pending) { if (-not $reached.ContainsKey($x[0])) { $reached[$x[0]] = $x[1]; $queue.Enqueue($x[0]) } }
     while ($queue.Count -gt 0) { foreach ($e in (Get-Edges $queue.Dequeue())) { if (-not $reached.ContainsKey($e[0])) { $reached[$e[0]] = $e[1]; $queue.Enqueue($e[0]) } } }
     foreach ($k in $Files.Keys) {
         if ($reached.ContainsKey($k)) { if ([System.IO.Path]::GetExtension($k) -in '.h', '.hpp', '.inl') { $cons.Add("$k <- $($reached[$k])") }; continue }
@@ -721,11 +869,25 @@ function Get-AvbSourceAccounting($R, $Files) {
             $found = [ordered]@{}; $pinfo = New-Object System.Collections.Generic.List[string]; $unrec = New-Object System.Collections.Generic.List[string]
             if ($kind -eq 'script') {
                 foreach ($sp in $pf) {
-                    foreach ($prm in (Get-AvbFileRefs $sp ([string]$Files[$sp])).Params) {
+                    $sr = Get-AvbFileRefs $sp ([string]$Files[$sp])
+                    foreach ($prm in $sr.Params) {
                         $n = $prm.Name; $where = "${sp}:$($prm.Line)"
-                        if ($prm.Switch) { $found["-$n"] = @{ Kind = 'switch'; Alternatives = @("-$n"); Where = $where; Insensitive = $true; Prefix = $false } }
+                        if ($n -ieq 'Configuration') { $pinfo.Add("${pid_}: script parameter -$n is the build configuration of the run (run context AVB_DRIVER_BUILD, ADR #552), no test variant ($where)"); continue }
+                        if ($prm.Switch) {
+                            $use = $sr.SwitchUse[$n]
+                            if ($use -eq 'output') { $pinfo.Add("${pid_}: switch -$n only selects output, no test variant (#486 E5) ($where)"); continue }
+                            if ($use -eq 'unused') { $pinfo.Add("${pid_}: switch -$n is read nowhere, no test variant ($where)"); continue }
+                            $found["-$n"] = @{ Kind = 'switch'; Alternatives = @("-$n"); Where = $where; Insensitive = $true; Prefix = $false }
+                        }
                         elseif (@($prm.Set).Count) { foreach ($x in $prm.Set) { $found["-$n $x"] = @{ Kind = "value of -$n"; Alternatives = @($x); Where = $where; Insensitive = $true; Prefix = $false } } }
-                        else { $pinfo.Add("${pid_}: script parameter -$n takes a free value ($where)") }
+                        else {
+                            $vals = @($sr.Compares | Where-Object { $_.Var -ieq $n })
+                            if (-not $vals.Count) { $pinfo.Add("${pid_}: script parameter -$n takes a free value ($where): open AC-16/17 parameter"); continue }
+                            foreach ($c in $vals) {
+                                if ($null -ne $prm.Default -and $c.Value -ieq $prm.Default) { continue }   # the default: the call without -Name selects it
+                                if (-not $found.Contains("-$n $($c.Value)")) { $found["-$n $($c.Value)"] = @{ Kind = "value of -$n"; Alternatives = @($c.Value); Where = "${sp}:$($c.Line)"; Insensitive = (-not $c.Sensitive); Prefix = $false } }
+                            }
+                        }
                     }
                 }
             } else {
@@ -733,11 +895,11 @@ function Get-AvbSourceAccounting($R, $Files) {
                 $cli = $false
                 foreach ($f in $prog.Files) { foreach ($k in $f.A.Defines.Keys) { $prog.Defines[$k] = $f.A.Defines[$k] }; $prog.Selectors += $f.A.Selectors; if ($f.A.MainArgs) { $cli = $true } }   # main() without parameters selects nothing
                 foreach ($f in $prog.Files) {
-                    foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line))") }
-                    foreach ($n in $f.A.Env) { $pinfo.Add("${pid_}: environment variable $($n.Name) ($($f.Path):$($n.Line))") }
+                    foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }
+                    foreach ($n in $f.A.Env) { $pinfo.Add("${pid_}: environment variable $($n.Name) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }
                     if (-not $cli) { continue }
                     foreach ($g in $f.A.Groups) {
-                        $alts = @(); $gk = $null; $gIns = $false; $gPre = $false; $line = $g.Calls[0].Line; $form = 'literal'
+                        $alts = @(); $helpVals = @(); $gk = $null; $gIns = $false; $gPre = $false; $line = $g.Calls[0].Line; $form = 'literal'
                         foreach ($cl in $g.Calls) {
                             $oa = Get-AvbCOperand $cl.A $prog; $ob = Get-AvbCOperand $cl.B $prog
                             $sel = $null; $val = $null
@@ -745,12 +907,26 @@ function Get-AvbSourceAccounting($R, $Files) {
                             if ($null -eq $sel -or $val.Kind -in 'argv', 'selector') { continue }
                             if ($val.Kind -ne 'tokens') { $unrec.Add("program '$pid_': comparison of an argument with '$($val.Form)' not recognized ($($f.Path):$($cl.Line))"); continue }
                             $form = $val.Form; $alts += $val.Values; $gIns = $gIns -or $cl.Insensitive; $gPre = $gPre -or $cl.Prefix
+                            # a help word with the case sensitivity of this comparison (strcmp "-H" is no -h)
+                            $helpVals += @($val.Values | Where-Object { if ($cl.Insensitive) { $_ -in $script:HelpArgs } else { $_ -cin $script:HelpArgs } })
                             $gk = if ($sel.Kind -eq 'selector') { 'selector value' }
                                   elseif ($g.Next -or ($null -ne $sel.Index -and $g.Need -gt $sel.Index + 1)) { 'parameter' } else { 'mode' }
                         }
                         if (-not $alts.Count) { continue }
+                        $altText = (@($alts) | ForEach-Object { "'$_'" }) -join ', '
+                        # Only the help words themselves are CLI functions (#486 E5); every other alternative of the same
+                        # comparison and every other row of the same case table stays judged (Q 2026-12-14: help
+                        # recognition must not conceal a genuine test mode).
+                        $helpAlts = @($alts | Where-Object { $helpVals -ccontains $_ })
+                        if ($helpAlts.Count) {
+                            $pinfo.Add("${pid_}: $((@($helpAlts) | ForEach-Object { "'$_'" }) -join ', ') ($($f.Path):$line) prints the command-line help, no test variant (#486 E5)")
+                            $alts = @($alts | Where-Object { $helpVals -cnotcontains $_ })
+                            if (-not $alts.Count) { continue }
+                            $altText = (@($alts) | ForEach-Object { "'$_'" }) -join ', '
+                        }
+                        if ($gk -eq 'parameter') { $pinfo.Add("${pid_}: parameter $altText ($($f.Path):$line) takes a value: open AC-16/17 parameter (#486 E2; no invented value is registered)"); continue }
                         if ($form -like 'case table*') { foreach ($x in $alts) { if (-not $found.Contains($x)) { $found[$x] = @{ Kind = $gk; Alternatives = @($x); Where = "$($f.Path):$line, $form"; Insensitive = $gIns; Prefix = $gPre } } } }
-                        elseif (-not $found.Contains($alts[0])) { $found[$alts[0]] = @{ Kind = $gk; Alternatives = $alts; Where = "$($f.Path):$line"; Insensitive = $gIns; Prefix = $gPre } }
+                        elseif (-not $found.Contains($alts[0])) { $found[$alts[0]] = @{ Kind = $gk; Alternatives = $alts; Where = "$($f.Path):$line"; Insensitive = $gIns; Prefix = $gPre; Default = $g.Default } }
                     }
                 }
             }
@@ -759,19 +935,35 @@ function Get-AvbSourceAccounting($R, $Files) {
         }
         foreach ($m in $mc.Info) { $info.Add($m) }
         foreach ($m in $mc.Unrecognized) { $modes.Add($m) }
+        $invs = @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })
+        $invArgs = @(foreach ($v in $invs) { foreach ($x in @(Get-P $v 'arguments')) { if ($null -ne $x) { [string]$x } } })
+        # options of a diagnostic program that are no test variant: diagnosticOptions records of the registry (#486 E3)
+        $dOpts = @(foreach ($d in @(Get-P $p 'diagnosticOptions')) { if ($null -ne $d) { [string](Get-P $d 'argument') } })
+        foreach ($d in $dOpts) {
+            if ($invArgs -ccontains $d) { $modes.Add("program '$pid_': diagnostic option '$d' is also an argument of a registered invocation (one record per argument)") }
+            $sel = $false
+            foreach ($key in $mc.Found.Keys) {
+                $e = $mc.Found[$key]; $cmpT = if ($e.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+                foreach ($alt in $e.Alternatives) { if (($e.Prefix -and $d.StartsWith($alt, $cmpT)) -or ((-not $e.Prefix) -and $d.Equals($alt, $cmpT))) { $sel = $true; break } }
+                if ($sel) { break }
+            }
+            if (-not $sel) { $modes.Add("program '$pid_': diagnostic option '$d' is selected by no comparison in the program's source (a stale record)") }
+        }
         if ($mc.Found.Count -eq 0) { continue }
-        $args_ = @(foreach ($v in @(Get-P $p 'invocations')) { foreach ($x in @(Get-P $v 'arguments')) { if ($null -ne $x) { [string]$x } } })
+        $args_ = @($invArgs + $dOpts)
+        $noArgCall = @($invs | Where-Object { @(Get-P $_ 'arguments' | Where-Object { $null -ne $_ }).Count -eq 0 }).Count -gt 0
         foreach ($key in $mc.Found.Keys) {
             $e = $mc.Found[$key]; $hit = $false
+            if ($e['Default'] -and $noArgCall) { $info.Add("${pid_}: $($e.Kind) '$key' ($($e.Where)) is also taken without any argument (argc < 2): started by the registered call without arguments (#486 E4)"); continue }
             $cmpT = if ($e.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
             foreach ($alt in $e.Alternatives) { foreach ($x in $args_) { if (($e.Prefix -and $x.StartsWith($alt, $cmpT)) -or ((-not $e.Prefix) -and $x.Equals($alt, $cmpT))) { $hit = $true; break } }; if ($hit) { break } }
             if (-not $hit) {
                 $alt = if (@($e.Alternatives).Count -gt 1) { " (alternatives $((@($e.Alternatives) | ForEach-Object { "'$_'" }) -join ', '))" } else { '' }
-                $modes.Add("program '$pid_': $($e.Kind) '$key'$alt ($($e.Where)) is selectable but no registered invocation has it")
+                $modes.Add("program '$pid_': $($e.Kind) '$key'$alt ($($e.Where)) is selectable but no registered invocation or diagnostic option has it")
             }
         }
     }
-    return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object) }
+    return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object) }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1086,9 +1278,11 @@ Write-Check 'entry-point-parameters-preserved' $ifd
 if ($selfCheck -and $script:failed -eq 0) {
     $fixtures = @(
         @{ Name = 'missing-variant'; Expect = @('invocations-complete'); Mutate = {
-            param($r)   # drop the last invocation of the first program with more than one hardware-suite variant
-            $p = @($r.programs | Where-Object { @($_.invocations | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -like 'Hardware*' }).Count -gt 0 }).Count -gt 1 })[0]
-            $gone = $p.invocations[-1]; $p.invocations = @($p.invocations | Select-Object -First ($p.invocations.Count - 1)); return [string]$gone.runnerKey } },
+            param($r)   # drop the last runner-table variant of the first program with more than one hardware-suite variant in the
+                        # runner tables (an invocation added after the snapshot, #486 Inc 2, is in no table: dropping it is no gap)
+            $inTables = { param($v) $B.Keys.Contains([string]$v.runnerKey) -and @($v.suiteMemberships | Where-Object { $_.suiteId -like 'Hardware*' }).Count -gt 0 }
+            $p = @($r.programs | Where-Object { $pp = $_; @(@($pp.invocations) | Where-Object { & $inTables $_ }).Count -gt 1 })[0]
+            $gone = @(@($p.invocations) | Where-Object { & $inTables $_ })[-1]; $p.invocations = @($p.invocations | Where-Object { -not [object]::ReferenceEquals($_, $gone) }); return [string]$gone.runnerKey } },
         @{ Name = 'argument-boundaries'; Expect = @('invocation-arguments'); Mutate = {
             param($r)   # join the first invocation that has two or more arguments into one argument
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.arguments).Count -ge 2 })[0]
@@ -1126,6 +1320,11 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'second-catalogue'; Expect = @('registry-schema'); Mutate = {
             param($r)   # a parallel top-level collection beside programs[]
             $r | Add-Member -NotePropertyName dispatchPathPolicy -NotePropertyValue ([pscustomobject]@{ dispatchScripts = @('tools/test/Run-Tests.ps1') }); return 'dispatchPathPolicy' } },
+        @{ Name = 'diagnostic-options-on-a-test-program'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # #486 E3 (Q 2026-12-14): an option record accounts only for an option of a program classified Diagnostic
+            $p = @($r.programs | Where-Object { $_.kind -eq 'executable' -and $null -ne $_.artifact -and ($null -eq $_.artifact.PSObject.Properties['classification'] -or $null -eq $_.artifact.classification) })[0]
+            $p | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz'; usage = 'x --zz'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "program '$($p.id)': diagnosticOptions need an artifact classified Diagnostic" } },
         @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
             param($r)   # an effective build parameter of the first build target with include paths changes
             $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
@@ -1228,7 +1427,8 @@ $mainAccounting = Get-AvbSourceAccounting $R $script:CheckoutFiles
 Write-Check 'source-inventory' @($mainAccounting.Inventory)
 Write-Check 'program-modes' @($mainAccounting.Modes)
 foreach ($d in @($mainAccounting.Consumers)) { Write-Host "  CONSUMER $d" }
-foreach ($d in @($mainAccounting.Info)) { Write-Host "  ARGFORM $d (not judged: no registry record for it yet, #486 AC-16/17)" }
+foreach ($d in @($mainAccounting.Info)) { Write-Host "  NOT-JUDGED $d" }
+foreach ($d in @($mainAccounting.OpenTests)) { Write-Host "  OPEN-TEST $d" }
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Source accounting fixtures (#486 AC-08/09): a synthetic registry and checkout in which every parser form, reach rule and
@@ -1306,13 +1506,61 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         @{ Name = 'build-input-missing'; Expect = @('source-inventory'); Mutate = { param($r, $f) $r.programs[0].build.targets[0].properties.Source = 'tests/fx/zz_missing.c'; "program 'fx_app' build target 'fx_app': Source 'tests/fx/zz_missing.c' does not exist" } },
         # a newly introduced, directly selectable argument in each parser form; none is in any runner snapshot
         @{ Name = 'new-option'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-new") == 0) { }'; "program 'fx_app': mode '--zz-new'" } },
-        @{ Name = 'new-option-taking-a-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { i++; }'; "program 'fx_app': parameter '--zz-count'" } },
+        # a free value (count, duration, address) is an open AC-16/17 parameter, listed and not judged (#486 E2)
+        @{ Name = 'new-option-taking-a-value'; Expect = @(); Info = "parameter '--zz-count'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { i++; }'; '--zz-count' } },
+        # the command-line help is no test variant (#486 E5): the negative probe of the mode rule
+        @{ Name = 'help-option'; Expect = @(); Info = "'--help', '-h', '/?'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "/?") == 0) { return 0; }'; '--help' } },
+        # a help word conceals no other alternative of its comparison and no other row of its case table (#486 E5, Q
+        # 2026-12-14: help recognition must not hide a genuine test mode)
+        @{ Name = 'help-word-beside-a-mode'; Expect = @('program-modes'); Info = "'--help'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-run") == 0 || strcmp(argv[i], "--help") == 0) { }'; "program 'fx_app': mode '--zz-run'" } },
+        @{ Name = 'help-row-in-a-case-table'; Expect = @('program-modes'); Info = "'help'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/fx_cases.h' '    { "--table-a", 1 },' "    { `"--table-a`", 1 },`n    { `"help`", 0 },`n    { `"--table-zz`", 2 },"; "program 'fx_app': mode '--table-zz'" } },
+        # a help word is matched with the case sensitivity of its comparison: strcmp with "-H" is no -h
+        @{ Name = 'help-word-other-case'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "-H") == 0) { }'; "program 'fx_app': mode '-H'" } },
+        # a branch also taken without arguments (argc < 2 || "all") is started by the registered call without arguments (#486 E4)
+        @{ Name = 'default-branch'; Expect = @(); Info = "mode 'zz-all'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc < 2 || strcmp(argv[1], `"zz-all`") == 0) { }`n    return 0;"; 'zz-all' } },
+        @{ Name = 'default-branch-without-call-without-arguments'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc < 2 || strcmp(argv[1], `"zz-all`") == 0) { }`n    return 0;"
+            $r.programs[0].invocations = @($r.programs[0].invocations | Select-Object -Skip 1); "program 'fx_app': mode 'zz-all'" } },
+        # #486 E3 (Q 2026-12-14, blanket exemption rejected): the Diagnostic classification accounts for no argument; a mode
+        # added to a diagnostic program is a finding until an invocation or a diagnosticOptions record of the registry names it
+        @{ Name = 'diagnostic-program-option'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-diag") == 0) { }'
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force; $r.programs[0].invocations = @(); "program 'fx_app': mode '--zz-diag' (tests/fx/app.c:" } },
+        @{ Name = 'new-diagnostic-program-option'; Expect = @('program-modes'); Mutate = { param($r, $f)   # a new program classified Diagnostic is no way around AC-08
+            $f['tests/fx/diag.c'] = "#include <string.h>`nint main(int argc, char *argv[]) { if (argc == 2 && strcmp(argv[1], `"--zz-new-mode`") == 0) { return 1; } return 0; }`n"
+            $r.programs += [pscustomobject]@{ id = 'fx_diag'; kind = 'executable'; artifact = [pscustomobject]@{ id = 'fx_diag'; fileName = 'fx_diag.exe'; buildTargetId = 'fx_diag'; classification = 'Diagnostic: fixture' }
+                build = [pscustomobject]@{ targets = @([pscustomobject]@{ id = 'fx_diag'; properties = [pscustomobject]@{ Name = 'fx_diag'; Type = 'cl'; Source = 'tests/fx/diag.c'; Includes = '-I include' } }) }; invocations = @() }
+            "program 'fx_diag': mode '--zz-new-mode' (tests/fx/diag.c:" } },
+        @{ Name = 'diagnostic-option-recorded'; Expect = @(); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-diag") == 0) { }'
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
+            $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz-diag'; usage = 'fx_app --zz-diag'; reason = 'fixture: prints'; traceability = [pscustomobject]@{ issueRefs = @() } }); 'no finding' } },
+        @{ Name = 'diagnostic-option-record-names-nothing'; Expect = @('program-modes'); Mutate = { param($r, $f)
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
+            $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz-gone'; usage = 'fx_app --zz-gone'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            "program 'fx_app': diagnostic option '--zz-gone' is selected by no comparison in the program's source" } },
+        @{ Name = 'diagnostic-option-also-an-invocation'; Expect = @('program-modes'); Mutate = { param($r, $f)
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
+            $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--flag'; usage = 'fx_app --flag'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            "program 'fx_app': diagnostic option '--flag' is also an argument of a registered invocation" } },
+        @{ Name = 'diagnostic-classification-with-invocations'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-diag") == 0) { }'
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force; "program 'fx_app': mode '--zz-diag'" } },
         @{ Name = 'new-subcommand'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 2 && _stricmp(argv[1], `"zz-sub`") == 0) { }`n    return 0;"; "program 'fx_app': mode 'zz-sub'" } },
         @{ Name = 'new-selector-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (selected && strncmp(selected, `"TC-FX-ZZ`", 8) == 0) { }`n    return 0;"; "program 'fx_app': selector value 'TC-FX-ZZ'" } },
         @{ Name = 'new-constant'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 3 && strcmp(argv[1], `"--id`") == 0 && strcmp(argv[2], FX_ZZ) == 0) { }`n    return 0;"
             Edit-FxText $f 'tests/fx/app.c' '#define FX_ID "TC-FX-002"' "#define FX_ID `"TC-FX-002`"`r`n#define FX_ZZ `"TC-FX-ZZC`""; "program 'fx_app': mode 'TC-FX-ZZC'" } },
         @{ Name = 'new-case-table-row'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/fx_cases.h' '    { "--table-a", 1 },' "    { `"--table-a`", 1 },`n    { `"--table-zz`", 2 },"; "program 'fx_app': mode '--table-zz'" } },
-        @{ Name = 'new-script-switch'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' 'param([switch]$Deep,' 'param([switch]$Deep, [switch]$ZzNew,'; "switch '-ZzNew'" } },
+        @{ Name = 'new-script-switch'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' 'param([switch]$Deep,' 'param([switch]$Deep, [switch]$ZzNew,'; $f['tests/fx/Test-Fx.ps1'] += "`nif (`$ZzNew) { exit 3 }`n"; "switch '-ZzNew'" } },
+        @{ Name = 'script-output-switch'; Expect = @(); Info = 'switch -ZzLoud only selects output'; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' 'param([switch]$Deep,' 'param([switch]$Deep, [switch]$ZzLoud,'; $f['tests/fx/Test-Fx.ps1'] += "`nif (`$ZzLoud -and `$data) { Write-Host `$data } else { Write-Verbose 'quiet' }`n"; '-ZzLoud' } },
+        @{ Name = 'script-switch-unused'; Expect = @(); Info = 'switch -ZzIdle is read nowhere'; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' 'param([switch]$Deep,' 'param([switch]$Deep, [switch]$ZzIdle,'; '-ZzIdle' } },
+        @{ Name = 'script-compared-value'; Expect = @('program-modes'); Mutate = { param($r, $f) $f['tests/fx/Test-Fx.ps1'] += "`nif (`$Free -eq 'TC-ZZ-001') { exit 4 }`n"; "value of -Free '-Free TC-ZZ-001'" } },
+        @{ Name = 'script-compared-default-value'; Expect = @(); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' '[string]$Free)' "[string]`$Free = 'All')"; $f['tests/fx/Test-Fx.ps1'] += "`nif (`$Free -eq 'All') { exit 4 }`n"; 'All' } },
+        # files without a program of their own (#486 E1)
+        @{ Name = 'supporting-file'; Expect = @(); Mutate = { param($r, $f) $f['tests/fx/zz.mak'] = "SOURCES = app.c`n"; $r.programs[0] | Add-Member -NotePropertyName supportingFiles -NotePropertyValue @([pscustomobject]@{ path = 'tests/fx/zz.mak'; reason = 'fixture' }); 'zz.mak' } },
+        @{ Name = 'supporting-file-names-nothing-of-its-program'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz.mak'] = "SOURCES = other.c`n"; $r.programs[0] | Add-Member -NotePropertyName supportingFiles -NotePropertyValue @([pscustomobject]@{ path = 'tests/fx/zz.mak'; reason = 'fixture' }); "supporting file 'tests/fx/zz.mak' names none" } },
+        @{ Name = 'supporting-file-already-reached'; Expect = @('source-inventory'); Mutate = { param($r, $f) $r.programs[0] | Add-Member -NotePropertyName supportingFiles -NotePropertyValue @([pscustomobject]@{ path = 'tests/fx/fx_cases.h'; reason = 'fixture' }); "supporting file 'tests/fx/fx_cases.h' is already reached" } },
+        @{ Name = 'source-documentation'; Expect = @(); Mutate = { param($r, $f) $f['tests/fx/README.md'] = "fx`n"; $r.programs += [pscustomobject]@{ id = 'tests/fx/README.md'; kind = 'source'; path = 'tests/fx/README.md'; role = 'documentation'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @() }; 'README.md' } },
+        @{ Name = 'source-path-missing'; Expect = @('source-inventory'); Mutate = { param($r, $f) $r.programs += [pscustomobject]@{ id = 'zz-gone'; kind = 'source'; path = 'tests/fx/zz_gone.c'; role = 'historical'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @() }; "source 'zz-gone': path 'tests/fx/zz_gone.c'" } },
+        @{ Name = 'source-consumer-item-missing'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz_km.c'] = "void zz(void) {}`n"; $r.programs += [pscustomobject]@{ id = 'tests/fx/zz_km.c'; kind = 'source'; path = 'tests/fx/zz_km.c'; role = 'build-input'; consumer = [pscustomobject]@{ path = 'IntelAvbFilter.vcxproj'; relation = 'ClCompile' }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @() }; 'has no <ClCompile Include="tests\fx\zz_km.c"> item' } },
+        @{ Name = 'source-already-reached'; Expect = @('source-inventory'); Mutate = { param($r, $f) $r.programs += [pscustomobject]@{ id = 'tests/fx/fx_cases.h'; kind = 'source'; path = 'tests/fx/fx_cases.h'; role = 'historical'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @() }; "source 'tests/fx/fx_cases.h': 'tests/fx/fx_cases.h' is already reached" } },
+        @{ Name = 'source-test-without-runner-path'; Expect = @(); OpenTest = 'tests/fx/test_zz.py'; Mutate = { param($r, $f) $f['tests/fx/test_zz.py'] = "def test_zz(): pass`n"; $r.programs += [pscustomobject]@{ id = 'tests/fx/test_zz.py'; kind = 'source'; path = 'tests/fx/test_zz.py'; role = 'test'; consumer = $null; reason = 'fixture: no runner path'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @() }; 'test_zz.py' } },
         @{ Name = 'new-script-set-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/Test-Fx.ps1' "ValidateSet('A', 'B')" "ValidateSet('A', 'B', 'Zz')"; "value of -Mode '-Mode Zz'" } },
         @{ Name = 'comparison-form-not-recognized'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (strcmp(argv[1], zz_name()) == 0) { }`n    return 0;"; "comparison of an argument with 'zz_name()' not recognized" } },
         @{ Name = 'registered-variant-removed'; Expect = @('program-modes'); Mutate = { param($r, $f) $r.programs[0].invocations = @($r.programs[0].invocations | Where-Object { $_.runnerKey -ne 'fx_app.exe --case TC-FX-001' }); "selector value 'TC-FX-001'" } },
@@ -1323,39 +1571,79 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
     )
     $sfBad = @()
     foreach ($fx in $sfx) {
-        $b = New-FxSourceBase
-        $named = & $fx.Mutate $b.R $b.F
-        $sa = Get-AvbSourceAccounting $b.R $b.F
+        $fxb = New-FxSourceBase   # never $b: variable names are case-insensitive and $B is the runner-table baseline
+        $named = & $fx.Mutate $fxb.R $fxb.F
+        $sa = Get-AvbSourceAccounting $fxb.R $fxb.F
         $got = [ordered]@{ 'source-inventory' = @($sa.Inventory); 'program-modes' = @($sa.Modes) }
         $failing = @($got.Keys | Where-Object { $got[$_].Count -gt 0 })
         if ((@($failing | Sort-Object) -join ',') -cne (@($fx.Expect | Sort-Object) -join ',')) { $sfBad += "$($fx.Name): failing [$($failing -join ',')], expected [$($fx.Expect -join ',')]: $((@($got['source-inventory']) + @($got['program-modes'])) -join ' | ')"; continue }
         foreach ($id in $fx.Expect) { if (-not @($got[$id] | Where-Object { $_.Contains($named) })) { $sfBad += "$($fx.Name): $id does not name '$named': $($got[$id] -join ' | ')" } }
+        if ($fx['Info'] -and -not @($sa.Info | Where-Object { $_.Contains($fx['Info']) })) { $sfBad += "$($fx.Name): no not-judged line names '$($fx['Info'])': $(@($sa.Info) -join ' | ')" }
+        if ($fx['OpenTest'] -and -not @($sa.OpenTests | Where-Object { $_.StartsWith($fx['OpenTest']) })) { $sfBad += "$($fx.Name): no open test names '$($fx['OpenTest'])': $(@($sa.OpenTests) -join ' | ')" }
         Write-Host ("  source fixture {0}: {1}" -f $fx.Name, $(if ($fx.Expect.Count) { @($fx.Expect | ForEach-Object { "$_ ($(@($got[$_])[0]))" }) -join ' | ' } else { 'no finding' }))
     }
     Write-Check 'source-accounting-fixtures' $sfBad
-    # Real tree (#486, Q 2026-12-11): a newly introduced, directly selectable argument in the own source of a registered
-    # program - in no runner snapshot and in no registered invocation - passes every registry check (they compare tables
-    # and cannot see it) and is named by program-modes alone.  Needs a checkout without source findings.
+    # Real tree (#486, Q 2026-12-11 / 2026-12-14): three additions to a copy of this checkout, none of them in a runner
+    # snapshot or a registered invocation, must pass every registry check (they compare tables and cannot see them):
+    #   a new test source with main()                          -> source-inventory names it, and nothing else
+    #   a new row of test_ioctl_tas's case table (--case <name> runs that row's test function, so the name selects a test
+    #   case)                                                  -> program-modes names that selector value, and nothing else
+    #   a new comparison with only help words (/?, -h) in the source of a registered executable -> no finding: listed as
+    #   command-line help (negative probe: the mode rule does not demand a registration for a CLI function)
+    #   a new mode beside --help in one comparison of the same source -> program-modes names that mode (the help word
+    #   conceals nothing)
+    #   a new mode in tas_gate_investigation, a program classified Diagnostic (#486 E3, Q 2026-12-14: no blanket exemption)
+    #                                                          -> program-modes names that mode
+    # Needs a checkout without source findings.
     if (@($mainAccounting.Inventory).Count -eq 0 -and @($mainAccounting.Modes).Count -eq 0) {
-        $rt = @(); $probe = '--zz-ac09-real'
+        $rt = @(); $probeSrc = 'tests/integration/zz_ac08_real/test_zz_ac08_real.c'; $probeCase = 'TC-TAS-ZZ1'; $probeHelp = '--zz-ac09-run'
         $copy = (Read-AvbTestRegistry -Path $RegistryPath).Registry
-        $src = $null; $prog = $null
+        $tas = @($copy.programs | Where-Object { [string]$_.id -ceq 'test_ioctl_tas' })[0]
+        $tasSrc = if ($tas) { Resolve-AvbTreePath '' ([string](Get-P (Get-P (@($tas.build.targets)[0]) 'properties') 'Source')) } else { $null }
+        $anchor = '{ "TC-TAS-010", test_buffer_too_small }'
+        $probeDiag = '--zz-ac08-diag-mode'; $diagSrc = 'tests/diagnostic/tas_gate_investigation.c'
+        $diagAnchor = '    } else if (argc == 2 && strcmp(argv[1], "--disarm") == 0) {'
+        $helpSrc = $null; $helpProg = $null
         foreach ($p in @($copy.programs | Where-Object { $_.kind -eq 'executable' })) {
             $sp = Resolve-AvbTreePath '' ([string](Get-P (Get-P (@($p.build.targets)[0]) 'properties') 'Source'))
-            if ($sp -and $script:CheckoutFiles.Contains($sp) -and [string]$script:CheckoutFiles[$sp] -match '\bint\s+main\s*\(\s*int\s+argc') { $src = $sp; $prog = [string]$p.id; break }
+            if ($sp -and $sp -cne $tasSrc -and $script:CheckoutFiles.Contains($sp) -and [string]$script:CheckoutFiles[$sp] -match '\bint\s+main\s*\(\s*int\s+argc') { $helpSrc = $sp; $helpProg = [string]$p.id; break }
         }
         $snapshot = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\runner-suites-pre-migration.json'))
-        if ($null -eq $src) { $rt += 'no registered executable with main(int argc, ...) in its Source' }
-        elseif ($snapshot.Contains($probe) -or @($copy.programs | ForEach-Object { @($_.invocations) } | ForEach-Object { @($_.arguments) } | Where-Object { $_ -eq $probe }).Count) { $rt += "probe argument $probe is not new" }
+        $usedArgs = @($copy.programs | ForEach-Object { @($_.invocations) } | ForEach-Object { @($_.arguments) })
+        if (-not $tasSrc -or -not $script:CheckoutFiles.Contains($tasSrc) -or -not ([string]$script:CheckoutFiles[$tasSrc]).Contains($anchor)) { $rt += "test_ioctl_tas source with the case-table row $anchor not found" }
+        elseif ($null -eq $helpSrc) { $rt += 'no other registered executable with main(int argc, ...) in its Source' }
+        elseif ($script:CheckoutFiles.Contains($probeSrc)) { $rt += "probe source $probeSrc exists already" }
+        elseif (-not $script:CheckoutFiles.Contains($diagSrc) -or -not ([string]$script:CheckoutFiles[$diagSrc]).Contains($diagAnchor)) { $rt += "$diagSrc with the branch $diagAnchor not found" }
+        elseif (@($probeCase, $probeHelp, $probeDiag | Where-Object { $snapshot.Contains($_) -or $usedArgs -contains $_ -or ([string]$script:CheckoutFiles[$diagSrc]).Contains($_) }).Count) { $rt += "probe argument $probeCase, $probeHelp or $probeDiag is not new" }
         else {
             $fc = [ordered]@{}; foreach ($k in $script:CheckoutFiles.Keys) { $fc[$k] = $script:CheckoutFiles[$k] }
-            $fc[$src] = [string]$fc[$src] + "`nstatic int zz_ac09_probe(int argc, char *argv[]) { return argc > 1 && strcmp(argv[1], `"$probe`") == 0; }`n"
+            $fc[$probeSrc] = "#include <stdio.h>`nint main(int argc, char *argv[]) { (void)argc; (void)argv; printf(`"[PASS] TC-ZZ-AC08`\n`"); return 0; }`n"
+            $fc[$tasSrc] = ([string]$fc[$tasSrc]).Replace($anchor, "$anchor,`n        { `"$probeCase`", test_null_buffer }")
+            $fc[$helpSrc] = [string]$fc[$helpSrc] + "`nstatic int zz_ac09_help(int argc, char *argv[]) { return argc > 1 && (strcmp(argv[1], `"/?`") == 0 || strcmp(argv[1], `"-h`") == 0); }`n" +
+                "static int zz_ac09_run(int argc, char *argv[]) { return argc > 1 && (strcmp(argv[1], `"$probeHelp`") == 0 || strcmp(argv[1], `"--help`") == 0); }`n"
+            $fc[$diagSrc] =([string]$fc[$diagSrc]).Replace($diagAnchor, "    } else if (argc == 2 && strcmp(argv[1], `"$probeDiag`") == 0) {`n        g_disarm = TRUE;`n        letters = `"wsb`";`n$diagAnchor")
             $rr = Invoke-RegistryChecks $copy (Test-AvbTestRegistry $copy)
             foreach ($id in $rr.Keys) { if ($rr[$id].Count) { $rt += "registry check $id fails: $($rr[$id] -join ' | ')" } }
             $sa = Get-AvbSourceAccounting $copy $fc
-            if (@($sa.Inventory).Count) { $rt += "source-inventory fails: $($sa.Inventory -join ' | ')" }
-            if (@($sa.Modes).Count -ne 1 -or -not @($sa.Modes)[0].Contains("program '$prog': mode '$probe'")) { $rt += "program-modes does not name exactly program '$prog' mode '$probe': $(@($sa.Modes) -join ' | ')" }
-            else { Write-Host "  real-tree fixture new-argument-variant ($src): registry checks pass, program-modes ($(@($sa.Modes)[0]))" }
+            if (@($sa.Inventory).Count -ne 1 -or -not @($sa.Inventory)[0].StartsWith("${probeSrc}: C/C++ source with main()")) { $rt += "source-inventory does not name exactly $probeSrc : $(@($sa.Inventory) -join ' | ')" }
+            $mTas = @($sa.Modes | Where-Object { $_.Contains("program 'test_ioctl_tas': selector value '$probeCase'") })
+            $mDiag = @($sa.Modes | Where-Object { $_.Contains("program 'tas_gate_investigation': mode '$probeDiag' (${diagSrc}:") })
+            # every program built from the help probe's source names the mode beside --help (the source may be shared)
+            $mRunAll = @($sa.Modes | Where-Object { $_ -match "^program '[^']+': mode '$([regex]::Escape($probeHelp))' \($([regex]::Escape($helpSrc)):" })
+            $mRun = @($mRunAll | Where-Object { $_.StartsWith("program '$helpProg': ") })
+            if (@($sa.Modes).Count -ne 2 + $mRunAll.Count -or $mTas.Count -ne 1 -or $mDiag.Count -ne 1 -or $mRun.Count -ne 1) { $rt += "program-modes does not name exactly test_ioctl_tas selector value $probeCase, tas_gate_investigation mode $probeDiag and $helpProg mode $probeHelp beside --help : $(@($sa.Modes) -join ' | ')" }
+            if (@($sa.Modes | Where-Object { $_ -match "'(/\?|-h|--help)'" }).Count) { $rt += "program-modes demands a help word: $(@($sa.Modes) -join ' | ')" }
+            $iHelp = @($sa.Info | Where-Object { $_.Contains("${helpProg}: '/?', '-h' (${helpSrc}:") -and $_.Contains('command-line help') })
+            $iBeside = @($sa.Info | Where-Object { $_.Contains("${helpProg}: '--help' (${helpSrc}:") -and $_.Contains('command-line help') })
+            if ($iHelp.Count -ne 1) { $rt += "the help-only comparison '/?', '-h' in $helpSrc is not listed as command-line help" }
+            if ($iBeside.Count -ne 1) { $rt += "the help word '--help' beside $probeHelp in $helpSrc is not listed as command-line help" }
+            if (-not $rt.Count) {
+                Write-Host "  real-tree fixture new-test-source: $(@($sa.Inventory)[0])"
+                Write-Host "  real-tree fixture new-test-case: $($mTas[0])"
+                Write-Host "  real-tree fixture new-diagnostic-mode: $($mDiag[0])"
+                Write-Host "  real-tree fixture help-option ($helpProg): no finding; $($iHelp[0])"
+                Write-Host "  real-tree fixture help-beside-mode: $($mRun[0]); $($iBeside[0])"
+            }
         }
         Write-Check 'source-accounting-real-tree' $rt
     } else {

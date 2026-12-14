@@ -24,6 +24,10 @@
     {
       "id": "HardwareIntegration",
       "defaultTimeoutSeconds": 600
+    },
+    {
+      "id": "HardwareManualExecution",
+      "defaultTimeoutSeconds": 600
     }
   ],
   "programs": [
@@ -61,6 +65,236 @@
               "suiteId": "HardwareIntegration",
               "disposition": "scheduled",
               "order": 31
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 snapshot",
+          "runnerKey": "avb_test_i226 snapshot",
+          "arguments": [
+            "snapshot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 1
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 snapshot-ssot",
+          "runnerKey": "avb_test_i226 snapshot-ssot",
+          "arguments": [
+            "snapshot-ssot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 2
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 ptp-enable-ssot",
+          "runnerKey": "avb_test_i226 ptp-enable-ssot",
+          "arguments": [
+            "ptp-enable-ssot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 3
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 ptp-probe",
+          "runnerKey": "avb_test_i226 ptp-probe",
+          "arguments": [
+            "ptp-probe"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 4
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 ptp-unlock",
+          "runnerKey": "avb_test_i226 ptp-unlock",
+          "arguments": [
+            "ptp-unlock"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 5
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 info",
+          "runnerKey": "avb_test_i226 info",
+          "arguments": [
+            "info"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 6
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 caps",
+          "runnerKey": "avb_test_i226 caps",
+          "arguments": [
+            "caps"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 7
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 ts-get",
+          "runnerKey": "avb_test_i226 ts-get",
+          "arguments": [
+            "ts-get"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 8
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 ts-set-now",
+          "runnerKey": "avb_test_i226 ts-set-now",
+          "arguments": [
+            "ts-set-now"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 9
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i226 ptp-bringup",
+          "runnerKey": "avb_test_i226 ptp-bringup",
+          "arguments": [
+            "ptp-bringup"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 10
             }
           ],
           "executionPolicy": {
@@ -120,6 +354,236 @@
           "traceability": {
             "issueRefs": []
           }
+        },
+        {
+          "id": "avb_test_i210 snapshot",
+          "runnerKey": "avb_test_i210 snapshot",
+          "arguments": [
+            "snapshot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 11
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 snapshot-ssot",
+          "runnerKey": "avb_test_i210 snapshot-ssot",
+          "arguments": [
+            "snapshot-ssot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 12
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 ptp-enable-ssot",
+          "runnerKey": "avb_test_i210 ptp-enable-ssot",
+          "arguments": [
+            "ptp-enable-ssot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 13
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 ptp-probe",
+          "runnerKey": "avb_test_i210 ptp-probe",
+          "arguments": [
+            "ptp-probe"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 14
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 ptp-unlock",
+          "runnerKey": "avb_test_i210 ptp-unlock",
+          "arguments": [
+            "ptp-unlock"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 15
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 info",
+          "runnerKey": "avb_test_i210 info",
+          "arguments": [
+            "info"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 16
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 caps",
+          "runnerKey": "avb_test_i210 caps",
+          "arguments": [
+            "caps"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 17
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 ts-get",
+          "runnerKey": "avb_test_i210 ts-get",
+          "arguments": [
+            "ts-get"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 18
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 ts-set-now",
+          "runnerKey": "avb_test_i210 ts-set-now",
+          "arguments": [
+            "ts-set-now"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 19
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_i210 ptp-bringup",
+          "runnerKey": "avb_test_i210 ptp-bringup",
+          "arguments": [
+            "ptp-bringup"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 20
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
         }
       ]
     },
@@ -167,6 +631,246 @@
           "traceability": {
             "issueRefs": []
           }
+        },
+        {
+          "id": "avb_test_project snapshot",
+          "runnerKey": "avb_test_project snapshot",
+          "arguments": [
+            "snapshot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 21
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project snapshot-ssot",
+          "runnerKey": "avb_test_project snapshot-ssot",
+          "arguments": [
+            "snapshot-ssot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 22
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project ptp-enable-ssot",
+          "runnerKey": "avb_test_project ptp-enable-ssot",
+          "arguments": [
+            "ptp-enable-ssot"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 23
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project ptp-probe",
+          "runnerKey": "avb_test_project ptp-probe",
+          "arguments": [
+            "ptp-probe"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 24
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project ptp-unlock",
+          "runnerKey": "avb_test_project ptp-unlock",
+          "arguments": [
+            "ptp-unlock"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 25
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project info",
+          "runnerKey": "avb_test_project info",
+          "arguments": [
+            "info"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 26
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project caps",
+          "runnerKey": "avb_test_project caps",
+          "arguments": [
+            "caps"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 27
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project ts-get",
+          "runnerKey": "avb_test_project ts-get",
+          "arguments": [
+            "ts-get"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 28
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project ts-set-now",
+          "runnerKey": "avb_test_project ts-set-now",
+          "arguments": [
+            "ts-set-now"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 29
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_test_project ptp-bringup",
+          "runnerKey": "avb_test_project ptp-bringup",
+          "arguments": [
+            "ptp-bringup"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 30
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/avb/build_nmake_temp.ps1",
+          "reason": "runs nmake /f avb_test.mak, this program's makefile, after Set-Location to a hard-coded foreign checkout (C:\\Users\\dzarf\\source\\repos\\IntelAvbFilter\\tests\\integration\\avb; e21d023): usable only on that machine"
+        },
+        {
+          "path": "tests/integration/avb/nm.ps1",
+          "reason": "runs nmake /f avb_test.mak, this program's makefile, after Set-Location to a hard-coded foreign checkout (C:\\Users\\dzarf\\source\\repos\\IntelAvbFilter\\tests\\integration\\avb; e21d023): usable only on that machine"
         }
       ]
     },
@@ -808,6 +1512,167 @@
           "traceability": {
             "issueRefs": []
           }
+        },
+        {
+          "id": "avb_multi_adapter enum",
+          "runnerKey": "avb_multi_adapter enum",
+          "arguments": [
+            "enum"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 31
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_multi_adapter i210",
+          "runnerKey": "avb_multi_adapter i210",
+          "arguments": [
+            "i210"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 32
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_multi_adapter i226",
+          "runnerKey": "avb_multi_adapter i226",
+          "arguments": [
+            "i226"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 33
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_multi_adapter i226-advanced",
+          "runnerKey": "avb_multi_adapter i226-advanced",
+          "arguments": [
+            "i226-advanced"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 34
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_multi_adapter tas",
+          "runnerKey": "avb_multi_adapter tas",
+          "arguments": [
+            "tas"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 35
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_multi_adapter select",
+          "runnerKey": "avb_multi_adapter select",
+          "arguments": [
+            "select"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 36
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_multi_adapter capabilities",
+          "runnerKey": "avb_multi_adapter capabilities",
+          "arguments": [
+            "capabilities"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 37
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
         }
       ]
     },
@@ -958,7 +1823,199 @@
           }
         ]
       },
-      "invocations": []
+      "invocations": [],
+      "diagnosticOptions": [
+        {
+          "argument": "--disarm",
+          "usage": "tas_gate_investigation --disarm",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): opens egress, writes the original register values back without a NIC cycle and checks TX, PHC and driver state against the transmit-mode guideline; a good result is no supported sequence (tests/diagnostic/tas_gate_investigation.c:1100)",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--no-shadow",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --no-shadow",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): leaves QBVCYCLET_S at 0 under the --pattern window, so frames outside it would mean gating was off (tests/diagnostic/tas_gate_investigation.c:1071); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--after-rearm",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --after-rearm",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): applies the --pattern window after an in-place disarm and a second SETUP_TAS; the phase is taken from the BaseT register (tests/diagnostic/tas_gate_investigation.c:1071); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--mode-last",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --mode-last",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): programs windows, shadow, cycle and BaseT in Legacy mode without SETUP_TAS and writes TQAVCTRL last (tests/diagnostic/tas_gate_investigation.c:1071); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--toggle-only",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --toggle-only",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): from a verified --pattern window writes TQAVCTRL to 0 and back and nothing else, to isolate the mode change (tests/diagnostic/tas_gate_investigation.c:1072); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--soft-disarm",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --soft-disarm",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): from a verified --pattern window opens the windows over the whole cycle, then moves them to 600-800 ms without leaving TSN mode (tests/diagnostic/tas_gate_investigation.c:1072); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-cycle",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-cycle",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): moves a verified --pattern window to 600-800 ms by writing windows, shadow and cycle (tests/diagnostic/tas_gate_investigation.c:799); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-base",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-base",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): moves a verified --pattern window to 600-800 ms and also writes the latest past boundary to BaseT (tests/diagnostic/tas_gate_investigation.c:1073); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-future",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-future",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): moves a verified --pattern window to 600-800 ms with a BaseT boundary ahead, without the TXQCTL strict flags (tests/diagnostic/tas_gate_investigation.c:792); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-futscd",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-futscd",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): like --move-future with FutScdDis and the BASET_L zero write (tests/diagnostic/tas_gate_investigation.c:791); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-toggle",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-toggle",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): moves a verified --pattern window by writing the windows with TQAVCTRL at 0, then restoring TQAVCTRL (tests/diagnostic/tas_gate_investigation.c:768); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-open-future",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-open-future",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): opens the whole cycle with a future BaseT in TSN mode, then applies 600-800 ms the same way (schedule replaced twice) (tests/diagnostic/tas_gate_investigation.c:772); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-cycle-future",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-cycle-future",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): changes the cycle to 500 ms with a 100-300 ms window and a future BaseT (tests/diagnostic/tas_gate_investigation.c:786); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-windows-future",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-windows-future",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): writes only windows and a future BaseT, to show whether shadow and cycle writes are needed (tests/diagnostic/tas_gate_investigation.c:799); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--short-cycle",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --short-cycle",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): uses a 125 ms cycle (needs end < 125 ms) (tests/diagnostic/tas_gate_investigation.c:1075); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-strict-end",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-strict-end",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): narrows the window to 400 ns by a future BaseT, without and with Strict_End (superseded by --move-strict-matrix) (tests/diagnostic/tas_gate_investigation.c:782); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--move-strict-matrix",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --move-strict-matrix",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): Strict_End stage matrix (5 us / 50 us windows, 64 / 1400-byte frames) counting frames per window; run as --pattern 200 400 --move-strict-matrix in investigations/issue-328-tas-isolated-arm-20261104.md (tests/diagnostic/tas_gate_investigation.c:778); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--future-base",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --future-base",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): starts the first schedule from a BaseT 1 to 2 s ahead without FutScdDis (tests/diagnostic/tas_gate_investigation.c:1076); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--future-base-futscd",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs> --future-base-futscd",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): like --future-base with FutScdDis and the BASET_L zero write (tests/diagnostic/tas_gate_investigation.c:1076); its free values <startMs> <endMs> are an open AC-16/17 parameter, none is invented",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        }
+      ]
     },
     {
       "id": "intel_avb_diagnostics",
@@ -985,7 +2042,19 @@
           }
         ]
       },
-      "invocations": []
+      "invocations": [],
+      "diagnosticOptions": [
+        {
+          "argument": "/debug",
+          "usage": "intel_avb_diagnostics /debug",
+          "reason": "output option: /debug or -debug only sets g_debug_output_enabled, which prints additional debug lines (tests/diagnostic/intel_avb_diagnostics.c:121, :278); the program is informational and always returns 0",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
     },
     {
       "id": "device_interface_test",
@@ -1684,6 +2753,98 @@
           "traceability": {
             "issueRefs": []
           }
+        },
+        {
+          "id": "avb_i226_test info",
+          "runnerKey": "avb_i226_test info",
+          "arguments": [
+            "info"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 38
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_test ptp",
+          "runnerKey": "avb_i226_test ptp",
+          "arguments": [
+            "ptp"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 39
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_test tsn",
+          "runnerKey": "avb_i226_test tsn",
+          "arguments": [
+            "tsn"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 40
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_test advanced",
+          "runnerKey": "avb_i226_test advanced",
+          "arguments": [
+            "advanced"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 41
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
         }
       ]
     },
@@ -1720,6 +2881,167 @@
               "suiteId": "HardwareIntegration",
               "disposition": "scheduled",
               "order": 38
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced eee",
+          "runnerKey": "avb_i226_advanced eee",
+          "arguments": [
+            "eee"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 42
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced ptm",
+          "runnerKey": "avb_i226_advanced ptm",
+          "arguments": [
+            "ptm"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 43
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced mdio",
+          "runnerKey": "avb_i226_advanced mdio",
+          "arguments": [
+            "mdio"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 44
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced speed",
+          "runnerKey": "avb_i226_advanced speed",
+          "arguments": [
+            "speed"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 45
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced interrupts",
+          "runnerKey": "avb_i226_advanced interrupts",
+          "arguments": [
+            "interrupts"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 46
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced queues",
+          "runnerKey": "avb_i226_advanced queues",
+          "arguments": [
+            "queues"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 47
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "avb_i226_advanced tas-proper",
+          "runnerKey": "avb_i226_advanced tas-proper",
+          "arguments": [
+            "tas-proper"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 48
             }
           ],
           "executionPolicy": {
@@ -3103,6 +4425,12 @@
             "issueRefs": []
           }
         }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/ndis_send/Makefile.mak",
+          "reason": "standalone nmake build of this program (names test_ndis_send_path.c); the registered build is the cl target"
+        }
       ]
     },
     {
@@ -3155,6 +4483,12 @@
           "traceability": {
             "issueRefs": []
           }
+        }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/ndis_receive/Makefile.mak",
+          "reason": "standalone nmake build of this program (names test_ndis_receive_path.c); the registered build is the cl target"
         }
       ]
     },
@@ -3210,6 +4544,12 @@
             ]
           }
         }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/tx_timestamp/Makefile.mak",
+          "reason": "standalone nmake build of this program (names test_tx_timestamp_retrieval.c); the registered build is the cl target"
+        }
       ]
     },
     {
@@ -3262,6 +4602,12 @@
           "traceability": {
             "issueRefs": []
           }
+        }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/hw_state/Makefile.mak",
+          "reason": "standalone nmake build of this program (names test_hw_state_machine.exe); the registered build is the cl target"
         }
       ]
     },
@@ -3316,6 +4662,12 @@
             "issueRefs": []
           }
         }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/lazy_init/Makefile.mak",
+          "reason": "standalone nmake build of this program (names test_lazy_initialization.c); the registered build is the cl target"
+        }
       ]
     },
     {
@@ -3369,6 +4721,12 @@
           "traceability": {
             "issueRefs": []
           }
+        }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/integration/registry_diag/Makefile.mak",
+          "reason": "standalone nmake build of this program (names test_registry_diagnostics.c); the registered build is the cl target"
         }
       ]
     },
@@ -3466,6 +4824,31 @@
           "informationalMemberships": [],
           "traceability": {
             "issueRefs": []
+          }
+        },
+        {
+          "id": "test_ptp_corr_extended --no-ts-disable",
+          "runnerKey": "test_ptp_corr_extended --no-ts-disable",
+          "arguments": [
+            "--no-ts-disable"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 63
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              317
+            ]
           }
         }
       ]
@@ -3667,6 +5050,109 @@
           "informationalMemberships": [],
           "traceability": {
             "issueRefs": []
+          }
+        },
+        {
+          "id": "test_ptp_phc_stability --case UT-CORR-007",
+          "runnerKey": "test_ptp_phc_stability --case UT-CORR-007",
+          "arguments": [
+            "--case",
+            "UT-CORR-007"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 59
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              317
+            ]
+          }
+        },
+        {
+          "id": "test_ptp_phc_stability --case UT-CORR-008",
+          "runnerKey": "test_ptp_phc_stability --case UT-CORR-008",
+          "arguments": [
+            "--case",
+            "UT-CORR-008"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 60
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              317
+            ]
+          }
+        },
+        {
+          "id": "test_ptp_phc_stability --case UT-CORR-009",
+          "runnerKey": "test_ptp_phc_stability --case UT-CORR-009",
+          "arguments": [
+            "--case",
+            "UT-CORR-009"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 61
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              317
+            ]
+          }
+        },
+        {
+          "id": "test_ptp_phc_stability --allow-lifecycle",
+          "runnerKey": "test_ptp_phc_stability --allow-lifecycle",
+          "arguments": [
+            "--allow-lifecycle"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 62
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              317
+            ]
           }
         }
       ]
@@ -5825,6 +7311,266 @@
           "informationalMemberships": [],
           "traceability": {
             "issueRefs": []
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-001",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-001",
+          "arguments": [
+            "--case",
+            "TC-TAS-001"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 49
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-002",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-002",
+          "arguments": [
+            "--case",
+            "TC-TAS-002"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 50
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-003",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-003",
+          "arguments": [
+            "--case",
+            "TC-TAS-003"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 51
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-004",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-004",
+          "arguments": [
+            "--case",
+            "TC-TAS-004"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 52
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-005",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-005",
+          "arguments": [
+            "--case",
+            "TC-TAS-005"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 53
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-006",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-006",
+          "arguments": [
+            "--case",
+            "TC-TAS-006"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 54
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-007",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-007",
+          "arguments": [
+            "--case",
+            "TC-TAS-007"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 55
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-008",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-008",
+          "arguments": [
+            "--case",
+            "TC-TAS-008"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 56
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-009",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-009",
+          "arguments": [
+            "--case",
+            "TC-TAS-009"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 57
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
+          }
+        },
+        {
+          "id": "test_ioctl_tas --case TC-TAS-010",
+          "runnerKey": "test_ioctl_tas --case TC-TAS-010",
+          "arguments": [
+            "--case",
+            "TC-TAS-010"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 58
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              206
+            ]
           }
         }
       ]
@@ -9310,7 +11056,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 300,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -9410,6 +11156,33 @@
               486
             ]
           }
+        },
+        {
+          "id": "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1 -SkipReload",
+          "runnerKey": "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1 -SkipReload",
+          "arguments": [
+            "-SkipReload"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 64
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Unsafe",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
         }
       ]
     },
@@ -9468,6 +11241,950 @@
           }
         }
       ]
+    },
+    {
+      "id": "avb_test",
+      "kind": "executable",
+      "artifact": {
+        "id": "avb_test",
+        "fileName": "avb_test.exe",
+        "buildTargetId": "avb_test",
+        "classification": null
+      },
+      "build": {
+        "targets": [
+          {
+            "id": "avb_test",
+            "properties": {
+              "Name": "avb_test",
+              "Type": "cl",
+              "Source": "tests/integration/avb/avb_test.c",
+              "Output": "avb_test.exe",
+              "Includes": "-I .",
+              "Description": "Original user-mode IOCTL demo test (INIT_DEVICE, GET_DEVICE_INFO, READ_REGISTER 0x0/0x8, GET_TIMESTAMP; exit 0 all pass, 1 otherwise)"
+            }
+          }
+        ]
+      },
+      "invocations": [
+        {
+          "id": "avb_test",
+          "runnerKey": "avb_test",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 65
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "test_get_device_info_buf",
+      "kind": "executable",
+      "artifact": {
+        "id": "test_get_device_info_buf",
+        "fileName": "test_get_device_info_buf.exe",
+        "buildTargetId": "test_get_device_info_buf",
+        "classification": null
+      },
+      "build": {
+        "targets": [
+          {
+            "id": "test_get_device_info_buf",
+            "properties": {
+              "Name": "test_get_device_info_buf",
+              "Type": "cl",
+              "Source": "tests/unit/ioctl/test_get_device_info_buf.c",
+              "Output": "test_get_device_info_buf.exe",
+              "Includes": "-I include -I external/intel_avb/lib",
+              "Description": "GET_DEVICE_INFO buffer provenance TC-DEVINFO-L01..L04 (offline) and H01..H03 (driver); exit 0 pass, 1 fail, 2 all skip (#333)"
+            }
+          }
+        ]
+      },
+      "invocations": [
+        {
+          "id": "test_get_device_info_buf",
+          "runnerKey": "test_get_device_info_buf",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 66
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              333
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "test_send_complete_classification",
+      "kind": "executable",
+      "artifact": {
+        "id": "test_send_complete_classification",
+        "fileName": "test_send_complete_classification.exe",
+        "buildTargetId": "test_send_complete_classification",
+        "classification": null
+      },
+      "build": {
+        "targets": [
+          {
+            "id": "test_send_complete_classification",
+            "properties": {
+              "Name": "test_send_complete_classification",
+              "Type": "cl",
+              "Source": "tests/unit/ioctl/test_send_complete_classification.c",
+              "Output": "test_send_complete_classification.exe",
+              "Includes": "-I include -I external/intel_avb/lib",
+              "Description": "Send-completion NBL classification TC-SENDCMP-L01..L03 (offline) and H01..H02 (driver); exit 0 pass, 1 fail, 2 all skip (#332)"
+            }
+          }
+        ]
+      },
+      "invocations": [
+        {
+          "id": "test_send_complete_classification",
+          "runnerKey": "test_send_complete_classification",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 67
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "ReadOnly",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              332
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1",
+      "kind": "script",
+      "script": "tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -FailFast",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -FailFast",
+          "arguments": [
+            "-FailFast"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-001",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-001",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-001"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-002",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-002",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-002"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-003",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-003",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-003"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-004",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-004",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-004"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-005",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-005",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-005"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-006",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-006",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-006"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-007",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-007",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-007"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-008",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-008",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-008"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-009",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-009",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-009"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-010",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-010",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-010"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-011",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-011",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-011"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        },
+        {
+          "id": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-012",
+          "runnerKey": "ps1:tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1 -TestCase TC-SCRIPTS-012",
+          "arguments": [
+            "-TestCase",
+            "TC-SCRIPTS-012"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/cleanup/Test-CLEANUP-ARCHIVE-001.ps1",
+      "kind": "script",
+      "script": "tests/verification/cleanup/Test-CLEANUP-ARCHIVE-001.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/cleanup/Test-CLEANUP-ARCHIVE-001.ps1",
+          "runnerKey": "ps1:tests/verification/cleanup/Test-CLEANUP-ARCHIVE-001.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/ssot/Test-SSOT-001-NoDuplicates.ps1",
+      "kind": "script",
+      "script": "tests/verification/ssot/Test-SSOT-001-NoDuplicates.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/ssot/Test-SSOT-001-NoDuplicates.ps1",
+          "runnerKey": "ps1:tests/verification/ssot/Test-SSOT-001-NoDuplicates.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              24
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/ssot/Test-SSOT-003-IncludePattern.ps1",
+      "kind": "script",
+      "script": "tests/verification/ssot/Test-SSOT-003-IncludePattern.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/ssot/Test-SSOT-003-IncludePattern.ps1",
+          "runnerKey": "ps1:tests/verification/ssot/Test-SSOT-003-IncludePattern.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              24
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/ssot/Test-SSOT-004-Completeness.ps1",
+      "kind": "script",
+      "script": "tests/verification/ssot/Test-SSOT-004-Completeness.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/ssot/Test-SSOT-004-Completeness.ps1",
+          "runnerKey": "ps1:tests/verification/ssot/Test-SSOT-004-Completeness.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              24
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/ssot/Run-All-SSOT-Tests.ps1",
+      "kind": "script",
+      "script": "tests/verification/ssot/Run-All-SSOT-Tests.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/ssot/Run-All-SSOT-Tests.ps1",
+          "runnerKey": "ps1:tests/verification/ssot/Run-All-SSOT-Tests.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              24
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/verification/ssot/Run-All-SSOT-Tests.ps1 -Verbose",
+          "runnerKey": "ps1:tests/verification/ssot/Run-All-SSOT-Tests.ps1 -Verbose",
+          "arguments": [
+            "-Verbose"
+          ],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              24
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/regs/Test-REGS-001-BuildVerification.ps1",
+      "kind": "script",
+      "script": "tests/verification/regs/Test-REGS-001-BuildVerification.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/regs/Test-REGS-001-BuildVerification.ps1",
+          "runnerKey": "ps1:tests/verification/regs/Test-REGS-001-BuildVerification.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/regs/Test-REGS-002-MagicNumberDetection.ps1",
+      "kind": "script",
+      "script": "tests/verification/regs/Test-REGS-002-MagicNumberDetection.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/regs/Test-REGS-002-MagicNumberDetection.ps1",
+          "runnerKey": "ps1:tests/verification/regs/Test-REGS-002-MagicNumberDetection.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/verification/regs/Test-REGS-003-RegisterConstantVerification.ps1",
+      "kind": "script",
+      "script": "tests/verification/regs/Test-REGS-003-RegisterConstantVerification.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/verification/regs/Test-REGS-003-RegisterConstantVerification.ps1",
+          "runnerKey": "ps1:tests/verification/regs/Test-REGS-003-RegisterConstantVerification.ps1",
+          "arguments": [],
+          "suiteMemberships": [],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/device_specific/i210/avb_test_i210.c",
+      "kind": "source",
+      "path": "tests/device_specific/i210/avb_test_i210.c",
+      "role": "build-input",
+      "consumer": {
+        "path": "IntelAvbFilter.vcxproj",
+        "relation": "ClCompile"
+      },
+      "reason": "kernel-mode placeholder compiled into the driver project (ClCompile, not excluded); no user-mode program",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/diagnostic/avb_diagnostic_test.c",
+      "kind": "source",
+      "path": "tests/diagnostic/avb_diagnostic_test.c",
+      "role": "build-input",
+      "consumer": {
+        "path": "IntelAvbFilter.vcxproj",
+        "relation": "ClCompile"
+      },
+      "reason": "kernel-mode placeholder compiled into the driver project (ClCompile, not excluded); the user-mode program is avb_diagnostic (avb_diagnostic.mak)",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/avb/avb_test_user.c",
+      "kind": "source",
+      "path": "tests/integration/avb/avb_test_user.c",
+      "role": "build-input",
+      "consumer": {
+        "path": "IntelAvbFilter.vcxproj",
+        "relation": "ClCompile"
+      },
+      "reason": "kernel-mode placeholder compiled into the driver project (ClCompile, not excluded)",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/avb/avb_test_user_main.c",
+      "kind": "source",
+      "path": "tests/integration/avb/avb_test_user_main.c",
+      "role": "build-input",
+      "consumer": {
+        "path": "IntelAvbFilter.vcxproj",
+        "relation": "ClCompile"
+      },
+      "reason": "kernel-mode placeholder compiled into the driver project (ClCompile, not excluded)",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/taef/AvbTestCommon.h",
+      "kind": "source",
+      "path": "tests/taef/AvbTestCommon.h",
+      "role": "build-input",
+      "consumer": {
+        "path": "IntelAvbFilter.vcxproj",
+        "relation": "ClInclude"
+      },
+      "reason": "header listed by the driver project (ClInclude); included by no registered program",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/README.md",
+      "kind": "source",
+      "path": "tests/README.md",
+      "role": "documentation",
+      "consumer": {
+        "path": "IntelAvbFilter.vcxproj",
+        "relation": "None"
+      },
+      "reason": "overview of the test folders; a None item of the driver project (no compilation)",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/taef/AvbTaefTests.c",
+      "kind": "source",
+      "path": "tests/taef/AvbTaefTests.c",
+      "role": "historical",
+      "consumer": null,
+      "reason": "kernel-mode placeholder (bd19e9c); the driver project compiles none of it (it lists AvbTaefTests.cpp, excluded from build)",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/unit/ioctl/test_tsn_ioctl_handlers.c",
+      "kind": "source",
+      "path": "tests/unit/ioctl/test_tsn_ioctl_handlers.c",
+      "role": "historical",
+      "consumer": null,
+      "reason": "kernel-mode placeholder (e21d023) for test_tsn_ioctl_handlers_um; no project or makefile compiles it",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/diagnostic/avb_hw_state_test.c",
+      "kind": "source",
+      "path": "tests/diagnostic/avb_hw_state_test.c",
+      "role": "historical",
+      "consumer": null,
+      "reason": "empty file (0 bytes, e21d023); avb_hw_state_test.mak generates its own temp_hwstate.c instead",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/ndis_receive/test_ndis_receive_path.c.bak",
+      "kind": "source",
+      "path": "tests/integration/ndis_receive/test_ndis_receive_path.c.bak",
+      "role": "historical",
+      "consumer": null,
+      "reason": "backup copy of test_ndis_receive_path.c committed with 5b25fdd",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_missing_reqs.cpp",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_missing_reqs.cpp",
+      "role": "test",
+      "consumer": null,
+      "reason": "gtest harness (3cabf61) without a build: gtest/gtest.h, test_common.h and ioctl_codes.h exist neither in the checkout nor in the build environment, and all 54 TEST/TEST_F bodies are GTEST_SKIP(\"Test implementation pending\"): implementation gap of #312/#313/#314",
+      "traceability": {
+        "issueRefs": [
+          312,
+          313,
+          314
+        ]
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/status-generator/test_generate_readme_status.py",
+      "kind": "source",
+      "path": "tests/status-generator/test_generate_readme_status.py",
+      "role": "test",
+      "consumer": null,
+      "reason": "Python regression test of scripts/generate-readme-status.py (2970667), exit 0 pass / 1 fail, started as python <file>; the shared executor starts only built executables and PowerShell scripts, so no runner path exists yet",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
+      "kind": "source",
+      "path": "tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
+      "role": "test",
+      "consumer": null,
+      "reason": "operator wrapper that itself starts tools/test/Run-Tests-Elevated.ps1 for test_ioctl_tas --case <SelectedCase> (#328); started through the shared executor it would nest a runner inside a runner run (machine lock), so it is operator-started; its cases are the registered test_ioctl_tas --case invocations",
+      "traceability": {
+        "issueRefs": [
+          328
+        ]
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/build/x64/Debug/chatgpt5_i226_tas_validation.exe",
+      "kind": "source",
+      "path": "tests/build/x64/Debug/chatgpt5_i226_tas_validation.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/build/x64/Debug/corrected_i226_tas_test.exe",
+      "kind": "source",
+      "path": "tests/build/x64/Debug/corrected_i226_tas_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/device_specific/i226/build/x64/Debug/avb_i226_advanced_test.exe",
+      "kind": "source",
+      "path": "tests/device_specific/i226/build/x64/Debug/avb_i226_advanced_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/device_specific/i226/build/x64/Debug/avb_i226_test.exe",
+      "kind": "source",
+      "path": "tests/device_specific/i226/build/x64/Debug/avb_i226_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/diagnostic/build/x64/Debug/avb_diagnostic_test.exe",
+      "kind": "source",
+      "path": "tests/diagnostic/build/x64/Debug/avb_diagnostic_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/diagnostic/build/x64/Debug/avb_hw_state_test.exe",
+      "kind": "source",
+      "path": "tests/diagnostic/build/x64/Debug/avb_hw_state_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/avb/build/x64/Debug/avb_capability_validation_test.exe",
+      "kind": "source",
+      "path": "tests/integration/avb/build/x64/Debug/avb_capability_validation_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/avb/build/x64/Debug/avb_test_i210.exe",
+      "kind": "source",
+      "path": "tests/integration/avb/build/x64/Debug/avb_test_i210.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/multi_adapter/build/x64/Debug/avb_device_separation_test.exe",
+      "kind": "source",
+      "path": "tests/integration/multi_adapter/build/x64/Debug/avb_device_separation_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/multi_adapter/build/x64/Debug/avb_multi_adapter_test.exe",
+      "kind": "source",
+      "path": "tests/integration/multi_adapter/build/x64/Debug/avb_multi_adapter_test.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/tsn/build/x64/Debug/test_tsn_ioctl_handlers.exe",
+      "kind": "source",
+      "path": "tests/integration/tsn/build/x64/Debug/test_tsn_ioctl_handlers.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/tsn/build/x64/Debug/tsn_hardware_activation_validation.exe",
+      "kind": "source",
+      "path": "tests/integration/tsn/build/x64/Debug/tsn_hardware_activation_validation.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with e21d023; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
+    },
+    {
+      "id": "tests/integration/tx_timestamp/test_tx_timestamp_retrieval.exe",
+      "kind": "source",
+      "path": "tests/integration/tx_timestamp/test_tx_timestamp_retrieval.exe",
+      "role": "historical",
+      "consumer": null,
+      "reason": "build output committed with 2f49390; never built to this path (Build-Tests.ps1 writes build/tools/avb_test/x64/<configuration>) and never started by a runner",
+      "traceability": {
+        "issueRefs": []
+      },
+      "invocations": []
     }
   ]
 }
