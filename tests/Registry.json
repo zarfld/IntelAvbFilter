@@ -15480,6 +15480,515 @@
           }
         }
       ]
+    },
+    {
+      "id": "tests/hardware/tas_device_cycle.h",
+      "kind": "source",
+      "path": "tests/hardware/tas_device_cycle.h",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "shared header of test_tas_activate, test_tas_isolated_arm and test_tas_query_clean (#486 AC-16): the device-cycle bounds each of them defined as its own copy before",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TAS_CYCLE_DISABLE_BOUND_MS",
+          "value": 120000,
+          "unit": "ms",
+          "reason": "recovery bound: the adapter disable of a device cycle completes (formerly #define DISABLE_BOUND_MS 120000 in each of the three TAS tests)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAS_CYCLE_ENABLE_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "recovery bound: the adapter enable of a device cycle completes (formerly #define ENABLE_BOUND_MS 60000, three copies)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAS_CYCLE_RETURN_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "recovery bound: the adapter, its handle, link or local address is back after the cycle (formerly #define RETURN_BOUND_MS 60000, three copies)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAS_CYCLE_SETTLE_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "settle time after the adapter returned (formerly #define SETTLE_MS 5000, three copies)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAS_CYCLE_PAUSE_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "pause between the disable and the enable of a device cycle (formerly literal Sleep(3000), 9 places)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAS_CYCLE_RETRY_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "retry period while waiting for the adapter, its handle, link or local address (formerly literal Sleep(1000), 9 places)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/tas_wire_observer.h",
+      "kind": "source",
+      "path": "tests/hardware/tas_wire_observer.h",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "shared header of test_tas_isolated_arm and test_tas_query_clean (#486 AC-16): the wire observer test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "WIRE_STOP_WAIT_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "teardown bound: join of each observer thread (formerly #define WIRE_STOP_WAIT_MS 2000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "WIRE_ICMP_PERIOD_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "stimulus: period of the ICMP echo traffic during the observation (formerly #define ICMP_PERIOD_MS 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_tas_activate.c",
+      "kind": "source",
+      "path": "tests/hardware/test_tas_activate.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_tas_activate (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TASACT_SEND_BOUND_MS",
+          "value": 66000,
+          "unit": "ms",
+          "reason": "the send phase ends here even if the PHC cannot be read; covers the largest admitted lead (the C_ASSERT on LEAD_MAX_NS keeps the coupling) (formerly #define SEND_BOUND_MS 66000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_DRAIN_MS",
+          "value": 1500,
+          "unit": "ms",
+          "reason": "drain after the send phase, longer than a closed interval so held frames leave before the end (formerly #define DRAIN_MS 1500)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_BASELINE_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "baseline window of the wire observation (formerly #define BASELINE_MS 2000; the C_ASSERT on WIRE_MAX_FRAMES keeps the coupling)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_OPS_SETTLE_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "cleanup: further bounded wait per operation this process issued and has not seen end (formerly OPS_SETTLE_MS 30000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_M5_ABORT_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "META-005: an abort waits this long for the end of an issued write (formerly M5_ABORT_MS 3000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_HOLDCTL_DIAG_READS",
+          "value": 3,
+          "unit": "count",
+          "reason": "#505 diagnostic: extra PHC reads per anchor (formerly #define HOLDCTL_DIAG_READS 3)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_HOLDCTL_WORKER_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "worker-wait bound of the held reseed; the driver holds at most 2000 ms (formerly HOLDCTL_WORKER_MS 10000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_HOLDCTL_SETTLE_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "further bounded wait for a reseed not completed by then (formerly HOLDCTL_SETTLE_MS 30000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_RACE_ARM_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "META-002/-003 wait bound of the arm (formerly META_RACE_ARM_MS 5000u, Debug builds)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_RACE_HOLDING_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "META-002/-003 bound for observing HOLDING after the reseed was started (formerly META_RACE_HOLDING_MS 3000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_RACE_WORKER_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "META-002/-003 worker-wait bound per operation; the driver holds at most 2000 ms (formerly META_RACE_WORKER_MS 10000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_RESTART_QUIET_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "META-004 search for a moment in the open window with no outstanding send; then it is sent anyway (formerly META_RESTART_QUIET_MS 10000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_RESTART_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "META-004 stop condition, no criterion: Pause and Restart entered, then hw_read READ again (formerly META_RESTART_BOUND_MS 60000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_RESTART_IOCTL_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "META-004 worker-wait bound of the restart trigger, which only schedules (#364) (formerly META_RESTART_IOCTL_MS 5000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_META_STALE_ARM_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "stale-arm wait bound (formerly META_STALE_ARM_MS 5000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_HOLDCTL_IRF_LIFETIME_S",
+          "value": 300,
+          "unit": "s",
+          "reason": "stimulus: the fault arm lifetime the driver enforces, above the cases' bounds (formerly HOLDCTL_IRF_LIFETIME_S 300u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_M6_WORKER_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "META-006 worker-wait bound of the thread that calls the abort path (formerly M6_WORKER_MS 10000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_M7_DOWN_BOUND_MS",
+          "value": 15000,
+          "unit": "ms",
+          "reason": "META-007 observation bound from the write until the OS reports the link down (formerly #define M7_DOWN_BOUND_MS 15000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_M7_UP_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "META-007 observation bound from the link-down until the OS reports it up (formerly #define M7_UP_BOUND_MS 60000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_M7_STABLE_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "META-007 unchanged OS state after the link is back (formerly #define M7_STABLE_MS 3000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_M7_PAST_BOUND_MS",
+          "value": 70000,
+          "unit": "ms",
+          "reason": "META-007 wait for the PHC one cycle past BaseT (formerly #define M7_PAST_BOUND_MS 70000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_tas_isolated_arm.c",
+      "kind": "source",
+      "path": "tests/hardware/test_tas_isolated_arm.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_tas_isolated_arm (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "ISOARM_TX_DRAIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "drain after the transmit phase (formerly #define TX_DRAIN_MS 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_tas_query_clean.c",
+      "kind": "source",
+      "path": "tests/hardware/test_tas_query_clean.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_tas_query_clean (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TASQC_PAST_BASE_BOUND_MS",
+          "value": 15000,
+          "unit": "ms",
+          "reason": "wait bound, from the activation, until the query bracket can start PAST_BASE_CYCLES past BaseT (formerly #define PAST_BASE_BOUND_MS 15000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_WINDOW_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "traffic window of the interleaved queries (formerly #define WINDOW_MS 2000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_DRAIN_MS",
+          "value": 1500,
+          "unit": "ms",
+          "reason": "drain after the traffic window (formerly #define DRAIN_MS 1500)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_BIND_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "wait bound for binding the local address (formerly #define BIND_BOUND_MS 60000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_LINK_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "--link-speed: after the cycle, wait for the OS to report a pre-test connected link again; also EV_UP_BOUND_MS (formerly #define LINK_BOUND_MS 60000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_LINK_STEADY_INTERVAL_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "--link-speed: interval between the two STEADY observations (formerly #define LINK_STEADY_INTERVAL_MS 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_EV_DOWN_BOUND_MS",
+          "value": 15000,
+          "unit": "ms",
+          "reason": "--link-speed EVENT: observation bound from the write until the OS reports the link down (formerly #define EV_DOWN_BOUND_MS 15000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_EV_STABLE_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "--link-speed EVENT: unchanged OS state after the link is back (formerly #define EV_STABLE_MS 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASQC_EV_TOTAL_BOUND_MS",
+          "value": 100000,
+          "unit": "ms",
+          "reason": "--link-speed EVENT: bound of the whole observation; a link that keeps changing ends it (formerly #define EV_TOTAL_BOUND_MS 100000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
     }
   ]
 }
