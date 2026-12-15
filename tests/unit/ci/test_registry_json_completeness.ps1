@@ -41,7 +41,8 @@
 # prove that what is introduced after the snapshots is named by them while every table comparison stays green;
 # parameter-registration-real-tree (#486 AC-16/17 class 1a) changes, removes and corrupts the registered value of the
 # first registered parameter on a copy of the registry and follows it through the source accounting and the runner's
-# argument resolution.
+# argument resolution; runner-environment-derivation (synthetic runner tree) and runner-environment-real-tree (each
+# variable the runner provides, its assignments removed) prove the group A rule below.
 # suite-placement (#486 comment 7349333655) refuses a hardware test - a safety class, or an executable whose own sources
 # open \\.\IntelAvbFilter - without a membership in HardwareUnit, HardwareIntegration or HardwareManualExecution, and in
 # Unit or Integration, where the executor runs a classified member offline: accepted only when the executable's compiled
@@ -372,6 +373,64 @@ foreach ($def in @(Get-RunnerKeyFunctions $wtRunnerAst 'working tree')) { . ([sc
 $argTextDef = $wtRunnerAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertTo-AvbArgumentText' }, $true)
 if (-not $argTextDef) { throw 'the working tree runner defines no ConvertTo-AvbArgumentText (the canonical runner key needs the argument text rule the runner starts tests with)' }
 . ([scriptblock]::Create($argTextDef.Extent.Text))
+# Environment the runner provides to every test it starts (#486 AC-16/17 group A, Q 2026-12-15), derived from the runner's
+# own code: the files its entry points load - dot-source (. <path>), & <path> and New-Module -ArgumentList <path>, the path
+# a .ps1 string literal of that argument or of the variable assigned to it, from the loading file's folder or one of its
+# parents - and in them every assignment of a value to the process environment the started test inherits:
+# $env:NAME = <value>, or <psi>.EnvironmentVariables['NAME'] = <value> (the start information of the test process).
+# Not a producer: an assignment of '' or $null (clears the variable), text inside a string, a file only named as data,
+# and a script started as a process of its own (powershell -File: its environment never returns to the runner).
+# Returns Names (case-insensitive, as Windows treats environment names), Producers (name, path, line, offsets) and Files.
+function Get-AvbRunnerEnvironment([string[]]$Entries, [scriptblock]$ReadText) {
+    $names = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $producers = New-Object System.Collections.Generic.List[object]; $files = New-Object System.Collections.Generic.List[string]
+    $queue = New-Object System.Collections.Generic.Queue[string]; $seen = @{}
+    foreach ($e in $Entries) { $queue.Enqueue(($e -replace '\\', '/')) }
+    $ps1Of = { param($x) if ($null -eq $x) { return }; @($x.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -match '\.ps1$' }, $true) | ForEach-Object { $_.Value }) }
+    while ($queue.Count) {
+        $rel = $queue.Dequeue(); if ($seen.ContainsKey($rel)) { continue }; $seen[$rel] = $true
+        $text = & $ReadText $rel; if ($null -eq $text) { continue }
+        $files.Add($rel)
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput([string]$text, $rel, [ref]$null, [ref]$null)
+        $vars = @{}
+        foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))) {
+            $vn = ($a.Left.VariablePath.UserPath -replace '^script:', ''); if (-not $vars.ContainsKey($vn)) { $vars[$vn] = @() }; $vars[$vn] += @(& $ps1Of $a.Right)
+        }
+        $refOf = { param($x) if ($x -is [System.Management.Automation.Language.VariableExpressionAst]) { $vn = ($x.VariablePath.UserPath -replace '^script:', ''); if ($vars.ContainsKey($vn)) { $vars[$vn] } } else { & $ps1Of $x } }
+        $loads = @()
+        foreach ($c in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+            if ($c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot -or $c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand) { $loads += @(& $refOf $c.CommandElements[0]) }
+            elseif ($c.GetCommandName() -eq 'New-Module') {
+                for ($i = 1; $i -lt $c.CommandElements.Count - 1; $i++) { if ($c.CommandElements[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $c.CommandElements[$i].ParameterName -eq 'ArgumentList') { $loads += @(& $refOf $c.CommandElements[$i + 1]) } }
+            }
+        }
+        $dir = if ($rel -match '/') { $rel -replace '/[^/]*$', '' } else { '' }
+        foreach ($l in $loads) {
+            # resolved from the loading file's folder, then from each parent folder up to the repository root
+            $base = $dir; $hit = $null
+            while ($true) {
+                $parts = New-Object System.Collections.Generic.List[string]
+                foreach ($seg in ((@($base, ($l -replace '\\', '/')) | Where-Object { $_ }) -join '/') -split '/') { if (-not $seg -or $seg -eq '.') { continue }; if ($seg -eq '..') { if ($parts.Count) { $parts.RemoveAt($parts.Count - 1) } } else { $parts.Add($seg) } }
+                $cand = $parts -join '/'
+                if ($null -ne (& $ReadText $cand)) { $hit = $cand; break }
+                if (-not $base) { break }
+                $base = if ($base -match '/') { $base -replace '/[^/]*$', '' } else { '' }
+            }
+            if ($hit) { $queue.Enqueue($hit) }
+        }
+        foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+            $name = $null
+            if ($a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.Left.VariablePath.DriveName -eq 'env') { $name = $a.Left.VariablePath.UserPath -replace '^env:', '' }
+            elseif ($a.Left -is [System.Management.Automation.Language.IndexExpressionAst] -and $a.Left.Target -is [System.Management.Automation.Language.MemberExpressionAst] -and
+                    [string]$a.Left.Target.Member.Extent.Text -eq 'EnvironmentVariables' -and $a.Left.Index -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $name = $a.Left.Index.Value }
+            if (-not $name) { continue }
+            if ($a.Right.Extent.Text.Trim() -in "''", '""', '$null') { continue }   # clears the variable
+            [void]$names.Add($name); $producers.Add(@{ Name = $name; Path = $rel; Line = $a.Extent.StartLineNumber; Start = $a.Extent.StartOffset; End = $a.Extent.EndOffset })
+        }
+    }
+    return @{ Names = $names; Producers = $producers.ToArray(); Files = $files.ToArray() }
+}
+
 # Canonical runnerKey of a script variant (#486, Q 2026-12-10), formed like the key of an executable variant ('<program>
 # <arguments>', checked for executables by invocation-arguments): 'ps1:<script>', then - when the argument vector is not
 # empty - one space and that vector's command-line text as the runner passes it (ConvertTo-AvbArgumentText).  The key names
@@ -427,6 +486,9 @@ function Get-AvbCanonicalRunnerKey([string]$Program, [object[]]$Arguments) {
 #   condition line through the end of its branch: argv[N] = the invocation's argument N, any other index = the argument
 #   after the parameter) converts that value completely (atoi: decimal; strtoul base 10 / 16 / 0; sscanf not judged);
 #   a registered value that does not convert is a program-modes finding (#486 AC-16/17 class 1a, Q 2026-12-15).
+#   An environment variable a program reads (a string literal or a #define'd one) is accounted for when the runner
+#   provides it to every test it starts: assigned a value ($env:NAME = ..., <psi>.EnvironmentVariables['NAME'] = ...) in
+#   a file the two test runners load (Get-AvbRunnerEnvironment; #486 AC-16/17 group A, Q 2026-12-15).
 #   Not judged, each listed as a NOT-JUDGED line with its reason (#486 E2-E5, Q 2026-12-14): a parameter that no
 #   registered invocation gives, with the numeric conversions of its branch, is an open AC-16/17 parameter, for
 #   which no invented value is registered; a help word (--help, -h, /?, ...; with the case sensitivity of its
@@ -834,8 +896,8 @@ function Find-AvbTreeFile($Idx, [string[]]$Bases, [string]$Name) {
 # index, what each file names) and what depends only on a program's own source texts (its selectable arguments) is kept
 # for the same map object and the same texts (reference identity), so only the registry-dependent part is recomputed.
 $script:FileState = $null; $script:EdgeState = $null; $script:ModeCache = @{}
-function Get-AvbSourceAccounting($R, $Files) {
-    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]
+function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
+    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]; $envAcc = New-Object System.Collections.Generic.List[object]
     $cons = New-Object System.Collections.Generic.List[string]; $openTests = New-Object System.Collections.Generic.List[string]
     $fs = $script:FileState
     if (-not ($fs -and [object]::ReferenceEquals($fs.Files, $Files) -and $fs.Count -eq $Files.Count)) {
@@ -985,6 +1047,7 @@ function Get-AvbSourceAccounting($R, $Files) {
         if (-not $valid) {
             $found = [ordered]@{}; $pinfo = New-Object System.Collections.Generic.List[string]; $unrec = New-Object System.Collections.Generic.List[string]
             $params = New-Object System.Collections.Generic.List[object]   # parameters that take a value, judged against the invocations below
+            $envReads = New-Object System.Collections.Generic.List[object]   # environment reads, judged against the runner's environment below
             $allowed = @{}; $delegFlag = $false   # -Name -> the values a delegated selector accepts (cases of the model + default)
             if ($kind -eq 'script') {
                 foreach ($sp in $pf) {
@@ -1039,7 +1102,12 @@ function Get-AvbSourceAccounting($R, $Files) {
                 foreach ($f in $prog.Files) { foreach ($k in $f.A.Defines.Keys) { $prog.Defines[$k] = $f.A.Defines[$k] }; $prog.Selectors += $f.A.Selectors; if ($f.A.MainArgs) { $cli = $true } }   # main() without parameters selects nothing
                 foreach ($f in $prog.Files) {
                     $fParams = New-Object System.Collections.Generic.List[object]
-                    foreach ($n in $f.A.Env) { $pinfo.Add("${pid_}: environment variable $($n.Name) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }
+                    foreach ($n in $f.A.Env) {
+                        # the name read: a string literal, or a #define'd one of the program's files; otherwise unresolved (never provided)
+                        $raw = [string]$n.Name; $res = $null
+                        if ($raw -match '^L?"(.*)"$') { $res = $Matches[1] } elseif ($prog.Defines.ContainsKey($raw) -and [string]$prog.Defines[$raw] -match '^L?"(.*)"$') { $res = $Matches[1] }
+                        $envReads.Add(@{ Text = "${pid_}: environment variable $raw ($($f.Path):$($n.Line)): open AC-16/17 parameter"; Name = $res; Where = "$($f.Path):$($n.Line)" })
+                    }
                     if (-not $cli) { foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }; continue }
                     foreach ($g in $f.A.Groups) {
                         $alts = @(); $helpVals = @(); $gk = $null; $gIns = $false; $gPre = $false; $line = $g.Calls[0].Line; $form = 'literal'
@@ -1085,7 +1153,7 @@ function Get-AvbSourceAccounting($R, $Files) {
                     foreach ($x in $fParams) { $params.Add($x) }
                 }
             }
-            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Params = $params.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
+            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Params = $params.ToArray(); EnvReads = $envReads.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
             $script:ModeCache[$pid_] = $mc
         }
         foreach ($m in $mc.Info) { $info.Add($m) }
@@ -1118,6 +1186,11 @@ function Get-AvbSourceAccounting($R, $Files) {
         # numeric conversion of its branch converts that registered value completely: argv[N] the invocation's argument
         # N, any other index (argv[++i], argv[i + 1]) the argument after the parameter.  Otherwise the parameter and its
         # values stay listed as open AC-16/17 parameters; a registered value that does not convert is a finding.
+        # An environment variable the runner provides to the started test (Get-AvbRunnerEnvironment) is a runtime input of
+        # the runner's contract, accounted for; any other one stays an open AC-16/17 parameter (#486 group A, Q 2026-12-15).
+        foreach ($er in @($mc.EnvReads)) {
+            if ($er.Name -and $null -ne $RunnerEnv -and $RunnerEnv.Contains($er.Name)) { $envAcc.Add(@{ Program = $pid_; Name = $er.Name; Text = $er.Text }) } else { $info.Add($er.Text) }
+        }
         foreach ($pm in @($mc.Params)) {
             $cmpT = if ($pm.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
             $hits = @()
@@ -1188,7 +1261,7 @@ function Get-AvbSourceAccounting($R, $Files) {
         }
     }
     return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object)
-              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray() }
+              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray(); EnvAccounted = $envAcc.ToArray() }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1557,6 +1630,40 @@ $probeHits = @(& $findSuiteDefaults $probeAst)
 if (@($probeHits | Where-Object { $_ -match 'switch clause' }).Count -ne 1 -or @($probeHits | Where-Object { $_ -match 'hashtable entry' }).Count -ne 1) { $nsd += "blind: the synthetic switch and hashtable for suite '$probeSuite' gave [$($probeHits -join ' | ')]" }
 Write-Check 'executor-no-suite-defaults-static' $nsd
 
+# Runner-provided environment (#486 AC-16/17 group A, Q 2026-12-15: "Derive runner-provided runtime variables generically
+# from actual assignment and consumption paths.  No hardcoded environment-variable allowlists.  Avoid false positives from
+# unrelated assignments.").  A synthetic runner tree: only what its entry point loads (dot-source, & or New-Module
+# -ArgumentList, also through a variable) counts, and only a real assignment of a value to the process environment
+# ($env:NAME = ..., <psi>.EnvironmentVariables['NAME'] = ...).  Not a producer: an assignment inside a string, a cleared
+# variable ('' or $null), a file named only as data, a file started in a process of its own.
+$red = @()
+if (-not (Get-Command Get-AvbRunnerEnvironment -ErrorAction SilentlyContinue)) { $red += 'Get-AvbRunnerEnvironment is not defined' }
+else {
+    $synth = @{
+        'tools/test/R.ps1' = @'
+param([string]$Configuration = 'Debug')
+. (Join-Path $PSScriptRoot '..\lib\L.ps1')
+$lib2 = Join-Path $PSScriptRoot '..\lib\M.ps1'
+$m = New-Module -Name M -ArgumentList $lib2 -ScriptBlock { param($p) . $p }
+$env:ZZ_ENTRY = $Configuration
+$cmd = "`$env:ZZ_IN_STRING = 1"
+$env:ZZ_CLEARED = ''
+$env:ZZ_NULLED = $null
+$inputs = @('tools/lib/U.ps1')
+& powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'Child.ps1')
+'@
+        'tools/lib/L.ps1' = "function Start-Zz { param(`$did) `$psi = New-Object System.Diagnostics.ProcessStartInfo; `$psi.EnvironmentVariables['ZZ_PSI'] = `$did }`n"
+        'tools/lib/M.ps1' = "`$env:ZZ_MODULE = 'x'`n"
+        'tools/lib/U.ps1' = "`$env:ZZ_UNLOADED = 'x'`n"
+        'tools/test/Child.ps1' = "`$env:ZZ_CHILD = 'x'`n"
+    }
+    $env0 = Get-AvbRunnerEnvironment -Entries @('tools/test/R.ps1') -ReadText { param($rel) $synth[$rel] }
+    $got = @($env0.Names | Sort-Object) -join ','
+    if ($got -cne 'ZZ_ENTRY,ZZ_MODULE,ZZ_PSI') { $red += "synthetic runner: provided [$got], expected [ZZ_ENTRY,ZZ_MODULE,ZZ_PSI]" }
+    if ((@($env0.Files | Sort-Object) -join ',') -cne 'tools/lib/L.ps1,tools/lib/M.ps1,tools/test/R.ps1') { $red += "synthetic runner: load path [$(@($env0.Files | Sort-Object) -join ',')], expected [tools/lib/L.ps1,tools/lib/M.ps1,tools/test/R.ps1]" }
+}
+Write-Check 'runner-environment-derivation' $red
+
 # The selection of Run-Tests.ps1 from the registry equals its lists before the migration (#486 Increment 3, AC-01/AC-04):
 # tests/unit/ci/fixtures/run-tests-selection-pre-migration.json - the -Quick list (each name as that revision resolved
 # it), the static verification map, the static ids of -Quick and of the full run, the -HardwareOnly run and the suite
@@ -1801,6 +1908,12 @@ if ($selfCheck -and $script:failed -eq 0) {
 # registry fixture would cost the Unit budget about 10 s.
 # ---------------------------------------------------------------------------------------------------------------------
 $script:CheckoutFiles = Get-AvbCheckoutTestFiles
+# the environment the two test runners provide to every test they start, from their own code (#486 group A)
+$script:RunnerEntries = @('tools/test/Run-Tests.ps1', 'tools/test/Run-Tests-CI.ps1')
+$script:ReadRepoText = { param($rel) $fp = Join-Path $root ($rel -replace '/', '\'); if (Test-Path -LiteralPath $fp -PathType Leaf) { [System.IO.File]::ReadAllText($fp) } else { $null } }
+$script:RunnerEnvInfo = Get-AvbRunnerEnvironment -Entries $script:RunnerEntries -ReadText $script:ReadRepoText
+$script:RunnerEnv = $script:RunnerEnvInfo.Names
+Write-Host ("  runner environment: {0} (from {1})" -f ((@($script:RunnerEnvInfo.Producers | ForEach-Object { "$($_.Name) $($_.Path):$($_.Line)" }) -join ', '), (@($script:RunnerEnvInfo.Files) -join ', ')))
 $mainAccounting = Get-AvbSourceAccounting $R $script:CheckoutFiles
 Write-Check 'source-inventory' @($mainAccounting.Inventory)
 Write-Check 'program-modes' @($mainAccounting.Modes)
@@ -1900,6 +2013,12 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         # value (#486 AC-16/17 class 1a, Q 2026-12-15): the argument exactly as the program compares it (case and prefix rule of
         # its comparison), followed by the value; a numeric conversion of that value in the parameter's branch must convert the
         # registered value completely.  An unregistered parameter stays a visible open AC-16/17 parameter.
+        # an environment variable the program reads is accounted for when the runner provides it to the started test (#486
+        # AC-16/17 group A, Q 2026-12-15): the name read (a literal, or a #define'd literal) is assigned on the runner's own
+        # load path (runner-environment-derivation); every other variable stays an open AC-16/17 parameter
+        @{ Name = 'env-read-provided-by-runner'; Expect = @(); RunnerEnv = @('ZZ_RUN'); NoInfo = @('"ZZ_RUN"'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_RUN`")) { }`n    return 0;"; 'ZZ_RUN' } },
+        @{ Name = 'env-read-through-define-provided'; Expect = @(); RunnerEnv = @('ZZ_RUN'); NoInfo = @('ZZ_ENV'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(ZZ_ENV)) { }`n    return 0;"; Edit-FxText $f 'tests/fx/app.c' '#define FX_ID "TC-FX-002"' "#define FX_ID `"TC-FX-002`"`n#define ZZ_ENV `"ZZ_RUN`""; 'ZZ_ENV' } },
+        @{ Name = 'env-read-not-provided'; Expect = @(); RunnerEnv = @('ZZ_OTHER'); Info = @('environment variable "ZZ_RUN"'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_RUN`")) { }`n    return 0;"; 'ZZ_RUN' } },
         @{ Name = 'option-value-registered'; Expect = @(); NoInfo = @("'--zz-count'", 'atoi(argv[++i])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { k = atoi(argv[++i]); }'
             $r.programs[0].invocations += [pscustomobject]@{ id = 'fx_app.exe --zz-count 5'; runnerKey = 'fx_app.exe --zz-count 5'; arguments = @('--zz-count', '5'); suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }; '--zz-count' } },
         @{ Name = 'option-value-unregistered'; Expect = @(); Info = @("parameter '--zz-count'", 'positional value atoi(argv[++i])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { k = atoi(argv[++i]); }'; '--zz-count' } },
@@ -2021,7 +2140,7 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
     foreach ($fx in $sfx) {
         $fxb = New-FxSourceBase   # never $b: variable names are case-insensitive and $B is the runner-table baseline
         $named = & $fx.Mutate $fxb.R $fxb.F
-        $sa = Get-AvbSourceAccounting $fxb.R $fxb.F
+        $sa = if ($fx['RunnerEnv']) { $re = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase); foreach ($x in $fx['RunnerEnv']) { [void]$re.Add($x) }; Get-AvbSourceAccounting $fxb.R $fxb.F $re } else { Get-AvbSourceAccounting $fxb.R $fxb.F }
         $got = [ordered]@{ 'source-inventory' = @($sa.Inventory); 'program-modes' = @($sa.Modes); 'suite-placement' = @($sa.Placement) }
         $failing = @($got.Keys | Where-Object { $got[$_].Count -gt 0 })
         if ((@($failing | Sort-Object) -join ',') -cne (@($fx.Expect | Sort-Object) -join ',')) { $sfBad += "$($fx.Name): failing [$($failing -join ',')], expected [$($fx.Expect -join ',')]: $((@($got['source-inventory']) + @($got['program-modes']) + @($got['suite-placement'])) -join ' | ')"; continue }
@@ -2184,6 +2303,33 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         }
     }
     Write-Check 'parameter-registration-real-tree' $pv
+    # Runner environment on the real tree (#486 group A, Q 2026-12-15: "Verify that removing the producer restores the
+    # finding"): for every variable the runner provides and a test reads, the runner's code with each assignment of that
+    # variable removed (nothing else) - the variable is provided no longer, and exactly the reads it accounted for are
+    # listed again as open AC-16/17 parameters.
+    $ev = @()
+    $byName = @{}; foreach ($x in @($mainAccounting.EnvAccounted)) { if (-not $byName.ContainsKey($x.Name)) { $byName[$x.Name] = @() }; $byName[$x.Name] += $x.Text }
+    $provided = @($script:RunnerEnvInfo.Names | Where-Object { $byName.ContainsKey($_) } | Sort-Object)
+    if (-not $provided.Count) { $ev += 'no variable the runner provides is read by a registered test (coverage not established)' }
+    foreach ($nm in $provided) {
+        $cut = @{}
+        foreach ($pr0 in @($script:RunnerEnvInfo.Producers | Where-Object { $_.Name -eq $nm })) { if (-not $cut.ContainsKey($pr0.Path)) { $cut[$pr0.Path] = @() }; $cut[$pr0.Path] += $pr0 }
+        $texts = @{}
+        foreach ($path in $cut.Keys) {
+            $t = [string](& $script:ReadRepoText $path)
+            foreach ($pr0 in @($cut[$path] | Sort-Object { $_.Start } -Descending)) { $t = $t.Substring(0, $pr0.Start) + $t.Substring($pr0.End) }
+            $texts[$path] = $t
+        }
+        $envX = Get-AvbRunnerEnvironment -Entries $script:RunnerEntries -ReadText { param($rel) if ($texts.ContainsKey($rel)) { $texts[$rel] } else { & $script:ReadRepoText $rel } }   # dynamic scope: $texts of this block
+        if ($envX.Names.Contains($nm)) { $ev += "${nm}: still provided after removing its $(@($script:RunnerEnvInfo.Producers | Where-Object { $_.Name -eq $nm }).Count) assignment(s)" ; continue }
+        $saX = Get-AvbSourceAccounting $R $script:CheckoutFiles $envX.Names
+        $newX = @(@($saX.Info) | Where-Object { @($mainAccounting.Info) -cnotcontains $_ } | Sort-Object)
+        $wantX = @($byName[$nm] | Sort-Object -Unique)
+        if (($newX -join "`n") -cne ($wantX -join "`n")) { $ev += "${nm}: reopened [$($newX.Count)] differ from the $($wantX.Count) reads it accounted for: $(@($newX | Where-Object { $wantX -cnotcontains $_ }) -join ' | ') / missing $(@($wantX | Where-Object { $newX -cnotcontains $_ }) -join ' | ')" }
+        if (@($saX.Modes).Count -ne @($mainAccounting.Modes).Count) { $ev += "${nm}: program-modes changed" }
+        if (-not $ev.Count) { Write-Host "  real-tree runner-environment fixture ${nm}: $(@($cut.Keys | Sort-Object) -join ', ') without its assignment(s) -> $($newX.Count) read(s) open again" }
+    }
+    Write-Check 'runner-environment-real-tree' $ev
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
