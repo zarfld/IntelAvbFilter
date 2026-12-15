@@ -33,7 +33,9 @@
  *   FAIL -- CONTROL_DEVICE_MISSING_AFTER_EVENTLOG_RESTART (Win32 error 2)
  *   SKIP -- Phase A not met or insufficient privilege
  *
- * TC_CYCLES env var (default 1, max 10) repeats Phase B+C.
+ * TC_CYCLES env var repeats Phase B+C; its default and accepted range, and the
+ * per-cycle service wait bounds, are AVB_PARAM_LCY_* from tests/Registry.json
+ * (generated header test_control_device_lifecycle_params.h, #486 AC-16).
  * Prerequisites: Elevated (SERVICE_STOP + SERVICE_START require admin).
  *
  * Build (see tools/build/Build-Tests.ps1):
@@ -54,6 +56,7 @@
 
 /* SSOT — all IOCTL definitions from the authoritative header */
 #include "avb_ioctl.h"
+#include "test_control_device_lifecycle_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ── Verdict codes ───────────────────────────────────────────────────────── */
 #define TC_PASS  0
@@ -138,14 +141,19 @@ int main(void)
 {
     int pass = 0, fail = 0, skip = 0;
 
-    int cycles = 1;
+    int cycles = AVB_PARAM_LCY_CYCLES;
+    char cyclesOrigin[96] = "registry default";
     const char *envCycles = getenv("TC_CYCLES");
-    if (envCycles) { int v = atoi(envCycles); if (v > 0 && v <= 10) cycles = v; }
+    if (envCycles) {
+        int v = atoi(envCycles);
+        if (v >= AVB_PARAM_LCY_CYCLES_MIN && v <= AVB_PARAM_LCY_CYCLES_MAX) { cycles = v; snprintf(cyclesOrigin, sizeof cyclesOrigin, "TC_CYCLES"); }
+        else snprintf(cyclesOrigin, sizeof cyclesOrigin, "registry default; TC_CYCLES=%.16s outside %d..%d ignored", envCycles, AVB_PARAM_LCY_CYCLES_MIN, AVB_PARAM_LCY_CYCLES_MAX);
+    }
 
     printf("TC-LCY-328: Control device lifecycle after service restart\n");
     printf("  Regression for issue #328\n");
     printf("  Trigger: sc stop + sc start IntelAvbFilter\n");
-    printf("  Cycles:  %d\n\n", cycles);
+    printf("  Cycles:  %d (%s)\n\n", cycles, cyclesOrigin);
 
     /* ── Phase A: precondition ────────────────────────────────────────────── */
     printf("[Phase A] Baseline device accessibility\n");
@@ -220,14 +228,14 @@ int main(void)
                 continue;
             }
         }
-        printf("  SERVICE_CONTROL_STOP sent -- waiting up to 10s\n");
-        if (!WaitForServiceState(hSvc, SERVICE_STOPPED, 10)) {
-            printf("  [FAIL-B] Service did not reach STOPPED within 10s\n");
+        printf("  SERVICE_CONTROL_STOP sent -- waiting up to %ds\n", AVB_PARAM_LCY_STOP_WAIT_S);
+        if (!WaitForServiceState(hSvc, SERVICE_STOPPED, AVB_PARAM_LCY_STOP_WAIT_S)) {
+            printf("  [FAIL-B] Service did not reach STOPPED within %ds\n", AVB_PARAM_LCY_STOP_WAIT_S);
             fail++;
             break;
         }
         printf("  Service: STOPPED\n");
-        Sleep(1000);
+        Sleep(AVB_PARAM_LCY_STOP_SETTLE_MS);
 
         if (!StartServiceW(hSvc, 0, NULL)) {
             DWORD e = GetLastError();
@@ -241,14 +249,14 @@ int main(void)
             }
             printf("  Service auto-restarted by NDIS (err=%lu -- OK)\n", e);
         }
-        printf("  StartService called -- waiting up to 15s for RUNNING\n");
-        if (!WaitForServiceState(hSvc, SERVICE_RUNNING, 15)) {
-            printf("  [FAIL-B] Service did not reach RUNNING within 15s\n");
+        printf("  StartService called -- waiting up to %ds for RUNNING\n", AVB_PARAM_LCY_START_WAIT_S);
+        if (!WaitForServiceState(hSvc, SERVICE_RUNNING, AVB_PARAM_LCY_START_WAIT_S)) {
+            printf("  [FAIL-B] Service did not reach RUNNING within %ds\n", AVB_PARAM_LCY_START_WAIT_S);
             fail++;
             break;
         }
-        printf("  Service: RUNNING -- waiting 2s for NDIS filter binds\n");
-        Sleep(2000);
+        printf("  Service: RUNNING -- waiting %d ms for NDIS filter binds\n", AVB_PARAM_LCY_START_SETTLE_MS);
+        Sleep(AVB_PARAM_LCY_START_SETTLE_MS);
 
         /* ── Phase C: observe ─────────────────────────────────────────────── */
         printf("[Phase C] Post-restart device accessibility (cycle %d)\n", cycle);

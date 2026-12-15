@@ -18,7 +18,8 @@
  * SKIP guards:
  *   Set env var  AVB_TEST_HAS_OSCILLOSCOPE=1   to enable TC-PTP-LAT-001
  *   Set env var  AVB_TEST_HAS_WPR=1            to enable TC-PTP-LAT-003
- *   Set env var  AVB_TEST_QUICK=1              to run TC-PTP-LAT-004 for 10s instead of 60s
+ *   Set env var  AVB_TEST_QUICK=1              to run TC-PTP-LAT-004 for its quick duration instead of the full one
+ *                                              (AVB_PARAM_PTP_LAT004_* from tests/Registry.json, #486 AC-16)
  *
  * @see https://github.com/zarfld/IntelAvbFilter/issues/177
  * @see https://github.com/zarfld/IntelAvbFilter/issues/13
@@ -32,6 +33,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_ptp_event_latency_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -322,10 +324,10 @@ static int TC_PTP_LAT_004_StressNoDrop(HANDLE h, const AdapterInfo *a) {
         return TEST_SKIP;
     }
 
-    /* Quick mode: 10 s; full mode: 60 s */
-    DWORD duration_ms = IsQuickRun() ? 10000 : 60000;
-    printf("    Running stress receive for %lu ms (set AVB_TEST_QUICK=1 for 10 s)\n",
-           (unsigned long)duration_ms);
+    /* Full and quick durations: tests/Registry.json (generated header) */
+    DWORD duration_ms = IsQuickRun() ? AVB_PARAM_PTP_LAT004_STRESS_QUICK_MS : AVB_PARAM_PTP_LAT004_STRESS_MS;
+    printf("    Running stress receive for %lu ms (%s)\n",
+           (unsigned long)duration_ms, IsQuickRun() ? "AVB_TEST_QUICK: registry quick value" : "registry default");
 
     AVB_TS_RING_MAP_REQUEST map = {0};
     map.ring_id     = ring_id;

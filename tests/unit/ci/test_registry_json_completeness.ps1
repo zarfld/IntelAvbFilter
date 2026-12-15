@@ -2715,6 +2715,43 @@ if (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue) {
     if ($null -ne (Get-AvbTestParameterHeader -Registry $tpx[0].Fx.R -Source 'tests/fx/zz_none.c')) { $tpBad += 'generator: a header for a file without test parameters' }
 } else { $tpBad += 'generator: Get-AvbTestParameterHeader missing in the shared reader' }
 Write-Check 'test-parameters-fixtures' $tpBad
+# Real tree (#486 AC-17: "Changing a canonical test parameter SHALL propagate to every affected consumer"; Q 2026-12-15:
+# "Verify propagation through registry mutation tests ... budget consistency for supported overrides, including
+# TC_CYCLES"): the first record (by path) with an operator-overridable count that repeats declared durations, on copies of
+# the registry -
+#   (a) its value + 1 (inside its range): the generated header defines the new value, the old one no longer, and
+#       test-parameters stays clean;
+#   (b) its maximum 1000: test-parameters names the budget of every scheduled invocation building the file, with the need
+#       calculated here independently: ceil(1000 x the sum of the durations that repeat with it, in seconds).
+$tpr = @()
+$tpRec = $null; $tpCnt = $null
+foreach ($rec in @($R.programs | Where-Object { $_.kind -eq 'source' -and [string]$_.role -ceq 'program-source' -and $null -ne $_.PSObject.Properties['testParameters'] } | Sort-Object { [string]$_.path })) {
+    foreach ($c in @($rec.testParameters | Where-Object { [string]$_.unit -ceq 'count' -and $null -ne $_.PSObject.Properties['override'] -and $null -ne $_.PSObject.Properties['maximum'] })) {
+        if (@($rec.testParameters | Where-Object { $null -ne $_.PSObject.Properties['budget'] -and [string]$_.budget.PSObject.Properties['repeat'].Value -ceq [string]$c.name }).Count) { $tpRec = $rec; $tpCnt = $c; break }
+    }
+    if ($tpRec) { break }
+}
+if ($tpMain.Count) { $tpr += 'not run: test-parameters has findings on the checkout' }
+elseif ($null -eq $tpRec) { $tpr += 'no program-source record declares an operator-overridable count that repeats declared durations (coverage not established)' }
+else {
+    $path = [string]$tpRec.path; $nm = [string]$tpCnt.name; $v0 = [long]$tpCnt.value
+    $pick = { param($Reg) $x = @($Reg.programs | Where-Object { $_.kind -eq 'source' -and [string]$_.path -ceq $path })[0]; @($x.testParameters | Where-Object { [string]$_.name -ceq $nm })[0] }
+    # (a)
+    $cA = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $tA = & $pick $cA
+    $v1 = if ($v0 + 1 -le [long]$tpCnt.maximum) { $v0 + 1 } else { $v0 - 1 }; $tA.value = $v1
+    $h0 = (Get-AvbTestParameterHeader -Registry $R -Source $path).Text; $h1 = (Get-AvbTestParameterHeader -Registry $cA -Source $path).Text
+    if ($h0 -cnotmatch "(?m)^#define AVB_PARAM_$nm $v0\r?$") { $tpr += "(a) the checkout's header does not define AVB_PARAM_$nm $v0" }
+    if ($h1 -cnotmatch "(?m)^#define AVB_PARAM_$nm $v1\r?$" -or $h1 -cmatch "(?m)^#define AVB_PARAM_$nm $v0\r?$") { $tpr += "(a) after value $v0 -> $v1 the header does not define AVB_PARAM_$nm $v1 alone" }
+    $fA = @(Get-AvbTestParameterFindings $cA $script:CheckoutFiles); if ($fA.Count) { $tpr += "(a) findings: $($fA -join ' | ')" }
+    # (b)
+    $cB = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $tB = & $pick $cB; $tB.maximum = 1000
+    $perUnit = 0.0; foreach ($d in @($tpRec.testParameters | Where-Object { $null -ne $_.PSObject.Properties['budget'] -and [string]$_.budget.PSObject.Properties['repeat'].Value -ceq $nm })) { $perUnit += $(if ([string]$d.unit -ceq 'ms') { [long]$d.value / 1000.0 } else { [double][long]$d.value }) }
+    $want = [int][Math]::Ceiling(1000 * $perUnit)
+    $fB = @(Get-AvbTestParameterFindings $cB $script:CheckoutFiles)
+    if (-not @($fB | Where-Object { $_.Contains("the test parameters of $path need $want s") }).Count) { $tpr += "(b) maximum 1000: no finding names a need of $want s: [$($fB -join ' | ')]" }
+    if (-not $tpr.Count) { Write-Host "  real-tree test-parameter fixture ($nm of $path): value $v0 -> $v1 propagates to the generated header; maximum 1000 -> need $want s exceeds the budget ($($fB.Count) invocation(s))" }
+}
+Write-Check 'test-parameters-real-tree' $tpr
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Reader contract (#486 comment 7447283608): Read-AvbTestRegistry returns the file's model complete and unchanged

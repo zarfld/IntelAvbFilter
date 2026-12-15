@@ -24,8 +24,8 @@
  *
  * SKIP guards:
  *   TC-NF-ZP-001  Uses CreateToolhelp32Snapshot (Win32 — always available)
- *   TC-NF-ZP-002  Set AVB_TEST_QUICK=1 to shorten sleep from 30 s to 10 s
- *   TC-NF-ZP-003  Set AVB_TEST_QUICK=1 to shorten per-phase from 10 s to 5 s
+ *   TC-NF-ZP-002, -003, -005  Set AVB_TEST_QUICK=1 for their quick durations instead of the full ones
+ *   (AVB_PARAM_NFZP_* from tests/Registry.json, generated header, #486 AC-16)
  *   TC-NF-ZP-005  SKIP if second handle cannot be opened to same adapter
  *
  * @see https://github.com/zarfld/IntelAvbFilter/issues/241
@@ -40,6 +40,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_event_nf_zero_polling_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -296,10 +297,10 @@ static int TC_NF_ZP_002_ExtendedIdleCpu(HANDLE h, const AdapterInfo *a) {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
 
-    /* Quick run: 10 s; full run: 30 s (NF requirement from #161 specifies 60 s) */
-    DWORD duration_ms = IsQuickRun() ? 10000 : 30000;
-    printf("    Measuring CPU over %lu s (set AVB_TEST_QUICK=1 for 10 s)...\n",
-           (unsigned long)(duration_ms / 1000));
+    /* Full and quick durations: tests/Registry.json (NF requirement from #161 specifies 60 s) */
+    DWORD duration_ms = IsQuickRun() ? AVB_PARAM_NFZP002_IDLE_QUICK_MS : AVB_PARAM_NFZP002_IDLE_MS;
+    printf("    Measuring CPU over %lu s (%s)...\n",
+           (unsigned long)(duration_ms / 1000), IsQuickRun() ? "AVB_TEST_QUICK: registry quick value" : "registry default");
 
     CpuSample before, after;
     CaptureCpu(&before);
@@ -341,7 +342,8 @@ static int TC_NF_ZP_003_BaselineParity(HANDLE h, const AdapterInfo *a) {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
 
-    DWORD sample_ms = IsQuickRun() ? 5000 : 10000;
+    DWORD sample_ms = IsQuickRun() ? AVB_PARAM_NFZP003_SAMPLE_QUICK_MS : AVB_PARAM_NFZP003_SAMPLE_MS;
+    printf("    Sampling %lu ms per phase (%s)\n", (unsigned long)sample_ms, IsQuickRun() ? "AVB_TEST_QUICK: registry quick value" : "registry default");
 
     /* Phase A: baseline — unsubscribed */
     CpuSample before_a, after_a;
@@ -482,9 +484,9 @@ static int TC_NF_ZP_005_DualSubscriptionOverhead(HANDLE h, const AdapterInfo *a)
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
 
-    DWORD duration_ms = IsQuickRun() ? 5000 : 10000;
-    printf("    Measuring CPU over %lu s with 2 concurrent subscriptions...\n",
-           (unsigned long)(duration_ms / 1000));
+    DWORD duration_ms = IsQuickRun() ? AVB_PARAM_NFZP005_SAMPLE_QUICK_MS : AVB_PARAM_NFZP005_SAMPLE_MS;
+    printf("    Measuring CPU over %lu s with 2 concurrent subscriptions (%s)...\n",
+           (unsigned long)(duration_ms / 1000), IsQuickRun() ? "AVB_TEST_QUICK: registry quick value" : "registry default");
 
     CpuSample before, after;
     CaptureCpu(&before);

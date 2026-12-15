@@ -12952,6 +12952,43 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "PTP_LAT004_STRESS_MS",
+          "value": 60000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "group": "lat004"
+          },
+          "reason": "TC-PTP-LAT-004 stress receive duration per adapter, full run (formerly literal 60000, test_ptp_event_latency.c:326)",
+          "traceability": {
+            "issueRefs": [
+              177,
+              13,
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTP_LAT004_STRESS_QUICK_MS",
+          "value": 10000,
+          "unit": "ms",
+          "override": "env:AVB_TEST_QUICK",
+          "budget": {
+            "scope": "adapter",
+            "group": "lat004"
+          },
+          "reason": "TC-PTP-LAT-004 stress receive duration per adapter when AVB_TEST_QUICK is set (formerly literal 10000, :326)",
+          "traceability": {
+            "issueRefs": [
+              177,
+              13,
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -13129,6 +13166,115 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "NFZP002_IDLE_MS",
+          "value": 30000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "group": "zp002"
+          },
+          "reason": "TC-NF-ZP-002 idle CPU measurement per adapter, full run (formerly literal 30000, test_event_nf_zero_polling.c:300); the source notes #161 specifies 60 s - kept at the existing value, the discrepancy is reported separately",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFZP002_IDLE_QUICK_MS",
+          "value": 10000,
+          "unit": "ms",
+          "override": "env:AVB_TEST_QUICK",
+          "budget": {
+            "scope": "adapter",
+            "group": "zp002"
+          },
+          "reason": "TC-NF-ZP-002 idle CPU measurement when AVB_TEST_QUICK is set (formerly literal 10000, :300)",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFZP003_SAMPLE_MS",
+          "value": 10000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "group": "zp003",
+            "times": 2
+          },
+          "reason": "TC-NF-ZP-003 sample per phase, two phases per adapter, full run (formerly literal 10000, :344, Sleep at :349 and :363)",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFZP003_SAMPLE_QUICK_MS",
+          "value": 5000,
+          "unit": "ms",
+          "override": "env:AVB_TEST_QUICK",
+          "budget": {
+            "scope": "adapter",
+            "group": "zp003",
+            "times": 2
+          },
+          "reason": "TC-NF-ZP-003 sample per phase when AVB_TEST_QUICK is set (formerly literal 5000, :344)",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFZP005_SAMPLE_MS",
+          "value": 10000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "group": "zp005"
+          },
+          "reason": "TC-NF-ZP-005 dual-subscription measurement per adapter, full run (formerly literal 10000, :485)",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFZP005_SAMPLE_QUICK_MS",
+          "value": 5000,
+          "unit": "ms",
+          "override": "env:AVB_TEST_QUICK",
+          "budget": {
+            "scope": "adapter",
+            "group": "zp005"
+          },
+          "reason": "TC-NF-ZP-005 dual-subscription measurement when AVB_TEST_QUICK is set (formerly literal 5000, :485)",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -13150,6 +13296,87 @@
           "input": "env:TC_CYCLES",
           "class": "OperatorInput",
           "reason": "number of service stop/start cycles (phase B+C) the operator asks for, accepted 1..10 (test_control_device_lifecycle.c:36, 141-143); unset in every registered run",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        }
+      ],
+      "testParameters": [
+        {
+          "name": "LCY_CYCLES",
+          "value": 1,
+          "minimum": 1,
+          "maximum": 10,
+          "unit": "count",
+          "override": "env:TC_CYCLES",
+          "reason": "service stop/start cycles (phase B+C) of one run; TC_CYCLES may ask for 1..10 (formerly literal 1 and 1..10, test_control_device_lifecycle.c:141-143)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        },
+        {
+          "name": "LCY_STOP_WAIT_S",
+          "value": 10,
+          "unit": "s",
+          "budget": {
+            "scope": "run",
+            "repeat": "LCY_CYCLES"
+          },
+          "reason": "worker-wait bound: the longest wait for SERVICE_STOPPED per cycle (formerly literal 10, :224)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        },
+        {
+          "name": "LCY_STOP_SETTLE_MS",
+          "value": 1000,
+          "unit": "ms",
+          "budget": {
+            "scope": "run",
+            "repeat": "LCY_CYCLES"
+          },
+          "reason": "settle time after STOPPED per cycle (formerly literal 1000, :230)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        },
+        {
+          "name": "LCY_START_WAIT_S",
+          "value": 15,
+          "unit": "s",
+          "budget": {
+            "scope": "run",
+            "repeat": "LCY_CYCLES"
+          },
+          "reason": "worker-wait bound: the longest wait for SERVICE_RUNNING per cycle (formerly literal 15, :245)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        },
+        {
+          "name": "LCY_START_SETTLE_MS",
+          "value": 2000,
+          "unit": "ms",
+          "budget": {
+            "scope": "run",
+            "repeat": "LCY_CYCLES"
+          },
+          "reason": "settle time for the NDIS filter binds after RUNNING per cycle (formerly literal 2000, :251)",
           "traceability": {
             "issueRefs": [
               328,
