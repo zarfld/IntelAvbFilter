@@ -3,7 +3,8 @@
   "suites": [
     {
       "id": "Unit",
-      "defaultTimeoutSeconds": 60
+      "defaultTimeoutSeconds": 60,
+      "fullRunOrder": 1
     },
     {
       "id": "Integration",
@@ -19,11 +20,13 @@
     },
     {
       "id": "HardwareUnit",
-      "defaultTimeoutSeconds": 300
+      "defaultTimeoutSeconds": 300,
+      "fullRunOrder": 2
     },
     {
       "id": "HardwareIntegration",
-      "defaultTimeoutSeconds": 600
+      "defaultTimeoutSeconds": 600,
+      "fullRunOrder": 3
     },
     {
       "id": "HardwareManualExecution",
@@ -914,7 +917,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "Quick",
+              "order": 12
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }
@@ -962,7 +970,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "Quick",
+              "order": 10
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }
@@ -1010,7 +1023,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "Quick",
+              "order": 11
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }
@@ -2171,7 +2189,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "Quick",
+              "order": 13
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }
@@ -2457,7 +2480,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "HardwareOnly",
+              "order": 1
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }
@@ -4313,6 +4341,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 22
+            },
+            {
+              "setId": "Quick",
+              "order": 2
             }
           ],
           "traceability": {
@@ -4366,6 +4398,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 23
+            },
+            {
+              "setId": "Quick",
+              "order": 3
             }
           ],
           "traceability": {
@@ -4419,6 +4455,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 24
+            },
+            {
+              "setId": "Quick",
+              "order": 4
             }
           ],
           "traceability": {
@@ -4478,6 +4518,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 25
+            },
+            {
+              "setId": "Quick",
+              "order": 5
             }
           ],
           "traceability": {
@@ -4537,7 +4581,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "Quick",
+              "order": 6
+            }
+          ],
           "traceability": {
             "issueRefs": [
               35
@@ -4597,6 +4646,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 26
+            },
+            {
+              "setId": "Quick",
+              "order": 7
             }
           ],
           "traceability": {
@@ -4656,6 +4709,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 27
+            },
+            {
+              "setId": "Quick",
+              "order": 8
             }
           ],
           "traceability": {
@@ -4716,6 +4773,10 @@
             {
               "setId": "HardwareDependentTests",
               "order": 28
+            },
+            {
+              "setId": "Quick",
+              "order": 9
             }
           ],
           "traceability": {
@@ -10727,7 +10788,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": 90,
+            "fixedTimeoutSeconds": 180,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -10755,7 +10816,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 300,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -11086,7 +11147,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": 120,
+            "fixedTimeoutSeconds": 180,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -11146,7 +11207,7 @@
           "informationalMemberships": [
             {
               "setId": "Quick",
-              "order": 13
+              "order": 14
             }
           ],
           "traceability": {
@@ -11684,7 +11745,16 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "StaticVerification",
+              "order": 1
+            },
+            {
+              "setId": "Quick",
+              "order": 1
+            }
+          ],
           "traceability": {
             "issueRefs": [
               24
@@ -11708,7 +11778,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "StaticVerification",
+              "order": 2
+            }
+          ],
           "traceability": {
             "issueRefs": [
               24
@@ -11732,7 +11807,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "StaticVerification",
+              "order": 3
+            }
+          ],
           "traceability": {
             "issueRefs": [
               24
@@ -11799,7 +11879,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "StaticVerification",
+              "order": 4
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }
@@ -11843,7 +11928,12 @@
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": null
           },
-          "informationalMemberships": [],
+          "informationalMemberships": [
+            {
+              "setId": "StaticVerification",
+              "order": 5
+            }
+          ],
           "traceability": {
             "issueRefs": []
           }

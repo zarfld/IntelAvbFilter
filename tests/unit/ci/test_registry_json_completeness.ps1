@@ -40,6 +40,12 @@
 # alternative added to a registered program, which must stay without finding)
 # prove that what is introduced after the snapshots is named by them while every table comparison stays green.
 #
+# Run-Tests.ps1 selects from the registry too (#486 Increment 3, AC-01): runner-no-catalogue-static finds any string in
+# it that names a registered program; runner-selection-parity compares the registry's sets Quick, StaticVerification and
+# HardwareOnly and its suites[].fullRunOrder with tests/unit/ci/fixtures/run-tests-selection-pre-migration.json - the
+# selection lists of Run-Tests.ps1 at 9bf1b03, the last revision that kept them, extracted once from its git blob - and
+# runner-selection-parity-probes proves on mutated copies that a lost member, a changed order and a lost position fail.
+#
 # -RegistryPath checks another file (fixture runs).  Without it, the registry under tests/ is checked and then mutated in
 # memory into one fixture per defect class; each fixture must fail exactly its own check with a diagnostic that names the
 # mutated record.  A green run is characterization evidence only: the test runners do not read the registry yet, so it
@@ -331,6 +337,8 @@ if ($policyText) { $px = ConvertFrom-Json $policyText; $policyOrigin += " (Run-T
 $AuthorizedPolicyChanges = @(
     @{ Key = 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1'; Field = 'fixedTimeoutSeconds'; From = '1200'; To = '1800'
        Authority = 'Q 2026-12-10, #486: standalone runtimes 1086 s, 1200 s, 1305 s' }
+    @{ Key = 'ps1:tests/unit/ci/test_runner_registry_selection.ps1'; Field = 'fixedTimeoutSeconds'; From = '120'; To = '180'
+       Authority = 'Q 2026-12-15, #486 Increment 3: CI-only watchdog, local sequential runtimes 55 s to 70.7 s' }
 )
 function Get-AvbAuthorizedPolicyChange([string]$Key, [string]$Field) {
     return @($AuthorizedPolicyChanges | Where-Object { $_.Key -ceq $Key -and $_.Field -ceq $Field })
@@ -1272,6 +1280,96 @@ foreach ($spec in @(
 }
 Write-Check 'entry-point-parameters-preserved' $ifd
 
+# Run-Tests.ps1 keeps no selection catalogue of its own (#486 Increment 3, AC-01): its -Quick list, its static
+# verification scripts and its -HardwareOnly entry come from tests/Registry.json through the shared reader.  STATIC
+# source check over the registry under test: no string in Run-Tests.ps1 names a registered program - a runner key or its
+# program part, an artifact file name with or without .exe, a script path (/ or \) or a script file name.  Suite ids are
+# not program names: the suite order of the full run is checked by runner-selection-parity below and by
+# tests/unit/ci/test_hil_dispatch_paths.ps1 (TEST-HILPATH-027, the dispatch itself).
+$rnc = @()
+$regNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($p in @($R.programs)) {
+    if ([string](Get-P $p 'kind') -ceq 'script') { $sp = [string](Get-P $p 'script'); foreach ($x in $sp, $sp.Replace('/', '\'), [System.IO.Path]::GetFileName($sp)) { [void]$regNames.Add($x) } }
+    $pa = Get-P $p 'artifact'
+    if ($pa) { $fnm = [string](Get-P $pa 'fileName'); if ($fnm) { [void]$regNames.Add($fnm); [void]$regNames.Add([System.IO.Path]::GetFileNameWithoutExtension($fnm)) } }
+    foreach ($v in @(Get-P $p 'invocations')) { if ($v) { $k = [string](Get-P $v 'runnerKey'); [void]$regNames.Add($k); [void]$regNames.Add(($k -split '\s+', 2)[0]) } }
+}
+$lAst = [System.Management.Automation.Language.Parser]::ParseFile($localPath, [ref]$null, [ref]$null)
+foreach ($s in @($lAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))) {
+    if ($regNames.Contains([string]$s.Value)) { $rnc += "Run-Tests.ps1 line $($s.Extent.StartLineNumber): '$($s.Value)' names a registered program" }
+}
+Write-Check 'runner-no-catalogue-static' $rnc
+
+# The selection of Run-Tests.ps1 from the registry equals its lists before the migration (#486 Increment 3, AC-01/AC-04):
+# tests/unit/ci/fixtures/run-tests-selection-pre-migration.json - the -Quick list (each name as that revision resolved
+# it), the static verification map, the static ids of -Quick and of the full run, the -HardwareOnly run and the suite
+# order of the full run of Run-Tests.ps1 at 9bf1b03, extracted once from its git blob.  The registry's informational
+# sets Quick, StaticVerification and HardwareOnly (in set order) and its suites[].fullRunOrder must reproduce them; a
+# Quick entry keeps the suite it was resolved to.  One authorized difference: a static script that received
+# -Configuration now receives its registered arguments (none) and takes the configuration from the run context
+# AVB_DRIVER_BUILD that Run-Tests.ps1 sets before its first test start (Q 2026-12-15; TEST-REGS-CFG-006/011); it is an
+# AUTHORIZED line.  Counter-probes on copies of the registry prove that a lost member, a changed order and a lost suite
+# position are found.
+$selectionFixture = Join-Path $PSScriptRoot 'fixtures\run-tests-selection-pre-migration.json'
+function Test-AvbRunnerSelectionParity($Registry, $Ref) {
+    $bad = [System.Collections.Generic.List[string]]::new(); $auth = [System.Collections.Generic.List[string]]::new()
+    try {
+        $members = { param($id) @((Get-AvbTestSetSelection -Registry $Registry -Set $id).Members) }
+        $keyOf = { param($sid) 'ps1:' + [string]$Ref.staticVerification.$sid.path }
+        $static = @(& $members 'StaticVerification'); $staticKeys = @($static | ForEach-Object { $_.RunnerKey })
+        $want = @($Ref.full.staticIds | ForEach-Object { & $keyOf $_ })
+        if (($staticKeys -join '|') -cne ($want -join '|')) { $bad.Add("set StaticVerification [$($staticKeys -join ', ')] differs from the static verification of the full run [$($want -join ', ')]") }
+        foreach ($sid in @($Ref.staticVerification.PSObject.Properties.Name)) {
+            $m = @($static | Where-Object { $_.RunnerKey -ceq (& $keyOf $sid) }); if (-not $m.Count) { continue }
+            $va = @($m[0].Arguments)
+            if ($va.Count) { $bad.Add("$(& $keyOf $sid) ($sid): registered arguments [$($va -join '][')], expected none") }
+            elseif ($Ref.staticVerification.$sid.passesConfiguration) { $auth.Add("$(& $keyOf $sid) ($sid): -Configuration <configuration> replaced by its registered arguments (none) and the run context AVB_DRIVER_BUILD (Q 2026-12-15, #486 Increment 3)") }
+        }
+        $quick = @(& $members 'Quick')
+        $got = @($quick | Where-Object { $staticKeys -ccontains $_.RunnerKey } | ForEach-Object { $_.RunnerKey }); $want = @($Ref.quick.staticIds | ForEach-Object { & $keyOf $_ })
+        if (($got -join '|') -cne ($want -join '|')) { $bad.Add("set Quick: static verification [$($got -join ', ')] differs from [$($want -join ', ')]") }
+        $got = @($quick | Where-Object { $staticKeys -cnotcontains $_.RunnerKey } | ForEach-Object { $_.RunnerKey })
+        $want = @(foreach ($q in @($Ref.quick.programs)) { if ($null -ne $q.unresolvedEntry) { [string]$q.unresolvedEntry } else { foreach ($e in @($q.entries)) { [string]$e.entry } } })
+        if (($got -join '|') -cne ($want -join '|')) { $bad.Add("set Quick: entries [$($got -join ', ')] differ from the resolved quick list [$($want -join ', ')]") }
+        foreach ($q in @($Ref.quick.programs)) { foreach ($e in @($q.entries)) {
+            $m = @($quick | Where-Object { $_.RunnerKey -ceq [string]$e.entry })
+            if ($m.Count -and @($m[0].Suites) -cnotcontains [string]$e.suite) { $bad.Add("set Quick: $($e.entry) ($($q.name)) is no longer in suite $($e.suite) [$(@($m[0].Suites) -join ', ')]") }
+        } }
+        $ho = @(& $members 'HardwareOnly'); $got = @($ho | ForEach-Object { $_.RunnerKey })
+        if (($got -join '|') -cne (@($Ref.hardwareOnly.entries) -join '|')) { $bad.Add("set HardwareOnly [$($got -join ', ')] differs from [$(@($Ref.hardwareOnly.entries) -join ', ')]") }
+        foreach ($m in $ho) { if (@($m.Suites) -cnotcontains [string]$Ref.hardwareOnly.suite) { $bad.Add("set HardwareOnly: $($m.RunnerKey) is not in suite $($Ref.hardwareOnly.suite) [$(@($m.Suites) -join ', ')]") } }
+        $got = @(Get-AvbTestFullRunOrder -Registry $Registry)
+        if (($got -join '|') -cne (@($Ref.suiteOrder) -join '|')) { $bad.Add("full-run suites (suites[].fullRunOrder) [$($got -join ', ')] differ from [$(@($Ref.suiteOrder) -join ', ')]") }
+    } catch { $bad.Add("not evaluated: $($_.Exception.Message)") }
+    return @{ Problems = @($bad); Authorized = @($auth) }
+}
+$selRef = if (Test-Path -LiteralPath $selectionFixture) { [System.IO.File]::ReadAllText($selectionFixture, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } else { $null }
+if ($null -eq $selRef) { Write-Check 'runner-selection-parity' @("reference $selectionFixture missing") }
+else {
+    Write-Host "selection reference: tests/unit/ci/fixtures/run-tests-selection-pre-migration.json (Run-Tests.ps1 $($selRef.source.revision.Substring(0, 7)), blob $($selRef.source.gitBlob.Substring(0, 8)))"
+    $sp = Test-AvbRunnerSelectionParity $R $selRef
+    foreach ($d in $sp.Authorized) { Write-Host "  AUTHORIZED $d" }
+    Write-Check 'runner-selection-parity' $sp.Problems
+    $spBad = @()
+    $spProbes = [ordered]@{
+        'quick-member-lost' = { param($r) $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.informationalMemberships | Where-Object { $_.setId -ceq 'Quick' }).Count -and @($_.suiteMemberships).Count })[1]
+                                $v.informationalMemberships = @($v.informationalMemberships | Where-Object { $_.setId -cne 'Quick' }); [string]$v.runnerKey }
+        'static-order-changed' = { param($r) $vs = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.informationalMemberships | Where-Object { $_.setId -ceq 'StaticVerification' }).Count } | Sort-Object { [long]@($_.informationalMemberships | Where-Object { $_.setId -ceq 'StaticVerification' })[0].order })
+                                   $a = @($vs[0].informationalMemberships | Where-Object { $_.setId -ceq 'StaticVerification' })[0]; $b = @($vs[-1].informationalMemberships | Where-Object { $_.setId -ceq 'StaticVerification' })[0]
+                                   $o = $a.order; $a.order = $b.order; $b.order = $o; [string]$vs[0].runnerKey }
+        'suite-position-lost' = { param($r) $s = @($r.suites | Where-Object { $_.PSObject.Properties['fullRunOrder'] } | Sort-Object { [long]$_.fullRunOrder })[1]; $s.PSObject.Properties.Remove('fullRunOrder'); [string]$s.id }
+    }
+    foreach ($n in $spProbes.Keys) {
+        try {
+            $copy = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $named = & $spProbes[$n] $copy
+            $pp = @((Test-AvbRunnerSelectionParity $copy $selRef).Problems)
+            if (-not @($pp | Where-Object { $_.Contains($named) -and $_ -notlike 'not evaluated*' }).Count) { $spBad += "${n}: '$named' not found [$($pp -join ' | ')]" }
+            else { Write-Host "  probe ${n}: $named -> $(@($pp | Where-Object { $_.Contains($named) })[0])" }
+        } catch { $spBad += "${n}: probe not evaluated: $($_.Exception.Message)" }
+    }
+    Write-Check 'runner-selection-parity-probes' $spBad
+}
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Fixture self-check: each defect class fails exactly its own check, naming the mutated record
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1320,6 +1418,18 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'second-catalogue'; Expect = @('registry-schema'); Mutate = {
             param($r)   # a parallel top-level collection beside programs[]
             $r | Add-Member -NotePropertyName dispatchPathPolicy -NotePropertyValue ([pscustomobject]@{ dispatchScripts = @('tools/test/Run-Tests.ps1') }); return 'dispatchPathPolicy' } },
+        # suites[].fullRunOrder (#486 Increment 3, Q 2026-12-15): a positive integer, once per value, never on a derived suite.
+        @{ Name = 'full-run-order-twice'; Expect = @('registry-identities'); Mutate = {
+            param($r)   # the second full-run suite takes the position of the first
+            $s = @($r.suites | Where-Object { $_.PSObject.Properties['fullRunOrder'] } | Sort-Object { [long]$_.fullRunOrder })
+            $s[1].fullRunOrder = $s[0].fullRunOrder; return "suite '$($s[1].id)'" } },
+        @{ Name = 'full-run-order-on-derived-suite'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # a composite suite placed into the full run
+            $s = @($r.suites | Where-Object { $_.PSObject.Properties['derivedFrom'] -and $null -ne $_.derivedFrom })[0]
+            $s | Add-Member -NotePropertyName fullRunOrder -NotePropertyValue 99; return "suite '$($s.id)'" } },
+        @{ Name = 'full-run-order-not-a-positive-integer'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # a position written as text
+            $s = @($r.suites | Where-Object { $_.PSObject.Properties['fullRunOrder'] })[0]; $s.fullRunOrder = '1'; return "suite '$($s.id)'" } },
         @{ Name = 'diagnostic-options-on-a-test-program'; Expect = @('registry-schema'); Mutate = {
             param($r)   # #486 E3 (Q 2026-12-14): an option record accounts only for an option of a program classified Diagnostic
             $p = @($r.programs | Where-Object { $_.kind -eq 'executable' -and $null -ne $_.artifact -and ($null -eq $_.artifact.PSObject.Properties['classification'] -or $null -eq $_.artifact.classification) })[0]
@@ -1376,7 +1486,8 @@ if ($selfCheck -and $script:failed -eq 0) {
             $a.classification = 'Obsolete: mutated'; return [string]$a.id } },
         @{ Name = 'informational-membership-lost'; Expect = @('informational-parity'); Mutate = {
             param($r)   # the first HardwareDependentTests membership removed
-            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.informationalMemberships).Count -gt 0 })[0]
+            # (selected by set: since #486 Increment 3 other sets - Quick, StaticVerification - precede it in registry order)
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.informationalMemberships | Where-Object { $_.setId -ceq 'HardwareDependentTests' }).Count -gt 0 })[0]
             $v.informationalMemberships = @(); return [string]$v.runnerKey } },
         @{ Name = 'fixed-timeout-added'; Expect = @(); Delta = 'fixed timeout 77 added'; Mutate = {
             param($r)   # an invocation without any timeout policy gets a fixed timeout

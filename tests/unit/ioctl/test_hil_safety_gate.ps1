@@ -655,6 +655,9 @@ tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-w
 #      test_native_exit_codes.ps1 (no own budget).
 #      Q 2026-12-14 (#486 Increment 2): test_registry_json_completeness.ps1 receives a 300 s CI watchdog (local
 #      sequential runtimes 46.8 s to 65.3 s against the 60 s Unit default; local runs keep no enforced timeout).
+#      Q 2026-12-15 (#486 Increment 3): CI-only watchdogs test_local_suites.ps1 300 s (no own budget before; local
+#      sequential runtimes 59.0 s to 67.7 s), test_artifact_completeness.ps1 180 s (was 90 s; 50 s to 64 s) and
+#      test_runner_registry_selection.ps1 180 s (was 120 s; 55 s to 70.7 s); local runs keep no enforced timeout.
 $toBad = @()
 $toAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilTestTimeoutSeconds', '$script:HilTestTimeoutSeconds') }, $true) | Select-Object -First 1
 $toFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
@@ -680,7 +683,7 @@ else {
     if ($toVals.Count -ne 7 -or [int]$toVals[3] -ne 300) { $toBad += "a 300 s suite timeout was lowered to $($toVals[3]) s for test_ci_driver_deploy.ps1" }
     if ($toVals.Count -ne 7 -or [int]$toVals[4] -ne 2400) { $toBad += "a 2400 s suite timeout (above its 1800 s) was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
     if ($toVals.Count -ne 7 -or [int]$toVals[5] -ne 120) { $toBad += "test_runner_results_json.ps1 selects $($toVals[5]) s with the 60 s Unit default, expected 120 s" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[6] -ne 90) { $toBad += "test_artifact_completeness.ps1 selects $($toVals[6]) s with the 60 s Unit default, expected 90 s" }
+    if ($toVals.Count -ne 7 -or [int]$toVals[6] -ne 180) { $toBad += "test_artifact_completeness.ps1 selects $($toVals[6]) s with the 60 s Unit default, expected 180 s" }
     # Every other budget is unchanged and nothing is added or removed silently: snapshots of BOTH tables
     # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).  #458 / PR #542 review
     # r4775645368: the five test_tas_isolated_arm entries moved from the fixed table to the per-adapter table (TEST-HILGATE-098).
@@ -689,16 +692,19 @@ else {
         'test_atdecc_aen_protocol' = 420
         'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1800; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
         'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240   # Q 2026-12-09, PR #551 CI timeout
-        'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 120   # PR #551 review cases 008-016, measured 2026-12-09
+        # PR #551 review cases 008-016, measured 2026-12-09: 120 s; Q 2026-12-15 (#486 Increment 3): 180 s.
+        'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 180
         # Q 2026-12-10 (#486): entries without a suite need their own budget; both derived from the script's bounded waits
         # (DebugLevel: 2 x (2 x 600 s deployments + 20 s) + 60 s, TEST-DBGLVL-LC-018; probe: 15 s polling, 17.6 s offline).
         'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1' = 2500
         'ps1:tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1' = 60
         # Q 2026-12-10 (#486): local regular runtimes up to 83.7 s and 64 s against the 60 s Unit default.
         'ps1:tests/unit/ci/test_runner_results_json.ps1' = 120
-        'ps1:tests/unit/ci/test_artifact_completeness.ps1' = 90
+        'ps1:tests/unit/ci/test_artifact_completeness.ps1' = 180   # Q 2026-12-15 (#486 Increment 3), was 90 s
         # Q 2026-12-14 (#486 Increment 2): CI watchdog, local sequential runtimes 46.8 s to 65.3 s.
         'ps1:tests/unit/ci/test_registry_json_completeness.ps1' = 300
+        # Q 2026-12-15 (#486 Increment 3): CI watchdog, local sequential runtimes 59.0 s to 67.7 s.
+        'ps1:tests/unit/ci/test_local_suites.ps1' = 300
     }
     # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
     # the shared reader; the runner keeps no literal table).

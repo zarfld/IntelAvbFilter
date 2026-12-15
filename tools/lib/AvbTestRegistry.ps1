@@ -16,6 +16,7 @@
 #                                    argument vector, safety class and suite memberships
 #   Get-AvbTestInvocation            one invocation of a valid model by its exact runnerKey, with its argument vector,
 #                                    safety class and suite memberships ($null when none has that key)
+#   Get-AvbTestFullRunOrder          the suites of the full local run of a valid model, in run order (suites[].fullRunOrder)
 #
 # The model is the parsed JSON exactly as written: every program, invocation, suite and property, the order of every
 # array and every argument boundary.  The reader never repairs, omits, defaults, sorts or merges data, and it carries no
@@ -41,6 +42,11 @@
 # the exact command form with its free values as placeholders (none is invented), reason what the option does.  It is
 # no invocation: nothing starts it.  Whether the source selects the argument, and that no invocation has it as well, is
 # checked by tests/unit/ci/test_registry_json_completeness.ps1.
+#
+# The suites of the full local run (#486 Increment 3, Q 2026-12-15).  suites[].fullRunOrder is a suite-wide property: the
+# position of the suite in a full run of tools/test/Run-Tests.ps1 (and the order in which its list selections group their
+# entries by suite).  A suite without it is not part of that run.  It is a positive integer, each value on one suite only,
+# and never on a derived suite (a derived suite runs its parts; it has no position of its own).
 #
 # Read-AvbTestRegistry reports problems; it does not stop the caller.  A build or dispatch consumer must refuse to work
 # from a result with any problem (#486: "actionable validation failure before affected build or dispatch work").
@@ -88,7 +94,7 @@ function Read-AvbTestRegistry {
 function Test-AvbTestRegistry($Registry) {
     $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
-        root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom')
+        root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder')
         executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles')
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
         source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
@@ -110,6 +116,15 @@ function Test-AvbTestRegistry($Registry) {
     $suites = @(Get-P $Registry 'suites' | Where-Object { $null -ne $_ }); $programs = @(Get-P $Registry 'programs' | Where-Object { $null -ne $_ })
     foreach ($s in $suites) { $queue.Add([object[]]@($s, 'suite', "suite '$(Get-P $s 'id')'", [string[]]@('id', 'defaultTimeoutSeconds'))) }
     $suiteIds = @($suites | ForEach-Object { [string](Get-P $_ 'id') })
+    # suites[].fullRunOrder (#486 Increment 3): a positive integer, never on a derived suite (schema); each value once (identities).
+    $fullRunFindings = [System.Collections.Generic.List[string]]::new(); $fullRun = @{}
+    foreach ($s in $suites) {
+        if ($s -isnot $pso -or $null -eq $s.PSObject.Properties['fullRunOrder']) { continue }
+        $fo = $s.fullRunOrder; $fsid = [string](Get-P $s 'id')
+        if (-not ($fo -is [int] -or $fo -is [long]) -or $fo -lt 1) { $queue.Add("suite '$fsid': fullRunOrder must be a positive integer, not '$fo'"); continue }
+        if ($null -ne (Get-P $s 'derivedFrom')) { $queue.Add("suite '$fsid': fullRunOrder on a derived suite (it runs its parts and has no position of its own)"); continue }
+        if ($fullRun.ContainsKey([long]$fo)) { $fullRunFindings.Add("suite '$fsid': fullRunOrder $fo is also the position of suite '$($fullRun[[long]$fo])'") } else { $fullRun[[long]$fo] = $fsid }
+    }
     $ids = [ordered]@{}
     foreach ($n in 'program id', 'invocation id', 'runnerKey', 'build target id', 'artifact id', 'artifact fileName') { $ids[$n] = [System.Collections.Generic.List[string]]::new() }
     $memberFindings = [System.Collections.Generic.List[string]]::new(); $collisionFindings = [System.Collections.Generic.List[string]]::new()
@@ -287,7 +302,7 @@ function Test-AvbTestRegistry($Registry) {
         foreach ($id in $firstSeen) { if ($count[$id] -gt 1) { $res['registry-identities'].Add("duplicate $($spec[0]) '$id'") } }
     }
     foreach ($s in $suites) { foreach ($d in @(Get-P $s 'derivedFrom')) { if ($null -ne $d -and $suiteIds -cnotcontains [string]$d) { $res['registry-identities'].Add("suite '$(Get-P $s 'id')' derives from undefined suite '$d'") } } }
-    foreach ($list in $memberFindings, $collisionFindings, $artifactFindings) { foreach ($f in $list) { $res['registry-identities'].Add($f) } }
+    foreach ($list in $fullRunFindings, $memberFindings, $collisionFindings, $artifactFindings) { foreach ($f in $list) { $res['registry-identities'].Add($f) } }
     return $res
 }
 
@@ -388,6 +403,14 @@ function Get-AvbTestSetSelection {
     }
     $members = @($rows | Sort-Object -Property Order, Position | Select-Object -Property RunnerKey, Kind, Program, Script, Arguments, SafetyClass, Suites, Order)
     return [pscustomobject]@{ Set = $Set; Members = $members }
+}
+
+# The suites of the full local run of a VALID parsed model, in run order: every suite with fullRunOrder (suites[], #486
+# Increment 3, Q 2026-12-15), ascending.  Pure query of registry data: no suite name or order of its own.
+function Get-AvbTestFullRunOrder {
+    param([Parameter(Mandatory)]$Registry)
+    $rows = @(foreach ($s in @($Registry.suites)) { if ($null -ne $s -and $null -ne $s.PSObject.Properties['fullRunOrder']) { [pscustomobject]@{ Id = [string]$s.id; Order = [long]$s.fullRunOrder } } })
+    return [string[]]@($rows | Sort-Object -Property Order | ForEach-Object { $_.Id })
 }
 
 # One invocation of a VALID parsed model by its exact runnerKey (ordinal; a membership spelling is no key here), or $null.

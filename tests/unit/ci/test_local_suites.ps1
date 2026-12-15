@@ -732,7 +732,6 @@ $suiteRegProblems = @(foreach ($k in @($suiteRegRead.Problems.Keys)) { foreach (
 $entryKey = { param([string]$e) (($e.Trim() -split '\s+')[0]) -replace '(?i)\.exe$', '' }
 $fsSuites = @(if ($fsHw.Count -eq 1) { & $valuesOf $fsHw[0] }) + @(if ($fsOff.Count -eq 1) { & $valuesOf $fsOff[0] })
 $rtAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'), [ref]$null, [ref]$null)
-$rtOrder = @(& $listOf $rtAst '$suiteOrder' | ForEach-Object { & $valuesOf $_ })
 # The enumeration rule over one registry model (026 on tests/Registry.json, 038 on fixtures of it).
 $enumerateSuites = {
     param($Registry, [string[]]$Problems, [string]$Origin)
@@ -744,6 +743,10 @@ $enumerateSuites = {
     }
     $dispatched = @(foreach ($s in 'Unit', 'Integration', 'HardwareUnit', 'HardwareIntegration') { if ($regSuites.Contains($s)) { @($regSuites[$s]) } }) | ForEach-Object { & $entryKey $_ } | Sort-Object -Unique
     $bad = @(if (@($Problems).Count) { "test registry $Origin is invalid: $($Problems -join '; ')" })
+    # The suites of Run-Tests.ps1 -Full: suites[].fullRunOrder of the model, the reader query the front end runs (#486
+    # Increment 3, Q 2026-12-15; its use by Run-Tests.ps1 is TEST-HILPATH-019/027).
+    $rtOrder = @()
+    if ($Registry -and -not @($Problems).Count) { try { $rtOrder = @(Get-AvbTestFullRunOrder -Registry $Registry) } catch { $bad += "full-run order not read: $($_.Exception.Message)" } }
     # The mandated orchestration (PR #551 review r4854548189): the four mandatory suites (Q 2026-11-03: Unit and Integration,
     # the hardware suites HardwareUnit and HardwareIntegration) are declared, FullSuite dispatches each and Run-Tests.ps1 -Full
     # each non-empty one, and every HardwareDependentTests entry is inside one of them.  An additional optional suite is
@@ -787,6 +790,10 @@ $rem38 = @(& $fx38 {
     $r.suites = @($r.suites | Where-Object { $_.id -ne 'HardwareIntegration' })
     foreach ($v in @($r.programs | ForEach-Object { @($_.invocations) })) { $v.suiteMemberships = @($v.suiteMemberships | Where-Object { $_.suiteId -ne 'HardwareIntegration' }) } })
 if (-not @($rem38 | Where-Object { $_ -match 'HardwareIntegration' }).Count) { $b38 += "removed mandatory suite HardwareIntegration not detected: [$($rem38 -join '; ')]" }
+# The full run's suites are registry data too (suites[].fullRunOrder, #486 Increment 3): a non-empty mandatory suite
+# without its position is a suite Run-Tests.ps1 -Full no longer dispatches.
+$pos38 = @(& $fx38 { param($r) $s = @($r.suites | Where-Object { $_.id -eq 'HardwareUnit' })[0]; [void]$s.PSObject.Properties.Remove('fullRunOrder') })
+if (-not @($pos38 | Where-Object { $_ -match "Run-Tests\.ps1 -Full does not dispatch suite 'HardwareUnit'" }).Count) { $b38 += "HardwareUnit without fullRunOrder not detected: [$($pos38 -join '; ')]" }
 # The HardwareDependentTests set is registry data (informationalMemberships, #486): an entry of it moved out of every
 # mandatory suite is detected, and so is a registry without the set (never an empty list that passes).
 $hdt38 = @(& $fx38 {
