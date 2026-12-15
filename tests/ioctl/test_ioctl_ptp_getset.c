@@ -29,6 +29,7 @@
 
 /* Multi-adapter enumeration and capability gating */
 #include "../common/avb_test_common.h"
+#include "test_ioctl_ptp_getset_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -391,7 +392,7 @@ static int Test_MaximumTimestampValue(TestContext *ctx)
  */
 static int Test_RapidConsecutiveReads(TestContext *ctx)
 {
-    const int iterations = 100;
+    const int iterations = AVB_PARAM_PTPGS_RAPID_READS;
     
     for (int i = 0; i < iterations; i++) {
         UINT64 timestamp_ns = 0;
@@ -427,7 +428,7 @@ static int Test_ClockResolutionMeasurement(TestContext *ctx)
     
     /* Busy-wait for timestamp change */
     int iterations = 0;
-    const int max_iterations = 10000;
+    const int max_iterations = AVB_PARAM_PTPGS_RESOLUTION_MAX_READS;
     do {
         if (!GetPTPTimestamp(ctx->adapter, &ts2_ns)) {
             printf("  [FAIL] UT-PTP-GETSET-009: Clock Resolution: Subsequent read failed\n");
@@ -588,7 +589,7 @@ static int Test_ConcurrentAccessSerialization(TestContext *ctx)
     }
     
     /* Wait for all threads to complete (max 5 seconds) */
-    WaitForMultipleObjects(4, threads, TRUE, 5000);
+    WaitForMultipleObjects(4, threads, TRUE, AVB_PARAM_PTPGS_CONCURRENT_JOIN_MS);
     
     /* Clean up threads */
     for (i = 0; i < 4; i++) {

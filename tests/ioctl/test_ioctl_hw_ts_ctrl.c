@@ -26,6 +26,7 @@
 
 /* Multi-adapter enumeration and capability gating */
 #include "../common/avb_test_common.h"
+#include "test_ioctl_hw_ts_ctrl_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -334,7 +335,7 @@ static DWORD WINAPI ConcurrentWorker(LPVOID param)
 static int Test_ConcurrentModeChangeRequests(TestContext *ctx)
 {
     const int NUM_THREADS = 4;
-    const int ITERATIONS = 10;
+    const int ITERATIONS = AVB_PARAM_HWTS_MODE_TOGGLES;
     HANDLE threads[4];
     ThreadContext thread_ctx[4];
     volatile LONG success_count = 0;
@@ -364,7 +365,7 @@ static int Test_ConcurrentModeChangeRequests(TestContext *ctx)
     }
     
     /* Wait for all threads to complete */
-    WaitForMultipleObjects(NUM_THREADS, threads, TRUE, 5000);
+    WaitForMultipleObjects(NUM_THREADS, threads, TRUE, AVB_PARAM_HWTS_CONCURRENT_JOIN_MS);
     
     /* Clean up thread handles */
     for (i = 0; i < NUM_THREADS; i++) {

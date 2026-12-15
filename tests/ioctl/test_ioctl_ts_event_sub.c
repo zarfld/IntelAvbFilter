@@ -31,6 +31,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_ioctl_ts_event_sub_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -836,7 +837,7 @@ void Test_RXTimestampEventDelivery(TestContext *ctx) {
     
     /* Wait FULL 30 seconds to accumulate multiple events */
     int last_count = 0;
-    for (int i = 0; i < 300; i++) {  /* 300 * 100ms = 30 seconds */
+    for (int i = 0; i < AVB_PARAM_TSSUB_RX_WINDOW_MS / 100; i++) {  /* 100 ms polls */
         Sleep(100);
         
         int current_count = header->producer_index - initial_producer;
@@ -980,7 +981,7 @@ void Test_TXTimestampEventDelivery(TestContext *ctx) {
     printf("    NOTE: TX events require Task 6b implementation (1ms polling)\n");
     
     int events_received = 0;
-    for (int i = 0; i < 300; i++) {  /* 300 * 100ms = 30 seconds */
+    for (int i = 0; i < AVB_PARAM_TSSUB_TX_WAIT_MS / 100; i++) {  /* 100 ms polls */
         Sleep(100);
         if (header->producer_index != initial_producer) {
             events_received = header->producer_index - initial_producer;

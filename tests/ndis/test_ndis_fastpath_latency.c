@@ -42,12 +42,13 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_ndis_fastpath_latency_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ─────────────────────────────────────── */
 #define DEVICE_NAME        "\\\\.\\IntelAvbFilter"
 
-#define WARMUP_CALLS       100u
-#define BENCH_CALLS        10000u
+#define WARMUP_CALLS       ((unsigned)AVB_PARAM_FASTPATH_WARMUP_CALLS)
+#define BENCH_CALLS        ((unsigned)AVB_PARAM_FASTPATH_BENCH_CALLS)
 #define TOTAL_CALLS        (WARMUP_CALLS + BENCH_CALLS)
 
 /* Latency thresholds in nanoseconds */

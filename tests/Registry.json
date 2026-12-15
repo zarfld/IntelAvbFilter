@@ -13304,6 +13304,19 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "PROV_SENDS_PER_ADAPTER",
+          "value": 20,
+          "unit": "count",
+          "reason": "H01/H02 SEND_PTP requests per adapter, also the stride of their sequence ids (0xD100 / 0xD200 + adapter x count + i) (formerly literal 20)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -14470,6 +14483,996 @@
           "value": 200,
           "unit": "count",
           "reason": "TC-CORR-TX-RX-001 timestamp polls per sample, 1 ms apart (formerly #define CORR_POLL_RETRIES 200)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_dev_lifecycle.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_dev_lifecycle.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_dev_lifecycle (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "DEVLC_CONCURRENT_OPENS",
+          "value": 4,
+          "unit": "count",
+          "reason": "concurrent open requests, also the size of their arrays (formerly #define CONCURRENT_THREADS 4, Test_ConcurrentOpenRequests)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "DEVLC_CONCURRENT_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound per open thread (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "IRF_DISABLE_BOUND_MS",
+          "value": 120000,
+          "unit": "ms",
+          "reason": "--init-contract recovery bound: device disable completes (formerly #define IRF_DISABLE_BOUND_MS 120000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "IRF_ENABLE_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "--init-contract recovery bound: device enable completes (formerly #define IRF_ENABLE_BOUND_MS 60000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "IRF_RETURN_BOUND_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "--init-contract recovery bound: identity back, the expected attempts recorded, READY where expected (formerly #define IRF_RETURN_BOUND_MS 60000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "IRF_ARM_LIFETIME_S",
+          "value": 300,
+          "unit": "s",
+          "reason": "--init-contract stimulus: the fault arm lifetime the driver enforces, one bounded cycle (240 s) plus the INIT_DEVICE requests (formerly #define IRF_ARM_LIFETIME_S 300)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ICC_HOLD_MS",
+          "value": 4000,
+          "unit": "ms",
+          "reason": "--init-concurrent stimulus: instance A HOLD at its first fault point; must stay below AVB_INITFAULT_MAX_HOLD_MS; ICC_ENTRY_BOUND_MS is half of it (formerly 4000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ICC_CANCEL_BOUND_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "--init-concurrent teardown bound after CancelIoEx on a worker that exceeded its bound (formerly 5000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_hw_ts_ctrl.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_hw_ts_ctrl.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_hw_ts_ctrl (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "HWTS_MODE_TOGGLES",
+          "value": 10,
+          "unit": "count",
+          "reason": "concurrent mode-change stimulus: toggles per thread (formerly const int ITERATIONS = 10); the thread count is the number of modes and stays",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HWTS_CONCURRENT_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound for the mode-change threads (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_phc_monotonicity.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_phc_monotonicity.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_phc_monotonicity (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PHCMONO_OFFSET_STEPS",
+          "value": 500,
+          "unit": "count",
+          "reason": "TC-PHC-Monotonicity-002 stimulus: +100 ns offset steps of the adjusting thread (formerly OFFSET_THREAD_ITERS 500u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PHCMONO_ADJUST_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "teardown bound: join of the adjusting thread (formerly literal 5000, two places)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_phc_query.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_phc_query.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_phc_query (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PHCQ_CONCURRENT_THREADS",
+          "value": 4,
+          "unit": "count",
+          "reason": "concurrent query threads (formerly #define CONCURRENT_THREADS 4)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PHCQ_CONCURRENT_JOIN_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "worker-wait bound for the query threads (formerly literal 30000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PHCQ_LATENCY_SAMPLES",
+          "value": 200,
+          "unit": "count",
+          "reason": "IOCTL latency benchmark samples; the failure limit is a tenth of it (formerly #define LATENCY_SAMPLES 200)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PHCQ_STRESS_QUERIES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "stress queries within the test duration (formerly #define STRESS_ITERATIONS 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_ptp_freq.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_ptp_freq.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_ptp_freq (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PTPFREQ_CONCURRENT_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound for the concurrent adjustment threads (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_ptp_getset.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_ptp_getset.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_ptp_getset (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PTPGS_RAPID_READS",
+          "value": 100,
+          "unit": "count",
+          "reason": "rapid consecutive reads (formerly const int iterations = 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPGS_RESOLUTION_MAX_READS",
+          "value": 10000,
+          "unit": "count",
+          "reason": "cap of the reads until the clock value changes, clock resolution measurement (formerly const int max_iterations = 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPGS_CONCURRENT_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound for the serialization threads (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_qav_cbs.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_qav_cbs.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_qav_cbs (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "QAV_RAPID_TOGGLES",
+          "value": 100,
+          "unit": "count",
+          "reason": "rapid enable/disable stimulus (formerly literal 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_rx_timestamp.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_rx_timestamp.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_rx_timestamp (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "RXTS_RAPID_TOGGLES",
+          "value": 50,
+          "unit": "count",
+          "reason": "rapid queue-0 timestamp toggle stimulus (formerly literal 50)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_target_time.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_target_time.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_target_time (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TT15_BASELINE_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "TC-TARGET-015 baseline window before the request (formerly 1000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TT15_HOST_DEADLINE_MS",
+          "value": 8000,
+          "unit": "ms",
+          "reason": "TC-TARGET-015 hard host bound of the wait loop (formerly 8000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_ts_event_sub.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_ts_event_sub.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_ts_event_sub (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TSSUB_RX_WINDOW_MS",
+          "value": 30000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "UT-TS-EVENT-001 observation window for RX timestamp events, polled every 100 ms (formerly 300 iterations x 100 ms); MIN_EVENTS_REQUIRED stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSSUB_TX_WAIT_MS",
+          "value": 30000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "TX timestamp event wait bound, polled every 100 ms (formerly 300 iterations x 100 ms)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_version.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_version.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_version (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "VERSION_REPEATED_QUERIES",
+          "value": 100,
+          "unit": "count",
+          "reason": "repeated version queries (formerly literal 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ioctl_xstamp.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ioctl_xstamp.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ioctl_xstamp (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "XSTAMP_SAMPLES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "cross-timestamp samples (formerly 1000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_ptp_freq_complete.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_ptp_freq_complete.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ptp_freq_complete (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "FREQC_SYNC_READS",
+          "value": 10,
+          "unit": "count",
+          "reason": "IT-FREQ-003 timestamp reads, 10 ms apart, during the adjustment (formerly literal 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "FREQC_RATE_WINDOW_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "rate measurement window, sampled every 500 ms into at most RATE_MAX_SAMPLES (128) samples (formerly #define RATE_WINDOW_MS 30000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ioctl/test_statistics_counters.c",
+      "kind": "source",
+      "path": "tests/ioctl/test_statistics_counters.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_statistics_counters (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "STATS_IOCTL_BURST",
+          "value": 10,
+          "unit": "count",
+          "reason": "HW-state IOCTLs issued; IoctlCount must grow by at least this many (formerly literal 10, loop and check)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "STATS_QUERY_SAMPLES",
+          "value": 100,
+          "unit": "count",
+          "reason": "statistics query latency samples, also their array size (formerly const int iterations = 100 and [100])",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "STATS_RAPID_QUERIES",
+          "value": 50,
+          "unit": "count",
+          "reason": "rapid statistics queries (formerly const int iterations = 50)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/ndis/test_ndis_fastpath_latency.c",
+      "kind": "source",
+      "path": "tests/ndis/test_ndis_fastpath_latency.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ndis_fastpath_latency (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "FASTPATH_WARMUP_CALLS",
+          "value": 100,
+          "unit": "count",
+          "reason": "warm-up calls before the benchmark (formerly 100u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "FASTPATH_BENCH_CALLS",
+          "value": 10000,
+          "unit": "count",
+          "reason": "benchmarked calls (formerly 10000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/performance/test_perf_regression.c",
+      "kind": "source",
+      "path": "tests/performance/test_perf_regression.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_perf_regression (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PERFREG_ITERATIONS",
+          "value": 10000,
+          "unit": "count",
+          "reason": "measured iterations per metric (formerly #define ITERATIONS 10000); the regression thresholds stay in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PERFREG_WARMUP_ITERATIONS",
+          "value": 100,
+          "unit": "count",
+          "reason": "warm-up iterations (formerly #define WARMUP_ITERATIONS 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/performance/test_timestamp_latency.c",
+      "kind": "source",
+      "path": "tests/performance/test_timestamp_latency.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_timestamp_latency (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TSLAT_ITERATIONS",
+          "value": 10000,
+          "unit": "count",
+          "reason": "latency samples (formerly #define ITERATIONS 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSLAT_WARMUP_ITERATIONS",
+          "value": 100,
+          "unit": "count",
+          "reason": "warm-up queries (formerly #define WARMUP_ITERATIONS 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSLAT_CONCURRENT_THREADS",
+          "value": 8,
+          "unit": "count",
+          "reason": "concurrent query threads (formerly #define CONCURRENT_THREADS 8)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSLAT_HISTOGRAM_SAMPLES",
+          "value": 100000,
+          "unit": "count",
+          "reason": "histogram samples (formerly #define HISTOGRAM_SAMPLES 100000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSLAT_COLD_PAUSE_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "TC-007 pause before the cold measurement (formerly literal Sleep(1000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSLAT_WARMUP_EFFECT_QUERIES",
+          "value": 10,
+          "unit": "count",
+          "reason": "TC-007 cold and warm queries compared, also their array sizes and the mean divisor (formerly literal 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/pnp/test_hot_plug.c",
+      "kind": "source",
+      "path": "tests/pnp/test_hot_plug.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_hot_plug (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "HOTPLUG_DEVCON_SETTLE_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "settle time for the device to appear/disappear after devcon enable/disable (formerly 3000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HOTPLUG_REOPEN_RETRIES",
+          "value": 10,
+          "unit": "count",
+          "reason": "recovery bound: reopen attempts, REOPEN_RETRY_DELAY_MS apart (formerly 10u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HOTPLUG_DEVCON_PROBE_WAIT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound for the devcon availability probe (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HOTPLUG_DEVCON_RUN_WAIT_MS",
+          "value": 15000,
+          "unit": "ms",
+          "reason": "worker-wait bound for one devcon run (formerly literal 15000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/power/test_power_management.c",
+      "kind": "source",
+      "path": "tests/power/test_power_management.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_power_management (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PM_RAPID_CYCLES",
+          "value": 5,
+          "unit": "count",
+          "reason": "TC-003 rapid open/close rounds (formerly 5u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/power/test_s3_sleep_wake.c",
+      "kind": "source",
+      "path": "tests/power/test_s3_sleep_wake.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_s3_sleep_wake (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "S3_WAKE_DETECT_TIMEOUT_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "wait bound for the device to re-appear after S3 wake (formerly 10000u); the 5 s time-to-ready limit (S3_READY_DEADLINE_MS) is the acceptance criterion and stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/security/test_security_validation.c",
+      "kind": "source",
+      "path": "tests/security/test_security_validation.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_security_validation (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "SEC011_FUZZ_ITERATIONS",
+          "value": 1000,
+          "unit": "count",
+          "reason": "TC-Security-011 fuzzing iterations; the source noted 10,000 for production (formerly const int FUZZ_ITERATIONS = 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "SEC013_FLOOD_COUNT",
+          "value": 500,
+          "unit": "count",
+          "reason": "TC-Security-013 request flood size (formerly const int FLOOD_COUNT = 500)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/hal/test_hal_performance.c",
+      "kind": "source",
+      "path": "tests/unit/hal/test_hal_performance.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_hal_performance (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "HAL_CALL_ITERATIONS",
+          "value": 1000000,
+          "unit": "count",
+          "reason": "PM-HAL-001 calls through the function pointer measured (formerly const int iterations = 1000000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HAL_INIT_ITERATIONS",
+          "value": 100,
+          "unit": "count",
+          "reason": "constant-time initialization runs measured (formerly #define MAX_ITERATIONS 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HAL_INIT_WARMUP_ITERATIONS",
+          "value": 10,
+          "unit": "count",
+          "reason": "initialization runs discarded as cold-cache warm-up (formerly #define WARMUP_ITERATIONS 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/hardware/test_hw_state.c",
+      "kind": "source",
+      "path": "tests/unit/hardware/test_hw_state.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_hw_state (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "HWSTATE_LAT_SAMPLES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "PCI latency samples; the P50 threshold stays in the source (formerly #define LAT_SAMPLE_COUNT 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HWSTATE_MAX_ADAPTERS",
+          "value": 16,
+          "unit": "count",
+          "reason": "cap of the adapter indexes enumerated (formerly literal 16)",
           "traceability": {
             "issueRefs": [
               486

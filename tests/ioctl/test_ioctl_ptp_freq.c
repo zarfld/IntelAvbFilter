@@ -27,6 +27,7 @@
 
 /* Multi-adapter enumeration and capability gating */
 #include "../common/avb_test_common.h"
+#include "test_ioctl_ptp_freq_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -596,7 +597,7 @@ static int Test_ConcurrentAdjustmentRequests(TestContext *ctx)
     }
     
     /* Wait for all threads to complete (max 5 seconds) */
-    wait_result = WaitForMultipleObjects(4, threads, TRUE, 5000);
+    wait_result = WaitForMultipleObjects(4, threads, TRUE, AVB_PARAM_PTPFREQ_CONCURRENT_JOIN_MS);
     
     /* Close thread handles */
     for (i = 0; i < 4; i++) {

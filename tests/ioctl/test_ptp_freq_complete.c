@@ -29,6 +29,7 @@
 
 /* I210 TIMINCA oracle (datasheet 8.15.11) and verified-safety helpers (issue #343) */
 #include "../common/avb_test_common.h"
+#include "test_ptp_freq_complete_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -420,7 +421,7 @@ static int Test_IT_FREQ_003_gPTPSync(TestContext *ctx)
     ASSERT_TRUE(AdjustFrequency(ctx->adapter, 100), "Adjustment during sync failed");
     
     /* Continue "sync" operations (read timestamps) */
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < AVB_PARAM_FREQC_SYNC_READS; i++) {
         UINT64 ts;
         if (!GetTimestamp(ctx->adapter, &ts)) {
             timestamp_failures++;
@@ -452,7 +453,7 @@ static int Test_IT_FREQ_003_gPTPSync(TestContext *ctx)
  * IOCTL_AVB_PHC_CROSSTIMESTAMP_V2 every RATE_SAMPLE_MS on the bound target; verdict = AvbRateEvaluate()
  * (avb_test_common.h, host-tested in test_i210_device_ops [R-001]).  I210 only; ~152 s.
  */
-#define RATE_WINDOW_MS    30000
+#define RATE_WINDOW_MS    AVB_PARAM_FREQC_RATE_WINDOW_MS
 #define RATE_SAMPLE_MS    500
 #define RATE_MAX_SAMPLES  128
 

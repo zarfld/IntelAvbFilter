@@ -27,6 +27,7 @@
 
 /* Multi-adapter enumeration and capability gating */
 #include "../common/avb_test_common.h"
+#include "test_ioctl_qav_cbs_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Traffic Class definitions (per IEEE 802.1Q)
 #define CBS_TRAFFIC_CLASS_A  0  // Class A (high priority)
@@ -267,7 +268,7 @@ static void Test_InvalidCreditPositiveLo(void) {
 static void Test_RapidEnableDisable(void) {
     bool success = true;
     
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < AVB_PARAM_QAV_RAPID_TOGGLES; i++) {
         UCHAR enabled = (i % 2);
         if (!ConfigureCBS(
             CBS_TRAFFIC_CLASS_A,

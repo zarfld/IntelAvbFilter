@@ -54,12 +54,13 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_s3_sleep_wake_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ─────────────────────────────────────── */
 #define DEVICE_NAME          "\\\\.\\IntelAvbFilter"
 
 /* Time to wait for device to re-appear after S3 wake */
-#define WAKE_DETECT_TIMEOUT_MS  10000u
+#define WAKE_DETECT_TIMEOUT_MS  ((unsigned)AVB_PARAM_S3_WAKE_DETECT_TIMEOUT_MS)
 #define WAKE_POLL_INTERVAL_MS     500u
 
 /* Maximum acceptable time-to-ready after S3 wake (5 seconds) */

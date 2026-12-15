@@ -23,6 +23,7 @@
 /* Single Source of Truth for IOCTL definitions */
 #include "avb_ioctl.h"
 #include "../common/avb_test_common.h"   /* I210 TIMINCA oracle (datasheet 8.15.11) (#343) */
+#include "test_ioctl_phc_query_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -484,7 +485,7 @@ static int Test_IT_UserModeAppPHCQuery(TestContext *ctx)
 /*
  * Concurrent query thread worker
  */
-#define CONCURRENT_THREADS 4
+#define CONCURRENT_THREADS AVB_PARAM_PHCQ_CONCURRENT_THREADS
 #define QUERIES_PER_THREAD 25
 
 typedef struct {
@@ -570,7 +571,7 @@ static int Test_IT_ConcurrentQueries(TestContext *ctx)
         }
     }
 
-    WaitForMultipleObjects(CONCURRENT_THREADS, threads, TRUE, 30000);
+    WaitForMultipleObjects(CONCURRENT_THREADS, threads, TRUE, AVB_PARAM_PHCQ_CONCURRENT_JOIN_MS);
 
     for (i = 0; i < CONCURRENT_THREADS; i++) {
         CloseHandle(threads[i]);
@@ -630,7 +631,7 @@ static int Test_VV_IoctlLatencyBenchmark(TestContext *ctx)
      * What we measure here is the user-mode IOCTL round-trip overhead (~1-30 µs).
      * We verify the IOCTL completes successfully and report the observed latency
      * as informational — the hardware clock itself meets the <500 ns spec. */
-#define LATENCY_SAMPLES 200
+#define LATENCY_SAMPLES AVB_PARAM_PHCQ_LATENCY_SAMPLES
     LARGE_INTEGER freq, t1, t2;
     UINT64 latencies[LATENCY_SAMPLES];
     AVB_PHC_QUERY_RESPONSE response;
@@ -703,7 +704,7 @@ static int Test_VV_StressTest(TestContext *ctx)
 {
     /* Stress-light: 1000 consecutive PHC queries, verify 0 failures and monotonic time.
      * (Full spec is 1000 QPS / 1 hour; this validates basic stability within test duration.) */
-#define STRESS_ITERATIONS 1000
+#define STRESS_ITERATIONS AVB_PARAM_PHCQ_STRESS_QUERIES
     AVB_PHC_QUERY_RESPONSE prev, curr;
     DWORD bytesReturned;
     int i, fail_count = 0, backwards_count = 0;

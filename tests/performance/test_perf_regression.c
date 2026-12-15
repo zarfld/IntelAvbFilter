@@ -35,12 +35,13 @@
 #include <string.h>
 #include <math.h>
 #include "../../include/avb_ioctl.h"  /* SSOT for IOCTL definitions */
+#include "test_perf_regression_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* -------------------------------------------------------------------------
  * Test Configuration
  * ------------------------------------------------------------------------- */
-#define ITERATIONS         10000
-#define WARMUP_ITERATIONS  100
+#define ITERATIONS         AVB_PARAM_PERFREG_ITERATIONS
+#define WARMUP_ITERATIONS  AVB_PARAM_PERFREG_WARMUP_ITERATIONS
 #define REGRESSION_THRESHOLD      0.10   /* 10% for P50 / median metrics.
                                           * Widened from 5%: inter-adapter variation
                                           * on 6× I226-V is typically 5-7%. */
