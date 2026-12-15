@@ -1655,18 +1655,11 @@ function Start-AvbTestRun {
     # (tools/lib/TestVerdict.ps1).  Mandatory + SKIP_NOT_IMPLEMENTED = INCOMPLETE, mandatory + INCONCLUSIVE = nonpassing.
     $script:IsOptionalVerification = ((Get-AvbSuiteVerificationClass -Suite $Suite) -eq 'optional')
 
-    # Apply default timeout per suite class when not explicitly set.
+    # The suite's default timeout when none is given explicitly: suites[].defaultTimeoutSeconds through the shared reader,
+    # for every suite (#486 AC-16, Increment 6; no list of this file's own - executor-no-suite-defaults-static).  An
+    # explicit -TestTimeoutSeconds stays the operator's override; the run header reports the effective value.
     if ($TestTimeoutSeconds -eq 0) {
-        $script:TestTimeoutSeconds = switch ($Suite) {
-            "Unit"              { 60 }
-            "Integration"       { 120 }
-            "All"               { 120 }
-            "HardwareUnit"      { 300 }
-            "HardwareIntegration" { 600 }
-            # A suite declared only in the registry runs with its declared default (PR #551 review r4854548256); the
-            # registry checker keeps the five suites above equal to their declarations.
-            default             { [int]@($RegistryRead.Registry.suites | Where-Object { [string]$_.id -ceq $SuiteSelection.Id })[0].defaultTimeoutSeconds }
-        }
+        $script:TestTimeoutSeconds = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $RegistryRead.Registry -Suite $SuiteSelection.Id
     }
     # Per-entry timeout (Get-AvbTestTimeoutSeconds) where a test's own bounded waits or its measured runtime exceed the suite
     # default; it never lowers the suite timeout and never changes the test's acceptance criteria.  Every value is derived

@@ -145,6 +145,10 @@ $InfoSets   = [ordered]@{ HardwareDependentTests = 'HardwareDependentTests' }
 # its traceability references).  All = the suites the All suite derives from.
 function ConvertTo-AvbSuiteReference($Doc, [string]$Origin) {
     $t = @{}; $all = $null
+    # The runner's suite default timeouts at the fixture's revision (suiteDefaultTimeouts, added once from the same git blob,
+    # #486 Increment 6): the reference once no entry point keeps them (executor-no-suite-defaults-static).
+    $defaults = [ordered]@{}
+    if (Test-Has $Doc 'suiteDefaultTimeouts') { foreach ($q in @($Doc.suiteDefaultTimeouts.PSObject.Properties)) { $defaults[$q.Name] = [int]$q.Value } }
     if (Test-Has $Doc 'tables') {
         foreach ($q in @($Doc.tables.PSObject.Properties)) {
             $t[$q.Name] = @(foreach ($e in @($q.Value)) { if ($null -ne $e) {
@@ -166,8 +170,10 @@ function ConvertTo-AvbSuiteReference($Doc, [string]$Origin) {
         }
         $a = @(@($Doc.suites) | Where-Object { [string](Get-P $_ 'id') -ceq 'All' }) | Select-Object -First 1
         if ($a) { $all = @(@(Get-P $a 'derivedFrom') | ForEach-Object { [string]$_ }) }
+        # A registry of an earlier revision (-BaselineRef): its declared suite defaults are the reference.
+        foreach ($sd in @($Doc.suites)) { if ($sd -and $null -ne (Get-P $sd 'defaultTimeoutSeconds')) { $defaults[[string](Get-P $sd 'id')] = [int](Get-P $sd 'defaultTimeoutSeconds') } }
     } else { throw "$Origin holds neither tables{} nor programs[]" }
-    return @{ Tables = $t; All = $all }
+    return @{ Tables = $t; All = $all; Defaults = $defaults }
 }
 
 # Per-test policy reference after the #486 policy migration, as table entries (Key as written, Value, Line 0, Refs): from the
@@ -304,6 +310,8 @@ function New-AvbRegistryBaseline([string]$BuildText, [string]$CiText, [string]$O
     # Suite defaults and the All derivation (the runner's default-timeout and TestList switches)
     $B.SuiteDefaults = [ordered]@{}
     foreach ($m in [regex]::Matches($CiText, '(?m)^\s*"(\w+)"\s*\{\s*(\d+)\s*\}')) { $B.SuiteDefaults[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+    # Since #486 Increment 6 no entry point keeps suite defaults: then the frozen values of the suite reference apply.
+    if ($B.SuiteDefaults.Count -eq 0 -and $null -ne $suiteRef -and $suiteRef.Defaults.Count -gt 0) { foreach ($n in $suiteRef.Defaults.Keys) { $B.SuiteDefaults[$n] = $suiteRef.Defaults[$n] } }
     $allMatch = [regex]::Match($CiText, '"All"\s*\{\s*\$(\w+)\s*\+\s*\$(\w+)\s*\}')
     $B.AllDerivedFrom = @()
     if ($allMatch.Success) { foreach ($g in 1, 2) { $v = $allMatch.Groups[$g].Value; $B.AllDerivedFrom += @($SuiteLists.Keys | Where-Object { $SuiteLists[$_] -eq $v }) } }
@@ -1457,6 +1465,44 @@ foreach ($s in @($lAst.FindAll({ param($n) $n -is [System.Management.Automation.
 }
 Write-Check 'runner-no-catalogue-static' $rnc
 
+# No entry point and no shared library keeps its own suite default timeouts (#486 AC-16/17, Increment 6, Q 2026-12-15):
+# suites[].defaultTimeoutSeconds is read through the shared reader only.  STATIC source check over the syntax trees of
+# Run-Tests-CI.ps1, the shared executor, Run-Tests.ps1, Run-Tests-Elevated.ps1 and Build-Tests.ps1: no switch clause and
+# no hashtable entry maps a suite id of the registry under test to a number literal.  The check proves it can see: a
+# synthetic switch and a synthetic hashtable naming a declared suite (controlled input, not production text) must each
+# be found, or the check reports itself blind.
+$nsd = @()
+$suiteIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($s in @($R.suites)) { if ($s) { [void]$suiteIds.Add([string](Get-P $s 'id')) } }
+$findSuiteDefaults = {
+    param($Ast)
+    $hits = @()
+    foreach ($sw in @($Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.SwitchStatementAst] }, $true))) {
+        foreach ($c in @($sw.Clauses)) {
+            $cond = $c.Item1; $body = @($c.Item2.Statements)
+            if ($cond -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $suiteIds.Contains([string]$cond.Value) -and
+                $body.Count -eq 1 -and $body[0].Extent.Text.Trim() -match '^\d+$') { $hits += "line $($cond.Extent.StartLineNumber): switch clause '$($cond.Value)' { $($body[0].Extent.Text.Trim()) }" }
+        }
+    }
+    foreach ($h in @($Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true))) {
+        foreach ($kv in @($h.KeyValuePairs)) {
+            $k = $kv.Item1; $v = $kv.Item2.Extent.Text.Trim()
+            $kn = if ($k -is [System.Management.Automation.Language.StringConstantExpressionAst]) { [string]$k.Value } else { '' }
+            if ($kn -and $suiteIds.Contains($kn) -and $v -match '^\d+$') { $hits += "line $($k.Extent.StartLineNumber): hashtable entry $kn = $v" }
+        }
+    }
+    return @($hits)
+}
+foreach ($f in @($ciPath, (Join-Path $root 'tools\lib\AvbTestExecution.ps1'), $localPath, $elevPath, $buildPath)) {
+    $fAst = [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$null)
+    foreach ($hit in @(& $findSuiteDefaults $fAst)) { $nsd += "$([System.IO.Path]::GetFileName($f)) ${hit}: a suite default timeout of its own (registry: suites[].defaultTimeoutSeconds)" }
+}
+$probeSuite = @($suiteIds)[0]
+$probeAst = [System.Management.Automation.Language.Parser]::ParseInput(("`$t = switch (`$Suite) {{ ""{0}"" {{ 77 }} default {{ 1 }} }}`n`$m = @{{ {0} = 78 }}" -f $probeSuite), [ref]$null, [ref]$null)
+$probeHits = @(& $findSuiteDefaults $probeAst)
+if (@($probeHits | Where-Object { $_ -match 'switch clause' }).Count -ne 1 -or @($probeHits | Where-Object { $_ -match 'hashtable entry' }).Count -ne 1) { $nsd += "blind: the synthetic switch and hashtable for suite '$probeSuite' gave [$($probeHits -join ' | ')]" }
+Write-Check 'executor-no-suite-defaults-static' $nsd
+
 # The selection of Run-Tests.ps1 from the registry equals its lists before the migration (#486 Increment 3, AC-01/AC-04):
 # tests/unit/ci/fixtures/run-tests-selection-pre-migration.json - the -Quick list (each name as that revision resolved
 # it), the static verification map, the static ids of -Quick and of the full run, the -HardwareOnly run and the suite
@@ -1630,6 +1676,9 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'suite-default-timeout-not-positive'; Expect = @('suite-declarations-parity'); Mutate = {
             param($r)   # a new suite with defaultTimeoutSeconds 0
             $r.suites += [pscustomobject]@{ id = 'OptZero'; defaultTimeoutSeconds = 0 }; return 'OptZero' } },
+        @{ Name = 'suite-default-timeout-changed'; Expect = @('suite-declarations-parity'); Mutate = {
+            param($r)   # the canonical default of Unit changed by one second: a difference from the frozen reference (#486 Increment 6)
+            $u = @($r.suites | Where-Object { $_.id -ceq 'Unit' })[0]; $u.defaultTimeoutSeconds = [int]$u.defaultTimeoutSeconds + 1; return 'Unit' } },
         # Per-test policy (#486: registry data, the runner keeps no table): against the policy reference a changed or lost
         # safety class, timeout, classification or informational membership is a finding; an added policy is a delta.
         @{ Name = 'safety-class-changed'; Expect = @('execution-policy-parity'); Mutate = {

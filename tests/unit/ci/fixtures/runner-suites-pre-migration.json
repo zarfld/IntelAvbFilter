@@ -4650,5 +4650,7 @@
                                                                                              ]
                                                  }
                    }
-               ]
+               ],
+    "suiteDefaultTimeouts":  {"Unit": 60, "Integration": 120, "All": 120, "HardwareUnit": 300, "HardwareIntegration": 600},
+    "suiteDefaultTimeoutsExtraction":  "Added 2026-12-15 (#486 Increment 6, AC-16/17) from the same git blob: the clauses \"<suite>\" { <seconds> } of the $TestTimeoutSeconds = switch ($Suite) statement (line 880, default clause excluded). The suite default timeouts of the runner before they moved to suites[].defaultTimeoutSeconds; never regenerate from the current tree."
 }

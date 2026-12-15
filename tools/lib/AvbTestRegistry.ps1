@@ -413,6 +413,16 @@ function Get-AvbTestFullRunOrder {
     return [string[]]@($rows | Sort-Object -Property Order | ForEach-Object { $_.Id })
 }
 
+# The default per-test timeout of a declared suite of a VALID parsed model (suites[].defaultTimeoutSeconds, #486 AC-16,
+# Increment 6), the suite matched as Get-AvbTestSuiteSelection matches it (case-insensitive).  The only source of a suite
+# default: no entry point or library keeps a value of its own.  Throws for a suite that is not declared exactly once.
+function Get-AvbTestSuiteDefaultTimeoutSeconds {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Suite)
+    $r = @($Registry.suites | Where-Object { $null -ne $_ -and [string]$_.id -eq $Suite })
+    if ($r.Count -ne 1) { throw "suite '$Suite' is not declared exactly once in the test registry (suites[].id)" }
+    return [int]$r[0].defaultTimeoutSeconds
+}
+
 # One invocation of a VALID parsed model by its exact runnerKey (ordinal; a membership spelling is no key here), or $null.
 # Pure query of registry data (#486, Q 2026-12-10: a local entry point that names an invocation without a suite membership
 # starts it from this validated record).

@@ -639,6 +639,37 @@ if ($ci.Exit -eq 0 -or $ci.Records.Count -ne 3 -or @($ci.Records | Where-Object 
     $rcBad += "CI policy: exit $($ci.Exit), records $(@($ci.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','), marks [$($ci.Marks -join ' | ')]"
 }
 tc_check 'TEST-LOCALSUITES-037-a-registry-budget-never-ends-a-local-run-and-no-budget-is-reported' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
+# --- 047 (#486 AC-16/17, Increment 6, Q 2026-12-15): a suite's default timeout is read from the registry by every policy ---
+# The fixture tree of 037 with one canonical change only: suites[Unit].defaultTimeoutSeconds 60 -> 2 in its registry, and
+# the long fixture script (6 s) also a Unit member.  No other file is edited.  The real executor, as Run-Tests-CI.ps1 and
+# Run-Tests.ps1 load it:
+#   (ci)    the Unit run reports "Timeout/test : 2s" and ends the long script with FAILED(TIMEOUT), the two short entries
+#           PASSED - the suite default comes from the registry, not from a list of the executor's own (before: 60 s);
+#   (local) the same Unit run waits for the end of every process: all PASSED, and the budget it reports for the long
+#           script is the registry's 2 s ("registry budget 2s not enforced").
+$b47 = @()
+try {
+    $fx47 = New-AvbFxTree 'fx47'
+    $rp47 = Join-Path $fx47 'tests\Registry.json'
+    $reg47 = Get-Content -LiteralPath $rp47 -Raw | ConvertFrom-Json
+    $u47 = @($reg47.suites | Where-Object { $_.id -ceq 'Unit' })
+    if ($u47.Count -ne 1) { throw 'the fixture registry declares no Unit suite' }
+    $u47[0].defaultTimeoutSeconds = 2
+    $long47 = @(@($reg47.programs | ForEach-Object { @($_.invocations) }) | Where-Object { $_.runnerKey -ceq 'ps1:tests/fx/fx_long.ps1 budget' })
+    if ($long47.Count -ne 1) { throw 'the fixture registry has no long budget invocation' }
+    $long47[0].suiteMemberships = @(@($long47[0].suiteMemberships) + @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 3 }))
+    [System.IO.File]::WriteAllText($rp47, (ConvertTo-Json -InputObject $reg47 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    $ci47 = Invoke-AvbFxExecutor $fx47 'Unit' 'ci'
+    $longCi = @($ci47.Records | Where-Object { $_.entry -like '*fx_long*' })
+    $shortCi = @($ci47.Records | Where-Object { $_.entry -notlike '*fx_long*' })
+    if ($ci47.Out -notmatch 'Timeout/test\s*:\s*2s\b') { $b47 += "(ci) the run header does not report the registry's 2 s: $((($ci47.Out -split "`n") | Where-Object { $_ -match 'Timeout/test' }) -join ' | ')" }
+    if ($longCi.Count -ne 1 -or $longCi[0].verdict -cne 'FAILED(TIMEOUT)') { $b47 += "(ci) long script: $(if ($longCi.Count -eq 1) { $longCi[0].verdict } else { "$($longCi.Count) records" }), expected FAILED(TIMEOUT) under the registry's 2 s Unit default" }
+    if ($shortCi.Count -ne 2 -or @($shortCi | Where-Object { $_.verdict -cne 'PASSED' }).Count) { $b47 += "(ci) short entries: $(@($shortCi | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ', '), expected two PASSED" }
+    $loc47 = Invoke-AvbFxExecutor $fx47 'Unit' 'local'
+    if ($loc47.Exit -ne 0 -or $loc47.Records.Count -ne 3 -or @($loc47.Records | Where-Object { $_.verdict -cne 'PASSED' }).Count) { $b47 += "(local) exit $($loc47.Exit), records $(@($loc47.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ', '), expected three PASSED" }
+    if ($loc47.Out -notmatch 'fx_long\.ps1 registry budget 2s not enforced') { $b47 += "(local) the reported budget of the long script is not the registry's 2 s: $((($loc47.Out -split "`n") | Where-Object { $_ -match 'registry budget' }) -join ' | ')" }
+} catch { $b47 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-047-a-suite-default-timeout-comes-from-the-registry-under-every-policy' ($b47.Count -eq 0) ($b47 -join ' ### ')
 # --- 045 (#486 Increment 4, Q 2026-12-15): a test process that cannot be started is one failed entry, not the end of the run ---
 # The real executor (Invoke-AvbTestRun, as Run-Tests.ps1 loads it) in a fixture tree with its own registry; suite FxStart, in
 # order: an .exe that is no program (CreateProcess refuses it), a PowerShell script, a script with an extension no
