@@ -721,6 +721,7 @@ function Add-AvbResult {
         provenance = $(if ($it) { $it.Provenance } else { $null })   # @{ verified; enforced; reason } when the provenance gate applied
         reason = $Reason; logPath = $(if ($LogPath) { $LogPath } elseif ($executed) { $it.LogPath } else { $null })
         startedUtc = $(if ($executed) { $it.StartedUtc } else { $null }); durationSeconds = $(if ($executed) { $it.DurationSeconds } else { $null })
+        budget = $(if ($it -and -not $Check) { $it.Budget } else { $null })   # Get-AvbItemBudgetRecord (#486 AC-16): authorized, derived, origins
         testcases = @()
         incidents = @($Incidents | ForEach-Object { [ordered]@{ incidentId = $_.IncidentId; role = $_.Role; key = $_.Key } })
     }
@@ -1082,6 +1083,54 @@ function Get-AvbTestTimeoutSeconds {
     # test_atdecc_aen_protocol keeps 420 s): the larger of the two applies.  Like every entry it never lowers the suite timeout.
     if (-not $script:IsSandbox -and $HilTestTimeoutSeconds.Contains($Entry)) { $own = [Math]::Max($own, [int]$HilTestTimeoutSeconds[$Entry]) }
     return [Math]::Max($SuiteSeconds, $own)
+}
+
+# Budget record of one item (#486 AC-16: "Runtime adapter counts and explicit operator overrides remain distinguishable from
+# the canonical defaults; the effective configuration and its origin SHALL be recorded"; Increment 7, Q 2026-12-15: the
+# derived budget is calculated and reported, the watchdog keeps the authorized budget).  The authorized budget this
+# executor applies (Get-AvbTestTimeoutSeconds) with its inputs; the adapter count and its origin; the derived budget of the
+# one shared calculation (Get-AvbTestDerivedBudget, shared reader) from the canonical test parameters and the environment
+# the test process inherits, with every parameter value and its origin.  An entry without a registered invocation, or a
+# calculation that refuses, gets no derived budget and says why (derivedNote) - never a silent default.
+function Get-AvbItemBudgetRecord {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Entry, [Parameter(Mandatory)][string]$Suite, [int]$SuiteSeconds,
+          [string]$SuiteSecondsOrigin, [int]$AdapterCount = -1, [int]$AuthorizedSeconds, [bool]$Enforced, [System.Collections.IDictionary]$Environment)
+    $inputs = @("$SuiteSecondsOrigin ${SuiteSeconds}s")
+    if ($script:IsSandbox) { $inputs += 'AVB_TEST_SANDBOX_TIMEOUTS' }
+    else {
+        if ($HilTestTimeoutPerAdapter.Contains($Entry)) { $inputs += 'executionPolicy.perAdapterTimeout' }
+        if ($HilTestTimeoutSeconds.Contains($Entry)) { $inputs += 'executionPolicy.fixedTimeoutSeconds' }
+    }
+    $rec = [ordered]@{ authorizedSeconds = $AuthorizedSeconds; authorizedInputs = $inputs; enforced = $Enforced
+        adapterCount = $AdapterCount; adapterOrigin = $(if ($AdapterCount -lt 0) { 'not observed' } else { 'enumerated by the driver (latest observed state)' })
+        derived = $null; derivedNote = $null }
+    if ($null -eq (Get-AvbTestInvocation -Registry $Registry -RunnerKey $Entry)) { $rec.derivedNote = 'no registered invocation: no derived budget'; return $rec }
+    try { $d = Get-AvbTestDerivedBudget -Registry $Registry -RunnerKey $Entry -Suite $Suite -AdapterCount $AdapterCount -Environment $Environment }
+    catch { $rec.derivedNote = "derived budget not available: $($_.Exception.Message)"; return $rec }
+    $rec.derived = [ordered]@{ suite = $d.Suite; sources = @($d.Sources); adapterCount = $d.AdapterCount; adapterOrigin = $d.AdapterOrigin
+        perAdapterSeconds = $d.PerAdapterSeconds; perRunSeconds = $d.PerRunSeconds; needSeconds = $d.NeedSeconds
+        reservePercent = $d.ReservePercent; reserveOrigin = $d.ReserveOrigin; derivedSeconds = $d.DerivedSeconds
+        parameters = @(foreach ($x in @($d.Parameters)) { [ordered]@{ source = $x.Source; name = $x.Name; value = $x.Value; unit = $x.Unit; origin = $x.Origin; counted = $x.Counted } }) }
+    if ($null -eq $d.DerivedSeconds) { $rec.derivedNote = 'no duration test parameter counts: no derived budget' }
+    return $rec
+}
+
+# Transcript lines of a budget record (Get-AvbItemBudgetRecord): what the results document records, readable.
+function Write-AvbItemBudgetRecord {
+    param([string]$Display, $Record)
+    $b = $Record
+    Write-Note ("{0} budget: authorized {1}s ({2}){3}, adapters {4} ({5})" -f $Display, $b.authorizedSeconds, ($b.authorizedInputs -join ', '),
+        $(if ($b.enforced) { '' } else { ', not enforced' }), $b.adapterCount, $b.adapterOrigin)
+    if ($null -ne $b.derived) {
+        $d = $b.derived
+        foreach ($x in @($d.parameters)) { Write-Note ("{0} test parameter {1} = {2} {3} ({4}){5}" -f $Display, $x.name, $x.value, $x.unit, $x.origin, $(if ($x.counted) { ', counted' } else { '' })) }
+        if ($null -ne $d.derivedSeconds) {
+            Write-Note ("{0} derived budget {1}s: need {2}s ({3}s per adapter x {4} [{5}] + {6}s per run) + {7} % reserve ({8})" -f $Display, $d.derivedSeconds, $d.needSeconds,
+                $d.perAdapterSeconds, $d.adapterCount, $d.adapterOrigin, $d.perRunSeconds, $d.reservePercent, $d.reserveOrigin)
+            if ($d.derivedSeconds -gt $b.authorizedSeconds) { Write-Note ("{0} derived budget {1}s exceeds the authorized {2}s: reported only, the authorized budget stays (a finding of test_registry_json_completeness)" -f $Display, $d.derivedSeconds, $b.authorizedSeconds) }
+        }
+    }
+    if ($b.derivedNote) { Write-Note "$Display $($b.derivedNote)" }
 }
 
 
@@ -1658,8 +1707,10 @@ function Start-AvbTestRun {
     # The suite's default timeout when none is given explicitly: suites[].defaultTimeoutSeconds through the shared reader,
     # for every suite (#486 AC-16, Increment 6; no list of this file's own - executor-no-suite-defaults-static).  An
     # explicit -TestTimeoutSeconds stays the operator's override; the run header reports the effective value.
+    $script:SuiteTimeoutOrigin = '-TestTimeoutSeconds'
     if ($TestTimeoutSeconds -eq 0) {
         $script:TestTimeoutSeconds = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $RegistryRead.Registry -Suite $SuiteSelection.Id
+        $script:SuiteTimeoutOrigin = "suites[$($SuiteSelection.Id)].defaultTimeoutSeconds"
     }
     # Per-entry timeout (Get-AvbTestTimeoutSeconds) where a test's own bounded waits or its measured runtime exceed the suite
     # default; it never lowers the suite timeout and never changes the test's acceptance criteria.  Every value is derived
@@ -2099,7 +2150,7 @@ function Invoke-AvbTestWorkItem {
             $script:itemStem = "$itemStem@$($targetDid.Substring(2))"
         }
         $script:AvbItem = @{ Entry = $TestName; Artifact = $exePath; Arguments = $testArgs; Target = $targetDid; Class = ''; Sha256 = $null; Provenance = $null
-                             Executed = $false; ProcessExit = $null; LogPath = $null; StartedUtc = $null; DurationSeconds = $null; Output = $null }
+                             Executed = $false; ProcessExit = $null; LogPath = $null; StartedUtc = $null; DurationSeconds = $null; Output = $null; Budget = $null }
 
         # #458 (comment 7008463710): an earlier driver health failure is recorded where it occurred (TC-INFRA-HEALTH-001,
         # FAILED(INFRA), #328 sentinel) and never stops this item: it executes and attempts its own setup (was: every later
@@ -2198,6 +2249,12 @@ function Invoke-AvbTestWorkItem {
         # Inventory and budget are resolved before the start (#486; they do not depend on the test process).
         $script:enumeratedAdapters = if ($script:HilBaseline -and $script:HilBaseline.ClockOk) { @($script:HilBaseline.Clock).Count } else { -1 }
         $script:itemTimeoutSeconds = Get-AvbTestTimeoutSeconds -Entry $TestName -SuiteSeconds $TestTimeoutSeconds -AdapterCount $enumeratedAdapters
+        # Effective budget configuration and its origin (#486 AC-16, Increment 7): recorded for every item, applied nowhere.
+        $script:itemEnv = @{}   # case-insensitive, as Windows environment names: the environment the test process inherits
+        foreach ($de in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $itemEnv[[string]$de.Key] = [string]$de.Value }
+        $script:AvbItem.Budget = Get-AvbItemBudgetRecord -Registry $RegistryRead.Registry -Entry $TestName -Suite $SuiteSelection.Id -SuiteSeconds $TestTimeoutSeconds `
+            -SuiteSecondsOrigin $SuiteTimeoutOrigin -AdapterCount $enumeratedAdapters -AuthorizedSeconds $itemTimeoutSeconds -Enforced (-not $WaitForProcessEnd) -Environment $itemEnv
+        Write-AvbItemBudgetRecord -Display $exeName -Record $AvbItem.Budget
         if ($WaitForProcessEnd) {
             # Local executor (Run-Tests.ps1, Q 2026-12-10): a registry budget never ends a local test.  The run waits for the
             # real end of the test process; the operator can still abort it.  Test-internal waits stay the test's own.
