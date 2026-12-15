@@ -17,6 +17,8 @@
 #   Get-AvbTestInvocation            one invocation of a valid model by its exact runnerKey, with its argument vector,
 #                                    safety class and suite memberships ($null when none has that key)
 #   Get-AvbTestFullRunOrder          the suites of the full local run of a valid model, in run order (suites[].fullRunOrder)
+#   Get-AvbTestDerivedBudget         the derived execution budget of one invocation in one suite from its canonical test
+#                                    parameters, the adapter count and the selected modes, each value with its origin
 #
 # The model is the parsed JSON exactly as written: every program, invocation, suite and property, the order of every
 # array and every argument boundary.  The reader never repairs, omits, defaults, sorts or merges data, and it carries no
@@ -94,7 +96,7 @@ function Read-AvbTestRegistry {
 function Test-AvbTestRegistry($Registry) {
     $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
-        root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder')
+        root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder', 'budgetReservePercent')
         executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs')
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
         source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs', 'testParameters'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
@@ -145,6 +147,8 @@ function Test-AvbTestRegistry($Registry) {
                     if ($null -ne $br['times'] -and (-not (& $num $br['times'].Value) -or [long]$br['times'].Value -lt 1)) { $queue.Add("${w}: budget times must be a positive integer") }
                     if ($null -ne $br['group'] -and ($br['group'].Value -isnot [string] -or -not $br['group'].Value)) { $queue.Add("${w}: budget group must be a non-empty string") }
                     if ($null -ne $br['repeat']) { $rp = [string]$br['repeat'].Value; if (-not $tpNames.ContainsKey($rp) -or [string]$tpNames[$rp].unit -cne 'count') { $queue.Add("${w}: repeat '$rp' names no count parameter of the record") } }
+                    # an overridden duration is an alternative its override selects: one of a budget group (#486 Increment 7)
+                    if ($null -ne $tr['override'] -and $unit -cne 'count' -and $null -eq $br['group']) { $queue.Add("${w}: an overridden duration is an alternative of a budget group, but its budget has no group") }
                 }
             }
         }
@@ -187,6 +191,13 @@ function Test-AvbTestRegistry($Registry) {
         if (-not ($fo -is [int] -or $fo -is [long]) -or $fo -lt 1) { $queue.Add("suite '$fsid': fullRunOrder must be a positive integer, not '$fo'"); continue }
         if ($null -ne (Get-P $s 'derivedFrom')) { $queue.Add("suite '$fsid': fullRunOrder on a derived suite (it runs its parts and has no position of its own)"); continue }
         if ($fullRun.ContainsKey([long]$fo)) { $fullRunFindings.Add("suite '$fsid': fullRunOrder $fo is also the position of suite '$($fullRun[[long]$fo])'") } else { $fullRun[[long]$fo] = $fsid }
+    }
+    # suites[].budgetReservePercent (#486 Increment 7, Q 2026-12-15): the reserve a derived execution budget adds to the
+    # canonical durations of a test of the suite (Get-AvbTestDerivedBudget), a non-negative integer.
+    foreach ($s in $suites) {
+        if ($s -isnot $pso -or $null -eq $s.PSObject.Properties['budgetReservePercent']) { continue }
+        $rv = $s.budgetReservePercent
+        if (-not ($rv -is [int] -or $rv -is [long]) -or $rv -lt 0) { $queue.Add("suite '$([string](Get-P $s 'id'))': budgetReservePercent must be a non-negative integer, not '$rv'") }
     }
     $ids = [ordered]@{}
     foreach ($n in 'program id', 'invocation id', 'runnerKey', 'build target id', 'artifact id', 'artifact fileName') { $ids[$n] = [System.Collections.Generic.List[string]]::new() }
@@ -529,6 +540,119 @@ function Get-AvbTestParameterHeader {
     }
     $lines.Add("#endif"); $lines.Add('')
     return [pscustomobject]@{ FileName = "${stem}_params.h"; Text = ($lines -join "`r`n") }
+}
+
+# The derived execution budget of one invocation in one suite of a VALID parsed model (#486 AC-16: "Derived execution
+# budgets SHALL use those canonical inputs through one shared calculation mechanism.  Runtime adapter counts and explicit
+# operator overrides remain distinguishable from the canonical defaults; the effective configuration and its origin SHALL
+# be recorded"; AC-17: budget checks cover the selected testcase modes and the adapter scaling).  The one calculation: the
+# executor reports it for every test it starts, the completeness test compares it at the worst case with the authored
+# budget of every scheduled invocation.  Pure function of registry data and its arguments.
+#   Inputs: the testParameters of the program-source records of the sources the invocation's build targets compile
+#   (Source, ExtraSources).  A duration parameter with a budget adds to the run time per adapter (scope adapter) or once
+#   (scope run), times its fixed count (times), times the value of its count parameter (repeat); of one group only the
+#   selected alternative counts (the longest one at the worst case).
+#   -Environment (the environment the test inherits; the test source applies the same rules): an env: override of a
+#   count applies when the variable exists and its integer prefix (C atoi) lies inside the count's range, otherwise the
+#   canonical value stays; an env: override of a duration selects that alternative of its group when the variable is set
+#   and not empty, otherwise the group's alternatives without an override count.  An override that is no environment
+#   variable cannot be resolved by an executor: it throws.
+#   -WorstCase: a count with an override at its maximum, the longest alternative of every group.
+#   -AdapterCount: the observed adapter count (at least 1, at most the invocation's perAdapterTimeout.MaxAdapters); -1
+#   (not observed) counts MaxAdapters, or 1 without one - the rule of the authored per-adapter budget.
+#   Reserve: suites[Suite].budgetReservePercent p; DerivedSeconds = ceiling(NeedSeconds x (100 + p) / 100).  Throws when
+#   a duration counts and the suite declares no reserve.  DerivedSeconds is $null when no duration counts.
+# Returns [pscustomobject] RunnerKey, Suite, Sources, AdapterCount, AdapterOrigin, Parameters (one row per test parameter:
+# Source, Name, Value, Unit, Origin 'registry' | the override that applied | 'registry (<override>=<value> outside lo..hi
+# ignored)' | 'worst case: maximum of <override>', Counted), PerAdapterSeconds, PerRunSeconds, NeedSeconds,
+# ReservePercent, ReserveOrigin, DerivedSeconds.
+function Get-AvbTestDerivedBudget {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$RunnerKey, [Parameter(Mandatory)][string]$Suite,
+          [int]$AdapterCount = -1, [System.Collections.IDictionary]$Environment, [switch]$WorstCase)
+    if (-not $WorstCase -and $null -eq $Environment) { throw 'Get-AvbTestDerivedBudget: give -Environment (the test''s environment) or -WorstCase' }
+    $prog = $null; $inv = $null
+    foreach ($p in @($Registry.programs)) { if ($null -eq $p -or $null -eq $p.PSObject.Properties['invocations']) { continue }
+        foreach ($v in @($p.invocations)) { if ($null -ne $v -and [string]$v.runnerKey -ceq $RunnerKey) { $prog = $p; $inv = $v } } }
+    if ($null -eq $inv) { throw "Get-AvbTestDerivedBudget: no invocation '$RunnerKey' in the test registry" }
+    $suiteRec = @($Registry.suites | Where-Object { $null -ne $_ -and [string]$_.id -eq $Suite })
+    if ($suiteRec.Count -ne 1) { throw "Get-AvbTestDerivedBudget: suite '$Suite' is not declared exactly once in the test registry" }
+    # the sources the program's build targets compile
+    $srcs = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $prog.PSObject.Properties['build'] -and $null -ne $prog.build -and $null -ne $prog.build.PSObject.Properties['targets']) {
+        foreach ($t in @($prog.build.targets)) {
+            if ($null -eq $t -or $null -eq $t.PSObject.Properties['properties'] -or $null -eq $t.properties) { continue }
+            foreach ($n in 'Source', 'ExtraSources') { if ($null -ne $t.properties.PSObject.Properties[$n]) {
+                foreach ($x in (([string]$t.properties.$n) -split '\s+')) { if ($x) { $nx = $x.Replace('\', '/'); if (-not $srcs.Contains($nx)) { $srcs.Add($nx) } } } } }
+        }
+    }
+    $recs = @(foreach ($p in @($Registry.programs)) {
+        if ($null -eq $p -or [string]$p.kind -cne 'source' -or [string]$p.role -cne 'program-source' -or $null -eq $p.PSObject.Properties['testParameters']) { continue }
+        $pp = ([string]$p.path).Replace('\', '/'); foreach ($s in $srcs) { if ($pp -ieq $s) { $p; break } } })
+    # adapters (the authored per-adapter budget's rule)
+    $pa = $null; if ($null -ne $inv.PSObject.Properties['executionPolicy'] -and $null -ne $inv.executionPolicy -and $null -ne $inv.executionPolicy.PSObject.Properties['perAdapterTimeout']) { $pa = $inv.executionPolicy.perAdapterTimeout }
+    $maxA = if ($null -ne $pa -and $null -ne $pa.PSObject.Properties['MaxAdapters']) { [int]$pa.MaxAdapters } else { $null }
+    if ($AdapterCount -lt 0) { if ($null -ne $maxA) { $nA = $maxA; $aOrigin = "not observed: MaxAdapters $maxA" } else { $nA = 1; $aOrigin = 'not observed: 1' } }
+    else { $nA = [Math]::Max(1, $AdapterCount); $aOrigin = "enumerated $AdapterCount"; if ($null -ne $maxA -and $nA -gt $maxA) { $nA = $maxA; $aOrigin = "enumerated $AdapterCount, at most MaxAdapters $maxA" } }
+    $rows = New-Object System.Collections.Generic.List[object]
+    $perAdapterMs = [decimal]0; $perRunMs = [decimal]0; $counted = $false
+    foreach ($rec in $recs) {
+        $src = ([string]$rec.path).Replace('\', '/'); $tps = @($rec.testParameters | Where-Object { $null -ne $_ })
+        $val = @{}; $org = @{}; $sel = @{}
+        foreach ($tp in $tps) {
+            $nm = [string]$tp.name; $v = [long]$tp.value; $o = 'registry'; $isCount = [string]$tp.unit -ceq 'count'
+            $ov = if ($null -ne $tp.PSObject.Properties['override']) { [string]$tp.override } else { $null }
+            $lo = if ($null -ne $tp.PSObject.Properties['minimum']) { [long]$tp.minimum } else { $null }
+            $hi = if ($null -ne $tp.PSObject.Properties['maximum']) { [long]$tp.maximum } else { $null }
+            if ($ov -and $WorstCase) { if ($isCount -and $null -ne $hi) { $v = $hi; $o = "worst case: maximum of $ov" } }
+            elseif ($ov) {
+                if (-not $ov.StartsWith('env:')) { throw "Get-AvbTestDerivedBudget: override '$ov' of test parameter '$nm' ($src) is no environment variable; an executor cannot resolve it" }
+                $en = $ov.Substring(4); $has = $Environment.Contains($en); $ev = if ($has) { [string]$Environment[$en] } else { '' }
+                if ($isCount) {
+                    if ($has) {
+                        $iv = if ($ev -match '^\s*([+-]?\d{1,18})') { [long]$Matches[1] } else { [long]0 }   # C atoi: the integer prefix, 0 without one
+                        if (($null -eq $lo -or $iv -ge $lo) -and ($null -eq $hi -or $iv -le $hi)) { $v = $iv; $o = $ov }
+                        else { $o = "registry ($ov=$ev outside $(if ($null -ne $lo) { $lo })..$(if ($null -ne $hi) { $hi }) ignored)" }
+                    }
+                } else { $sel[$nm] = [bool]$ev; if ($ev) { $o = $ov } }
+            }
+            $val[$nm] = $v; $org[$nm] = $o
+        }
+        # durations: groups keep the selected (environment) or the longest (worst case) alternative
+        $groups = [ordered]@{}; $cnt = @{}
+        foreach ($tp in $tps) {
+            $nm = [string]$tp.name; $cnt[$nm] = $false
+            if ($null -eq $tp.PSObject.Properties['budget'] -or $null -eq $tp.budget -or [string]$tp.unit -ceq 'count') { continue }
+            $b = $tp.budget; $ms = [decimal]$val[$nm]; if ([string]$tp.unit -ceq 's') { $ms *= 1000 }
+            if ($null -ne $b.PSObject.Properties['times']) { $ms *= [long]$b.times }
+            if ($null -ne $b.PSObject.Properties['repeat']) { $ms *= [long]$val[[string]$b.repeat] }
+            $scope = [string]$b.scope; $g = if ($null -ne $b.PSObject.Properties['group']) { [string]$b.group } else { '' }
+            if (-not $g) { $cnt[$nm] = $true; if ($scope -ceq 'adapter') { $perAdapterMs += $ms } else { $perRunMs += $ms }; continue }
+            $gk = "$scope|$g"; if (-not $groups.Contains($gk)) { $groups[$gk] = New-Object System.Collections.Generic.List[object] }
+            $groups[$gk].Add(@{ Name = $nm; Ms = $ms; Override = ($null -ne $tp.PSObject.Properties['override']) })
+        }
+        foreach ($gk in $groups.Keys) {
+            $mem = $groups[$gk]
+            $cand = if ($WorstCase) { $mem.ToArray() } else {   # never @($mem): Windows PowerShell 5.1 throws ArgumentTypesDoNotMatch on @() of a List taken from an ordered dictionary
+                 $on = @($mem | Where-Object { $_.Override -and $sel[$_.Name] }); if ($on.Count) { $on } else { @($mem | Where-Object { -not $_.Override }) } }
+            $best = $null; foreach ($m in $cand) { if ($null -eq $best -or $m.Ms -gt $best.Ms) { $best = $m } }
+            if ($null -eq $best) { continue }
+            $cnt[$best.Name] = $true
+            if ($gk.StartsWith('adapter|')) { $perAdapterMs += $best.Ms } else { $perRunMs += $best.Ms }
+        }
+        foreach ($tp in $tps) { $nm = [string]$tp.name; if ($cnt[$nm]) { $counted = $true }
+            $rows.Add([pscustomobject]@{ Source = $src; Name = $nm; Value = $val[$nm]; Unit = [string]$tp.unit; Origin = $org[$nm]; Counted = $cnt[$nm] }) }
+    }
+    $needMs = $nA * $perAdapterMs + $perRunMs
+    $rp = $null; $rOrigin = $null; $derived = $null
+    if ($counted) {
+        if ($null -eq $suiteRec[0].PSObject.Properties['budgetReservePercent']) { throw "Get-AvbTestDerivedBudget: suite '$Suite' declares no budgetReservePercent; the derived budget of '$RunnerKey' needs one (#486 Increment 7)" }
+        $rp = [int]$suiteRec[0].budgetReservePercent; $rOrigin = "suites[$([string]$suiteRec[0].id)].budgetReservePercent"
+        $derived = [int][Math]::Ceiling($needMs * (100 + $rp) / [decimal]100000)
+    }
+    return [pscustomobject]@{ RunnerKey = $RunnerKey; Suite = [string]$suiteRec[0].id; Sources = [string[]]@($recs | ForEach-Object { ([string]$_.path).Replace('\', '/') })
+        AdapterCount = $nA; AdapterOrigin = $aOrigin; Parameters = $rows.ToArray()
+        PerAdapterSeconds = $perAdapterMs / 1000; PerRunSeconds = $perRunMs / 1000; NeedSeconds = $needMs / 1000
+        ReservePercent = $rp; ReserveOrigin = $rOrigin; DerivedSeconds = $derived }
 }
 
 # One invocation of a VALID parsed model by its exact runnerKey (ordinal; a membership spelling is no key here), or $null.

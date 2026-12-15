@@ -21,16 +21,19 @@
     {
       "id": "HardwareUnit",
       "defaultTimeoutSeconds": 300,
-      "fullRunOrder": 2
+      "fullRunOrder": 2,
+      "budgetReservePercent": 30
     },
     {
       "id": "HardwareIntegration",
       "defaultTimeoutSeconds": 600,
-      "fullRunOrder": 3
+      "fullRunOrder": 3,
+      "budgetReservePercent": 30
     },
     {
       "id": "HardwareManualExecution",
-      "defaultTimeoutSeconds": 600
+      "defaultTimeoutSeconds": 600,
+      "budgetReservePercent": 30
     }
   ],
   "programs": [

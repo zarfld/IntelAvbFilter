@@ -1902,6 +1902,13 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'full-run-order-not-a-positive-integer'; Expect = @('registry-schema'); Mutate = {
             param($r)   # a position written as text
             $s = @($r.suites | Where-Object { $_.PSObject.Properties['fullRunOrder'] })[0]; $s.fullRunOrder = '1'; return "suite '$($s.id)'" } },
+        # suites[].budgetReservePercent (#486 Increment 7, Q 2026-12-15): a non-negative integer.
+        @{ Name = 'budget-reserve-not-an-integer'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # a reserve written as text
+            $s = @($r.suites | Where-Object { $_.PSObject.Properties['budgetReservePercent'] }); if (-not $s.Count) { throw 'no suite declares budgetReservePercent (fixture coverage not established)' }; $s = $s[0]; $s.budgetReservePercent = '30'; return "suite '$($s.id)': budgetReservePercent must be a non-negative integer" } },
+        @{ Name = 'budget-reserve-negative'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # a reserve that would shorten the derived budget
+            $s = @($r.suites | Where-Object { $_.PSObject.Properties['budgetReservePercent'] }); if (-not $s.Count) { throw 'no suite declares budgetReservePercent (fixture coverage not established)' }; $s = $s[0]; $s.budgetReservePercent = -1; return "suite '$($s.id)': budgetReservePercent must be a non-negative integer" } },
         @{ Name = 'diagnostic-options-on-a-test-program'; Expect = @('registry-schema'); Mutate = {
             param($r)   # #486 E3 (Q 2026-12-14): an option record accounts only for an option of a program classified Diagnostic
             $p = @($r.programs | Where-Object { $_.kind -eq 'executable' -and $null -ne $_.artifact -and ($null -eq $_.artifact.PSObject.Properties['classification'] -or $null -eq $_.artifact.classification) })[0]
@@ -1958,6 +1965,12 @@ if ($selfCheck -and $script:failed -eq 0) {
             param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
             $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; budget = [pscustomobject]@{ scope = 'run'; repeat = 'ZZ_X' }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
             return "test parameter 'ZZ_W': repeat 'ZZ_X' names no count parameter of the record" } },
+        @{ Name = 'test-parameter-overridden-duration-without-group'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # an operator-selectable duration whose budget names no group of alternatives (#486 Increment 7)
+            $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' -and $_.PSObject.Properties['operatorInputs'] -and -not $_.PSObject.Properties['testParameters'] }); $p = if ($p.Count) { $p[0] } else { $null }
+            if ($null -eq $p) { throw 'no program-source record with operator inputs and without test parameters (fixture coverage not established)' }
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; override = [string]@($p.operatorInputs)[0].input; budget = [pscustomobject]@{ scope = 'run' }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_W': an overridden duration is an alternative of a budget group, but its budget has no group" } },
         @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
             param($r)   # an effective build parameter of the first build target with include paths changes
             $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
@@ -2036,7 +2049,7 @@ if ($selfCheck -and $script:failed -eq 0) {
     $fxBad = @()
     foreach ($f in $fixtures) {
         $copy = (Read-AvbTestRegistry -Path $RegistryPath).Registry   # a fresh model from the shared reader, mutated in memory
-        $named = & $f.Mutate $copy
+        try { $named = & $f.Mutate $copy } catch { $fxBad += "$($f.Name): the mutation cannot be applied: $($_.Exception.Message)"; continue }
         $fr = Invoke-RegistryChecks $copy (Test-AvbTestRegistry $copy)
         $failing = @($fr.Keys | Where-Object { $fr[$_].Count -gt 0 })
         if ((@($failing | Sort-Object) -join ',') -cne (@($f.Expect | Sort-Object) -join ',')) { $fxBad += "$($f.Name): failing [$($failing -join ',')], expected [$($f.Expect -join ',')]" ; continue }
@@ -2639,35 +2652,27 @@ function Get-AvbTestParameterFindings($R, $Files) {
         foreach ($m in $declared) { if ($code -cnotmatch "\b$m\b") { $out.Add("record '$rid': test parameter macro $m is used nowhere in $path (a stale declaration)") } }
         foreach ($mm in [regex]::Matches($code, '#\s*define\s+(AVB_PARAM_\w+)')) { $out.Add("record '$rid': $path defines $($mm.Groups[1].Value) itself, a competing default (#486 AC-16: only the generated header defines it)") }
         foreach ($u in @([regex]::Matches($code, '\bAVB_PARAM_\w+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)) { if ($declared -cnotcontains $u) { $out.Add("record '$rid': $path uses $u, which no test parameter of its record declares") } }
-        # budget consistency
-        $byName = @{}; foreach ($tp in $tps) { $byName[[string]$tp.name] = $tp }
-        $worst = { param($tp) if ((Get-P $tp 'override') -and $null -ne (Get-P $tp 'maximum')) { [long]$tp.maximum } else { [long]$tp.value } }
-        $adapter = 0.0; $run = 0.0; $groups = @{}
-        foreach ($tp in $tps) {
-            $b = Get-P $tp 'budget'; if ($null -eq $b) { continue }
-            $sec = ConvertTo-AvbParamSeconds (& $worst $tp) ([string]$tp.unit); if ($null -eq $sec) { continue }   # the schema refuses a budget on a count
-            if ($null -ne (Get-P $b 'times')) { $sec *= [long]$b.times }
-            $rep = [string](Get-P $b 'repeat'); if ($rep -and $byName.ContainsKey($rep)) { $sec *= & $worst $byName[$rep] }
-            $scope = [string](Get-P $b 'scope'); $g = [string](Get-P $b 'group')
-            if ($g) { $gk = "$scope|$g"; if (-not $groups.ContainsKey($gk) -or $groups[$gk] -lt $sec) { $groups[$gk] = $sec } }
-            elseif ($scope -ceq 'adapter') { $adapter += $sec } else { $run += $sec }
-        }
-        foreach ($gk in $groups.Keys) { if ($gk.StartsWith('adapter|')) { $adapter += $groups[$gk] } else { $run += $groups[$gk] } }
-        if ($adapter -eq 0 -and $run -eq 0) { continue }
-        foreach ($p in $programs) {
-            if ([string](Get-P $p 'kind') -ne 'executable') { continue }
-            $builds = $false
-            foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { $pr = Get-P $t 'properties'; foreach ($sx in @(@([string](Get-P $pr 'Source')) + @(([string](Get-P $pr 'ExtraSources')) -split '\s+'))) { if ($sx -and $sx.Replace('\', '/') -ieq $path) { $builds = $true } } }
-            if (-not $builds) { continue }
-            foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) {
-                $rk = [string](Get-P $v 'runnerKey')
-                foreach ($m in @(Get-P $v 'suiteMemberships' | Where-Object { $null -ne $_ -and [string]$_.disposition -ceq 'scheduled' })) {
-                    $sid = [string]$m.suiteId; $suiteS = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $R -Suite $sid
-                    $maxN = if ($HilTestTimeoutPerAdapter.Contains($rk) -and $HilTestTimeoutPerAdapter[$rk].Contains('MaxAdapters')) { [int]$HilTestTimeoutPerAdapter[$rk].MaxAdapters } else { 1 }
-                    for ($n = 1; $n -le $maxN; $n++) {
-                        $need = [int][Math]::Ceiling($n * $adapter + $run); $have = Get-AvbTestTimeoutSeconds -Entry $rk -SuiteSeconds $suiteS -AdapterCount $n
-                        if ($need -gt $have) { $out.Add("invocation '$rk' (suite $sid): the test parameters of $path need $need s for $n adapter(s) at their supported worst case, its budget is $have s"); break }
-                    }
+    }
+    # budget consistency (#486 AC-16/17, Increment 7): the one shared calculation (Get-AvbTestDerivedBudget, shared reader)
+    # at the supported worst case, for every scheduled invocation of every program whose build compiles a file with test
+    # parameters and every adapter count up to its MaxAdapters, against the executor's own authored budget.
+    $tpPaths = @(foreach ($rec in $programs) { if ([string](Get-P $rec 'kind') -eq 'source' -and [string](Get-P $rec 'role') -ceq 'program-source' -and @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ }).Count) { ([string](Get-P $rec 'path')).Replace('\', '/') } })
+    foreach ($p in $programs) {
+        if ([string](Get-P $p 'kind') -ne 'executable') { continue }
+        $builds = $false   # only programs that compile a file with test parameters have a derived budget
+        foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { $pr = Get-P $t 'properties'; foreach ($sx in @(@([string](Get-P $pr 'Source')) + @(([string](Get-P $pr 'ExtraSources')) -split '\s+'))) { foreach ($tpx0 in $tpPaths) { if ($sx -and $sx.Replace('\', '/') -ieq $tpx0) { $builds = $true } } } }
+        if (-not $builds) { continue }
+        foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) {
+            $rk = [string](Get-P $v 'runnerKey')
+            foreach ($m in @(Get-P $v 'suiteMemberships' | Where-Object { $null -ne $_ -and [string]$_.disposition -ceq 'scheduled' })) {
+                $sid = [string]$m.suiteId; $suiteS = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $R -Suite $sid
+                $maxN = if ($HilTestTimeoutPerAdapter.Contains($rk) -and $HilTestTimeoutPerAdapter[$rk].Contains('MaxAdapters')) { [int]$HilTestTimeoutPerAdapter[$rk].MaxAdapters } else { 1 }
+                for ($n = 1; $n -le $maxN; $n++) {
+                    try { $d = Get-AvbTestDerivedBudget -Registry $R -RunnerKey $rk -Suite $sid -AdapterCount $n -WorstCase }
+                    catch { $out.Add("invocation '$rk' (suite $sid): no derived budget: $($_.Exception.Message)"); break }
+                    if ($null -eq $d.DerivedSeconds) { break }
+                    $have = Get-AvbTestTimeoutSeconds -Entry $rk -SuiteSeconds $suiteS -AdapterCount $n
+                    if ($d.DerivedSeconds -gt $have) { $out.Add("invocation '$rk' (suite $sid): the test parameters of $($d.Sources -join ', ') need $($d.NeedSeconds) s for $n adapter(s) at their supported worst case, $($d.DerivedSeconds) s with the $($d.ReservePercent) % reserve of $($d.ReserveOrigin); its budget is $have s"); break }
                 }
             }
         }
@@ -2676,12 +2681,14 @@ function Get-AvbTestParameterFindings($R, $Files) {
 }
 $tpMain = @(Get-AvbTestParameterFindings $R $script:CheckoutFiles)   # @(): an empty result is no $null (Write-Check, StrictMode)
 Write-Check 'test-parameters' $tpMain
-# Synthetic: fx_app (tests/fx/app.c) scheduled in suite FxSuite (60 s), a program-source record of app.c with the operator
-# input env:ZZ_N and the given test parameters; app.c #includes app_params.h and uses the given macros.
+# Synthetic: fx_app (tests/fx/app.c) scheduled in suite FxSuite (60 s, budgetReservePercent 0 unless given), a
+# program-source record of app.c with the operator input env:ZZ_N and the given test parameters; app.c #includes
+# app_params.h and uses the given macros.
 $tpBad = @()
-$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter)
+$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter, [int]$Reserve = 0, [switch]$NoReserve)
     $fxb = New-FxSourceBase; $r = $fxb.R; $f = $fxb.F
     $r.suites = @([pscustomobject]@{ id = 'FxSuite'; defaultTimeoutSeconds = 60 })
+    if (-not $NoReserve) { $r.suites[0] | Add-Member -NotePropertyName budgetReservePercent -NotePropertyValue $Reserve }
     $v0 = $r.programs[0].invocations[0]; $v0.suiteMemberships = @([pscustomobject]@{ suiteId = 'FxSuite'; disposition = 'scheduled'; order = 1 })
     if ($PerAdapter) { $v0.executionPolicy.perAdapterTimeout = $PerAdapter }
     $r.programs += [pscustomobject]@{ id = 'tests/fx/app.c'; kind = 'source'; path = 'tests/fx/app.c'; role = 'program-source'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @()
@@ -2701,7 +2708,11 @@ $tpx = @(
     @{ Name = 'budget-override-maximum-exceeds'; Named = 'need 80 s for 1 adapter(s)'; Fx = (& $tpFx @((& $cnt 40), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) $useAll) },
     @{ Name = 'budget-alternatives-take-the-longer'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 55000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; group = 'stim' } }), (& $tpP 'WQ' 10000 'ms' @{ override = 'env:ZZ_N'; budget = [pscustomobject]@{ scope = 'run'; group = 'stim' } })) "$useAll + AVB_PARAM_WQ") },
     @{ Name = 'budget-scales-per-adapter'; Named = 'need 70 s for 2 adapter(s)'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 35000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) },
-    @{ Name = 'budget-per-adapter-fits'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 25000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) }
+    @{ Name = 'budget-per-adapter-fits'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 25000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) },
+    # the suite's reserve (#486 Increment 7, Q 2026-12-15: 30 %): 50 s need + 30 % = 65 s > 60 s; 46 s + 30 % = 59.8 s -> 60 s fits
+    @{ Name = 'budget-reserve-exceeds'; Named = 'need 50 s for 1 adapter(s) at their supported worst case, 65 s with the 30 % reserve'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 50000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
+    @{ Name = 'budget-reserve-fits-rounded-up'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 46000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
+    @{ Name = 'budget-reserve-missing'; Named = "suite 'FxSuite' declares no budgetReservePercent"; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -NoReserve) }
 )
 foreach ($x in $tpx) {
     $got = @(Get-AvbTestParameterFindings $x.Fx.R $x.Fx.F)
@@ -2709,6 +2720,43 @@ foreach ($x in $tpx) {
     elseif (@($got | Where-Object { $_.Contains($x.Named) }).Count -ne 1 -or $got.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one finding naming '$($x.Named)', got: [$($got -join ' | ')]" }
     Write-Host ("  test-parameter fixture {0}: {1}" -f $x.Name, $(if ($got.Count) { $got[0] } else { 'no finding' }))
 }
+# The shared calculation itself (#486 AC-17: "Independent algorithm verification SHALL use controlled synthetic inputs and
+# independently calculated expectations"): N count 3 (1..5, env:ZZ_N), W 2 s per run repeated N times, the alternatives
+# S 7 s (canonical) and SQ 1.5 s (selected by env:ZZ_Q) per adapter, MaxAdapters 4, reserve 30 %.  Expectations by hand.
+if (Get-Command Get-AvbTestDerivedBudget -ErrorAction SilentlyContinue) {
+    $dbFx = & $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } }),
+        (& $tpP 'S' 7000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter'; group = 'stim' } }),
+        (& $tpP 'SQ' 1500 'ms' @{ override = 'env:ZZ_Q'; budget = [pscustomobject]@{ scope = 'adapter'; group = 'stim' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 }) -Reserve 30
+    $dbR = $dbFx.R; $dbK = [string]$dbR.programs[0].invocations[0].runnerKey
+    $dbCases = @(
+        @{ Name = 'canonical, 2 adapters'; Env = @{}; N = 2; Need = 20; Derived = 26; Count = 3; COrigin = 'registry'; AOrigin = 'enumerated 2'; S = $true; SQ = $false },
+        @{ Name = 'count override in range'; Env = @{ ZZ_N = '4' }; N = 1; Need = 15; Derived = 20; Count = 4; COrigin = 'env:ZZ_N'; AOrigin = 'enumerated 1'; S = $true; SQ = $false },
+        @{ Name = 'count override outside its range'; Env = @{ ZZ_N = '9' }; N = 1; Need = 13; Derived = 17; Count = 3; COrigin = 'registry (env:ZZ_N=9 outside 1..5 ignored)'; AOrigin = 'enumerated 1'; S = $true; SQ = $false },
+        @{ Name = 'atoi prefix, quick alternative, adapters capped'; Env = @{ ZZ_N = '2x'; ZZ_Q = '1' }; N = 6; Need = 10; Derived = 13; Count = 2; COrigin = 'env:ZZ_N'; AOrigin = 'enumerated 6, at most MaxAdapters 4'; S = $false; SQ = $true },
+        @{ Name = 'empty selector, adapters not observed'; Env = @{ ZZ_Q = '' }; N = -1; Need = 34; Derived = 45; Count = 3; COrigin = 'registry'; AOrigin = 'not observed: MaxAdapters 4'; S = $true; SQ = $false },
+        @{ Name = 'worst case'; Env = $null; N = 1; Need = 17; Derived = 23; Count = 5; COrigin = 'worst case: maximum of env:ZZ_N'; AOrigin = 'enumerated 1'; S = $true; SQ = $false }
+    )
+    foreach ($c in $dbCases) {
+        try {
+            $d = if ($null -eq $c.Env) { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -AdapterCount $c.N -WorstCase }
+                 else { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -AdapterCount $c.N -Environment $c.Env }
+            $row = @{}; foreach ($x in @($d.Parameters)) { $row[$x.Name] = $x }
+            $got = "need $($d.NeedSeconds) derived $($d.DerivedSeconds) N $($row['N'].Value) [$($row['N'].Origin)] adapters [$($d.AdapterOrigin)] S $($row['S'].Counted) SQ $($row['SQ'].Counted) reserve $($d.ReservePercent)"
+            $want = "need $($c.Need) derived $($c.Derived) N $($c.Count) [$($c.COrigin)] adapters [$($c.AOrigin)] S $($c.S) SQ $($c.SQ) reserve 30"
+            if ($got -cne $want) { $tpBad += "derived budget '$($c.Name)': got <$got>, expected <$want>" }
+            Write-Host "  derived-budget fixture $($c.Name): $got"
+        } catch { $tpBad += "derived budget '$($c.Name)': threw $($_.Exception.Message)" }
+    }
+    # refusals: neither environment nor worst case; an override no executor can resolve; no reserve; no duration -> no budget
+    $refuse = @(
+        @{ Name = 'no mode'; Want = 'give -Environment'; Do = { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite } },
+        @{ Name = 'non-environment override'; Want = 'is no environment variable'; Do = { $c2 = & $tpFx @((& $tpP 'N' 3 'count' @{ minimum = 1; maximum = 5; override = 'arg:--n' }), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) $useAll -Reserve 30; Get-AvbTestDerivedBudget -Registry $c2.R -RunnerKey $dbK -Suite FxSuite -Environment @{} } },
+        @{ Name = 'unknown invocation'; Want = "no invocation 'zz_none.exe'"; Do = { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey 'zz_none.exe' -Suite FxSuite -WorstCase } }
+    )
+    foreach ($c in $refuse) { $msg = $null; try { $null = & $c.Do } catch { $msg = $_.Exception.Message }; if ($null -eq $msg -or -not $msg.Contains($c.Want)) { $tpBad += "derived budget refusal '$($c.Name)': expected a refusal naming '$($c.Want)', got '$msg'" } }
+    $dn = Get-AvbTestDerivedBudget -Registry (& $tpFx @((& $cnt 5)) $useAll -NoReserve).R -RunnerKey $dbK -Suite FxSuite -WorstCase
+    if ($null -ne $dn.DerivedSeconds -or $dn.NeedSeconds -ne 0) { $tpBad += "derived budget without durations: need $($dn.NeedSeconds), derived '$($dn.DerivedSeconds)', expected 0 and none" }
+} else { $tpBad += 'derived budget: Get-AvbTestDerivedBudget missing in the shared reader' }
 # the generated header of parameters-used, against an independently written expectation
 if (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue) {
     $h = Get-AvbTestParameterHeader -Registry $tpx[0].Fx.R -Source 'tests/fx/app.c'
@@ -2749,10 +2797,17 @@ else {
     # (b)
     $cB = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $tB = & $pick $cB; $tB.maximum = 1000
     $perUnit = 0.0; foreach ($d in @($tpRec.testParameters | Where-Object { $null -ne $_.PSObject.Properties['budget'] -and [string]$_.budget.PSObject.Properties['repeat'].Value -ceq $nm })) { $perUnit += $(if ([string]$d.unit -ceq 'ms') { [long]$d.value / 1000.0 } else { [double][long]$d.value }) }
-    $want = [int][Math]::Ceiling(1000 * $perUnit)
+    $needB = [int][Math]::Ceiling(1000 * $perUnit)   # the durations that repeat at the maximum 1000, in whole seconds (they are whole on the tree)
     $fB = @(Get-AvbTestParameterFindings $cB $script:CheckoutFiles)
-    if (-not @($fB | Where-Object { $_.Contains("the test parameters of $path need $want s") }).Count) { $tpr += "(b) maximum 1000: no finding names a need of $want s: [$($fB -join ' | ')]" }
-    if (-not $tpr.Count) { Write-Host "  real-tree test-parameter fixture ($nm of $path): value $v0 -> $v1 propagates to the generated header; maximum 1000 -> need $want s exceeds the budget ($($fB.Count) invocation(s))" }
+    $hitB = @($fB | Where-Object { $_.Contains("the test parameters of $path need $needB s") })
+    if (-not $hitB.Count) { $tpr += "(b) maximum 1000: no finding names a need of $needB s: [$($fB -join ' | ')]" }
+    foreach ($h in $hitB) {   # the reserve of the finding's suite, applied here independently: ceiling(need x (100 + p) / 100)
+        if ($h -notmatch '\(suite (\w+)\)') { $tpr += "(b) finding names no suite: $h"; continue }
+        $sx = @($R.suites | Where-Object { [string]$_.id -ceq $Matches[1] })[0]; $px = [int]$sx.budgetReservePercent
+        $dx = [int][Math]::Ceiling([decimal]$needB * (100 + $px) / 100)
+        if (-not $h.Contains(", $dx s with the $px % reserve")) { $tpr += "(b) finding does not name the derived $dx s ($px % reserve of suite $($sx.id)): $h" }
+    }
+    if (-not $tpr.Count) { Write-Host "  real-tree test-parameter fixture ($nm of $path): value $v0 -> $v1 propagates to the generated header; maximum 1000 -> need $needB s (+ reserve) exceeds the budget ($($fB.Count) invocation(s))" }
 }
 Write-Check 'test-parameters-real-tree' $tpr
 
