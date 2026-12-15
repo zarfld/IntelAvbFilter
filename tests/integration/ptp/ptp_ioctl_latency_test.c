@@ -46,6 +46,7 @@
 #include <math.h>
 #include "../../../include/avb_ioctl.h"
 #include "../../common/avb_test_common.h"   /* I210 TIMINCA oracle (datasheet 8.15.11) (#343) */
+#include "ptp_ioctl_latency_test_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ======================================================================
  * QPC helpers
@@ -149,7 +150,7 @@ static int TestGetSetTimestampLatency(HANDLE h)
 
     /* TC-PTP-LAT-001a: GET_TIMESTAMP P50 < 5µs over 1000 calls */
     {
-#define GETA_N 1000
+#define GETA_N AVB_PARAM_PTPLAT_GET_SAMPLES
         double samples[GETA_N];
 
         printf("TC-PTP-LAT-001a: IOCTL_AVB_GET_TIMESTAMP — %d calls\n", GETA_N);
@@ -212,7 +213,7 @@ static int TestGetSetTimestampLatency(HANDLE h)
      * Run AFTER TC-LAT-001c: SET_TIMESTAMP disturbs the running PHC, so the
      * monotone check above must complete first. */
     {
-#define SETB_N 100
+#define SETB_N AVB_PARAM_PTPLAT_SET_SAMPLES
         double samples[SETB_N];
 
         printf("\nTC-PTP-LAT-001b: IOCTL_AVB_SET_TIMESTAMP — %d calls\n", SETB_N);
@@ -417,7 +418,7 @@ static int TestCrossTimestampLatency(HANDLE h, ULONG adapter_index)
     printf("Traces to: #48 (REQ-F-IOCTL-XSTAMP-001)\n");
     printf("========================================\n\n");
 
-#define XSTAMP_N 10000
+#define XSTAMP_N AVB_PARAM_PTPLAT_XSTAMP_SAMPLES
 
     double *samples = (double *)malloc(XSTAMP_N * sizeof(double));
     if (!samples) {
@@ -562,7 +563,7 @@ static int TestCrossTimestampJitter(HANDLE h, ULONG adapter_index)
            " using bracket proxy\n");
     printf("========================================\n\n");
 
-#define JITTER_N 1000
+#define JITTER_N AVB_PARAM_PTPLAT_JITTER_SAMPLES
 
     double *offsets_ns  = (double *)malloc(JITTER_N * sizeof(double));
     double *brackets_us = (double *)malloc(JITTER_N * sizeof(double));

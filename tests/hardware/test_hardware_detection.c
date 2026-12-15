@@ -36,6 +36,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "avb_ioctl.h"
+#include "test_hardware_detection_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* INTEL_CAP_* flags — re-declared for self-contained build.
  * Primary source: external/intel_avb/lib/intel.h
@@ -351,8 +352,8 @@ static int TC_HW_004_ConcurrentAccess(HANDLE h)
         return TEST_FAIL;
     }
 
-#define NUM_THREADS  4
-#define ITERATIONS  50
+#define NUM_THREADS  AVB_PARAM_HWDET004_THREADS
+#define ITERATIONS  AVB_PARAM_HWDET004_ITERATIONS
 
     ThreadArg args[NUM_THREADS];
     HANDLE    threads[NUM_THREADS];
@@ -370,7 +371,7 @@ static int TC_HW_004_ConcurrentAccess(HANDLE h)
         }
     }
 
-    WaitForMultipleObjects(NUM_THREADS, threads, TRUE, 10000 /* 10s timeout */);
+    WaitForMultipleObjects(NUM_THREADS, threads, TRUE, AVB_PARAM_HWDET004_JOIN_MS);
 
     int total_errors = 0;
     for (int t = 0; t < NUM_THREADS; t++) {

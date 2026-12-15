@@ -25,6 +25,7 @@
 // Include shared IOCTL definitions (matches working tests like test_tx_timestamp_retrieval.c)
 #include "../../../include/avb_ioctl.h"
 #include "../../../include/intel_pci_ids.h"   /* INTEL_DEV_* SSOT for device recognition */
+#include "test_hw_state_machine_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // NDIS status codes for user-mode compilation (if not in avb_ioctl.h)
 #ifndef NDIS_STATUS_SUCCESS
@@ -497,8 +498,8 @@ BOOL Test_MultipleQueryConsistency(HANDLE hDevice) {
         return FALSE;
     }
 
-    // Run 100 queries and verify consistency
-    for (int i = 0; i < 100; i++) {
+    // Run the queries and verify consistency
+    for (int i = 0; i < AVB_PARAM_HWSM_CONSISTENCY_QUERIES; i++) {
         AVB_HW_STATE_QUERY query = {0};
         
         result = DeviceIoControl(
@@ -547,7 +548,8 @@ BOOL Test_MultipleQueryConsistency(HANDLE hDevice) {
         // Consistency validated through VID/DID/state checks only
     }
 
-    TEST_PASS("State consistent across 100 queries");
+    printf("    %d queries\n", AVB_PARAM_HWSM_CONSISTENCY_QUERIES);
+    TEST_PASS("State consistent across the queries");
     TEST_PASS("Hardware details (VID/DID/BAR0) unchanged");
     TEST_PASS("No state regression detected");
 
@@ -564,9 +566,9 @@ BOOL Test_MultipleQueryConsistency(HANDLE hDevice) {
  * Expected: Sub-100µs query latency for state check
  */
 BOOL Test_QueryLatency(HANDLE hDevice) {
-    printf("\n[Test 6] Query Latency Performance (1000 iterations)\n");
+    printf("\n[Test 6] Query Latency Performance (%d iterations)\n", AVB_PARAM_HWSM_LATENCY_ITERATIONS);
 
-    const int ITERATIONS = 1000;
+    const int ITERATIONS = AVB_PARAM_HWSM_LATENCY_ITERATIONS;
     LARGE_INTEGER frequency, start, end;
     ULONGLONG* latencies = (ULONGLONG*)malloc(ITERATIONS * sizeof(ULONGLONG));
 

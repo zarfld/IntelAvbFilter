@@ -36,12 +36,13 @@
 typedef ULONG NDIS_STATUS;
 
 #include "../../../include/avb_ioctl.h"
+#include "test_ptp_corr_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* -------------------------------------------------------------------------
  * Configuration
  * -------------------------------------------------------------------------*/
 #define DEVICE_PATH_W             L"\\\\.\\IntelAvbFilter"
-#define CORR_SAMPLE_COUNT         50       /* per IT-CORR-001 / IT-CORR-004 */
+#define CORR_SAMPLE_COUNT         AVB_PARAM_CORR_PAIR_SAMPLES   /* per IT-CORR-001 / IT-CORR-004 */
 #define RATE_JITTER_THRESHOLD_PCT 5.0      /* clocks may differ ≤5% per iteration due to scheduling */
 #define SEND_TIMEOUT_MS           200
 
@@ -95,7 +96,7 @@ static bool get_tx_ts(HANDLE hDev, uint64_t *out_ns)
 {
     AVB_TX_TIMESTAMP_REQUEST r = {0};
     DWORD br = 0;
-    for (int retry = 0; retry < 20; retry++) {
+    for (int retry = 0; retry < AVB_PARAM_CORR_TX_TS_RETRIES; retry++) {
         BOOL ok = DeviceIoControl(hDev, IOCTL_AVB_GET_TX_TIMESTAMP,
                                   &r, sizeof(r), &r, sizeof(r), &br, NULL);
         if (!ok) return false;
@@ -328,9 +329,9 @@ static void test_it_corr_004(HANDLE hDev, uint32_t adapter_idx)
 {
     printf("\n[IT-CORR-004] Correlation Under High Packet Rate (adapter %u)\n", adapter_idx);
 
-    const int BURST = 100;
-    uint64_t phc_vals[100];
-    uint64_t tx_vals[100];
+    const int BURST = AVB_PARAM_CORR004_BURST;
+    uint64_t phc_vals[AVB_PARAM_CORR004_BURST];
+    uint64_t tx_vals[AVB_PARAM_CORR004_BURST];
     int n = 0;
 
     for (int i = 0; i < BURST; i++) {

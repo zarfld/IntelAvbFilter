@@ -102,7 +102,7 @@ static BOOL TrivialIoctlProbe(DWORD *outErr)
 {
     /* Retry to allow FilterAttach+FilterRestart to complete after service start.
      * 6 adapters on this machine can take several seconds. */
-    for (int attempt = 0; attempt < 40; attempt++) {
+    for (int attempt = 0; attempt < AVB_PARAM_LCY_PROBE_ATTEMPTS; attempt++) {
         HANDLE h = CreateFileW(L"\\\\.\\IntelAvbFilter",
                                GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE,

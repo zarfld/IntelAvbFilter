@@ -52,14 +52,15 @@
 typedef ULONG NDIS_STATUS;
 
 #include "../../../include/avb_ioctl.h"
+#include "test_ptp_001_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* -------------------------------------------------------------------------
  * Configuration
  * -------------------------------------------------------------------------*/
 #define DEVICE_PATH_W           L"\\\\.\\IntelAvbFilter"
-#define ZEROLOSS_CYCLE_COUNT    50
-#define CORR_SAMPLE_COUNT       10
-#define SUSTAINED_COUNT         100
+#define ZEROLOSS_CYCLE_COUNT    AVB_PARAM_PTP001_ZEROLOSS_CYCLES
+#define CORR_SAMPLE_COUNT       AVB_PARAM_PTP001_CORR_SAMPLES
+#define SUSTAINED_COUNT         AVB_PARAM_PTP001_SUSTAINED_READS
 /* CORR acceptance criterion: PHC/QPC rate must be stable (CV < 5% of mean).
  * A non-unity mean rate (TIMINCA offset) is expected and corrected by gPTP
  * daemon via IOCTL_AVB_ADJUST_FREQUENCY. This test verifies rate STABILITY. */
@@ -142,7 +143,7 @@ static bool get_tx_ts(HANDLE hDev, uint64_t *out_ns)
 {
     AVB_TX_TIMESTAMP_REQUEST r = {0};
     DWORD br = 0;
-    for (int retry = 0; retry < 20; retry++) {
+    for (int retry = 0; retry < AVB_PARAM_PTP001_TX_TS_RETRIES; retry++) {
         BOOL ok = DeviceIoControl(hDev, IOCTL_AVB_GET_TX_TIMESTAMP,
                                   &r, sizeof(r), &r, sizeof(r), &br, NULL);
         if (!ok) return false;

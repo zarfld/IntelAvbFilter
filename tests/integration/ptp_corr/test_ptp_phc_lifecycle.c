@@ -35,16 +35,17 @@
  *   (until 2026-10-28: 4 = restoration not verified, which turned a functional PASS into a suite failure)
  */
 #include "ptp_phc_common.h"
+#include "test_ptp_phc_lifecycle_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 #include <string.h>   /* memcmp, strstr, strcmp */
 #include <bcrypt.h>   /* SHA-256 of the installed driver */
 #pragma comment(lib, "bcrypt.lib")
 
 #define LC_MAX_ADAPTERS        8
-#define LC_INSTALL_TIMEOUT_MS  (300u * 1000u)  /* below the HardwareIntegration suite timeout (600 s, Run-Tests-CI.ps1);
+#define LC_INSTALL_TIMEOUT_MS  ((unsigned)AVB_PARAM_LC_INSTALL_TIMEOUT_MS)  /* below the HardwareIntegration suite timeout (600 s, Run-Tests-CI.ps1);
                                                  the Debug reinstall of 2026-10-24 13:37 took 17 s */
-#define LC_TERMINATE_WAIT_MS   (10u * 1000u)
-#define LC_SETTLE_TIMEOUT_MS   (30u * 1000u)   /* service RUNNING + control device after the installer */
-#define LC_SETTLE_STEP_MS      1000u
+#define LC_TERMINATE_WAIT_MS   ((unsigned)AVB_PARAM_LC_TERMINATE_WAIT_MS)
+#define LC_SETTLE_TIMEOUT_MS   ((unsigned)AVB_PARAM_LC_SETTLE_TIMEOUT_MS)   /* service RUNNING + control device after the installer */
+#define LC_SETTLE_STEP_MS      ((unsigned)AVB_PARAM_LC_SETTLE_STEP_MS)
 
 static int s_inconclusive_restoration = 0;     /* cleanup NOT_VERIFIED: restoration not establishable */
 

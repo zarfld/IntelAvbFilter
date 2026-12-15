@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include "../../../include/avb_ioctl.h"
+#include "test_registry_diagnostics_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Test framework macros
 #define TEST_PASS(message) \
@@ -367,7 +368,7 @@ BOOLEAN Test_ErrorResilience()
     TEST_ASSERT(hDevice != INVALID_HANDLE_VALUE, "Device opened");
     
     // Issue multiple IOCTLs rapidly (stress test registry writes)
-    const int iterations = 20;
+    const int iterations = AVB_PARAM_REGDIAG_RAPID_IOCTLS;
     int successCount = 0;
     
     for (int i = 0; i < iterations; i++) {
@@ -443,9 +444,9 @@ BOOLEAN Test_ConcurrentAccessSafety()
 {
     printf("\n[Test 5] Concurrent Access Safety\n");
     
-    const int threadCount = 3;
-    HANDLE threads[3];
-    IOCTL_THREAD_CTX contexts[3];
+    const int threadCount = AVB_PARAM_REGDIAG_CONCURRENT_THREADS;
+    HANDLE threads[AVB_PARAM_REGDIAG_CONCURRENT_THREADS];
+    IOCTL_THREAD_CTX contexts[AVB_PARAM_REGDIAG_CONCURRENT_THREADS];
     
     // Open device handles for each thread
     for (int i = 0; i < threadCount; i++) {
@@ -479,7 +480,7 @@ BOOLEAN Test_ConcurrentAccessSafety()
     }
     
     // Wait for completion
-    WaitForMultipleObjects(threadCount, threads, TRUE, 5000);
+    WaitForMultipleObjects(threadCount, threads, TRUE, AVB_PARAM_REGDIAG_CONCURRENT_JOIN_MS);
     
     // Verify all threads succeeded
     int successCount = 0;

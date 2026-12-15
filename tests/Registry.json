@@ -12898,6 +12898,20 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "IDLE_TIMEOUT_S",
+          "value": 120,
+          "unit": "s",
+          "override": "env:TC_IDLE_TIMEOUT_S",
+          "reason": "wait bound for the user-initiated idle/power transition; argv[1] or TC_IDLE_TIMEOUT_S (> 0) replaces it (formerly literal 120, main)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -13351,6 +13365,19 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "VVCORR_INTERVAL_S",
+          "value": 10,
+          "unit": "s",
+          "reason": "default sampling interval; --interval-sec replaces it (formerly #define DEFAULT_INTERVAL_SEC 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -13626,6 +13653,17 @@
               486
             ]
           }
+        },
+        {
+          "name": "LCY_PROBE_ATTEMPTS",
+          "value": 40,
+          "unit": "count",
+          "reason": "setup bound: trivial-IOCTL probe attempts (500 ms apart) while FilterAttach/FilterRestart complete after the service start (formerly literal 40, TrivialIoctlProbe)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },
@@ -13719,6 +13757,719 @@
           "value": 16,
           "unit": "count",
           "reason": "cap of the adapter indexes enumerated (formerly literal 16)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_hardware_detection.c",
+      "kind": "source",
+      "path": "tests/hardware/test_hardware_detection.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_hardware_detection (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "HWDET004_THREADS",
+          "value": 4,
+          "unit": "count",
+          "reason": "TC-HW-004 stimulus: concurrent threads (formerly #define NUM_THREADS 4)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HWDET004_ITERATIONS",
+          "value": 50,
+          "unit": "count",
+          "reason": "TC-HW-004 stimulus: accesses per thread (formerly #define ITERATIONS 50)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HWDET004_JOIN_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "TC-HW-004 worker-wait bound for the threads (formerly literal 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_lifecycle_coverage.c",
+      "kind": "source",
+      "path": "tests/hardware/test_lifecycle_coverage.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_lifecycle_coverage (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "LCY006_DETACH_SETTLE_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "TC-LCY-006 settle time for FilterPause + FilterDetach after the NIC disable (formerly literal Sleep(3000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LCY006_ATTACH_SETTLE_MS",
+          "value": 4000,
+          "unit": "ms",
+          "reason": "TC-LCY-006 settle time for FilterAttach + FilterRestart after the NIC enable (formerly literal Sleep(4000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/hw_state/test_hw_state_machine.c",
+      "kind": "source",
+      "path": "tests/integration/hw_state/test_hw_state_machine.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_hw_state_machine (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "HWSM_CONSISTENCY_QUERIES",
+          "value": 100,
+          "unit": "count",
+          "reason": "Test 5 HW-state queries compared for consistency (formerly literal 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "HWSM_LATENCY_ITERATIONS",
+          "value": 1000,
+          "unit": "count",
+          "reason": "Test 6 latency samples (formerly const int ITERATIONS = 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/lazy_init/test_lazy_initialization.c",
+      "kind": "source",
+      "path": "tests/integration/lazy_init/test_lazy_initialization.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_lazy_initialization (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "LAZY_FASTPATH_CALLS",
+          "value": 100,
+          "unit": "count",
+          "reason": "subsequent-call fast-path latency samples (formerly const int iterations = 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LAZY_CONCURRENT_THREADS",
+          "value": 4,
+          "unit": "count",
+          "reason": "concurrent first-IOCTL threads, also the size of their arrays (formerly const int threadCount = 4 and [4])",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LAZY_CONCURRENT_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound for the concurrent threads (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LAZY_SUBSEQUENT_CALLS",
+          "value": 10,
+          "unit": "count",
+          "reason": "performance comparison: subsequent calls averaged (formerly literal 10, array size, loop bounds and divisor)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp/ptp_clock_control_test.c",
+      "kind": "source",
+      "path": "tests/integration/ptp/ptp_clock_control_test.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of ptp_clock_control_test (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "CLKCTL_RATE_SAMPLES",
+          "value": 5,
+          "unit": "count",
+          "reason": "frequency-tuning rate measurements averaged (formerly #define NUM_SAMPLES 5)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "CLKCTL_DRIFT_WINDOW_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "clock drift observation window (formerly literal Sleep(1000)); a drift limit, if any, stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp/ptp_ioctl_latency_test.c",
+      "kind": "source",
+      "path": "tests/integration/ptp/ptp_ioctl_latency_test.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of ptp_ioctl_latency_test (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PTPLAT_GET_SAMPLES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "TC-PTP-LAT-001a GET_TIMESTAMP calls measured (formerly #define GETA_N 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPLAT_SET_SAMPLES",
+          "value": 100,
+          "unit": "count",
+          "reason": "TC-PTP-LAT-001b SET_TIMESTAMP calls measured (formerly #define SETB_N 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPLAT_XSTAMP_SAMPLES",
+          "value": 10000,
+          "unit": "count",
+          "reason": "cross-timestamp latency samples (formerly #define XSTAMP_N 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPLAT_JITTER_SAMPLES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "cross-timestamp jitter samples (formerly #define JITTER_N 1000); the jitter limit stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp_corr/ptp_phc_common.h",
+      "kind": "source",
+      "path": "tests/integration/ptp_corr/ptp_phc_common.h",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "shared header of the PTP correlation programs (#486 AC-16, Increment 8 closure): its test parameters, compiled into every program that includes it",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "CORR_JITTER_SAMPLES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "UT-CORR-007 jitter samples, as the test plan states (TEST-PLAN-MOCK-NDIS-HARNESS.md: 1000 samples); the 100 ns stddev limit (#199) stays in the source (formerly #define JITTER_SAMPLES 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "CORR_BURST_COUNT",
+          "value": 100,
+          "unit": "count",
+          "reason": "UT-CORR-008 burst packets, as the test plan states (100-burst); its limits stay in the source (formerly #define BURST_COUNT 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp_corr/test_ptp_001.c",
+      "kind": "source",
+      "path": "tests/integration/ptp_corr/test_ptp_001.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ptp_001 (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PTP001_ZEROLOSS_CYCLES",
+          "value": 50,
+          "unit": "count",
+          "reason": "zero-loss cycles (formerly #define ZEROLOSS_CYCLE_COUNT 50)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTP001_CORR_SAMPLES",
+          "value": 10,
+          "unit": "count",
+          "reason": "PHC/QPC cross-timestamp pairs of the rate-stability check; the CV < 5 % criterion stays in the source (formerly #define CORR_SAMPLE_COUNT 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTP001_SUSTAINED_READS",
+          "value": 100,
+          "unit": "count",
+          "reason": "sustained PHC reads; the failure percentage is computed from it (formerly #define SUSTAINED_COUNT 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTP001_TX_TS_RETRIES",
+          "value": 20,
+          "unit": "count",
+          "reason": "TX-timestamp poll attempts of get_tx_ts (formerly literal 20)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp_corr/test_ptp_corr.c",
+      "kind": "source",
+      "path": "tests/integration/ptp_corr/test_ptp_corr.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ptp_corr (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "CORR_PAIR_SAMPLES",
+          "value": 50,
+          "unit": "count",
+          "reason": "IT-CORR-001 / IT-CORR-004 (phc, tx) pairs collected (formerly #define CORR_SAMPLE_COUNT 50)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "CORR_TX_TS_RETRIES",
+          "value": 20,
+          "unit": "count",
+          "reason": "TX-timestamp poll attempts of get_tx_ts (formerly literal 20)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "CORR004_BURST",
+          "value": 100,
+          "unit": "count",
+          "reason": "IT-CORR-004 burst packets, also the size of its arrays (formerly const int BURST = 100 and [100])",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp_corr/test_ptp_phc_lifecycle.c",
+      "kind": "source",
+      "path": "tests/integration/ptp_corr/test_ptp_phc_lifecycle.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ptp_phc_lifecycle (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "LC_INSTALL_TIMEOUT_MS",
+          "value": 300000,
+          "unit": "ms",
+          "reason": "wait bound for the reinstalling installer process, below the HardwareIntegration suite timeout; the Debug reinstall of 2026-10-24 13:37 took 17 s (formerly (300u * 1000u))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LC_TERMINATE_WAIT_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "teardown bound after terminating an overrunning installer (formerly (10u * 1000u))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LC_SETTLE_TIMEOUT_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "recovery bound: service RUNNING + control device after the installer (formerly (30u * 1000u))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LC_SETTLE_STEP_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "polling period of that recovery wait (formerly 1000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/registry_diag/test_registry_diagnostics.c",
+      "kind": "source",
+      "path": "tests/integration/registry_diag/test_registry_diagnostics.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_registry_diagnostics (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "REGDIAG_RAPID_IOCTLS",
+          "value": 20,
+          "unit": "count",
+          "reason": "Test 4 stimulus: rapid IOCTLs (formerly const int iterations = 20)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "REGDIAG_CONCURRENT_THREADS",
+          "value": 3,
+          "unit": "count",
+          "reason": "Test 5 stimulus: concurrent threads, also the size of their arrays (formerly const int threadCount = 3 and [3])",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "REGDIAG_CONCURRENT_JOIN_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "Test 5 worker-wait bound (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/test_error_recovery.c",
+      "kind": "source",
+      "path": "tests/integration/test_error_recovery.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_error_recovery (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "ERR001_STRESS_CALLS",
+          "value": 200,
+          "unit": "count",
+          "reason": "TC-ERR-001 calls per stress round (formerly 200u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ERR004_STORM_CALLS",
+          "value": 500,
+          "unit": "count",
+          "reason": "TC-ERR-004 single-thread storm calls (formerly 500u); its tolerance STORM_FAIL_MAX (10) stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ERR_VERIFIER_WAIT_MS",
+          "value": 10000,
+          "unit": "ms",
+          "reason": "worker-wait bound for verifier /query (formerly 10000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ERR005_WEVTUTIL_WAIT_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "TC-ERR-005 worker-wait bound for the event-log query process (formerly literal 30000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/test_multi_adapter_phc_sync.c",
+      "kind": "source",
+      "path": "tests/integration/test_multi_adapter_phc_sync.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_multi_adapter_phc_sync (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "MADAPT003_JOIN_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "TC-MADAPT-003 worker-wait bound for the two parallel readers (formerly literal 30000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/tsn/ssot_register_validation_test.c",
+      "kind": "source",
+      "path": "tests/integration/tsn/ssot_register_validation_test.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of ssot_register_validation_test (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "SSOTREG_SAMPLE_PERIOD_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "spacing of the TDH/TDT queue samples (formerly literal Sleep(1000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/tx_timestamp/test_tx_timestamp_retrieval.c",
+      "kind": "source",
+      "path": "tests/integration/tx_timestamp/test_tx_timestamp_retrieval.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_tx_timestamp_retrieval (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "TXTS_ACCURACY_SAMPLES",
+          "value": 10,
+          "unit": "count",
+          "reason": "Test 3 accuracy samples, 100 ms apart (formerly literal 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TXTS_THROUGHPUT_WINDOW_MS",
+          "value": 1000,
+          "unit": "ms",
+          "reason": "single-thread throughput window (formerly literal 1000000000ULL ns)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TXTS_CORR_SAMPLES",
+          "value": 10,
+          "unit": "count",
+          "reason": "TC-CORR-TX-RX-001 samples (formerly #define CORR_SAMPLES 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TXTS_CORR_POLL_RETRIES",
+          "value": 200,
+          "unit": "count",
+          "reason": "TC-CORR-TX-RX-001 timestamp polls per sample, 1 ms apart (formerly #define CORR_POLL_RETRIES 200)",
           "traceability": {
             "issueRefs": [
               486

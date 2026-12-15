@@ -51,13 +51,14 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_error_recovery_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ─────────────────────────────────────── */
 #define DEVICE_NAME "\\\\.\\IntelAvbFilter"
-#define STRESS_ITERS    200u    /* TC-ERR-001: calls per stress round */
-#define STORM_ITERS     500u    /* TC-ERR-004: single-thread storm calls */
+#define STRESS_ITERS    ((unsigned)AVB_PARAM_ERR001_STRESS_CALLS)    /* TC-ERR-001: calls per stress round */
+#define STORM_ITERS     ((unsigned)AVB_PARAM_ERR004_STORM_CALLS)     /* TC-ERR-004: single-thread storm calls */
 #define STORM_FAIL_MAX   10u    /* TC-ERR-004: tolerate up to 10/500 errors */
-#define VERIFIER_TIMEOUT_MS  10000u  /* wait for verifier /query */
+#define VERIFIER_TIMEOUT_MS  ((unsigned)AVB_PARAM_ERR_VERIFIER_WAIT_MS)  /* wait for verifier /query */
 #define EVENTLOG_WINDOW_MIN   60u   /* scan last 60 minutes of event log */
 
 /* ────────────────────────── test infra ──────────────────────────────────── */
@@ -426,7 +427,7 @@ static int TC_ERR_005_EventLogBugcheckScan(void)
     }
     CloseHandle(hWrite);
 
-    WaitForSingleObject(pi.hProcess, 30000);
+    WaitForSingleObject(pi.hProcess, AVB_PARAM_ERR005_WEVTUTIL_WAIT_MS);
 
     DWORD bytesRead = 0;
     ReadFile(hRead, output, sizeof(output)-1, &bytesRead, NULL);

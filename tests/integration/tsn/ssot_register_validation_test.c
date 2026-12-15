@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include "../../include/avb_ioctl.h"
 #include "../../common/avb_ntstatus.h"   /* raw NTSTATUS of the version-2 request (#503) */
+#include "ssot_register_validation_test_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Include SSOT register definitions
 #include "../../intel-ethernet-regs/gen/i210_regs.h"
@@ -337,7 +338,7 @@ static const char* check_tsn_registers(HANDLE hBound, const AVB_ADAPTER_IDENTITY
         }
         printf("    sample %d TDH/TDT q0=%u/%u q1=%u/%u q2=%u/%u q3=%u/%u\n", i,
                head[0], tail[0], head[1], tail[1], head[2], tail[2], head[3], tail[3]);
-        Sleep(1000);
+        Sleep(AVB_PARAM_SSOTREG_SAMPLE_PERIOD_MS);
     }
 
     if (((tqavctrl & I226_TQAVCTRL_TRANSMIT_MODE_MASK) != 0) != (tas.armed != 0)) {
