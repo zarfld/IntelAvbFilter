@@ -823,8 +823,21 @@ else {
     foreach ($k in $paWant.Keys) { if (-not $paHave.Contains($k)) { $toBad += "per-adapter entry '$k' missing" } elseif ([string]$paHave[$k] -ne [string]$paWant[$k]) { $toBad += "per-adapter entry '$k' = $($paHave[$k]), expected $($paWant[$k])" } }
     foreach ($k in $paHave.Keys) { if (-not $paWant.Contains($k)) { $toBad += "unexpected per-adapter entry '$k' = $($paHave[$k])" } }
 }
+# The suite default reaches the executor only through the shared reader (#486 AC-16, Increment 6): the executor's own
+# if-block is evaluated here, once with a synthetic registry (Unit 4242: the block must return 4242, so it consumes the
+# registry and holds no value or fallback of its own) and once with the real registry (Unit must be the authorised 60 s).
 $toDef = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestTimeoutSeconds -eq 0' }, $true)
-if (-not $toDef -or $toDef.Extent.Text -notmatch '"Unit"\s*\{\s*60\s*\}') { $toBad += 'global Unit default is no longer 60 s' }
+if (-not $toDef) { $toBad += 'executor has no suite-default block ($TestTimeoutSeconds -eq 0)' }
+else {
+    $toBlk  = $toDef.Extent.Text -replace '\$script:', '$'
+    $toEval = { param($reg, $suite) $RegistryRead = [pscustomobject]@{ Registry = $reg }; $SuiteSelection = [pscustomobject]@{ Id = $suite }
+                $TestTimeoutSeconds = 0; . ([scriptblock]::Create($toBlk)); $TestTimeoutSeconds }
+    $toSynReg = [pscustomobject]@{ suites = @([pscustomobject]@{ id = 'Unit'; defaultTimeoutSeconds = 4242 }) }
+    try { $toSyn = & $toEval $toSynReg 'Unit' } catch { $toSyn = "error: $_" }
+    try { $toUnit = & $toEval $SuiteRegistryRead.Registry 'Unit' } catch { $toUnit = "error: $_" }
+    if ([string]$toSyn -ne '4242') { $toBad += "executor does not take the suite default from the registry (synthetic Unit 4242 gave '$toSyn')" }
+    if ([string]$toUnit -ne '60') { $toBad += "global Unit default is no longer 60 s (registry gives '$toUnit')" }
+}
 tc_check 'TEST-HILGATE-095-safety-gate-test-specific-timeout-only' ($toBad.Count -eq 0) ($toBad -join '; ')
 # 098: PR #397 R14.  test_tas_activate runs every adapter it enumerates in one process (per TAS adapter: 706 s of its own
 #      bounds with the #369 setup recovery, budget 920 s; PR #481: 752 s, budget 980 s, the send bound now covers the largest admitted lead).
@@ -2132,9 +2145,11 @@ $atPa  = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.
 $atFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
 $atDef = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$TestTimeoutSeconds -eq 0' }, $true)
 if ($toAst -and $atPa -and $atFn -and $atDef) {
-    $atRes = & ([scriptblock]::Create('$script:IsSandbox = $false; $Suite = ''HardwareUnit''; $TestTimeoutSeconds = 0' + "`n" + ($atDef.Extent.Text -replace '\$script:', '$') + "`n" +   # executor run state is module script scope (#486): evaluated locally here
+    # the suite default comes from the registry through the shared reader (#486 Increment 6); 300 s below stays the expectation
+    try { $atRes = & ([scriptblock]::Create('$script:IsSandbox = $false; $Suite = ''HardwareUnit''; $SuiteSelection = [pscustomobject]@{ Id = ''HardwareUnit'' }; $RegistryRead = $SuiteRegistryRead; $TestTimeoutSeconds = 0' + "`n" + ($atDef.Extent.Text -replace '\$script:', '$') + "`n" +   # executor run state is module script scope (#486): evaluated locally here
         '$HilTestTimeoutSeconds = ' + $toAst.Right.Extent.Text + "`n" + '$HilTestTimeoutPerAdapter = ' + $atPa.Right.Extent.Text + "`n" + $atFn.Extent.Text + "`n" +
-        '$r = @{ suite = $TestTimeoutSeconds; table = $HilTestTimeoutSeconds[''test_atdecc_aen_protocol''] }; foreach ($n in 1, 6, 8, 9) { $r["$n"] = Get-AvbTestTimeoutSeconds -Entry ''test_atdecc_aen_protocol'' -SuiteSeconds $TestTimeoutSeconds -AdapterCount $n }; $r'))
+        '$r = @{ suite = $TestTimeoutSeconds; table = $HilTestTimeoutSeconds[''test_atdecc_aen_protocol''] }; foreach ($n in 1, 6, 8, 9) { $r["$n"] = Get-AvbTestTimeoutSeconds -Entry ''test_atdecc_aen_protocol'' -SuiteSeconds $TestTimeoutSeconds -AdapterCount $n }; $r')) }
+    catch { $atRes = @{ error = "$_" } }
 }
 # The runner's evaluated table (registry executionPolicy through the shared reader, #486) gives the 420 s.
 $atdecc = if ($atRes.ContainsKey('table')) { [string]$atRes['table'] } else { $null }
@@ -2143,7 +2158,7 @@ $atBad = @(foreach ($k in $atWant.Keys) { if ([string]$atRes[$k] -ne [string]$at
 tc_check 'TEST-HILGATE-073-per-test-timeout-applies-to-that-entry-only' `
     ($rTo4.Out -notmatch 'test_sbfake_roslow\.ps1 TIMEOUT' -and $rTo4.Out -match 'test_sbfake_roslow\.ps1 PASSED' -and $rTo4.Out -match 'test_sbfake_rosleep\.ps1 TIMEOUT after 3s' -and
      $atdecc -eq '420' -and $atBad.Count -eq 0) `
-    ("atdecc table value={0}; HardwareUnit resolution: {1}; {2}" -f $atdecc, $(if ($atBad.Count) { $atBad -join ', ' } else { 'suite 300, n=1 420, n=6 960, n=8 1280, n=9 1280' }), (Tail $rTo4))
+    ("atdecc table value={0}; HardwareUnit resolution: {1}; {2}" -f $atdecc, $(if ($atBad.Count) { ($atBad -join ', ') + $(if ($atRes.ContainsKey('error')) { "; evaluation error: $($atRes['error'])" } else { '' }) } else { 'suite 300, n=1 420, n=6 960, n=8 1280, n=9 1280' }), (Tail $rTo4))
 
 # --- D1 (Q 2026-10-22): a Mutating test that reports FAILED_SETUP before any state change ("no state modified") is not
 # INCONCLUSIVE_RESTORATION from its static class alone - only when the runner independently verifies that nothing changed:
