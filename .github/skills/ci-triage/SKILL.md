@@ -161,12 +161,14 @@ gh run view <run-id-or-url> --json jobs
 **Local test runners:**
 
 ```powershell
-# CI/unit-style (no hardware required)
-.\tools\test\Run-Tests-CI.ps1 -Configuration Debug -Suite Unit
+# The suite a failing CI job ran (Unit, Integration, ...), locally; Q runs it (UAC prompt)
+.\tools\test\Run-Tests-Elevated.ps1 -Configuration Debug -Suite Unit -CaptureDbgView
 
-# Hardware/interactive
-.\tools\test\Run-Tests-Elevated.ps1 -TestName <test>.exe
+# One program or registered invocation
+.\tools\test\Run-Tests-Elevated.ps1 -TestName <test>.exe -CaptureDbgView
 ```
+
+`Run-Tests-CI.ps1` is the CI entry point; locally the same registry selection runs through `Run-Tests-Elevated.ps1` → `Run-Tests.ps1` (see [`run-tests`](../run-tests/SKILL.md)).
 
 For traceability and SSOT checks, run the same scripts invoked by the failing CI job definitions instead of guessing substitutes.
 
@@ -239,7 +241,7 @@ If one category is not locally reproducible, document why and what evidence supp
 5) Verify by category locally (evidence before claims)
    - Lint: ...
    - Traceability: ...
-   - Tests: Run-Tests-CI.ps1 -Suite Unit
+   - Tests: Run-Tests-Elevated.ps1 -Suite Unit -CaptureDbgView (the suite of the failing job; see run-tests)
 
 6) Open PR with body: "Fixes #NNN" (or "Implements #NNN")
    - Include per-category evidence in PR description

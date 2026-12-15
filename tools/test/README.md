@@ -1,5 +1,7 @@
 # Test Scripts - SINGLE CANONICAL SCRIPT
 
+> **Historical, non-normative (2025 consolidation record).** Current runner usage, parameters and test registration are defined by [`.github/skills/run-tests/SKILL.md`](../../.github/skills/run-tests/SKILL.md) and [`.github/skills/intelavbfilter-testing/SKILL.md`](../../.github/skills/intelavbfilter-testing/SKILL.md). Tests are registered only in `tests/Registry.json` (#486). Parameters named below may no longer exist, for example `-CompileDiagnostics`, which is now `Build-Tests.ps1 -BuildDiagnosticTools`.
+
 **Separation of Concerns**:
 - **TEST** (this folder): Test execution only (assume driver installed)
 - **BUILD**: `tools/build/Build-Driver.ps1`, `Build-Tests.ps1`

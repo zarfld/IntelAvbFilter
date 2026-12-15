@@ -4,7 +4,8 @@ description: >-
   Canonical IntelAvbFilter testing and TDD-HIL contract. Use for any task that
   creates, modifies, reviews, builds, runs, debugs or interprets tests; TDD and
   bugfix verification; HIL and CI test gates (hil.yml, Run-Tests-CI.ps1 suites);
-  driver regression testing; test runners, timeouts and exit codes; adapter
+  adding, changing or removing a test, invocation variant or suite membership
+  (tests/Registry.json); driver regression testing; test runners, timeouts and exit codes; adapter
   discovery and multi-adapter execution; hardware capabilities and
   NOT_SUPPORTED / NOT_IMPLEMENTED verdicts; test failures and coverage gaps;
   hardware-state baseline, cleanup and restoration; Debug/Release suite
@@ -35,7 +36,7 @@ Companion files in this directory:
 2. This contract.
 3. The executable contracts it names — they define *current* behaviour and the canonical vocabulary:
    - verdicts: [`docs/testing/test-verdict-contract.md`](../../../docs/testing/test-verdict-contract.md), `tests/common/avb_verdict.h`, `tools/lib/TestVerdict.ps1`, runner statuses `ConvertTo-AvbRunnerVerdict` and overall `Get-AvbRunOverall` in `tools/test/Run-Tests-CI.ps1`;
-   - suites, coverage gaps, safety classes, per-test timeouts and artifact classifications: `tests/Registry.json` is the maintained source (`suiteMemberships`, `executionPolicy`, `artifact.classification`), accessed only through the shared reader `tools/lib/AvbTestRegistry.ps1`. `tools/test/Run-Tests-CI.ps1` takes its suite selection and per-test policy from that reader and keeps no table of its own; `tools/test/Run-Tests-Elevated.ps1` still evaluates Run-Tests-CI.ps1 code for its deadline budget (#486 P5, open). No hazard-hold table: a hold blocks tests and hides the failure, Q 2026-11-22;
+   - test registration: `tests/Registry.json` is the **only authored registration source** (#486, ADR #552) — build targets, programs, invocation variants with their argument vectors, suite and set memberships, coverage-gap / attended-only reasons, safety classes, per-test timeouts, artifact classifications and source accounting. Every consumer reads it only through the shared reader `tools/lib/AvbTestRegistry.ps1`: `tools/build/Build-Tests.ps1` (build selection), `tools/test/Run-Tests-CI.ps1` (CI entry point), `tools/test/Run-Tests.ps1` (local entry point; `Run-Tests-Elevated.ps1` starts only this one and evaluates no Run-Tests-CI.ps1 code), the shared executor `tools/lib/AvbTestExecution.ps1` and the offline checks. See C for the model and the workflow. No hazard-hold table: a hold blocks tests and hides the failure, Q 2026-11-22;
    - traceability syntax: current issue templates, CI validators and the `lifecycle-traceability` skill.
 4. Historical material (`reference.md`, dated analyses under `tools/test/*.md`, generated inventories) — never normative.
 
@@ -59,6 +60,7 @@ Executable behaviour that contradicts an accepted requirement is a **defect to r
 - Execute every applicable testcase on **every** adapter that advertises the required capability. Never hard-code expected DIDs, models, adapter counts, adapter indices or machine-specific target lists — not in tests, runners, workflows or evidence expectations.
 - Applicability, expected behaviour, setup, assertions and cleanup are never chosen by VID, DID, model, name or family. Call the generic interface; the driver/HAL decides support. Device knowledge lives in the driver/HAL and in capability verification, not in tests.
 - Adapter identity is allowed **only** for targeting, correlation and reporting (`AVB_HIL_TARGET_DID`, `/adapter:N`, `did=0x…`).
+- Hardware selection is capability-based and decided at run time, never registered: `tests/Registry.json` holds no DIDs, adapter counts, adapter lists or model-specific variants. The executor takes the supported set from `Get-AvbHilSupportedDids` and runs a `Mutating:Target` invocation once per supported, enabled adapter (`AVB_HIL_TARGET_DID`). It runs every other class once with the test's own enumeration. The test decides applicability per adapter from the capability the driver reports (B).
 - Adapters with identical DIDs must be distinguished by a unique, verified PnP instance / PCI location or another independently verified mapping. Until that exists, the runner reports `TC-INFRA-ADAPTER-003` **BLOCKED** — that is missing coverage, never "not applicable".
 - Prove that iterations hit **different** adapter instances (distinct identity in each per-adapter line, or per-adapter state evidence). Re-opening the same bound/default adapter N times is one adapter tested N times.
 - Hex identifiers are parsed once, at the infrastructure boundary, by `ConvertTo-AvbDid` (Run-Tests-CI.ps1). An unquoted `0x125B` arrives in PowerShell as the integer 4699 and must not be re-read as hex text. Any new parsing path needs a regression test (precedent: `tests/unit/ci/test_hil_baseline_evidence.ps1`).
@@ -88,12 +90,68 @@ Use the repository taxonomy exactly; do not invent parallel schemes. Mapping of 
 
 ## C. Complete test inventory
 
-- Reconcile sources → `Build-Tests.ps1` targets → build manifest → produced executables → runner registry / suite lists / gap tables → executed testcases → results document → report. `tests/unit/ci/test_artifact_completeness.ps1` (TEST-COMPLETE) enforces the build-target ↔ registry part; per-run reconciliation is the runner's results document (`-ResultsJson`, schema `avb-runner-results/1`).
+### C.1 What is registered, and what is not
+
+| Concept | Where it lives | Authored? |
+|---|---|---|
+| Build target (source, extra sources, includes, libraries, output, disabled reason) | `programs[].build.targets[]` of an `executable` program | yes, registry |
+| Executable / script identity | `programs[]`: `executable` (`artifact.fileName`, `artifact.classification`) or `script` (`.ps1` started through `powershell.exe -File`, `.py` through `python.exe -B -X utf8`) | yes, registry |
+| Invocation variant (a mode, case selection or other selectable argument form) | `programs[].invocations[]`: `runnerKey` = program + exact `arguments[]`; one record per distinct argument vector | yes, registry |
+| Suite membership | `invocations[].suiteMemberships[]` (`suiteId`, `disposition` `scheduled` / `coverage-gap` / `attended-only` with its reason, `order`). One invocation may belong to several suites; it is declared once and listed in each suite | yes, registry |
+| Selection sets of `Run-Tests.ps1` | `invocations[].informationalMemberships[]` (`setId` `Quick`, `HardwareOnly`, `StaticVerification`, `HardwareDependentTests`) | yes, registry |
+| Execution policy | `invocations[].executionPolicy` (`safetyClass`, `fixedTimeoutSeconds`, `perAdapterTimeout`); suite defaults in `suites[]` (`defaultTimeoutSeconds`, `fullRunOrder`, `derivedFrom`) | yes, registry |
+| Testcase identity (`TC-…`, `UT-…`, `TEST-…`) | printed by the test itself as `[VERDICT] <ID>: …` (`docs/testing/test-verdict-contract.md`) | in the test source, **never** in the registry |
+| Generated build manifest | `build\tools\avb_test\x64\<Config>\test-build-manifest.json`, written by `Build-Tests.ps1` | no, generated |
+| Runtime evidence | results document (`avb-runner-results/1`), logs, JUnit, DbgView captures | no, produced per run |
+| Traceability | `traceability.issueRefs` per record; GitHub Issues remain the lifecycle SSOT (H) | links only |
+
+Suites (`suites[]`): `Unit` and `Integration` are offline (no driver). `All` is derived from both. `HardwareUnit` and `HardwareIntegration` are the automatic HIL suites, in `fullRunOrder`, run by hil.yml and `Run-Tests.ps1 -Full`. `HardwareManualExecution` holds registered hardware invocations that no automatic plan starts. They run only when named: `Run-Tests-Elevated.ps1 -Suite HardwareManualExecution`, or `-TestName '<runnerKey>'`. A hardware test (any safety class, or sources that open `\\.\IntelAvbFilter`) belongs to one of the three Hardware suites, never to `Unit` or `Integration`. An executable with no device access in its compiled sources is the only offline exception, and it is reported as such.
+
+Files below `tests/` that are not a program of their own are accounted for, never ignored:
+
+- **Build inputs** of a registered program count through its build target (sources, extra sources, includes).
+- **`supportingFiles[]`** (`path`, `reason`) on the consuming program covers any other file that program uses, such as a makefile wrapper.
+- **`kind: "source"`** is a record with no invocation (`path`, `role`, `consumer` `{path, relation}`, `reason`, `traceability`). It is only for a file whose consumer is outside the registry or that has a documented historical role, for example `relation: "ClCompile"` in `IntelAvbFilter.vcxproj`. `None` in a project file proves no compilation.
+- **`diagnosticOptions[]`** (`argument`, `usage`, `reason`) on a program lists options that select no testcase and give no verdict (diagnostic or output options). An option that runs an independently evaluable test is an invocation variant instead, even in a program that also has diagnostic functions.
+- `--help` and pure output options are CLI features and need no record.
+
+No production script keeps its own test list, suite list, argument table, safety or timeout table: such data is registry data. Tests may keep **independent oracles** (frozen pre-migration fixtures under `tests/unit/ci/fixtures/`, tables derived from test sources, approved policy snapshots); they verify the registry and are not a second registration source.
+
+### C.2 Adding, changing or removing a test or variant
+
+1. Write the test (TDD, D) and print one `[VERDICT] <ID>: …` line per testcase.
+2. Register it in `tests/Registry.json` in the same change. Use an `executable` program with its build target, or a `script` program. Add one invocation per selectable argument vector with its suite memberships, safety class, timeouts and `issueRefs`. Never let a runner or build script name it.
+3. A new mode, `--case` value or other test-selecting argument of an existing program is a new invocation. Values the test only parameterizes (duration, interval, adapter number) are not invocations; their registration model is still open (#486 AC-16/17). Never invent register addresses or write data just to make an invocation registrable.
+4. Changing an argument vector, suite, disposition, safety class or timeout changes the registry record only. A safety class follows from the IOCTLs and operations the source actually performs (`test_hil_safety_gate.ps1`). A downgrade needs call-path evidence.
+5. Removing or retiring a test means removing its registry records together with the source. Moving it to `kind: "source"` with a reason is the alternative. A required test that cannot run yet stays registered as a visible `coverage-gap` (below); it is never de-listed.
+6. Build (`Build-Tests.ps1`), run the checks of C.4, and run the test itself through `Run-Tests-Elevated.ps1` (`run-tests`).
+
+### C.3 Executable no-argument contract and defect accountability
+
+- An executable with several independently identifiable testcases runs **all of them when started directly without arguments**, each with an attributable verdict line (#486 AC-07). Recognized arguments may select a subset.
+- Runner-side expansion does not prove this contract. `Run-Tests-Elevated.ps1 -TestName <program>` without arguments runs every registered invocation of the program, each once (#473), which is a different contract. Direct no-argument behaviour is owned separately (#488).
+- An executable that does not run all its testcases without arguments is a defect of **that executable**. It gets its own root-cause issue, linked to the executable and to #486 AC-14, or an existing one with the same cause. One issue per distinct root cause. Never fix it by adding registry variants, wrapper logic or exclusions.
+
+### C.4 Required checks
+
+| Check | Proves |
+|---|---|
+| `tests/unit/ci/test_registry_json_completeness.ps1` (TEST-REGISTRY-JSON) | schema and references via the shared reader. Preservation of the pre-migration build, suite and policy tables (fixtures, DELTA / AUTHORIZED lines). Every test source and every test-selecting argument under `tests/` registered (source inventory, program modes: names the exact source / mode). Supporting-source accounting. Suite placement of hardware tests. No registration data in `Run-Tests.ps1` and its selection parity |
+| `tests/unit/ci/test_artifact_completeness.ps1` (TEST-COMPLETE) | every build target built from the registry and accounted for in the manifest |
+| `tests/unit/ci/test_runner_registry_selection.ps1`, `tests/unit/ci/test_hil_dispatch_paths.ps1` | suite / entry selection through the reader; every execution route through the shared executor |
+| `tests/unit/ioctl/test_hil_safety_gate.ps1` (TEST-HILGATE) | safety classes against the sources |
+| `tests/unit/ci/test_local_suites.ps1`, `tests/unit/ci/test_runner_results_json.ps1`, `tests/unit/ci/test_hil_binary_provenance.ps1`, `tests/unit/ci/test_hil_suite_safety.ps1` | local entry points, results document, build provenance, hardware-suite safety |
+
+All are `Unit` members and run in CI. Run the checks that cover the records you changed, and the test itself, before committing. A RED from the completeness check names the source or mode; the corrective action is to register it, never to exclude it.
+
+### C.5 Inventory rules
+
+- Reconcile sources → registry build targets → build manifest → produced executables → registry invocations and suite memberships → executed testcases → results document → report. C.4 enforces the static part. Per-run reconciliation is the runner's results document (`-ResultsJson`, schema `avb-runner-results/1`).
 - Every active testcase is built and accounted for; a missing executable is a failure row, never silence.
 - **Debug and Release each need their own evidence** (hil.yml `hil-debug` and `hil-release`; local: `LocalSuites.ps1 -Configurations Debug,Release`).
 - Never de-list a test, add a permanent exclusion/allowlist, or add a separate lane to get green. A test that cannot run yet is **repaired** or stays a visible coverage-gap row with its reason.
 - Do not shorten acceptance criteria (duration, sample count, tolerance) to fit a timeout; declare the gap instead (precedent: `test_vv_corr_001_stability`).
-- Reuse the existing Unit / Integration / Hardware{Unit,Integration,Mutation,Mandatory} classification and the safety classes ReadOnly / Init / Mutating / Mutating:Target / Unsafe / Unknown.
+- Reuse the suites declared in `suites[]` and the safety classes ReadOnly / Init / Mutating / Mutating:Target / Unsafe / Unknown. The former suites `HardwareMandatory` / `HardwareMutation` no longer exist (Q 2026-11-03).
 - A build or suite failure must not prevent later independent tests or suites from running (hil.yml runs every suite after a successful deployment).
 
 ## D. TDD with real hardware
@@ -142,7 +200,8 @@ After (1) or (2), continue independent tests. After (3), preserve the failure ve
 
 ## F. Timeouts and unattended execution
 
-- Every unattended process is bounded (`Run-Tests-CI.ps1 -TestTimeoutSeconds` / per-entry `executionPolicy.fixedTimeoutSeconds` and `perAdapterTimeout` in `tests/Registry.json`, read through the shared reader).  A manually started local run is not bounded by them (Q 2026-12-10, #486): `Run-Tests.ps1` waits for the end of every test process (registry budgets reported, not enforced) and `Run-Tests-Elevated.ps1` for the end of `Run-Tests.ps1`; only an explicitly given `-TimeoutSeconds n > 0` is one deadline for the whole call.  A test's own bounded waits are unchanged.
+- Every unattended (CI) test process is bounded by a **CI-only watchdog** that `Run-Tests-CI.ps1` enforces. Its budget is `-TestTimeoutSeconds`, or else the suite's `suites[].defaultTimeoutSeconds`. An entry's `executionPolicy.fixedTimeoutSeconds` or `perAdapterTimeout` × the adapters the driver enumerated can raise it, never lower it. All values are registry data read through the shared reader. A budget is sized from the test's own bounded waits or a recorded measurement, never to shorten the test. The executor still keeps a fallback list of the five original suite defaults, which the registry check keeps equal to `suites[]`.
+- A manually started local run has **no enforced timeout** (Q 2026-12-10, #486). `Run-Tests.ps1` waits for the end of every test process, and the registry budget is reported, not enforced. `Run-Tests-Elevated.ps1` waits for the end of `Run-Tests.ps1`. Only an explicitly given `-TimeoutSeconds n > 0` is one deadline for the whole call. A test's own bounded waits are unchanged.
 - No unbounded prompts (`system("pause")`, `getchar()`, `Read-Host`); guarded by `tests/unit/ioctl/test_no_interactive_waits.ps1` (TEST-NOWAIT-001).
 - A timeout is a recorded failure; verify process termination, outstanding I/O and device state before continuing.
 - An optional operator interruption after an ordinary failure defaults to **continue** after 30 s (`Read-AvbTimedChoice`). CI is fully unattended.
@@ -206,10 +265,11 @@ exemption, unsupported-hardware verdict or passing mock.
 | "Read-only" assumed without reading IOCTL/init effects | Classify from IOCTLs actually sent | `test_hil_safety_gate.ps1` (registry vs sources) |
 | Results lost through PowerShell exit-code handling | `NativeExit.ps1`; missing code is failure | `test_native_exit_codes.ps1` |
 | Old logs reported as new passes | Evidence class + timestamps + identity | results document `evidence` field |
-| Tests excluded because cleanup/execution needs repair | Repair, or keep a visible gap row | `test_artifact_completeness.ps1`, gap tables |
+| Tests excluded because cleanup/execution needs repair | Repair, or keep a visible gap row | `test_artifact_completeness.ps1`, `coverage-gap` memberships |
+| Test source, mode or case selection added without a registry record, or a list kept in a script | Register it in `tests/Registry.json` (C.2) | `test_registry_json_completeness.ps1` |
 | Hardware tests disabled / separate lane for green CI | Forbidden | review only |
 | HIL against a different driver build | Deployed == staged SHA256 before suites | hil.yml deploy + acceptance |
-| Registered tests not compiled or not dispatched | Inventory reconciliation (C) | `test_artifact_completeness.ps1` |
+| Registered tests not compiled or not dispatched | Inventory reconciliation (C.5) | `test_artifact_completeness.ps1` |
 
 ## Reporting
 
