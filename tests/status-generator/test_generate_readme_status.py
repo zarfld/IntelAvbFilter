@@ -763,4 +763,4 @@ if __name__ == "__main__":
         sys.exit(1)
     else:
         print("=" * 60)
-        print(f"All {len(_TESTS)} tests PASSED \u2705")
+        print(f"All {len(_TESTS)} tests PASSED")  # ASCII only: a redirected Windows console (cp1252) cannot encode U+2705 and exited 1 after all tests passed

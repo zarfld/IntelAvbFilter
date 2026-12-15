@@ -2072,8 +2072,9 @@ function Invoke-AvbTestWorkItem {
         # embed arguments after the binary name. Split them here so the path lookup
         # uses only the binary name and arguments are passed correctly.
         #
-        # PowerShell-native tests use the prefix "ps1:" followed by a repo-relative path.
-        # These are run via powershell.exe directly (not compiled .exe binaries).
+        # Script tests use the prefix "ps1:" followed by a repo-relative path (the registry's script entry key).
+        # They run through the interpreter of their file extension (Invoke-AvbTestProcess -Script: .ps1 powershell.exe,
+        # .py python.exe; #486 Increment 4), not as compiled .exe binaries.
         # A registered entry (tests/Registry.json) carries its own argument vector and, for a script, its script path; the
         # argument boundaries reach the started program unchanged (ConvertTo-AvbArgumentText).  An entry the registry does not
         # know (an operator -Tests name, a sandbox fixture) is split as before: the first word is the program, the rest is
@@ -2091,7 +2092,7 @@ function Invoke-AvbTestWorkItem {
             }
             $script:binName = [System.IO.Path]::GetFileNameWithoutExtension($psScriptPath)
             $script:testArgs = if ($regInv -and $regInv.Kind -ceq 'script') { ConvertTo-AvbArgumentText $regInv.Arguments } else { '' }
-            $script:exeName  = "$binName.ps1"
+            $script:exeName  = [System.IO.Path]::GetFileName($psScriptPath)   # the script file itself (.ps1, .py: #486 Inc 4)
         } else {
             $script:parts   = $TestName -split '\s+', 2
             $script:binName = $parts[0]
@@ -2226,8 +2227,29 @@ function Invoke-AvbTestWorkItem {
         # directly; AVB_HIL_TARGET_DID only for Mutating:Target work items, never inherited by any other test; stdout and
         # stderr captured incrementally (kept even if EOF never comes), bounded by the item timeout (none for the local
         # executor: [double]::PositiveInfinity) and bounded EOF waits.
-        $script:run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid `
-                   -OnStarted { $script:AvbItem.Executed = $true } -OnTimeout $onTimeout
+        # A test process that cannot be started (#486 Increment 4, Q 2026-12-15) - no interpreter for the script, no python.exe on
+        # the PATH, a file the operating system refuses to start - is one failed entry of this run, never the end of the run:
+        # INFRA_FAILURE (no process, no functional result: counted NOT STARTED), the original error in the console, the record's
+        # reason, its log and testcase line TC-INFRA-START-001 (so the JUnit report carries it too); later entries run, and the
+        # run ends non-zero.  -FailFast stops after it.  An error after the process started is not a start failure: it is thrown
+        # as before.
+        try {
+            $script:run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid `
+                       -OnStarted { $script:AvbItem.Executed = $true } -OnTimeout $onTimeout
+        } catch {
+            if ($script:AvbItem.Executed) { throw }
+            $script:startError = ($_.Exception.Message -replace '\s+', ' ').Trim()
+            $script:startLine = "[INFRA_FAILURE] TC-INFRA-START-001: {0}: the test process could not be started: {1} --- not executed" -f $TestName, $startError
+            $script:failedTests++
+            Write-Fail "$exeName NOT STARTED --- the test process could not be started: $startError"
+            $startLine | Set-Content -LiteralPath $logFile -Encoding utf8
+            Add-AvbResult -Name $exeName -Status 'INFRA_FAILURE' -Exit 'N/A' -Reason $startLine -LogPath $logFile -Lines @($startLine)
+            if ($FailFast) {
+                Write-Note "-FailFast: stopping after first failure (a test process that could not be started)"
+                $script:AvbFailFastStop = $true
+            }
+            return
+        }
         $script:timedOut = $run.TimedOut
         if ($timedOut) {
             $script:AvbItem.Termination = $run.Termination

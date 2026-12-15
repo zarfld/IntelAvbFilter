@@ -39,6 +39,11 @@
 # test_ioctl_tas case table, a new mode in tas_gate_investigation, a program classified Diagnostic, and a --help
 # alternative added to a registered program, which must stay without finding)
 # prove that what is introduced after the snapshots is named by them while every table comparison stays green.
+# suite-placement (#486 comment 7349333655) refuses a hardware test - a safety class, or an executable whose own sources
+# open \\.\IntelAvbFilter - without a membership in HardwareUnit, HardwareIntegration or HardwareManualExecution, and in
+# Unit or Integration, where the executor runs a classified member offline: accepted only when the executable's compiled
+# sources are found and use no device token (OFFLINE-EXCEPTION lines).  suite-placement-real-tree opens the device in the
+# source of a Unit executable on a copy of the checkout and must name exactly that program.
 #
 # Run-Tests.ps1 selects from the registry too (#486 Increment 3, AC-01): runner-no-catalogue-static finds any string in
 # it that names a registered program; runner-selection-parity compares the registry's sets Quick, StaticVerification and
@@ -542,6 +547,60 @@ function Get-AvbCAnalysis([string]$Path, [string]$Text) {
     $script:SourceCache[$Path] = $a
     return $a
 }
+# Device use of one executable from its own code files (#486 comment 7349333655: hardware tests never in Unit or
+# Integration), independent of the registry: the filter device is opened through its path \\.\IntelAvbFilter.  A device
+# token is that path as a C string literal or a name #defined to it.  A compiled file (.c, .cpp) uses the device when it
+# has a token outside its #define lines, or calls a function that an included header defines with a token in its body
+# (or that calls such a function).  DeviceIoControl alone is no device use (test_verdict_contract calls it on \\.\NUL),
+# nor is a header helper the program never calls (test_i210_device_ops includes avb_test_common.h).
+# Returns @{ Known (a compiled file exists); Uses (file:line and how, first per file); Compiled (count) }.
+$script:DevicePathRx = [regex]::new('L?' + [regex]::Escape('"\\\\.\\IntelAvbFilter"'), 'IgnoreCase')
+$script:DefineLineRx = [regex]'(?m)^[ \t]*#[ \t]*define\b[^\n]*$'
+$script:CFunctionRx = [regex]'(?m)^[ \t]*[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)[ \t]*\((?:[^;{}()]|\([^()]*\))*\)[ \t\r\n]*\{'
+$script:DeviceCache = @{}
+function Get-AvbDeviceUse([string[]]$Paths, $Files) {
+    $ck = $Paths -join '|'; $c = $script:DeviceCache[$ck]
+    if ($c -and $c.Texts.Count -eq $Paths.Count) { $ok = $true; for ($i = 0; $ok -and $i -lt $Paths.Count; $i++) { $ok = [object]::ReferenceEquals($c.Texts[$i], $Files[$Paths[$i]]) }; if ($ok) { return $c.Result } }
+    $an = @(foreach ($x in $Paths) { if ($null -ne $Files[$x]) { @{ Path = $x; A = (Get-AvbCAnalysis $x ([string]$Files[$x])) } } })
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $an) { foreach ($k in $f.A.Defines.Keys) { if ($script:DevicePathRx.Match($f.A.Defines[$k]).Value -eq $f.A.Defines[$k]) { if (-not $names.Contains($k)) { $names.Add($k) } } } }
+    $tokRx = [regex]('(?i:L?' + [regex]::Escape('"\\\\.\\IntelAvbFilter"') + ')' + $(if ($names.Count) { '|\b(?:' + (@($names | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\b' }))
+    $body = @{}   # file -> text without #define lines (line numbers kept)
+    foreach ($f in $an) { $body[$f.Path] = $script:DefineLineRx.Replace($f.A.Stripped, '') }
+    $fn = @{}     # header function -> @{ Body; Where }
+    foreach ($f in $an) {
+        if ([System.IO.Path]::GetExtension($f.Path).ToLowerInvariant() -notin '.h', '.hpp', '.inl') { continue }
+        $s = $body[$f.Path]
+        foreach ($m in $script:CFunctionRx.Matches($s)) {
+            $n = $m.Groups[1].Value; if ($n -in 'if', 'for', 'while', 'switch', 'return', 'sizeof') { continue }
+            $sp = Split-AvbCCall $s ($m.Index + $m.Length - 1)
+            $fn[$n] = @{ Body = $(if ($sp) { $s.Substring($m.Index, $sp.End - $m.Index) } else { '' }); Where = "$($f.Path):$(Get-AvbCLine $s $m.Index)" }
+        }
+    }
+    $open = @{}
+    foreach ($n in $fn.Keys) { if ($tokRx.IsMatch($fn[$n].Body)) { $open[$n] = $fn[$n].Where } }
+    do {
+        $added = 0
+        foreach ($n in @($fn.Keys)) {
+            if ($open.ContainsKey($n)) { continue }
+            foreach ($o in @($open.Keys)) { if ([regex]::IsMatch($fn[$n].Body, '\b' + [regex]::Escape($o) + '\s*\(')) { $open[$n] = $fn[$n].Where; $added++; break } }
+        }
+    } while ($added)
+    $uses = New-Object System.Collections.Generic.List[string]; $compiled = 0
+    foreach ($f in $an) {
+        if ([System.IO.Path]::GetExtension($f.Path).ToLowerInvariant() -notin '.c', '.cpp') { continue }
+        $compiled++; $s = $body[$f.Path]
+        $m = $tokRx.Match($s)
+        if ($m.Success) { $uses.Add("$($f.Path):$(Get-AvbCLine $s $m.Index) uses $($m.Value)"); continue }
+        foreach ($o in @($open.Keys | Sort-Object)) {
+            $m = [regex]::Match($s, '\b' + [regex]::Escape($o) + '\s*\(')
+            if ($m.Success) { $uses.Add("$($f.Path):$(Get-AvbCLine $s $m.Index) calls $o() ($($open[$o]) opens the device)"); break }
+        }
+    }
+    $r = @{ Known = ($compiled -gt 0); Uses = $uses.ToArray(); Compiled = $compiled }
+    $script:DeviceCache[$ck] = @{ Texts = @(foreach ($x in $Paths) { $Files[$x] }); Result = $r }
+    return $r
+}
 # The value(s) one comparison operand stands for: @{ Kind = argv|selector|literal|tokens|other; Index; Values; Form }.
 function Get-AvbCOperand([string]$E, $Prog) {
     $x = $E.Trim()
@@ -606,7 +665,7 @@ function Get-AvbFileRefs([string]$Path, [string]$Text) {
     $c = $script:RefCache[$Path]
     if ($c -and [object]::ReferenceEquals($c.Text, $Text)) { return $c }
     $kind = Get-AvbFileKind $Path
-    $r = @{ Text = $Text; Includes = @(); DotSourced = @(); MakeSources = @(); Mentions = @(); Params = @(); Compares = @(); SwitchUse = @{} }
+    $r = @{ Text = $Text; Includes = @(); DotSourced = @(); MakeSources = @(); Mentions = @(); Params = @(); Compares = @(); SwitchUse = @{}; Delegations = @() }
     $raw = New-Object System.Collections.Generic.List[string]
     if ($kind -eq 'code') {
         $a = Get-AvbCAnalysis $Path $Text; $r.Includes = $a.Includes
@@ -635,6 +694,7 @@ function Get-AvbFileRefs([string]$Path, [string]$Text) {
         $r.Params = @(foreach ($prm in @(if ($ast.ParamBlock) { $ast.ParamBlock.Parameters })) {
             @{ Name = [string]$prm.Name.VariablePath.UserPath; Switch = ($prm.StaticType -eq [System.Management.Automation.SwitchParameter]); Line = $prm.Extent.StartLineNumber
                Set = @($prm.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | ForEach-Object { $_.PositionalArguments } | ForEach-Object { [string]$_.Value })
+               Pattern = @($prm.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidatePattern' } | ForEach-Object { @($_.PositionalArguments)[0] } | ForEach-Object { [string]$_.Value }) | Select-Object -First 1
                Default = $(if ($prm.DefaultValue -is [System.Management.Automation.Language.StringConstantExpressionAst]) { [string]$prm.DefaultValue.Value } else { $null }) } })
         # a parameter compared with a string: $P -eq 'v' / -ieq / -ceq, either operand order (#486: TEST-SCRIPTS-CONSOLIDATE-001
         # selects TC-SCRIPTS-nnn so); @{ Var; Value; Sensitive; Line }
@@ -650,6 +710,35 @@ function Get-AvbFileRefs([string]$Path, [string]$Text) {
             $cmp.Add(@{ Var = [string]$var.Name; Value = [string]$str.Value; Sensitive = ($op.Kind -eq $kCeq); Line = $op.Extent.StartLineNumber })
         }
         $r.Compares = $cmp.ToArray()
+        # a script parameter handed to a repository test runner as the value of a program's selector (#486 Increment 4,
+        # Q 2026-12-15: -SelectedCase is a testcase selection): Run-Tests.ps1 / Run-Tests-Elevated.ps1 - the command, or a
+        # variable every assignment of which names one - with a literal -TestName / -TestExecutable and -TestArgs
+        # "<selector> $Param"; @{ Program; Selector; Var; Line }
+        $runRx = '(?i)(^|[\\/''"\s(])Run-Tests(-Elevated)?\.ps1\b'
+        $asg = @{}
+        foreach ($a in @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+            $lv = $a.Left; if ($lv -is [System.Management.Automation.Language.ConvertExpressionAst]) { $lv = $lv.Child }
+            if ($lv -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+            $vk = $lv.VariablePath.UserPath.ToLowerInvariant(); if (-not $asg.ContainsKey($vk)) { $asg[$vk] = @() }; $asg[$vk] += $a.Right.Extent.Text
+        }
+        $dl = New-Object System.Collections.Generic.List[object]
+        foreach ($c in @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+            $h = $c.CommandElements[0]
+            $isRun = if ($h -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                $hk = $h.VariablePath.UserPath.ToLowerInvariant(); $asg.ContainsKey($hk) -and @($asg[$hk] | Where-Object { $_ -notmatch $runRx }).Count -eq 0
+            } else { $h.Extent.Text -match $runRx }
+            if (-not $isRun) { continue }
+            $els = @($c.CommandElements); $dProg = $null; $dArgs = $null
+            for ($i = 1; $i -lt $els.Count; $i++) {
+                if ($els[$i] -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
+                $v = if ($null -ne $els[$i].Argument) { $els[$i].Argument } elseif ($i + 1 -lt $els.Count) { $els[$i + 1] } else { $null }
+                if ($els[$i].ParameterName -in 'TestName', 'TestExecutable' -and $v -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $dProg = $v.Value }
+                if ($els[$i].ParameterName -eq 'TestArgs' -and $v -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { $dArgs = $v.Value }
+            }
+            if (-not $dProg -or -not $dArgs) { continue }
+            foreach ($m in [regex]::Matches($dArgs, '(?:^|\s)(\S+)\s+\$\{?(\w+)\}?(?=\s|$)')) { $dl.Add(@{ Program = $dProg; Selector = $m.Groups[1].Value; Var = $m.Groups[2].Value; Line = $c.Extent.StartLineNumber }) }
+        }
+        $r.Delegations = $dl.ToArray()
         # what each switch does (#486 E5): 'output' when every use is the condition of an if statement all of whose branches
         # only write output (Write-*, Out-*, Format-*, Select-/Sort-/Where-/ForEach-Object; no assignment, call of a method,
         # exit, throw, return, break or continue, no call of another command, no state-changing method such as Add / Remove /
@@ -853,6 +942,7 @@ function Get-AvbSourceAccounting($R, $Files) {
         $inv.Add("${k}: $what reached from no registered program")
     }
     # selectable arguments per registered program
+    $closureOf = @{}   # program id -> its own code files (the closure below), for the suite placement rule
     foreach ($p in $programs) {
         $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
         $mine = $byProg[$pid_]; if ($null -eq $mine -or $mine.Count -eq 0) { continue }
@@ -871,10 +961,12 @@ function Get-AvbSourceAccounting($R, $Files) {
         }
         $es.Closures[$ckey] = $pf
         }
-        $mc = $script:ModeCache[$pid_]; $valid = $mc -and $mc.Paths.Count -eq $pf.Count -and $mc.Kind -eq $kind
+        $closureOf[$pid_] = $pf
+        $mc = $script:ModeCache[$pid_]; $valid = $mc -and $mc.Paths.Count -eq $pf.Count -and $mc.Kind -eq $kind -and -not $mc.Delegated   # delegated values come from the registry
         for ($i = 0; $valid -and $i -lt $pf.Count; $i++) { $valid = $mc.Paths[$i] -ceq $pf[$i] -and [object]::ReferenceEquals($mc.Texts[$i], $Files[$pf[$i]]) }
         if (-not $valid) {
             $found = [ordered]@{}; $pinfo = New-Object System.Collections.Generic.List[string]; $unrec = New-Object System.Collections.Generic.List[string]
+            $allowed = @{}; $delegFlag = $false   # -Name -> the values a delegated selector accepts (cases of the model + default)
             if ($kind -eq 'script') {
                 foreach ($sp in $pf) {
                     $sr = Get-AvbFileRefs $sp ([string]$Files[$sp])
@@ -889,6 +981,30 @@ function Get-AvbSourceAccounting($R, $Files) {
                         }
                         elseif (@($prm.Set).Count) { foreach ($x in $prm.Set) { $found["-$n $x"] = @{ Kind = "value of -$n"; Alternatives = @($x); Where = $where; Insensitive = $true; Prefix = $false } } }
                         else {
+                            # a testcase selection handed to a registered program (#486 Inc 4): its selectable values are that
+                            # program's registered '<selector> <case>' invocations (the canonical testcase model) that the
+                            # parameter's ValidatePattern admits; the default value is the call without arguments
+                            $dsel = @($sr.Delegations | Where-Object { $_.Var -ieq $n })
+                            if ($dsel.Count) {
+                                $delegFlag = $true
+                                foreach ($d in $dsel) {
+                                    $dBase = [System.IO.Path]::GetFileName($d.Program) -replace '(?i)\.exe$', ''
+                                    $dExe = @(@($R.programs) | Where-Object { [string](Get-P $_ 'kind') -ceq 'executable' })
+                                    $dp = @($dExe | Where-Object { $art = Get-P $_ 'artifact'; $art -and [string](Get-P $art 'fileName') -ieq "$dBase.exe" }) | Select-Object -First 1
+                                    if ($null -eq $dp) { $dp = @($dExe | Where-Object { @(@(Get-P $_ 'invocations') | Where-Object { $_ -and (([string](Get-P $_ 'runnerKey')) -split '\s+', 2)[0] -ceq $dBase }).Count }) | Select-Object -First 1 }
+                                    $cases = @(if ($dp) { foreach ($v in @(Get-P $dp 'invocations')) {
+                                        $a = @(@(Get-P $v 'arguments') | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                                        if ($a.Count -eq 2 -and $a[0] -ceq $d.Selector -and (-not $prm.Pattern -or $a[1] -match $prm.Pattern)) { $a[1] } } })
+                                    if (-not $cases.Count) { $unrec.Add("program '$pid_': script parameter -$n is passed as '$($d.Selector) <value>' to $($d.Program) (${sp}:$($d.Line)), which registers no '$($d.Selector) <case>' invocation: an unresolved selector (#486 AC-08)"); continue }
+                                    if (-not $allowed.ContainsKey("-$n")) { $allowed["-$n"] = @{ Values = @(); Default = $prm.Default; Program = $d.Program } }
+                                    $allowed["-$n"].Values += $cases
+                                    foreach ($cv in $cases) {
+                                        if ($null -ne $prm.Default -and $cv -ceq $prm.Default) { continue }   # the call without arguments selects it
+                                        if (-not $found.Contains("-$n $cv")) { $found["-$n $cv"] = @{ Kind = "case of -$n (registered '$($d.Program) $($d.Selector) $cv')"; Alternatives = @($cv); Where = "${sp}:$($d.Line)"; Insensitive = $false; Prefix = $false } }
+                                    }
+                                }
+                                continue
+                            }
                             $vals = @($sr.Compares | Where-Object { $_.Var -ieq $n })
                             if (-not $vals.Count) { $pinfo.Add("${pid_}: script parameter -$n takes a free value ($where): open AC-16/17 parameter"); continue }
                             foreach ($c in $vals) {
@@ -938,12 +1054,21 @@ function Get-AvbSourceAccounting($R, $Files) {
                     }
                 }
             }
-            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Unrecognized = $unrec.ToArray() }
+            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
             $script:ModeCache[$pid_] = $mc
         }
         foreach ($m in $mc.Info) { $info.Add($m) }
         foreach ($m in $mc.Unrecognized) { $modes.Add($m) }
         $invs = @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })
+        # a registered value of a delegated testcase selection must be a case of the model, and never its default (the call
+        # without arguments already runs that case: a second registration would run it twice)
+        foreach ($v in $invs) {
+            $a = @(@(Get-P $v 'arguments') | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+            if ($a.Count -ne 2 -or -not $mc.Allowed.ContainsKey($a[0])) { continue }
+            $al = $mc.Allowed[$a[0]]; $rk = [string](Get-P $v 'runnerKey')
+            if ($null -ne $al.Default -and $a[1] -ceq $al.Default) { $modes.Add("program '$pid_': invocation '$rk' selects the default value '$($a[1])' of $($a[0]), which duplicates the call without arguments") }
+            elseif ($al.Values -cnotcontains $a[1]) { $modes.Add("program '$pid_': invocation '$rk' selects '$($a[1])' through $($a[0]), which is no registered case of $($al.Program) (the canonical testcase model)") }
+        }
         $invArgs = @(foreach ($v in $invs) { foreach ($x in @(Get-P $v 'arguments')) { if ($null -ne $x) { [string]$x } } })
         # options of a diagnostic program that are no test variant: diagnosticOptions records of the registry (#486 E3)
         $dOpts = @(foreach ($d in @(Get-P $p 'diagnosticOptions')) { if ($null -ne $d) { [string](Get-P $d 'argument') } })
@@ -971,7 +1096,37 @@ function Get-AvbSourceAccounting($R, $Files) {
             }
         }
     }
-    return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object) }
+    # Suite placement (#486 comment 7349333655: "Hardware tests must be registered in HardwareUnit or HardwareIntegration
+    # or HardwareManualExecution", "Hardware Tests must not be registered in -Suite Unit or Integration").  A registered
+    # invocation is a hardware test when it declares a safety class (the executor's hardware need, AvbTestExecution.ps1
+    # Get-AvbRegisteredHardwareNeed) or when its executable's own sources open the device (Get-AvbDeviceUse, from the
+    # checkout).  Other suites (feature suites, AC-05/06) are neither required nor refused.  The executor runs a classified
+    # member of Unit or Integration offline there (its offline exception, test_ioctl_abi): that is accepted only for an
+    # executable whose compiled sources are found and use no device token; a script's offline run is not established
+    # from its source, so a classified script in Unit or Integration is a finding.
+    $place = New-Object System.Collections.Generic.List[string]; $offEx = New-Object System.Collections.Generic.List[string]
+    $offSuites = @('Unit', 'Integration'); $hwSuites = @('HardwareUnit', 'HardwareIntegration', 'HardwareManualExecution')
+    foreach ($p in $programs) {
+        $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
+        $invs = @(Get-P $p 'invocations' | Where-Object { $null -ne $_ }); if (-not $invs.Count) { continue }
+        $dev = $null
+        if ($kind -eq 'executable') { $pf = $closureOf[$pid_]; $dev = if ($null -ne $pf) { Get-AvbDeviceUse ([string[]]@($pf)) $Files } else { @{ Known = $false; Uses = @(); Compiled = 0 } } }
+        foreach ($v in $invs) {
+            $k = [string](Get-P $v 'runnerKey'); $cls = Get-P (Get-P $v 'executionPolicy') 'safetyClass'
+            $sids = @(@(Get-P $v 'suiteMemberships') | Where-Object { $null -ne $_ } | ForEach-Object { [string](Get-P $_ 'suiteId') })
+            $inOff = @($sids | Where-Object { $offSuites -ccontains $_ } | Select-Object -Unique); $inHw = @($sids | Where-Object { $hwSuites -ccontains $_ })
+            $why = @(); if ($null -ne $cls) { $why += "safety class $cls" }; if ($dev -and @($dev.Uses).Count) { $why += "opens the device: $(@($dev.Uses)[0])" }
+            if (-not $why.Count) { continue }
+            if (-not $inHw.Count) { $place.Add("invocation '$k' is a hardware test ($($why -join '; ')) without a membership in $($hwSuites -join ', ') (#486 comment 7349333655)") }
+            if (-not $inOff.Count) { continue }
+            if ($dev -and @($dev.Uses).Count) { $place.Add("invocation '$k' opens the device ($(@($dev.Uses)[0])) but is a member of $($inOff -join ', '): a hardware test is never registered in Unit or Integration (#486 comment 7349333655)") }
+            elseif ($kind -eq 'executable' -and $dev.Known) { $offEx.Add("${k}: member of $($inOff -join ', ') with safety class ${cls}: offline there, its $($dev.Compiled) compiled source(s) use no device token") }
+            elseif ($kind -eq 'executable') { $place.Add("invocation '$k' ($($why -join '; ')) is a member of $($inOff -join ', '), but no compiled source of program '$pid_' was found: its offline run cannot be established") }
+            else { $place.Add("invocation '$k' ($($why -join '; ')) is a member of $($inOff -join ', '): a classified script would run offline there, and a script's offline run cannot be established from its source (#486 comment 7349333655)") }
+        }
+    }
+    return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object)
+              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray() }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1020,7 +1175,9 @@ function Invoke-RegistryChecks($R, $Validation) {
         if ([string](Get-P $p 'kind') -eq 'script') {
             $sp = [string](Get-P $p 'script')
             if ($sp -cne $pid_) { $res['registry-dispatch-paths'].Add("script program '$pid_' names script '$sp'") }
-            if (-not $sp.StartsWith('tests/') -or $sp -notmatch '\.ps1$' -or $sp.Contains('\') -or $sp -match '(^|/)\.\.(/|$)') { $res['registry-dispatch-paths'].Add("script '$sp' is no repository-relative tests/ PowerShell test") }
+            # a script runs through the interpreter of its extension (tools/lib/NativeExit.ps1 Invoke-AvbTestProcess -Script:
+            # .ps1 powershell.exe, .py python.exe; #486 Increment 4, Q 2026-12-15); any other file cannot start
+            if (-not $sp.StartsWith('tests/') -or $sp -notmatch '\.(ps1|py)$' -or $sp.Contains('\') -or $sp -match '(^|/)\.\.(/|$)') { $res['registry-dispatch-paths'].Add("script '$sp' is no repository-relative tests/ PowerShell or Python test") }
             elseif (-not (Test-Path -LiteralPath (Join-Path $root $sp))) { $res['registry-dispatch-paths'].Add("script '$sp' does not exist") }
             if ($DispatcherLeaves -contains [System.IO.Path]::GetFileName($sp)) { $res['registry-dispatch-paths'].Add("script '$sp' is a dispatcher entry point, never a registered test") }
             foreach ($v in @(Get-P $p 'invocations')) {
@@ -1398,6 +1555,13 @@ if ($selfCheck -and $script:failed -eq 0) {
                 id = $k; runnerKey = $k; arguments = @(); suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 100000 })
                 executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }) })
             return 'tools/test/Run-Tests.ps1' } },
+        @{ Name = 'script-without-an-interpreter'; Expect = @(@('registry-dispatch-paths') + @(if ($B.SuitesExact) { 'invocations-complete' })); Mutate = {
+            param($r)   # an existing tests/ file that is neither .ps1 nor .py registered as a script: nothing can start it
+            $k = 'ps1:tests/Registry.json'
+            $r.programs += ([pscustomobject]@{ id = 'tests/Registry.json'; kind = 'script'; script = 'tests/Registry.json'; invocations = @([pscustomobject]@{
+                id = $k; runnerKey = $k; arguments = @(); suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 100000 })
+                executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }) })
+            return 'tests/Registry.json' } },
         # Script variants (#486, Q 2026-12-10): the canonical key of the script and its argument vector, as for executables.
         @{ Name = 'script-variant-argument-with-space'; Expect = @(if ($B.SuitesExact) { 'invocations-complete' }); Mutate = {
             param($r)   # a valid variant of the first script program: arguments [-Label][two words], key with the quoted text
@@ -1537,6 +1701,8 @@ $script:CheckoutFiles = Get-AvbCheckoutTestFiles
 $mainAccounting = Get-AvbSourceAccounting $R $script:CheckoutFiles
 Write-Check 'source-inventory' @($mainAccounting.Inventory)
 Write-Check 'program-modes' @($mainAccounting.Modes)
+Write-Check 'suite-placement' @($mainAccounting.Placement)
+foreach ($d in @($mainAccounting.OfflineExceptions)) { Write-Host "  OFFLINE-EXCEPTION $d" }
 foreach ($d in @($mainAccounting.Consumers)) { Write-Host "  CONSUMER $d" }
 foreach ($d in @($mainAccounting.Info)) { Write-Host "  NOT-JUDGED $d" }
 foreach ($d in @($mainAccounting.OpenTests)) { Write-Host "  OPEN-TEST $d" }
@@ -1597,6 +1763,14 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
             [pscustomobject]@{ id = 'tests/fx/Test-Fx.ps1'; kind = 'script'; script = 'tests/fx/Test-Fx.ps1'
                 invocations = @((& $inv 'ps1:tests/fx/Test-Fx.ps1' @()), (& $inv 'ps1:tests/fx/Test-Fx.ps1 -Deep' @('-Deep')), (& $inv 'ps1:tests/fx/Test-Fx.ps1 -Mode A' @('-Mode', 'A')), (& $inv 'ps1:tests/fx/Test-Fx.ps1 -Mode B' @('-Mode', 'B'))) }) }
         return @{ R = $reg; F = $files }
+    }
+    # tests/fx/Test-FxSel.ps1: hands -Case to Run-Tests-Elevated as '<selector> $Case' of fx_app.exe; registered without
+    # arguments and with -Case <v> for each of $Variants
+    $fxSel = { param($r, $f, [string]$Default, [string]$Selector, [string[]]$Variants)
+        $f['tests/fx/Test-FxSel.ps1'] = "param([ValidatePattern('^TC-FX-\d{3}$')][string]`$Case = '$Default')`n`$runner = Join-Path `$root 'tools\test\Run-Tests-Elevated.ps1'`n& `$runner -TestName 'fx_app.exe' -TestArgs `"$Selector `$Case`"`nexit `$LASTEXITCODE`n"
+        $mk = { param([string]$Key, [string[]]$A) [pscustomobject]@{ id = $Key; runnerKey = $Key; arguments = $A; suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @(486) } } }
+        $r.programs += [pscustomobject]@{ id = 'tests/fx/Test-FxSel.ps1'; kind = 'script'; script = 'tests/fx/Test-FxSel.ps1'
+            invocations = @(@(& $mk 'ps1:tests/fx/Test-FxSel.ps1' @()) + @(foreach ($v in $Variants) { & $mk "ps1:tests/fx/Test-FxSel.ps1 -Case $v" @('-Case', $v) })) }
     }
     function Edit-FxText($F, [string]$Path, [string]$Old, [string]$New) { if (-not $F[$Path].Contains($Old)) { throw "fixture text '$Old' not in $Path" }; $F[$Path] = $F[$Path].Replace($Old, $New) }
     $sfx = @(
@@ -1678,16 +1852,62 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         @{ Name = 'alternative-registers-the-argument'; Expect = @(); Mutate = { param($r, $f) $r.programs[0].invocations[1].arguments = @('-f'); '-f' } },
         @{ Name = 'main-without-command-line'; Expect = @(); Mutate = { param($r, $f)   # the case table's comparison in a helper is no command line of a main(void)
             Edit-FxText $f 'tests/fx/app.c' 'int main(int argc, char *argv[])' "static int zz_helper(int argc, char *argv[]) { return argc > 1 && strcmp(argv[1], `"--zz-helper`") == 0; }`nint main(void)"
-            Edit-FxText $f 'tests/fx/app.c' '    const char *selected = NULL;' "    int argc = 0; char *argv[1] = { 0 };`n    const char *selected = NULL;"; '--zz-helper' } }
+            Edit-FxText $f 'tests/fx/app.c' '    const char *selected = NULL;' "    int argc = 0; char *argv[1] = { 0 };`n    const char *selected = NULL;"; '--zz-helper' } },
+        # Suite placement (#486 comment 7349333655): the device use is read from the sources, the hardware need from the
+        # safety class; Unit/Integration refuse a hardware test, and a hardware test needs a hardware suite.
+        @{ Name = 'device-open-in-unit'; Expect = @('suite-placement'); Mutate = { param($r, $f)
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 })
+            Edit-FxText $f 'tests/fx/app.c' '    return 0;' ('    { HANDLE h = CreateFileA("\\\\.\\IntelAvbFilter", 0, 0, 0, 3, 0, 0); (void)h; }' + "`n    return 0;"); "invocation 'fx_app.exe' opens the device (tests/fx/app.c:" } },
+        @{ Name = 'device-open-in-integration'; Expect = @('suite-placement'); Mutate = { param($r, $f)
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Integration'; disposition = 'scheduled'; order = 1 }, [pscustomobject]@{ suiteId = 'HardwareUnit'; disposition = 'scheduled'; order = 1 })
+            Edit-FxText $f 'tests/fx/app.c' '    return 0;' ('    { HANDLE h = CreateFileW(L"\\\\.\\IntelAvbFilter", 0, 0, 0, 3, 0, 0); (void)h; }' + "`n    return 0;"); 'but is a member of Integration' } },
+        @{ Name = 'device-helper-called-from-header'; Expect = @('suite-placement'); Mutate = { param($r, $f)
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 })
+            $f['tests/fx/fx_cases.h'] += "`n" + '#define ZZ_DEV "\\\\.\\IntelAvbFilter"' + "`nstatic int zz_open_dev(void)`n{`n    return CreateFileA(ZZ_DEV, 0, 0, 0, 3, 0, 0) != 0;`n}`nstatic int zz_open(void) { return zz_open_dev(); }`n"
+            Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    (void)zz_open();`n    return 0;"; 'calls zz_open() (tests/fx/fx_cases.h:' } },
+        @{ Name = 'device-helper-never-called'; Expect = @(); Mutate = { param($r, $f)   # an included helper the program never calls (test_i210_device_ops)
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 })
+            $f['tests/fx/fx_cases.h'] += "`n" + '#define ZZ_DEV "\\\\.\\IntelAvbFilter"' + "`nstatic int zz_open(void)`n{`n    return CreateFileA(ZZ_DEV, 0, 0, 0, 3, 0, 0) != 0;`n}`n"; 'zz_open' } },
+        @{ Name = 'deviceiocontrol-on-another-device'; Expect = @(); Mutate = { param($r, $f)   # DeviceIoControl alone is no device use (test_verdict_contract: \\.\NUL)
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 })
+            Edit-FxText $f 'tests/fx/app.c' '    return 0;' ('    { DWORD n; HANDLE h = CreateFileW(L"\\\\.\\NUL", 0, 0, 0, 3, 0, 0); DeviceIoControl(h, 0, 0, 0, 0, 0, &n, 0); } /* not \\.\IntelAvbFilter */' + "`n    return 0;"); 'NUL' } },
+        @{ Name = 'device-path-only-in-a-comment'; Expect = @(); Mutate = { param($r, $f)
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 })
+            Edit-FxText $f 'tests/fx/app.c' '    return 0;' ('    /* CreateFileA("\\\\.\\IntelAvbFilter", ...) is never called here */' + "`n    return 0;"); 'comment' } },
+        @{ Name = 'classified-without-hardware-suite'; Expect = @('suite-placement'); Mutate = { param($r, $f)   # a Quick-only Unsafe script (DebugLevel before #486 Inc 4)
+            $r.programs[1].invocations[0].executionPolicy.safetyClass = 'Unsafe'; "invocation 'ps1:tests/fx/Test-Fx.ps1' is a hardware test (safety class Unsafe) without a membership in HardwareUnit, HardwareIntegration, HardwareManualExecution" } },
+        @{ Name = 'classified-in-manual-suite'; Expect = @(); Mutate = { param($r, $f)
+            $r.programs[1].invocations[0].executionPolicy.safetyClass = 'Unsafe'
+            $r.programs[1].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'HardwareManualExecution'; disposition = 'scheduled'; order = 1 }); 'HardwareManualExecution' } },
+        @{ Name = 'classified-script-in-unit'; Expect = @('suite-placement'); Mutate = { param($r, $f)
+            $r.programs[1].invocations[0].executionPolicy.safetyClass = 'ReadOnly'
+            $r.programs[1].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 }, [pscustomobject]@{ suiteId = 'HardwareUnit'; disposition = 'scheduled'; order = 1 })
+            "invocation 'ps1:tests/fx/Test-Fx.ps1' (safety class ReadOnly) is a member of Unit: a classified script" } },
+        @{ Name = 'offline-exception-proven-by-source'; Expect = @(); OfflineException = 'fx_app.exe: member of Unit with safety class ReadOnly'; Mutate = { param($r, $f)   # test_ioctl_abi
+            $r.programs[0].invocations[0].executionPolicy.safetyClass = 'ReadOnly'
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 }, [pscustomobject]@{ suiteId = 'HardwareUnit'; disposition = 'scheduled'; order = 1 }); 'fx_app.exe' } },
+        @{ Name = 'offline-exception-without-source'; Expect = @('source-inventory', 'suite-placement'); Mutate = { param($r, $f)
+            $r.programs[0].invocations[0].executionPolicy.safetyClass = 'ReadOnly'
+            $r.programs[0].invocations[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'Unit'; disposition = 'scheduled'; order = 1 }, [pscustomobject]@{ suiteId = 'HardwareUnit'; disposition = 'scheduled'; order = 1 })
+            $r.programs[0].build.targets[0].properties.Source = 'tests/fx/zz_missing.c'; 'fx_app' } },
+        # a script parameter handed to a test runner as a case selector of a registered program (#486 Inc 4, Q 2026-12-15:
+        # SelectedCase is a testcase selection, derived from the canonical testcase model - the delegated program's
+        # registered '--case <case>' invocations; the default value is the call without arguments)
+        @{ Name = 'delegated-selector-variant-missing'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--case' @(); "-Case TC-FX-001" } },
+        @{ Name = 'delegated-selector-variants-registered'; Expect = @(); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--case' @('TC-FX-001'); 'Test-FxSel' } },
+        @{ Name = 'delegated-selector-case-not-in-model'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--case' @('TC-FX-001', 'TC-FX-002'); "'TC-FX-002'" } },
+        @{ Name = 'delegated-selector-default-duplicated'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-001' '--case' @('TC-FX-001'); "duplicates the call without arguments" } },
+        @{ Name = 'delegated-selector-unresolved'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--zz' @(); "unresolved selector" } }
     )
     $sfBad = @()
     foreach ($fx in $sfx) {
         $fxb = New-FxSourceBase   # never $b: variable names are case-insensitive and $B is the runner-table baseline
         $named = & $fx.Mutate $fxb.R $fxb.F
         $sa = Get-AvbSourceAccounting $fxb.R $fxb.F
-        $got = [ordered]@{ 'source-inventory' = @($sa.Inventory); 'program-modes' = @($sa.Modes) }
+        $got = [ordered]@{ 'source-inventory' = @($sa.Inventory); 'program-modes' = @($sa.Modes); 'suite-placement' = @($sa.Placement) }
         $failing = @($got.Keys | Where-Object { $got[$_].Count -gt 0 })
-        if ((@($failing | Sort-Object) -join ',') -cne (@($fx.Expect | Sort-Object) -join ',')) { $sfBad += "$($fx.Name): failing [$($failing -join ',')], expected [$($fx.Expect -join ',')]: $((@($got['source-inventory']) + @($got['program-modes'])) -join ' | ')"; continue }
+        if ((@($failing | Sort-Object) -join ',') -cne (@($fx.Expect | Sort-Object) -join ',')) { $sfBad += "$($fx.Name): failing [$($failing -join ',')], expected [$($fx.Expect -join ',')]: $((@($got['source-inventory']) + @($got['program-modes']) + @($got['suite-placement'])) -join ' | ')"; continue }
+        if ($fx['OfflineException'] -and -not @($sa.OfflineExceptions | Where-Object { $_.Contains($fx['OfflineException']) })) { $sfBad += "$($fx.Name): no offline exception names '$($fx['OfflineException'])': $(@($sa.OfflineExceptions) -join ' | ')" }
         foreach ($id in $fx.Expect) { if (-not @($got[$id] | Where-Object { $_.Contains($named) })) { $sfBad += "$($fx.Name): $id does not name '$named': $($got[$id] -join ' | ')" } }
         if ($fx['Info'] -and -not @($sa.Info | Where-Object { $_.Contains($fx['Info']) })) { $sfBad += "$($fx.Name): no not-judged line names '$($fx['Info'])': $(@($sa.Info) -join ' | ')" }
         if ($fx['OpenTest'] -and -not @($sa.OpenTests | Where-Object { $_.StartsWith($fx['OpenTest']) })) { $sfBad += "$($fx.Name): no open test names '$($fx['OpenTest'])': $(@($sa.OpenTests) -join ' | ')" }
@@ -1760,6 +1980,33 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
     } else {
         Write-Host '[SKIP] TEST-REGISTRY-JSON-001-source-accounting-real-tree (not run: the checkout already has source findings)'
     }
+    # Suite placement on the real tree (#486 comment 7349333655): on a copy of the checkout the primary source of the
+    # first executable scheduled in Unit (registry order; its sources use no device token today) gains a function that
+    # opens \\.\IntelAvbFilter.  suite-placement must then name that program's invocations - opening the device while
+    # a member of Unit - and nothing else beyond the findings the unchanged checkout already has.
+    $pr = @()
+    $unitExe = @($R.programs | Where-Object { [string]$_.kind -ceq 'executable' } | ForEach-Object { $p = $_; foreach ($v in @($p.invocations)) {
+        foreach ($m in @($v.suiteMemberships)) { if ([string]$m.suiteId -ceq 'Unit' -and [string]$m.disposition -ceq 'scheduled') { [pscustomobject]@{ P = $p; Order = [long]$m.order } } } } } | Sort-Object -Property Order)
+    $pick = $null
+    foreach ($u in $unitExe) {
+        $sp = Resolve-AvbTreePath '' ([string](Get-P (Get-P (@($u.P.build.targets)[0]) 'properties') 'Source'))
+        if ($sp -and $sp -match '\.(c|cpp)$' -and $script:CheckoutFiles.Contains($sp) -and -not @($mainAccounting.Placement | Where-Object { $_.Contains("'$([string]$u.P.id)") }).Count) { $pick = @{ P = $u.P; Src = $sp }; break }
+    }
+    if ($null -eq $pick) { $pr += 'no executable scheduled in Unit with a C/C++ Source in the checkout (coverage not established)' }
+    else {
+        $fc = [ordered]@{}; foreach ($k in $script:CheckoutFiles.Keys) { $fc[$k] = $script:CheckoutFiles[$k] }
+        $fc[$pick.Src] = [string]$fc[$pick.Src] + "`nstatic void zz_ac486_open_device(void) { CloseHandle(CreateFileA(" + '"\\\\.\\IntelAvbFilter"' + ", 0, 0, NULL, OPEN_EXISTING, 0, NULL)); }`n"
+        $sa = Get-AvbSourceAccounting $R $fc
+        $new = @(@($sa.Placement) | Where-Object { @($mainAccounting.Placement) -cnotcontains $_ })
+        $pid_ = [string]$pick.P.id
+        $keys = @(@($pick.P.invocations) | ForEach-Object { [string]$_.runnerKey })
+        $mine = @($new | Where-Object { $l = $_; @($keys | Where-Object { $l.StartsWith("invocation '$_' ") }).Count })
+        $inUnit = @($mine | Where-Object { $_.Contains("opens the device ($($pick.Src):") -and $_.Contains('but is a member of Unit') })
+        if (-not $inUnit.Count) { $pr += "no finding names program '$pid_' opening the device in $($pick.Src) while a member of Unit: $($new -join ' | ')" }
+        if ($mine.Count -ne $new.Count) { $pr += "findings beyond program '$pid_': $(@($new | Where-Object { $mine -cnotcontains $_ }) -join ' | ')" }
+        if (-not $pr.Count) { Write-Host "  real-tree placement fixture ($pid_): $($inUnit[0])" }
+    }
+    Write-Check 'suite-placement-real-tree' $pr
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

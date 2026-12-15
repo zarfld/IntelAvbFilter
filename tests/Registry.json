@@ -11198,7 +11198,13 @@
           "id": "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1",
           "runnerKey": "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1",
           "arguments": [],
-          "suiteMemberships": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 68
+            }
+          ],
           "executionPolicy": {
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": 2500,
@@ -12084,7 +12090,7 @@
       "path": "tests/ioctl/test_ioctl_missing_reqs.cpp",
       "role": "test",
       "consumer": null,
-      "reason": "gtest harness (3cabf61) without a build: gtest/gtest.h, test_common.h and ioctl_codes.h exist neither in the checkout nor in the build environment, and all 54 TEST/TEST_F bodies are GTEST_SKIP(\"Test implementation pending\"): implementation gap of #312/#313/#314",
+      "reason": "gtest harness (3cabf61) without a build: gtest/gtest.h, test_common.h and ioctl_codes.h exist neither in the checkout nor in the build environment, its fixture helpers (OpenFirstAdapter, CloseAllHandles, ResetDriverState, RestoreDefaultState, SimulatePnpEvent) are declared and defined nowhere, and all 54 TEST/TEST_F bodies are GTEST_SKIP(\"Test implementation pending\"): a missing test implementation and build prerequisite of #312/#313/#314, not a missing registration (there is no runnable test to register)",
       "traceability": {
         "issueRefs": [
           312,
@@ -12096,29 +12102,297 @@
     },
     {
       "id": "tests/status-generator/test_generate_readme_status.py",
-      "kind": "source",
-      "path": "tests/status-generator/test_generate_readme_status.py",
-      "role": "test",
-      "consumer": null,
-      "reason": "Python regression test of scripts/generate-readme-status.py (2970667), exit 0 pass / 1 fail, started as python <file>; the shared executor starts only built executables and PowerShell scripts, so no runner path exists yet",
-      "traceability": {
-        "issueRefs": []
-      },
-      "invocations": []
+      "kind": "script",
+      "script": "tests/status-generator/test_generate_readme_status.py",
+      "invocations": [
+        {
+          "id": "ps1:tests/status-generator/test_generate_readme_status.py",
+          "runnerKey": "ps1:tests/status-generator/test_generate_readme_status.py",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "Unit",
+              "disposition": "scheduled",
+              "order": 44
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
     },
     {
       "id": "tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
-      "kind": "source",
-      "path": "tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
-      "role": "test",
-      "consumer": null,
-      "reason": "operator wrapper that itself starts tools/test/Run-Tests-Elevated.ps1 for test_ioctl_tas --case <SelectedCase> (#328); started through the shared executor it would nest a runner inside a runner run (machine lock), so it is operator-started; its cases are the registered test_ioctl_tas --case invocations",
-      "traceability": {
-        "issueRefs": [
-          328
-        ]
-      },
-      "invocations": []
+      "kind": "script",
+      "script": "tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 69
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-001",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-001",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-001"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 70
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-002",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-002",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-002"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 71
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-003",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-003",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-003"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 72
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-004",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-004",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-004"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 73
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-005",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-005",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-005"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 74
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-006",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-006",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-006"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 75
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-007",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-007",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-007"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 76
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-008",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-008",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-008"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 77
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "id": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-010",
+          "runnerKey": "ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-010",
+          "arguments": [
+            "-SelectedCase",
+            "TC-TAS-010"
+          ],
+          "suiteMemberships": [
+            {
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 78
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": "Mutating",
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        }
+      ]
     },
     {
       "id": "tests/build/x64/Debug/chatgpt5_i226_tas_validation.exe",

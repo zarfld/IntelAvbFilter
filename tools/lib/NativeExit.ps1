@@ -107,7 +107,13 @@ function Wait-AvbStreamCapture {
 #   -TimeoutSeconds  the executor time limit of the CI runner (registry and suite budgets).  [double]::PositiveInfinity
 #                means none: the local executor (Run-Tests.ps1 through tools/lib/AvbTestExecution.ps1, #486) waits for
 #                the real end of the test process; the user's Ctrl+C still ends the run.
-#   -Script      powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File "<Path>" <ArgumentText>;
+#   -Script      the interpreter of the script's file extension (#486 Increment 4, Q 2026-12-15):
+#                .ps1  powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File "<Path>" <ArgumentText>
+#                .py   <python.exe on PATH> -B -X utf8 "<Path>" <ArgumentText>  (-B: no bytecode cache written into the
+#                      checkout; -X utf8 and UTF-8 decoding of both streams: any text the test prints, never an encoding
+#                      failure of a redirected console)
+#                any other extension, or .py without a python.exe on PATH: throws before anything starts (never a
+#                silent substitute);
 #                otherwise <Path> itself with <ArgumentText> as its command line, verbatim.
 #   stdout and stderr are redirected and captured incrementally while polling.  AVB_HIL_TARGET_DID is removed from the
 #   child environment and set only to -TargetDid (exact target of a Mutating:Target work item; never inherited).
@@ -137,8 +143,20 @@ function Invoke-AvbTestProcess {
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     if ($Script) {
-        $psi.FileName  = 'powershell.exe'
-        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$Path`"$(if ($ArgumentText) { " $ArgumentText" })"
+        $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+        if ($ext -ceq '.ps1') {
+            $psi.FileName  = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$Path`"$(if ($ArgumentText) { " $ArgumentText" })"
+        } elseif ($ext -ceq '.py') {
+            $py = @(Get-Command -Name 'python.exe' -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
+            if ($null -eq $py) { throw "Invoke-AvbTestProcess: no python.exe on PATH: the Python test '$Path' cannot start" }
+            $psi.FileName  = $py.Source
+            $psi.Arguments = "-B -X utf8 `"$Path`"$(if ($ArgumentText) { " $ArgumentText" })"
+            $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $psi.StandardErrorEncoding  = [System.Text.UTF8Encoding]::new($false)
+        } else {
+            throw "Invoke-AvbTestProcess: no interpreter for the script '$Path' (extension '$ext'): a registered script is .ps1 or .py"
+        }
     } else {
         $psi.FileName  = $Path
         $psi.Arguments = $ArgumentText

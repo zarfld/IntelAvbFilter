@@ -95,8 +95,9 @@ function New-AvbElevatedCommand {
     } else {
         if ($Full) { $command += " -Full" }
         if ($TestName) {
-            # PS1 test scripts (e.g. Test-DebugLevelVerbosity) are dispatched directly; all other names get .exe appended if missing.
-            $testExe = if ($TestName -match '\.ps1$') { $TestName } elseif ($TestName -notmatch '\.exe$') { "$TestName.exe" } else { $TestName }
+            # PS1 test scripts (e.g. Test-DebugLevelVerbosity) and registered script entries ('ps1:<script> [arguments]', a
+            # PowerShell or Python script; #486 Increment 4) are dispatched as given; a program name gets .exe appended if missing.
+            $testExe = if ($TestName -match '\.ps1$' -or $TestName.StartsWith('ps1:')) { $TestName } elseif ($TestName -notmatch '\.exe$') { "$TestName.exe" } else { $TestName }
             $command += " -TestExecutable $(ConvertTo-AvbPsLiteral $testExe)"
         }
         if ($TestArgs) { $command += " -TestArgs $(ConvertTo-AvbPsLiteral $TestArgs)" }
@@ -143,28 +144,52 @@ function Wait-AvbElevatedChild {
         if ($DeadlineSeconds -gt 0 -and $sw.ElapsedMilliseconds -ge [double]$DeadlineSeconds * 1000) { return @{ Exited = $false } }
     }
 }
+# --- Generated log file names (#486 Increment 4, Q 2026-12-15) -------------------------------------------------------
+# The transcript of the elevated child (when no -LogFile is given) and the DbgView capture log of this run: one file name
+# directly in the logs directory, whatever name the operator gives.  An explicitly given -LogFile is never derived here.
+# Windows file-name rules: the name keeps only word characters, '.' and '-' (every other character becomes '_': ':' '\' '/'
+# and the others Windows refuses, and also the PowerShell wildcard characters, since the name reaches -Path parameters);
+# it does not end with a dot or a space; its part before the first dot is no reserved device name (CON, PRN, AUX, NUL,
+# COM0-9, LPT0-9; '_' is put in front); the stem is shortened so the name stays within 255 characters and the path within
+# MAX_PATH (259) - the suffix (the run's timestamp and the extension) is kept whole.  The former rule kept ':' and '\', so
+# a registered script entry 'ps1:<script>' named an NTFS stream and the transcript was lost (2026-12-15 10:07/10:08).
+function ConvertTo-AvbLogFileName {
+    param([string]$Directory, [string]$Stem, [string]$Suffix)
+    $sfx = $Suffix -replace '[^\w.\-]', '_'
+    $st  = $Stem -replace '[^\w.\-]', '_'
+    $max = [Math]::Min(255, 259 - $Directory.Length - 1) - $sfx.Length
+    if ($max -lt 2) { throw "ConvertTo-AvbLogFileName: the directory '$Directory' leaves no room for the log file name '$Stem$Suffix' within MAX_PATH (259)" }
+    if (-not $st) { $st = '_' }
+    if ($st.Length -gt $max) { $st = $st.Substring(0, $max) }
+    if (((($st + $sfx) -split '\.', 2)[0]) -match '^(?i)(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$') { $st = '_' + $st.Substring(0, [Math]::Min($st.Length, $max - 1)) }
+    return Join-Path $Directory (($st + $sfx).TrimEnd('.', ' '))
+}
+function Get-AvbElevatedLogFile {
+    param([string]$LogsDir, [string]$TestName, [string]$Suite, [string]$Configuration, [bool]$Full, [string]$Timestamp)
+    if ($TestName) { return ConvertTo-AvbLogFileName -Directory $LogsDir -Stem $TestName -Suffix "_$Timestamp.log" }
+    if ($Suite)    { return ConvertTo-AvbLogFileName -Directory $LogsDir -Stem "${Suite}_$Configuration" -Suffix "_$Timestamp.log" }
+    if ($Full)     { return ConvertTo-AvbLogFileName -Directory $LogsDir -Stem 'full_test_suite' -Suffix "_$Timestamp.log" }
+    return ''
+}
+function Get-AvbElevatedDbgViewLog {
+    param([string]$LogsDir, [string]$TestName, [string]$Suite, [string]$Configuration, [bool]$Full, [string]$Timestamp)
+    $stem = if ($TestName) { "dbgview_$TestName" } elseif ($Suite) { "dbgview_${Suite}_$Configuration" } elseif ($Full) { 'dbgview_full_test_suite' } else { 'dbgview_tests' }
+    return ConvertTo-AvbLogFileName -Directory $LogsDir -Stem $stem -Suffix "_$Timestamp.log"
+}
+
 # Default log file if not specified - use logs directory
 $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $logsDir = Join-Path $repoRoot "logs"
-if (-not $LogFile) {
-    if ($TestName -or $Full -or $Suite) {
-        if (-not (Test-Path $logsDir)) { New-Item -ItemType Directory -Path $logsDir -Force | Out-Null }
-        if ($TestName) {
-            $LogFile = Join-Path $logsDir (("{0}_{1}.log" -f $TestName, $timestamp) -replace '[^\w.\-\\:]', '_')
-        } elseif ($Suite) {
-            $LogFile = Join-Path $logsDir (("{0}_{1}_{2}.log" -f $Suite, $Configuration, $timestamp) -replace '[^\w.\-]', '_')
-        } elseif ($Full) {
-            $LogFile = Join-Path $logsDir "full_test_suite_$timestamp.log"
-        }
-    }
+if (-not $LogFile -and ($TestName -or $Full -or $Suite)) {
+    if (-not (Test-Path $logsDir)) { New-Item -ItemType Directory -Path $logsDir -Force | Out-Null }
+    $LogFile = Get-AvbElevatedLogFile -LogsDir $logsDir -TestName $TestName -Suite $Suite -Configuration $Configuration -Full ([bool]$Full) -Timestamp $timestamp
 }
 # Only a value the operator set is forwarded (compatibility, no dispatch effect, #458); nothing is added for the named entry.
 $authorizeUnsafe = Get-AvbElevatedAuthorization -Existing $env:AVB_HIL_AUTHORIZE_UNSAFE -TestName $TestName -TestArgs $TestArgs
 # The capture log of this run is named before the child command is built (the child receives it as AVB_DBGVIEW_LOG).
 $dbgLog = $null
 if ($CaptureDbgView) {
-    $stem = if ($TestName) { "dbgview_$TestName" } elseif ($Suite) { "dbgview_${Suite}_$Configuration" } elseif ($Full) { 'dbgview_full_test_suite' } else { 'dbgview_tests' }
-    $dbgLog = Join-Path $logsDir ((("{0}_{1}" -f $stem, $timestamp) -replace '[^\w.\-]', '_') + '.log')
+    $dbgLog = Get-AvbElevatedDbgViewLog -LogsDir $logsDir -TestName $TestName -Suite $Suite -Configuration $Configuration -Full ([bool]$Full) -Timestamp $timestamp
 }
 $command = New-AvbElevatedCommand -Configuration $Configuration -TestName $TestName -TestArgs $TestArgs -TestExecutable $TestExecutable `
                -Full ([bool]$Full) -LogFile $LogFile -Suite $Suite -ResultsJson $ResultsJson -PriorResultsDir $PriorResultsDir -AuthorizeUnsafe $authorizeUnsafe -DbgViewLog $(if ($CaptureDbgView) { $dbgLog } else { '' }) -RunTestsScript $scriptPath

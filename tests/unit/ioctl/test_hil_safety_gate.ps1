@@ -313,8 +313,9 @@ tc_check 'TEST-HILGATE-004-runner-contains-no-adapter-or-service-administration'
 $RegistryRead = Read-AvbTestRegistry
 $regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
 if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILGATE: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
-$buildMap = @{}
-foreach ($p in @($RegistryRead.Registry.programs)) {
+function Get-GateBuildMap($Read, [string]$Root) {
+$map = @{}
+foreach ($p in @($Read.Registry.programs)) {
     if ([string]$p.kind -cne 'executable') { continue }
     foreach ($t in @($p.build.targets)) {
         $bp = $t.properties; $nm = [string]$bp.Name; $srcs = @()
@@ -324,19 +325,22 @@ foreach ($p in @($RegistryRead.Registry.programs)) {
             # nmake target: the makefile itself (it may generate the program text with echo) + every C/C++ file it
             # names that exists relative to it (TEST-HILGATE-092).
             elseif ($prop.Name -ceq 'Makefile' -and [string]$prop.Value) {
-                $mk = [string]$prop.Value; $mkFull = Join-Path $RepoRoot ($mk -replace '/', '\')
+                $mk = [string]$prop.Value; $mkFull = Join-Path $Root ($mk -replace '/', '\')
                 $srcs += $mk
                 if (Test-Path -LiteralPath $mkFull) {
                     foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($mkFull), '[\w.\\/-]+\.c(pp)?\b')) {
                         $cand = [System.IO.Path]::GetFullPath((Join-Path (Split-Path $mkFull) $m.Value))
-                        if ((Test-Path -LiteralPath $cand) -and $cand.StartsWith($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { $srcs += $cand.Substring($RepoRoot.Length + 1) }
+                        if ((Test-Path -LiteralPath $cand) -and $cand.StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase)) { $srcs += $cand.Substring($Root.Length + 1) }
                     }
                 }
             }
         }
-        if (-not $buildMap.ContainsKey($nm)) { $buildMap[$nm] = $srcs }
+        if (-not $map.ContainsKey($nm)) { $map[$nm] = $srcs }
     }
 }
+return $map
+}
+$buildMap = Get-GateBuildMap $RegistryRead $RepoRoot
 # Registered PowerShell scripts (#486): a script entry has no build target - its program source is the file named by
 # the 'script' field of its validated registry program record (runner key 'ps1:<script>'), read with the PowerShell
 # parser.  A missing file, a parse error or a file with nothing but comments and whitespace is no reviewable source
@@ -412,19 +416,71 @@ function Get-GateScriptOperations($Ast) {
                                           ($x -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $x.Value -ceq 'AVB_HIL_TARGET_DID') }, $true)
     return @{ Admin = @($admin); Write = @($write); Target = $target }
 }
+# 008 (#486 Increment 4, Q 2026-12-15): a state change a script demonstrably DELEGATES.  A call of a repository test runner
+# (tools\test\Run-Tests.ps1 or Run-Tests-Elevated.ps1 - the command itself, or a variable every assignment of which names
+# one) with a literal program name (-TestName / -TestExecutable: a string constant, or a variable assigned exactly once, to
+# a string constant) starts that registered executable (artifact file name first, as Run-Tests resolves it, then the runner
+# key).  Its change is recognised from the program's OWN source with the executable rule of 008 (a mutating IOCTL, $mutRx,
+# comments and strings stripped) - never from a registry class.  Not recognised (008 stays): a name built at run time or
+# taken from a parameter, an unregistered program, a program without source, a command that is no test runner, a whole
+# suite.  The arguments (-TestArgs) are not narrowed: like an executable entry, the whole program source is checked.
+# Only 008 uses it; 006/007 still see the script's own operations only.  Returns one evidence line per recognised delegation.
+function Get-GateDelegatedChanges($Ast, $Read, $Map, [string]$Root) {
+    if ($null -eq $Read -or $null -eq $Map) { return @() }
+    $A = [System.Management.Automation.Language.Ast]
+    $assign = @{}
+    foreach ($a in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+        $left = $a.Left; if ($left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
+        if ($left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+        $k = $left.VariablePath.UserPath.ToLowerInvariant()
+        if (-not $assign.ContainsKey($k)) { $assign[$k] = @() }; $assign[$k] += $a
+    }
+    $runRx = '(?i)(^|[\\/''"\s(])Run-Tests(-Elevated)?\.ps1\b'
+    $lines = @()
+    foreach ($c in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+        $head = $c.CommandElements[0]
+        $isRunner = if ($head -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            $hk = $head.VariablePath.UserPath.ToLowerInvariant(); $defs = @(if ($assign.ContainsKey($hk)) { $assign[$hk] })
+            $defs.Count -gt 0 -and @($defs | Where-Object { $_.Right.Extent.Text -notmatch $runRx }).Count -eq 0
+        } else { $head.Extent.Text -match $runRx }
+        if (-not $isRunner) { continue }
+        $els = @($c.CommandElements); $name = $null
+        for ($i = 1; $i -lt $els.Count; $i++) {
+            if ($els[$i] -isnot [System.Management.Automation.Language.CommandParameterAst] -or $els[$i].ParameterName -notin @('TestName', 'TestExecutable')) { continue }
+            $v = if ($null -ne $els[$i].Argument) { $els[$i].Argument } elseif ($i + 1 -lt $els.Count) { $els[$i + 1] } else { $null }
+            if ($v -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $name = $v.Value }
+            elseif ($v -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                $vk = $v.VariablePath.UserPath.ToLowerInvariant(); $defs = @(if ($assign.ContainsKey($vk)) { $assign[$vk] })
+                if ($defs.Count -eq 1 -and $defs[0].Right -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                    $defs[0].Right.Expression -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $name = $defs[0].Right.Expression.Value }
+            }
+        }
+        if (-not $name) { continue }
+        $base = [System.IO.Path]::GetFileName($name); if ($base -match '(?i)\.exe$') { $base = $base.Substring(0, $base.Length - 4) }
+        $exes = @(@($Read.Registry.programs) | Where-Object { [string]$_.kind -ceq 'executable' })
+        $prog = @($exes | Where-Object { $_.artifact -and [string]$_.artifact.fileName -ieq "$base.exe" }) | Select-Object -First 1
+        if ($null -eq $prog) { $prog = @($exes | Where-Object { @(@($_.invocations) | Where-Object { (([string]$_.runnerKey) -split '\s+', 2)[0] -ceq $base }).Count -gt 0 }) | Select-Object -First 1 }
+        if ($null -eq $prog) { continue }
+        $code = (@(foreach ($t in @($prog.build.targets)) { Get-StrippedSource ([string]$t.properties.Name) $false -Map $Map -Root $Root }) | Where-Object { $_ }) -join "`n"
+        $hit = [regex]::Match($code, $mutRx)
+        if ($hit.Success) { $lines += "line $($c.Extent.StartLineNumber): $(($c.Extent.Text -split "`n")[0].Trim()) -> program $($prog.id) ($($hit.Value) in its own source)" }
+    }
+    return @($lines)
+}
 # Findings of one classified script entry, by gate case ('092', '005' ... '009'); empty lists = nothing to report.
-function Get-GateScriptFindings([string]$Key, [string]$Class, [string]$Root, [string]$Rel, $NicExceptions) {
+function Get-GateScriptFindings([string]$Key, [string]$Class, [string]$Root, [string]$Rel, $NicExceptions, $Read = $null, $Map = $null) {
     $f = [ordered]@{ '092' = @(); '005' = @(); '006' = @(); '007' = @(); '008' = @(); '009' = @() }
     $src = Get-GateScriptSource $Root $Rel $false
     if (-not $src.Ok) { $f['092'] += "${Key}: $($src.Error)"; return $f }
     $ops = Get-GateScriptOperations $src.Ast
     $changes = @($ops.Admin) + @($ops.Write)
+    $delegated = @(Get-GateDelegatedChanges $src.Ast $Read $Map $Root)   # 008 only (see Get-GateDelegatedChanges)
     switch ($Class) {
         'ReadOnly'        { if ($changes.Count -gt 0) { $f['006'] += "${Key}: ReadOnly script changes state: $($changes -join ' | ')" } }
         'Init'            { if ($changes.Count -gt 0) { $f['007'] += "${Key}: Init script changes state beyond device init: $($changes -join ' | ')" } }
-        'Mutating'        { if ($changes.Count -eq 0) { $f['008'] += "${Key}: Mutating script without a recognised state-changing PowerShell operation" } }
+        'Mutating'        { if ($changes.Count -eq 0 -and $delegated.Count -eq 0) { $f['008'] += "${Key}: Mutating script without a recognised state-changing PowerShell operation" } }
         'Mutating:Target' {
-            if ($changes.Count -eq 0) { $f['008'] += "${Key}: Mutating:Target script without a recognised state-changing PowerShell operation" }
+            if ($changes.Count -eq 0 -and $delegated.Count -eq 0) { $f['008'] += "${Key}: Mutating:Target script without a recognised state-changing PowerShell operation" }
             if (-not $ops.Target) { $f['005'] += "${Key}: Mutating:Target script never reads AVB_HIL_TARGET_DID (no exact-target selection)" }
         }
     }
@@ -436,11 +492,11 @@ function Get-GateScriptFindings([string]$Key, [string]$Class, [string]$Root, [st
     return $f
 }
 $scriptMap = Get-GateScriptMap $RegistryRead
-function Get-StrippedSource([string]$bin, [bool]$keepStrings) {
+function Get-StrippedSource([string]$bin, [bool]$keepStrings, $Map = $buildMap, [string]$Root = $RepoRoot) {
     if ($scriptMap.ContainsKey($bin)) { $s = Get-GateScriptSource $RepoRoot $scriptMap[$bin] $keepStrings; return $(if ($s.Ok) { $s.Code } else { '' }) }
-    if (-not $buildMap.ContainsKey($bin)) { return $null }
+    if (-not $Map.ContainsKey($bin)) { return $null }
     $queue = [System.Collections.Generic.List[string]]::new()
-    foreach ($s in $buildMap[$bin]) { if ($s -notmatch 'avb_test_common\.c$') { $queue.Add((Join-Path $RepoRoot ($s -replace '/', '\'))) } }
+    foreach ($s in $Map[$bin]) { if ($s -notmatch 'avb_test_common\.c$') { $queue.Add((Join-Path $Root ($s -replace '/', '\'))) } }
     $seen = @(); $code = ''
     while ($queue.Count -gt 0) {
         $f = [System.IO.Path]::GetFullPath($queue[0]); $queue.RemoveAt(0)
@@ -510,7 +566,11 @@ foreach ($k in @($registry.Keys)) {
     if ($cls -eq 'Unknown') { continue }
     $bin = ($k -split '\s+', 2)[0]
     if ($scriptMap.ContainsKey($bin)) {   # a registered script: its own source, script rules (092 reports an unreviewable one)
-        $sf = Get-GateScriptFindings $k $cls $RepoRoot $scriptMap[$bin] $nicExceptions
+        $sf = Get-GateScriptFindings $k $cls $RepoRoot $scriptMap[$bin] $nicExceptions -Read $RegistryRead -Map $buildMap
+        if ($cls -like 'Mutating*') {
+            $own = Get-GateScriptSource $RepoRoot $scriptMap[$bin] $false
+            if ($own.Ok) { foreach ($d in @(Get-GateDelegatedChanges $own.Ast $RegistryRead $buildMap $RepoRoot)) { Write-Host "  [INFO] TEST-HILGATE-008 delegated change ${k}: $d" } }
+        }
         $bad005 += $sf['005']; $bad006 += $sf['006']; $bad007 += $sf['007']; $bad008 += $sf['008']; $bad009 += $sf['009']
         continue
     }
@@ -547,7 +607,7 @@ $noSrc = @(foreach ($k in @($registry.Keys)) {
     if ($registry[$k] -eq 'Unknown') { continue }
     $reviewed.Add($k)
     $b = ($k -split '\s+', 2)[0]
-    if ($scriptMap.ContainsKey($b)) { @((Get-GateScriptFindings $k $registry[$k] $RepoRoot $scriptMap[$b] $nicExceptions)['092']); continue }
+    if ($scriptMap.ContainsKey($b)) { @((Get-GateScriptFindings $k $registry[$k] $RepoRoot $scriptMap[$b] $nicExceptions -Read $RegistryRead -Map $buildMap)['092']); continue }
     $c = Get-StrippedSource $b $false
     if ([string]::IsNullOrWhiteSpace($c) -or -not [regex]::IsMatch($c, '\b(w?main|_tmain)\s*\(|\b(BEGIN_)?TEST_METHOD\s*\(')) { $k }
 })
@@ -572,7 +632,11 @@ tc_check 'TEST-HILGATE-008-mutating-entries-really-mutate' ($registry.Count -gt 
 #      ReadOnly / Init / Mutating / Mutating:Target / Unsafe script passes; missing file, parse error and comment-only
 #      file are 092 with their cause; a recognised state write or administration in ReadOnly is 006 (administration
 #      also 009); Mutating without a recognised change is 008; Mutating:Target without AVB_HIL_TARGET_DID is 005.
-#      Fixture files are written, never executed.
+#      Delegation (#486 Inc 4): a Mutating script that starts a registered program through a repository test runner with a
+#      literal name passes 008 when that program's own source mutates (dlg_*: Run-Tests-Elevated -TestName, a variable
+#      holding one literal, Run-Tests -TestExecutable without .exe); it stays 008 when the program's source does not
+#      mutate, the program is not registered, the name is a parameter, the command is no test runner, or a whole suite
+#      is started.  Fixture files are written, never executed.
 $sfxBad = @()
 $sfxRoot = Join-Path $env:TEMP ("hilgate_script_fx_{0}" -f (Get-Random))
 try {
@@ -593,7 +657,19 @@ try {
         'nic.ps1'      = @('Mutating', "Disable-NetAdapter -Name 'Ethernet 9' -Confirm:`$false`r`n", @{ '009' = 'Disable-NetAdapter' })
         'tgt_ok.ps1'   = @('Mutating:Target', "`$did = `$env:AVB_HIL_TARGET_DID`r`nSet-ItemProperty -Path `"HKLM:\SOFTWARE\AvbFx\`$did`" -Name X -Value 1`r`n", @{})
         'tgt_no.ps1'   = @('Mutating:Target', "Set-ItemProperty -Path 'HKLM:\SOFTWARE\AvbFx' -Name X -Value 1`r`n", @{ '005' = 'AVB_HIL_TARGET_DID' })
+        'dlg_mut.ps1'     = @('Mutating', "`$runner = Join-Path (Split-Path -Parent `$PSScriptRoot) 'tools\test\Run-Tests-Elevated.ps1'`r`n& `$runner -Configuration Debug -TestName 'fx_tas.exe' -TestArgs '--case TC-FX-001'`r`nexit `$LASTEXITCODE`r`n", @{})
+        'dlg_var.ps1'     = @('Mutating', "`$prog = 'fx_tas.exe'`r`n& (Join-Path `$PSScriptRoot '..\tools\test\Run-Tests-Elevated.ps1') -TestName `$prog`r`n", @{})
+        'dlg_rt.ps1'      = @('Mutating', "& `"`$PSScriptRoot\..\tools\test\Run-Tests.ps1`" -Configuration Debug -TestExecutable fx_tas`r`n", @{})
+        'dlg_ro_prog.ps1' = @('Mutating', "`$runner = Join-Path `$PSScriptRoot '..\tools\test\Run-Tests-Elevated.ps1'`r`n& `$runner -TestName 'fx_query.exe'`r`n", @{ '008' = 'without a recognised' })
+        'dlg_absent.ps1'  = @('Mutating', "`$runner = Join-Path `$PSScriptRoot '..\tools\test\Run-Tests-Elevated.ps1'`r`n& `$runner -TestName 'fx_absent.exe'`r`n", @{ '008' = 'without a recognised' })
+        'dlg_param.ps1'   = @('Mutating', "param([string]`$Name = 'fx_tas.exe')`r`n`$runner = Join-Path `$PSScriptRoot '..\tools\test\Run-Tests-Elevated.ps1'`r`n& `$runner -TestName `$Name`r`n", @{ '008' = 'without a recognised' })
+        'dlg_other.ps1'   = @('Mutating', "& (Join-Path `$PSScriptRoot 'Run-Other.ps1') -TestName 'fx_tas.exe'`r`n", @{ '008' = 'without a recognised' })
+        'dlg_suite.ps1'   = @('Mutating', "`$runner = Join-Path `$PSScriptRoot '..\tools\test\Run-Tests-Elevated.ps1'`r`n& `$runner -Suite HardwareUnit`r`n", @{ '008' = 'without a recognised' })
     }
+    # Registered executables the dlg_* scripts start (no suite): fx_tas mutates in its own source, fx_query does not.
+    $sfxExeSrc = [ordered]@{ 'fx_tas' = "#include <windows.h>`r`nint main(void) { DWORD br = 0; /* IOCTL_AVB_GET_CLOCK_CONFIG */ return DeviceIoControl(0, IOCTL_AVB_SETUP_TAS, 0, 0, 0, 0, &br, 0) ? 0 : 1; }`r`n"
+                             'fx_query' = "#include <windows.h>`r`nint main(void) { DWORD br = 0; /* IOCTL_AVB_SETUP_TAS only in a comment */ return DeviceIoControl(0, IOCTL_AVB_GET_CLOCK_CONFIG, 0, 0, 0, 0, &br, 0) ? 0 : 1; }`r`n" }
+    foreach ($e in $sfxExeSrc.Keys) { [System.IO.File]::WriteAllText((Join-Path $sfxRoot "tests\fx\$e.c"), $sfxExeSrc[$e]) }
     foreach ($n in $sfxCases.Keys) { if ($null -ne $sfxCases[$n][1]) { [System.IO.File]::WriteAllText((Join-Path $sfxRoot "tests\fx\$n"), $sfxCases[$n][1]) } }
     $names = @($sfxCases.Keys)
     $sfxPrograms = @(for ($i = 0; $i -lt $names.Count; $i++) {
@@ -604,6 +680,14 @@ try {
             executionPolicy = [ordered]@{ safetyClass = $sfxCases[$names[$i]][0]; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }
             informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }) }
     })
+    $sfxPrograms += @(foreach ($e in @($sfxExeSrc.Keys)) {
+        [ordered]@{ id = $e; kind = 'executable'
+            artifact = [ordered]@{ id = $e; fileName = "$e.exe"; buildTargetId = $e; classification = $null }
+            build = [ordered]@{ targets = @([ordered]@{ id = $e; properties = [ordered]@{ Name = $e; Type = 'cl'; Source = "tests/fx/$e.c"; Output = "$e.exe"; Enabled = $true } }) }
+            invocations = @([ordered]@{ id = $e; runnerKey = $e; arguments = @(); suiteMemberships = @()
+                executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }
+                informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }) }
+    })
     $sfxJson = [ordered]@{ schemaVersion = 1; suites = @([ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }); programs = $sfxPrograms } | ConvertTo-Json -Depth 12
     [System.IO.File]::WriteAllText((Join-Path $sfxRoot 'tests\Registry.json'), $sfxJson)
     $sfxRead = Read-AvbTestRegistry -Path (Join-Path $sfxRoot 'tests\Registry.json')
@@ -611,6 +695,7 @@ try {
     if ($sfxProblems.Count -gt 0) { $sfxBad += "fixture registry invalid: $($sfxProblems -join '; ')" }
     else {
         $sfxMap = Get-GateScriptMap $sfxRead
+        $sfxBuild = Get-GateBuildMap $sfxRead $sfxRoot
         $sfxClass = Get-AvbTestPolicyTable -Registry $sfxRead.Registry -Table SafetyClass
         $sfxHw = @((Get-AvbTestSuiteSelection -Registry $sfxRead.Registry -Suite 'HardwareIntegration').Scheduled)
         if ($sfxHw.Count -ne $names.Count) { $sfxBad += "fixture suite schedules $($sfxHw.Count) of $($names.Count) scripts" }
@@ -618,7 +703,7 @@ try {
         if (-not $okSrc.Ok -or $okSrc.Code -notmatch 'Write-Host' -or $okSrc.Code -match 'a comment') { $sfxBad += "ok.ps1 not read as program source without comments: ok=$($okSrc.Ok) $($okSrc.Error)" }
         foreach ($k in $sfxHw) {
             $n = ($k -split '/')[-1]
-            $got = Get-GateScriptFindings $k $sfxClass[$k] $sfxRoot $sfxMap[($k -split '\s+', 2)[0]] @{}
+            $got = Get-GateScriptFindings $k $sfxClass[$k] $sfxRoot $sfxMap[($k -split '\s+', 2)[0]] @{} -Read $sfxRead -Map $sfxBuild
             $exp = $sfxCases[$n][2]
             $gotCases = @(@($got.Keys) | Where-Object { @($got[$_]).Count -gt 0 } | Sort-Object)
             $expCases = @(@($exp.Keys) | Sort-Object)

@@ -208,10 +208,10 @@ function Resolve-AvbRunnerEntry {
     }
     $suite = @($groups.Keys) | Select-Object -First 1
     # A registered invocation without a membership in these suites, named exactly (with its arguments as registered; #486,
-    # Q 2026-12-10): the reader's validated invocation.  Suite stays empty, so a list selection (-Quick) is unchanged; only
-    # the explicit -TestExecutable call starts it (Named), alone: on the hardware path (HardwareUnit: hardware, provenance
-    # and cleanup checks) when it declares a safety class - which is no reason to refuse it - else on the
-    # hardware-independent path (Unit).  The argument vector the test is started with is the registry's (executor).
+    # Q 2026-12-10): the reader's validated invocation.  Suite stays empty; the explicit -TestExecutable call and a list
+    # selection (-Quick, Invoke-AvbSetRun) start it by this exact name (Named), alone: on the hardware path (HardwareUnit:
+    # hardware, provenance and cleanup checks) when it declares a safety class - which is no reason to refuse it - else on
+    # the hardware-independent path (Unit).  The argument vector the test is started with is the registry's (executor).
     $named = $null
     if (-not $suite) {
         if (-not (Get-Command Get-AvbTestInvocation -ErrorAction SilentlyContinue)) { . (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1') }
@@ -313,21 +313,25 @@ function Get-AvbRunnerSuiteOrder {
 }
 
 # A list selection (-Quick, -HardwareOnly): the set's static verification first, then each of its entries resolved like an
-# explicitly named one (Resolve-AvbRunnerEntry; an unresolved entry is reported, never run), grouped by its suite and run
-# per suite in the full-run order.
+# explicitly named one (Resolve-AvbRunnerEntry), grouped by its suite and run per suite in the full-run order.  A member
+# that is a registered invocation without a membership in the runner suites (HardwareManualExecution only, or no suite)
+# starts afterwards by its exact name, in set order, as -TestExecutable starts it (#486 Increment 4; Q 2026-12-10: an
+# empty suite membership list neither reports BLOCKED(UNREGISTERED) nor drops the entry).  Only a member that resolves
+# to no registered invocation is reported unregistered, and never run.
 function Invoke-AvbSetRun([string]$Set, [string]$Label) {
     $sel = Get-AvbRunnerSet $Set
     if (@($sel.Static).Count) { Invoke-AvbStaticVerification -Members $sel.Static }
-    $bySuite = [ordered]@{}
+    $bySuite = [ordered]@{}; $named = New-Object System.Collections.Generic.List[object]
     foreach ($q in @($sel.Entries)) {
         $r = Resolve-AvbRunnerEntry -Name $q -Arguments '' -Registry $runnerRegistry
-        if (-not $r.Suite) { Add-AvbUnregistered $r.Entry; continue }
+        if (-not $r.Suite) { if ($r.Named) { $named.Add($r) } else { Add-AvbUnregistered $r.Entry }; continue }
         foreach ($s in @($r.Groups.Keys)) {
             if (-not $bySuite.Contains($s)) { $bySuite[$s] = @() }
             $bySuite[$s] += @($r.Groups[$s])
         }
     }
     foreach ($s in $suiteOrder) { if ($bySuite.Contains($s)) { Invoke-AvbLocalRun -Label $Label -Suite $s -Entries $bySuite[$s] -ReportDir $ReportDir } }
+    foreach ($n in $named) { Invoke-AvbLocalRun -Label $Label -Suite $n.Named.Suite -Entries @($n.Entry) -NamedInvocations @($n.Entry) -ReportDir $ReportDir }
 }
 
 # Banner
@@ -604,8 +608,8 @@ foreach ($test in $availableTests) {
 #   -TestExecutable X [-TestArgs A]  the registered runner entry 'X A' in the suite that lists or declares it; an
 #                                    unregistered program fails closed (inventory gap, TEST-COMPLETE) and never runs
 #   -Quick                           PARTIAL / SMOKE run: the set Quick of tests/Registry.json - its static verification,
-#                                    then its entries per suite in the full-run order; its success never satisfies HIL
-#                                    coverage
+#                                    then its entries per suite in the full-run order, then its members without a runner
+#                                    suite by their exact names; its success never satisfies HIL coverage
 #   -HardwareOnly                    before the selected mode: the set HardwareOnly of tests/Registry.json, as -Quick
 #   -Full, or no mode switch         FULL run (the legacy default ran every test): the set StaticVerification, then the
 #                                    suites with suites[].fullRunOrder in that order (Unit, HardwareUnit,

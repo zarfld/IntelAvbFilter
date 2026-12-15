@@ -61,7 +61,7 @@ try {
     Import-Functions $LocalPath @('Read-AvbSuiteResults', 'Get-AvbFailureInventory', 'Get-AvbStopReason', 'Get-AvbReproductionQueue', 'Format-AvbStepResult', 'Get-AvbSafetyHalt', 'Get-AvbCleanupIncidentSummary',
                                   'Read-AvbTimedChoice', 'New-AvbUntrustedSuiteRow')
     Import-Functions $ElevPath @('ConvertTo-AvbPsLiteral', 'Get-AvbElevatedAuthorization', 'New-AvbElevatedCommand', 'Wait-AvbDbgViewStarted', 'Get-AvbDbgViewCaptureResult',
-                                 'Wait-AvbElevatedChild')
+                                 'Wait-AvbElevatedChild', 'ConvertTo-AvbLogFileName', 'Get-AvbElevatedLogFile', 'Get-AvbElevatedDbgViewLog')
 } catch { $missing = $_.Exception.Message }
 tc_check 'TEST-LOCALSUITES-000-decision-functions-present' ($missing -eq '') $missing
 if ($missing) { Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue; Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total); exit 1 }
@@ -344,6 +344,72 @@ tc_check 'TEST-LOCALSUITES-013-suite-reproduction-runs-through-run-tests-with-re
     (($cmdS -match [regex]::Escape("& 'C:\t\Run-Tests.ps1' -Configuration Debug -Suite HardwareUnit -TestExecutable 'test_x --case TC-O''1' -ResultsJson 'C:\r\x.json'")) -and
      ($cmdS -notmatch 'Run-Tests-CI') -and ($psErr.Count -eq 0) -and ($cmdS -match 'if \(\$null -eq \$_innerCode\) \{ \$_innerCode = 1 \}') -and
      ($cmdL -match [regex]::Escape("& 'C:\t\Run-Tests.ps1' -Configuration Release -TestExecutable 'test_y.exe' -TestArgs '--fast'"))) "suite: $cmdS | legacy: $cmdL"
+# 043 (#486 Increment 4): a registered script entry - its runner key 'ps1:<script> [arguments]', a PowerShell or a Python
+# script - is passed to Run-Tests.ps1 as it is: '.exe' is appended only to a program name (the former rule appended it to
+# every name not ending in .ps1, so 'ps1:...ps1 -SkipReload' and 'ps1:...py' became unresolvable '...exe' names).
+$cmdK = @(foreach ($k in 'ps1:tests/fx/Test-Fx.ps1 -Mode A', 'ps1:tests/fx/test_fx.py', 'ps1:tests/fx/Test-Fx.ps1') {
+    New-AvbElevatedCommand -Configuration 'Debug' -TestName $k -TestArgs '' -TestExecutable '' -Full $false -LogFile '' -Suite '' -ResultsJson '' -RunTestsScript 'C:\t\Run-Tests.ps1' })
+tc_check 'TEST-LOCALSUITES-043-a-registered-script-entry-reaches-run-tests-unchanged' `
+    (($cmdK[0] -match [regex]::Escape("-TestExecutable 'ps1:tests/fx/Test-Fx.ps1 -Mode A'")) -and ($cmdK[1] -match [regex]::Escape("-TestExecutable 'ps1:tests/fx/test_fx.py'")) -and
+     ($cmdK[2] -match [regex]::Escape("-TestExecutable 'ps1:tests/fx/Test-Fx.ps1'")) -and @($cmdK | Where-Object { $_ -match '\.exe' }).Count -eq 0) ($cmdK -join ' | ')
+
+# 044 (#486 Increment 4, Q 2026-12-15): a generated log file name is one valid Windows file name directly in the logs
+# directory, whatever name the operator gives - a registered script entry 'ps1:<script> [arguments]' (PowerShell or Python),
+# a program, a reserved device name, characters Windows refuses, an overlong name - and the elevated child really writes its
+# transcript there: the command New-AvbElevatedCommand builds runs (a stand-in Run-Tests.ps1 prints a marker) and the log
+# exists, is readable and holds the marker.  An explicitly given valid -LogFile is used exactly as given.  (Defect seen
+# 2026-12-15 10:07/10:08: the name rule kept ':' and '\', so 'logs\ps1:tests_....log' named an NTFS stream and no
+# transcript was written for either run.)
+$b44 = @()
+try {
+    $t44 = Join-Path $Tmp 'w44'; $logs44 = Join-Path $t44 'logs'; New-Item -ItemType Directory -Path $logs44 -Force | Out-Null
+    $rt44 = Join-Path $t44 'Run-Tests.ps1'
+    Set-Content -LiteralPath $rt44 -Encoding ASCII -Value @'
+param([string]$Configuration, [string]$Suite, [string]$TestExecutable, [string]$TestArgs, [string]$ResultsJson, [string]$PriorResultsDir, [switch]$Full, [switch]$CollectLogs)
+Write-Output ('STAND-IN-RAN [' + $TestExecutable + ']')
+exit 0
+'@
+    $winBad44   = '[\x00-\x1F<>:"/\\|?*]'                       # characters a Windows file name cannot hold
+    $reserved44 = '^(?i)(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$'     # device names, also with any extension
+    # The transcript runs: names that reach the elevated child as a single-quoted literal.  The name checks also cover '"'.
+    $run44  = @('ps1:tests/status-generator/test_generate_readme_status.py', 'ps1:tests/integration/ioctl/Test-ISSUE328-TAS-CaseSelection.ps1 -SelectedCase TC-TAS-001',
+                'ps1:tests\fx\Test-Fx.ps1', 'test_ioctl_tas.exe', 'nul.exe', 'x<y>|?*', ('t' * 300))
+    $i44 = 0
+    foreach ($n in @($run44) + @('q"uote')) {
+        $i44++; $ts44 = '20261215_1200{0:D2}' -f $i44
+        $lf44 = Get-AvbElevatedLogFile    -LogsDir $logs44 -TestName $n -Suite '' -Configuration 'Debug' -Full $false -Timestamp $ts44
+        $dv44 = Get-AvbElevatedDbgViewLog -LogsDir $logs44 -TestName $n -Suite '' -Configuration 'Debug' -Full $false -Timestamp $ts44
+        foreach ($p in $lf44, $dv44) {
+            $short = $n.Substring(0, [Math]::Min(24, $n.Length))
+            if (-not $p.StartsWith($logs44 + '\', [StringComparison]::OrdinalIgnoreCase)) { $b44 += "[$short] '$p' is not in the logs directory"; continue }
+            $leaf = $p.Substring($logs44.Length + 1)
+            if ($leaf -match $winBad44)                       { $b44 += "[$short] '$leaf' holds a character Windows refuses in a file name" }
+            if ($leaf -match '[. ]$')                         { $b44 += "[$short] '$leaf' ends with a dot or a space" }
+            if ((($leaf -split '\.', 2)[0]) -match $reserved44) { $b44 += "[$short] '$leaf' is a reserved device name" }
+            if ($leaf.Length -gt 255)                         { $b44 += "[$short] '$($leaf.Substring(0,20))...' is $($leaf.Length) characters (> 255)" }
+            if ($p.Length -gt 259)                            { $b44 += "[$short] the path is $($p.Length) characters (> 259, MAX_PATH)" }
+            if ($leaf -notmatch [regex]::Escape($ts44))       { $b44 += "[$short] '$leaf' lost the run timestamp" }
+        }
+        if ($run44 -notcontains $n) { continue }
+        $cmd44 = New-AvbElevatedCommand -Configuration 'Debug' -TestName $n -TestArgs '' -TestExecutable '' -Full $false -LogFile $lf44 -Suite '' -ResultsJson '' -RunTestsScript $rt44
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cmd44 2>&1 | Out-Null
+        $code44 = $LASTEXITCODE; $txt44 = $null
+        try { if (Test-Path -LiteralPath $lf44 -PathType Leaf) { $txt44 = Get-Content -LiteralPath $lf44 -Raw } } catch { $txt44 = $null }
+        if ($null -eq $txt44)                          { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] no readable transcript at '$lf44' (child exit $code44)" }
+        elseif ($txt44 -notmatch 'STAND-IN-RAN \[')    { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] the transcript lacks the stand-in's output" }
+        if ($code44 -ne 0)                             { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] child exit $code44, expected 0" }
+    }
+    # An explicitly given valid -LogFile (a folder and a name with spaces) is used exactly as given.
+    $ex44 = Join-Path $t44 'explicit dir\my run.log'; New-Item -ItemType Directory -Path (Split-Path $ex44) -Force | Out-Null
+    $cmdE44 = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'ps1:tests/fx/test_fx.py' -TestArgs '' -TestExecutable '' -Full $false -LogFile $ex44 -Suite '' -ResultsJson '' -RunTestsScript $rt44
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cmdE44 2>&1 | Out-Null
+    if (-not (Test-Path -LiteralPath $ex44 -PathType Leaf) -or ((Get-Content -LiteralPath $ex44 -Raw) -notmatch 'STAND-IN-RAN \[ps1:tests/fx/test_fx\.py\]')) { $b44 += "the explicit -LogFile '$ex44' was not written as given" }
+    # The wrapper derives a name only without -LogFile, and uses these two functions for it.
+    $elev44 = Get-Content -LiteralPath $ElevPath -Raw
+    if ($elev44 -notmatch '(?s)if \(-not \$LogFile -and \(\$TestName -or \$Full -or \$Suite\)\) \{(?:(?!\n\}).)*?\$LogFile = Get-AvbElevatedLogFile ') { $b44 += 'Run-Tests-Elevated.ps1 does not derive the transcript name with Get-AvbElevatedLogFile only when no -LogFile is given' }
+    if ($elev44 -notmatch '\$dbgLog = Get-AvbElevatedDbgViewLog ') { $b44 += 'Run-Tests-Elevated.ps1 does not name the DbgView log with Get-AvbElevatedDbgViewLog' }
+} catch { $b44 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-044-a-generated-log-name-is-a-valid-windows-file-name-and-the-transcript-is-written-there' ($b44.Count -eq 0) ($b44 -join ' | ')
 
 $logMissing = Join-Path $Tmp 'never.log'; $logPresent = Join-Path $Tmp 'present.log'; $logEmpty = Join-Path $Tmp 'empty.log'
 $sleeper = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 30' -PassThru -WindowStyle Hidden
@@ -573,6 +639,103 @@ if ($ci.Exit -eq 0 -or $ci.Records.Count -ne 3 -or @($ci.Records | Where-Object 
     $rcBad += "CI policy: exit $($ci.Exit), records $(@($ci.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','), marks [$($ci.Marks -join ' | ')]"
 }
 tc_check 'TEST-LOCALSUITES-037-a-registry-budget-never-ends-a-local-run-and-no-budget-is-reported' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
+# --- 045 (#486 Increment 4, Q 2026-12-15): a test process that cannot be started is one failed entry, not the end of the run ---
+# The real executor (Invoke-AvbTestRun, as Run-Tests.ps1 loads it) in a fixture tree with its own registry; suite FxStart, in
+# order: an .exe that is no program (CreateProcess refuses it), a PowerShell script, a script with an extension no
+# interpreter is registered for, a Python script while no python.exe is on the PATH of the run, and a real program.
+# Without -FailFast (a): each start failure is one record (verdict INFRA_FAILURE, not executed, no exit code) whose reason,
+# log, testcase line TC-INFRA-START-001 and JUnit failure carry the original error; the console names it; the run goes on -
+# the PowerShell script and the program run and pass - and ends non-zero with the three entries NOT STARTED.  With -FailFast
+# (b): the run stops after the first start failure; nothing later starts.  (Before: the exception of the first start ended
+# the whole run, 2026-12-15.)  A PowerShell start failure is not provoked: powershell.exe is always found (System32); the
+# script kind is covered by the unknown extension, which fails in the same start call.
+$b45 = @()
+try {
+    $fx45 = New-AvbFxTree 'fx45'
+    $exeDir45 = Join-Path $fx45 'build\tools\avb_test\x64\Debug'
+    Set-Content -LiteralPath (Join-Path $exeDir45 'fx_badexe.exe') -Value 'this file is no program' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $fx45 'tests\fx\fx_badext.txt') -Value 'no interpreter is registered for this extension' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $fx45 'tests\fx\fx_nopy.py') -Value 'print("  [PASS] TEST-FX-PY-001: must not run here")' -Encoding ASCII
+    # The original error the operating system gives for that .exe, observed here (localized text: never written out).
+    $psi45 = New-Object System.Diagnostics.ProcessStartInfo (Join-Path $exeDir45 'fx_badexe.exe'); $psi45.UseShellExecute = $false
+    $osErr45 = $null; try { [void][System.Diagnostics.Process]::Start($psi45) } catch { $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }; $osErr45 = $x.Message }
+    if (-not $osErr45) { throw 'the fixture .exe started: no start failure to observe' }
+    $inv45 = { param([string]$Key, [string[]]$A, [object[]]$Suites) [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
+        executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } } }
+    $in45 = { param([int]$O) [ordered]@{ suiteId = 'FxStart'; disposition = 'scheduled'; order = $O } }
+    $exe45 = { param([string]$Id, [string]$Key, [string[]]$A, [int]$O) [ordered]@{ id = $Id; kind = 'executable'; artifact = [ordered]@{ id = $Id; fileName = "$Id.exe"; buildTargetId = $Id; classification = $null }
+        build = [ordered]@{ targets = @([ordered]@{ id = $Id; properties = [ordered]@{ Name = $Id; Type = 'cl'; Source = "tests/fx/$Id.c"; Output = "$Id.exe"; Includes = ''; Description = 'TEST-LOCALSUITES-045 fixture' } }) }
+        invocations = @((& $inv45 $Key $A @((& $in45 $O)))) } }
+    $scr45 = { param([string]$Path, [string[]]$A, [int]$O) [ordered]@{ id = $Path; kind = 'script'; script = $Path; invocations = @((& $inv45 "ps1:$Path" $A @((& $in45 $O)))) } }
+    $reg45 = [ordered]@{ schemaVersion = 1
+        suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'Integration'; defaultTimeoutSeconds = 120 }, [ordered]@{ id = 'HardwareUnit'; defaultTimeoutSeconds = 300 },
+                   [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxStart'; defaultTimeoutSeconds = 60 })
+        programs = @((& $exe45 'fx_badexe' 'fx_badexe' @() 1), (& $scr45 'tests/fx/fx_args.ps1' @('-Label', 'two words') 2), (& $scr45 'tests/fx/fx_badext.txt' @() 3),
+                     (& $scr45 'tests/fx/fx_nopy.py' @() 4), (& $exe45 'fx_argv' 'fx_argv --variant a' @('--variant', 'a') 5)) }
+    [System.IO.File]::WriteAllText((Join-Path $fx45 'tests\Registry.json'), (ConvertTo-Json -InputObject $reg45 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    @('param([string]$Results, [string]$Logs, [switch]$FailFast)',
+      'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
+      '$ErrorActionPreference = ''Stop''',
+      '# No python.exe on the PATH of this run (every other entry stays): the Python start failure.',
+      '$env:PATH = (@($env:PATH -split '';'') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ ''python.exe'')) }) -join '';''',
+      'if (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue) { Write-Host ''[FIXTURE] python.exe still on the PATH''; exit 96 }',
+      '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
+      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast',
+      '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 045'' }',
+      '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
+      'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx45 'run-executor45.ps1') -Encoding UTF8
+    $run45 = {
+        param([string]$Tag, [bool]$Ff)
+        $logs = Join-Path $fx45 "logs\$Tag"; $res = Join-Path $fx45 "results-$Tag.json"; $ord = Join-Path $fx45 'tests\fx\order.log'
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null; Remove-Item -LiteralPath $ord -ErrorAction SilentlyContinue
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', (Join-Path $fx45 'run-executor45.ps1'), '-Results', $res, '-Logs', $logs)
+        if ($Ff) { $a += '-FailFast' }
+        $ErrorActionPreference = 'Continue'   # the child's stderr (an error it reports) is recorded, never thrown here
+        $out = & powershell.exe @a 2>&1 | Out-String
+        $ec = $LASTEXITCODE
+        $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
+        $junit = @(Get-ChildItem -LiteralPath $logs -Filter 'junit-FxStart-Debug-*.xml' -ErrorAction SilentlyContinue)
+        return @{ Exit = $ec; Out = $out; Doc = $doc; Recs = @(if ($doc) { @($doc.records) | Where-Object { -not $_.check } }); Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
+                  Junit = $(if ($junit.Count -eq 1) { Get-Content -LiteralPath $junit[0].FullName -Raw } else { '' }) }
+    }
+    # The original error per start failure: the OS text for the .exe, the executor's own refusal for the other two.
+    $want45 = [ordered]@{ 'fx_badexe' = $osErr45; 'ps1:tests/fx/fx_badext.txt' = 'no interpreter for the script'; 'ps1:tests/fx/fx_nopy.py' = 'no python.exe on PATH' }
+    # (a) without -FailFast
+    $a45 = & $run45 'a' $false
+    if ($a45.Exit -eq 0 -or $a45.Exit -ge 96) { $b45 += "(a) exit $($a45.Exit), expected a failing run (not 0, not a fixture/runner abort 96/97): $((($a45.Out -split "`n") | Select-Object -Last 6) -join ' | ')" }
+    $keys45 = @($a45.Recs | ForEach-Object { $_.entry })
+    $wantKeys45 = @('fx_badexe', 'ps1:tests/fx/fx_args.ps1', 'ps1:tests/fx/fx_badext.txt', 'ps1:tests/fx/fx_nopy.py', 'fx_argv --variant a')
+    if (($keys45 -join ' / ') -cne ($wantKeys45 -join ' / ')) { $b45 += "(a) records [$($keys45 -join ' / ')], expected [$($wantKeys45 -join ' / ')]" }
+    foreach ($k in $want45.Keys) {
+        $r = @($a45.Recs | Where-Object { $_.entry -ceq $k })
+        if ($r.Count -ne 1) { continue }
+        $r = $r[0]; $frag = $want45[$k]
+        if ($r.verdict -cne 'INFRA_FAILURE' -or $r.executed -or $null -ne $r.exitCode) { $b45 += "(a) $k : verdict $($r.verdict), executed $($r.executed), exit $($r.exitCode) - expected INFRA_FAILURE, not executed, no exit code" }
+        if ([string]$r.reason -notlike "*TC-INFRA-START-001*" -or ([string]$r.reason).IndexOf($frag) -lt 0) { $b45 += "(a) $k : reason '$($r.reason)' lacks TC-INFRA-START-001 or the original error '$frag'" }
+        if (@($r.testcases | Where-Object { $_.id -ceq 'TC-INFRA-START-001' -and $_.verdict -ceq 'INFRA_FAILURE' }).Count -ne 1) { $b45 += "(a) $k : no testcase TC-INFRA-START-001 INFRA_FAILURE in the record" }
+        if (-not $r.logPath -or -not (Test-Path -LiteralPath $r.logPath) -or (Get-Content -LiteralPath $r.logPath -Raw).IndexOf($frag) -lt 0) { $b45 += "(a) $k : the record's log '$($r.logPath)' does not hold the original error" }
+        if ($a45.Out.IndexOf($frag) -lt 0) { $b45 += "(a) $k : the console does not show the original error '$frag'" }
+    }
+    foreach ($k in 'ps1:tests/fx/fx_args.ps1', 'fx_argv --variant a') {
+        $r = @($a45.Recs | Where-Object { $_.entry -ceq $k })
+        if ($r.Count -ne 1 -or $r[0].verdict -cne 'PASSED' -or -not $r[0].executed -or $r[0].exitCode -ne 0) { $b45 += "(a) $k after a start failure: $(if ($r.Count -eq 1) { "verdict $($r[0].verdict), executed $($r[0].executed), exit $($r[0].exitCode)" } else { 'no record' }) - expected PASSED, executed, exit 0" }
+    }
+    if (($a45.Order -join ' / ') -cne 'SCRIPT [-Label]|[two words] / EXE [--variant]|[a]') { $b45 += "(a) started [$($a45.Order -join ' / ')], expected the script and the program after the start failures" }
+    if ($a45.Out -notmatch 'NOT STARTED: 3\b') { $b45 += '(a) the summary does not count the three entries NOT STARTED' }
+    $xfail45 = 0
+    if ($a45.Junit) {
+        [xml]$xj = $a45.Junit
+        foreach ($frag in $want45.Values) { if (@($xj.SelectNodes('//testcase[failure]') | Where-Object { $_.OuterXml -like '*TC-INFRA-START-001*' -and $_.OuterXml.IndexOf([System.Security.SecurityElement]::Escape($frag)) -ge 0 }).Count -ge 1) { $xfail45++ } }
+    }
+    if ($xfail45 -ne 3) { $b45 += "(a) JUnit: $xfail45 of 3 start failures are a <failure> carrying TC-INFRA-START-001 and the original error$(if (-not $a45.Junit) { ' (no JUnit file)' })" }
+    # (b) with -FailFast
+    $b45r = & $run45 'b' $true
+    $keysB = @($b45r.Recs | ForEach-Object { $_.entry })
+    if ($b45r.Exit -eq 0 -or $b45r.Exit -ge 96 -or ($keysB -join ' / ') -cne 'fx_badexe' -or $b45r.Order.Count -ne 0 -or $b45r.Out -notmatch '-FailFast: stopping') {
+        $b45 += "(b) -FailFast: exit $($b45r.Exit), records [$($keysB -join ' / ')], started [$($b45r.Order -join ' / ')], FailFast note $($b45r.Out -match '-FailFast: stopping') - expected a failing run that stops after fx_badexe"
+    }
+} catch { $b45 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-045-a-test-process-that-cannot-start-is-one-failed-entry-and-the-run-goes-on' ($b45.Count -eq 0) ($b45 -join ' ### ')
 # --- 042 (#486, Q 2026-12-10): the acceptance call reaches the registered variant and starts it with its argument vector ---
 # Operator call: .\tools\test\Run-Tests-Elevated.ps1 -TestName test_local_suites.ps1 -TestArgs '-Acceptance' -CaptureDbgView
 # tests/Registry.json registers 'ps1:tests/unit/ci/test_local_suites.ps1 -Acceptance' (arguments [-Acceptance]) without a
@@ -1067,7 +1230,7 @@ foreach ($c in @(@('test_x', $cmdA), @('Test-DebugLevelVerbosity.ps1', $cmdB))) 
 if ($cmdC -match 'AVB_DBGVIEW_LOG') { $b39 += "without a capture the child command names AVB_DBGVIEW_LOG: $cmdC" }
 # STATIC: the wrapper passes the path of its own capture, computed before the command, only when -CaptureDbgView is set
 $elT39 = [System.IO.File]::ReadAllText($ElevPath)
-$iLog = $elT39.IndexOf('$dbgLog = Join-Path $logsDir'); $iCmd = $elT39.IndexOf('$command = New-AvbElevatedCommand')
+$iLog = $elT39.IndexOf('$dbgLog = Get-AvbElevatedDbgViewLog '); $iCmd = $elT39.IndexOf('$command = New-AvbElevatedCommand')   # the name itself: TEST-LOCALSUITES-044
 if ($iLog -lt 0 -or $iCmd -lt 0 -or $iLog -gt $iCmd) { $b39 += 'the capture log path is not determined before the child command is built' }
 if ($elT39 -notmatch 'New-AvbElevatedCommand[^\r\n]*(\r?\n[^\r\n]*)?-DbgViewLog \$\(if \(\$CaptureDbgView\) \{ \$dbgLog \} else \{ '''' \}\)') { $b39 += 'the wrapper does not pass its capture log (only with -CaptureDbgView) to New-AvbElevatedCommand' }
 if ($elT39 -notmatch 'Stop-DbgViewCapture\.ps1') { $b39 += 'the wrapper no longer stops its own capture' }

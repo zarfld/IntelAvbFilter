@@ -239,6 +239,10 @@ tc_check 'TEST-NATIVE-EXIT-019-build-driver-test-build-failure-exits-nonzero' ($
 # per-item timeout with verified termination (or the caller's OnTimeout disposition), bounded EOF waits.  Real child
 # processes (powershell.exe once, cmd.exe/ping otherwise, for the 60 s Unit budget); nothing is installed.
 # 028 (#486): -TimeoutSeconds [double]::PositiveInfinity, the local executor's value, sets no time limit at all.
+# 029-030 (#486 Increment 4, Q 2026-12-15: Python tests run in the shared executor): a registered script starts with the
+# interpreter of its file extension - .ps1 through powershell.exe -File, .py through the python.exe on PATH (-B: no
+# bytecode cache in the checkout; -X utf8 with UTF-8 decoding: any output text, never an encoding failure on a redirected
+# console) with the same argument boundaries, exit code and stdout/stderr capture; any other extension refuses to start.
 # ---------------------------------------------------------------------------------------------------------
 $tpIds = '020-script-runs-through-powershell-file-with-argument-boundaries-stderr-after-stdout',
          '021-target-did-is-never-inherited-and-set-only-when-named',
@@ -248,7 +252,9 @@ $tpIds = '020-script-runs-through-powershell-file-with-argument-boundaries-stder
          '025-child-holding-the-pipe-after-exit-keeps-output-and-notes-the-missing-eof',
          '026-default-eof-waits-are-the-runner-values-30000-5000-and-3000-1000',
          '027-run-tests-ci-starts-tests-only-through-the-shared-library',
-         '028-unbounded-wait-runs-the-test-to-its-own-end'
+         '028-unbounded-wait-runs-the-test-to-its-own-end',
+         '029-python-script-runs-through-python-with-argument-boundaries-exit-code-and-utf8-output',
+         '030-script-without-a-known-interpreter-refuses-to-start'
 if (-not (Get-Command -Name 'Invoke-AvbTestProcess' -CommandType Function -ErrorAction SilentlyContinue)) {
     foreach ($id in $tpIds) { tc_fail "TEST-NATIVE-EXIT-$id" 'Invoke-AvbTestProcess missing in tools/lib/NativeExit.ps1' }
 } else {
@@ -336,6 +342,25 @@ exit 7
     tc_check "TEST-NATIVE-EXIT-$($tpIds[8])" (-not $t6.TimedOut -and $null -eq $t6.Termination -and $t6.ExitCode -eq 5 -and $t6.ProcessExit -eq 5 -and
         $t6.Output -match 'TP-UNBOUNDED-END' -and $t6.OutEof -and $t6.DurationSeconds -ge 2.5) `
         ("to=$($t6.TimedOut) exit=$($t6.ExitCode) dur=$($t6.DurationSeconds) out=$($t6.Output -replace '\s+', ' ')")
+
+    $pyScript = Join-Path $Tmp 'tp args.py'
+    [System.IO.File]::WriteAllText($pyScript, "import sys`nprint('TP-PY ARGS=' + '|'.join(sys.argv[1:]) + ' TEXT=' + '\u2705')`nsys.stderr.write('TP-PY-STDERR line\n')`nsys.exit(7)`n")
+    $pyStarts = [System.Collections.Generic.List[object]]::new()
+    $t7 = $null; $t7Err = ''
+    try { $t7 = Invoke-AvbTestProcess -Path $pyScript -Script -ArgumentText '"x y" z' -TimeoutSeconds 60 -OnStarted { param($p) $pyStarts.Add(@{ File = $p.StartInfo.FileName; Args = $p.StartInfo.Arguments }) } }
+    catch { $t7Err = $_.Exception.Message }
+    $pyExe = @(Get-Command -Name 'python.exe' -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
+    tc_check "TEST-NATIVE-EXIT-$($tpIds[9])" ($null -ne $t7 -and $t7.ExitCode -eq 7 -and $t7.ProcessExit -eq 7 -and -not $t7.TimedOut -and
+        $t7.Output -match 'TP-PY ARGS=x y\|z TEXT=' -and $t7.Output.Contains([string][char]0x2705) -and $t7.Output -match 'TP-PY-STDERR line' -and
+        $pyStarts.Count -eq 1 -and $null -ne $pyExe -and $pyStarts[0].File -eq $pyExe.Source -and
+        $pyStarts[0].Args -ceq ('-B -X utf8 "{0}" "x y" z' -f $pyScript)) `
+        ("error=[$t7Err] python=[$(if ($pyExe) { $pyExe.Source })] start=[$(if ($pyStarts.Count) { "$($pyStarts[0].File) $($pyStarts[0].Args)" })] exit=$(if ($t7) { $t7.ExitCode }) out=$(if ($t7) { $t7.Output -replace '\s+', ' ' })")
+
+    $txtScript = Join-Path $Tmp 'tp.txt'; [System.IO.File]::WriteAllText($txtScript, "exit 0`n")
+    $t8 = $null; $t8Err = ''; $t8Starts = [System.Collections.Generic.List[int]]::new()
+    try { $t8 = Invoke-AvbTestProcess -Path $txtScript -Script -TimeoutSeconds 60 -OnStarted { param($p) $t8Starts.Add($p.Id) } } catch { $t8Err = $_.Exception.Message }
+    tc_check "TEST-NATIVE-EXIT-$($tpIds[10])" ($null -eq $t8 -and $t8Starts.Count -eq 0 -and $t8Err -match 'no interpreter' -and $t8Err -match '\.txt') `
+        ("started=$($t8Starts.Count) error=[$t8Err] result=$(if ($t8) { "exit $($t8.ExitCode)" })")
 }
 
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
