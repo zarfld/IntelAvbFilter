@@ -2634,6 +2634,7 @@ if ($null -eq $tmoAst) { throw 'Get-AvbTestTimeoutSeconds not found in tools/lib
 function ConvertTo-AvbParamSeconds([long]$Value, [string]$Unit) { if ($Unit -ceq 'ms') { return $Value / 1000.0 }; if ($Unit -ceq 's') { return [double]$Value }; return $null }
 $script:TpClosureCache = @{}
 function Get-AvbTestParameterFindings($R, $Files) {
+    $script:TpReserveShortfalls = New-Object 'System.Collections.Generic.List[string]'   # this call's separate report (see below)
     $out = New-Object System.Collections.Generic.List[string]
     if (-not (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue)) { $out.Add('the shared reader (tools/lib/AvbTestRegistry.ps1) has no Get-AvbTestParameterHeader'); return $out.ToArray() }
     foreach ($fn in 'Get-AvbTestProgramClosure', 'Get-AvbTestSourceClosure', 'Get-AvbTestDerivedBudget') { if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) { $out.Add("the shared reader (tools/lib/AvbTestRegistry.ps1) has no $fn") } }
@@ -2680,7 +2681,11 @@ function Get-AvbTestParameterFindings($R, $Files) {
                     catch { $out.Add("invocation '$rk' (suite $sid): no derived budget: $($_.Exception.Message)"); break }
                     if ($null -eq $d.DerivedSeconds) { break }
                     $have = Get-AvbTestTimeoutSeconds -Entry $rk -SuiteSeconds $suiteS -AdapterCount $n
-                    if ($d.DerivedSeconds -gt $have) { $out.Add("invocation '$rk' (suite $sid): the test parameters of $($d.Sources -join ', ') need $($d.NeedSeconds) s for $n adapter(s) at their supported worst case, $($d.DerivedSeconds) s with the $($d.ReservePercent) % reserve of $($d.ReserveOrigin); its budget is $have s"); break }
+                    # the reserve is no acceptance limit (#486 Increment 8, Q 2026-12-15): a need above the authorized budget is
+                    # a finding; a derived budget above it while the need fits is a reserve shortfall, reported separately
+                    $txt = "invocation '$rk' (suite $sid): the test parameters of $($d.Sources -join ', ') need $($d.NeedSeconds) s for $n adapter(s) at their supported worst case, $($d.DerivedSeconds) s with the $($d.ReservePercent) % reserve of $($d.ReserveOrigin); its budget is $have s"
+                    if ($d.NeedSeconds -gt $have) { $out.Add($txt); break }
+                    if ($d.DerivedSeconds -gt $have) { $script:TpReserveShortfalls.Add($txt); break }
                 }
             }
         }
@@ -2689,6 +2694,11 @@ function Get-AvbTestParameterFindings($R, $Files) {
 }
 $tpMain = @(Get-AvbTestParameterFindings $R $script:CheckoutFiles)   # @(): an empty result is no $null (Write-Check, StrictMode)
 Write-Check 'test-parameters' $tpMain
+# reserve shortfalls of the real tree: reported, no verdict (#486 Increment 8, Q 2026-12-15: "Bestehende Budgets erhalten,
+# technisch nachweisbare Unterdeckungen separat ausweisen")
+$tpShortMain = @($script:TpReserveShortfalls)
+Write-Host "  RESERVE-SHORTFALL count $($tpShortMain.Count) (derived budget with the suite reserve above the authorized budget, need within it)"
+foreach ($x in $tpShortMain) { Write-Host "  RESERVE-SHORTFALL $x" }
 # Synthetic: fx_app (tests/fx/app.c) scheduled in suite FxSuite (60 s, budgetReservePercent 0 unless given), a
 # program-source record of app.c with the operator input env:ZZ_N and the given test parameters; app.c #includes
 # app_params.h and uses the given macros.
@@ -2721,8 +2731,12 @@ $tpx = @(
     @{ Name = 'budget-alternatives-take-the-longer'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 55000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; group = 'stim' } }), (& $tpP 'WQ' 10000 'ms' @{ override = 'env:ZZ_N'; budget = [pscustomobject]@{ scope = 'run'; group = 'stim' } })) "$useAll + AVB_PARAM_WQ") },
     @{ Name = 'budget-scales-per-adapter'; Named = 'need 70 s for 2 adapter(s)'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 35000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) },
     @{ Name = 'budget-per-adapter-fits'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 25000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) },
-    # the suite's reserve (#486 Increment 7, Q 2026-12-15: 30 %): 50 s need + 30 % = 65 s > 60 s; 46 s + 30 % = 59.8 s -> 60 s fits
-    @{ Name = 'budget-reserve-exceeds'; Named = 'need 50 s for 1 adapter(s) at their supported worst case, 65 s with the 30 % reserve'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 50000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
+    # the suite's reserve (#486 Increment 7, Q 2026-12-15: 30 %): 50 s need + 30 % = 65 s > 60 s; 46 s + 30 % = 59.8 s -> 60 s fits.
+    # The reserve is no acceptance limit (#486 Increment 8, Q 2026-12-15: "Die 30-%-Reserve ist keine autorisierte
+    # Abnahmegrenze"): only a need above the authorized budget is a finding; a derived budget above it is a reserve
+    # shortfall, reported separately.  61 s need > 60 s is a finding with or without the reserve.
+    @{ Name = 'budget-reserve-shortfall-reported'; Named = $null; Shortfall = 'need 50 s for 1 adapter(s) at their supported worst case, 65 s with the 30 % reserve'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 50000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
+    @{ Name = 'budget-need-exceeds-with-reserve'; Named = 'need 61 s for 1 adapter(s)'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 61000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
     @{ Name = 'budget-reserve-fits-rounded-up'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 46000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
     # a shared header's test parameters count for every program that #includes it (#486 Increment 8)
     @{ Name = 'header-parameters-count'; Named = 'tests/fx/fx_cases.h need 70 s for 1 adapter(s)'; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 70000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) -HeaderUse 'AVB_PARAM_HW') },
@@ -2734,6 +2748,10 @@ foreach ($x in $tpx) {
     $got = @(Get-AvbTestParameterFindings $x.Fx.R $x.Fx.F)
     if ($null -eq $x.Named) { if ($got.Count) { $tpBad += "$($x.Name): expected no finding, got: $($got -join ' | ')" } }
     elseif (@($got | Where-Object { $_.Contains($x.Named) }).Count -ne 1 -or $got.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one finding naming '$($x.Named)', got: [$($got -join ' | ')]" }
+    $sfVar = Get-Variable -Scope Script -Name TpReserveShortfalls -ErrorAction SilentlyContinue   # the separate report of the same call (none expected unless the fixture names one)
+    if ($null -eq $sfVar) { $tpBad += "$($x.Name): the checker keeps no reserve-shortfall report"; $sfGot = @() } else { $sfGot = @($sfVar.Value) }
+    if (-not $x.Contains('Shortfall')) { if ($sfGot.Count) { $tpBad += "$($x.Name): expected no reserve shortfall, got: $($sfGot -join ' | ')" } }
+    elseif (@($sfGot | Where-Object { $_.Contains($x.Shortfall) }).Count -ne 1 -or $sfGot.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one reserve shortfall naming '$($x.Shortfall)', got: [$($sfGot -join ' | ')]" }
     Write-Host ("  test-parameter fixture {0}: {1}" -f $x.Name, $(if ($got.Count) { $got[0] } else { 'no finding' }))
 }
 # The shared calculation itself (#486 AC-17: "Independent algorithm verification SHALL use controlled synthetic inputs and
