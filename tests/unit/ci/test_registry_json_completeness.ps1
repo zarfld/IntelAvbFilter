@@ -3041,20 +3041,33 @@ Write-Check 'registry-editor' $edBad
 # line come from the fixture text, not from the detector.  Programs: fx_hc (HardwareUnit, with an authored per-adapter
 # budget), fx_man (HardwareManualExecution), fx_off (Unit only, out of scope), fx_ps (PowerShell, HardwareIntegration),
 # fx_py (Python, HardwareUnit).  Not findings: a registry-owned AVB_PARAM_ value, INFINITE, a zero wait, an array dimension,
-# a literal loop without a wait, the polling period inside a time-bounded loop, text in a string or a comment, a variable
+# a literal loop that does no test work (it only assigns, prints or copies), text in a string or a comment, a variable
 # derived from a tick source in another function (ns), a threshold if that does not leave its loop (lat > 1500), a comparison
-# with a variable the loop does not count (status < 3), a loop that only reads a tick source (it measures, it does not wait).
+# with a variable the loop does not count (status < 3), a loop that only reads a tick source (it measures, it does not wait),
+# the condition of a conditional stimulus (KIND_HOLD), a member that carries no duration or count (sequence_id), a comparison
+# with a stimulus member (an oracle reads it, it does not configure it).
 #
 # Detector Get-AvbHardcodedParameterFindings: in scope are the code files of every program with a membership in a hardware
 # suite ($script:HardwareSuiteIds; a script program's own file included).  A finding is a constant value - a literal, or the
 # definition of a #define, a const or an initialized scalar it resolves to - that a test uses as
-#   wait        the duration of a wait call (Win32 wait functions; Start-Sleep, WaitForExit/WaitOne/Wait; time.sleep),
-#               except the polling period inside a loop bounded by a tick comparison (that loop's bound is the parameter);
+#   wait        the duration of a wait call (Win32 wait functions, EvtNext; Start-Sleep, WaitForExit/WaitOne/Wait, a waiting
+#               script block & $X.Sleep / & $Wait; time.sleep);
+#   poll        the same inside a loop bounded by a tick comparison: the polling period (G0c; that loop's bound is a deadline);
 #   deadline    a bound added to or compared with a tick source (GetTickCount, GetTickCount64, timeGetTime, a function that
 #               returns one, a variable derived from one or from QueryPerformanceCounter; Get-Date, Stopwatch elapsed);
 #   wait-count  the constant bound of a count loop that waits (a wait call, a tick comparison or a waiting function in it);
-#   helper      the argument of a function parameter that the function uses in one of these roles (transitively);
-#   iterations  a named constant bounding a count loop without a wait, never used inside [ ] (an array dimension).
+#   stimulus    a value written to a request member that carries a duration or a count (..._ms, ..._100ns, a timeout, lifetime,
+#               interval or period, iterations/samples/repeats/rounds/retries): only the value branches of a conditional and
+#               the additive terms without a member access count (expiry = now + LIFE_S * 10^7: LIFE_S);
+#   helper      the argument of a function parameter that the function uses in one of these roles (transitively, also through
+#               its local variables: left = left_of(t0, ms); WaitForSingleObject(e, left) makes ms a wait parameter);
+#   iterations  a named constant bounding a count loop without a wait, never used inside [ ] (an array dimension); a literal
+#               bound of a count loop that calls a function other than output, memory, string or math functions; a named
+#               start value of a count loop (the samples or tries it skips).
+# Values reach a use through local variables: a local initialized from one named constant is a copy, reported at that
+# constant; a local computed from other values is followed into its initializer (two levels).  PowerShell copies ($b = $a)
+# carry the values of $a.  Known limit: a literal loop that only reads samples another loop produced (averaging sub_ns[0..9])
+# is no finding; the value is found at the producing loop, and its consumers are coupled uses migrated with it.
 # The value is reported at its definition (a named constant) or at its use (a literal).  Registry-owned values (an
 # expression naming an AVB_PARAM_ macro of a generated header) are no findings, nor are 0 and 0xFFFFFFFF (INFINITE), a
 # literal next to a named value (a unit factor), or an unresolved name.  Each finding names the programs and the authored
@@ -3063,11 +3076,19 @@ Write-Check 'registry-editor' $edBad
 # ---------------------------------------------------------------------------------------------------------------------
 $script:HcWaitArg = @{ Sleep = 0; SleepEx = 0; WaitForSingleObject = 1; WaitForSingleObjectEx = 1; WaitForMultipleObjects = 3; WaitForMultipleObjectsEx = 3
                        MsgWaitForMultipleObjects = 3; MsgWaitForMultipleObjectsEx = 2; SignalObjectAndWait = 2; GetOverlappedResultEx = 3
-                       SleepConditionVariableCS = 2; SleepConditionVariableSRW = 2; WaitOnAddress = 3 }
+                       SleepConditionVariableCS = 2; SleepConditionVariableSRW = 2; WaitOnAddress = 3; EvtNext = 3 }
 $script:HcWaitRx = [regex]('\b(' + (@($script:HcWaitArg.Keys) -join '|') + ')\s*\(')
 $script:HcTickRx = [regex]'\b(?:GetTickCount64|GetTickCount|timeGetTime)\s*\('
 $script:HcCKeywords = @('if', 'for', 'while', 'switch', 'return', 'sizeof', 'do', 'else', 'case', 'catch', 'defined', '__declspec', '__attribute__')
 $script:HcScalarRx = '(?:(?:unsigned|signed)\s+)?(?:long\s+long|long|int|short|char|DWORD|DWORD64|ULONG|ULONG64|ULONGLONG|LONG|LONGLONG|UINT|UINT16|UINT32|UINT64|INT|INT32|INT64|uint16_t|uint32_t|uint64_t|int32_t|int64_t|size_t|double|float|BOOL)'
+# a member that carries a duration or a count into a request (G0c): ..._ms/_us/_ns/_s/_sec/_100ns, ...Ms, a timeout, lifetime,
+# interval or period, an iteration, sample, repeat, round or retry count
+$script:HcStimRx = [regex]'^(?:\w*_(?:ms|us|ns|s|sec|secs|seconds|100ns)|\w*[a-z0-9](?:Ms|Us|Ns|Sec|Secs|Seconds)|\w*(?i:timeout|lifetime|interval|period)\w*|(?i:iterations?|samples?|repeats?|rounds?|retries))$'
+$script:HcCountMemberRx = [regex]'^(?i:iterations?|samples?|repeats?|rounds?|retries)$'
+# calls that do no test work: a literal loop that only calls these walks a buffer or prints, it does not repeat the test
+$script:HcPlainCalls = @('printf', 'fprintf', 'sprintf', 'sprintf_s', 'snprintf', '_snprintf', '_snprintf_s', 'swprintf', 'swprintf_s', 'wprintf', 'puts', 'putchar', 'fputs', 'fflush'
+                         'memset', 'memcpy', 'memmove', 'memcmp', 'strlen', 'strcmp', 'strncmp', 'strcpy', 'strncpy', 'strcat', 'strcpy_s', 'strcat_s', 'strncpy_s'
+                         'ZeroMemory', 'CopyMemory', 'RtlZeroMemory', 'RtlCopyMemory', 'abs', 'labs', 'llabs', 'fabs', 'sqrt', 'pow', 'min', 'max')
 $script:HcCCache = @{}
 $script:HcFnTailRx = [regex]'\G\s*(?:(?:const|noexcept|override)\b\s*)*\{'   # after a parameter list: a function body follows
 $script:HcFnPrevRx = [regex]'[=,(.>]\s*$'                                       # ... unless the name is an operand or a call argument
@@ -3118,15 +3139,15 @@ function Get-AvbHcCFile([string]$Path, [string]$Text) {
     $loops = New-Object System.Collections.Generic.List[object]
     foreach ($m in [regex]::Matches($s, '\b(for|while)\s*\(')) {
         $open = $m.Index + $m.Length - 1; if (-not $par.ContainsKey($open)) { continue }; $sp = @{ End = $par[$open] + 1 }
-        $inner = $s.Substring($open + 1, $sp.End - 2 - $open); $cond = $inner; $cabs = $open + 1
-        if ($m.Groups[1].Value -ceq 'for') { $parts = $inner.Split(';'); if ($parts.Count -ge 2) { $cond = $parts[1]; $cabs = $open + 2 + $parts[0].Length } else { $cond = '' } }
+        $inner = $s.Substring($open + 1, $sp.End - 2 - $open); $cond = $inner; $cabs = $open + 1; $init = ''
+        if ($m.Groups[1].Value -ceq 'for') { $parts = $inner.Split(';'); if ($parts.Count -ge 2) { $cond = $parts[1]; $cabs = $open + 2 + $parts[0].Length; $init = $parts[0] } else { $cond = '' } }
         $j = & $nextNonWs $sp.End; $bs = -1; $be = -1
         if ($j -lt $s.Length -and $s[$j] -eq [char]'{' -and $pair.ContainsKey($j)) { $bs = $j; $be = $pair[$j] }
         elseif ($j -lt $s.Length -and $s[$j] -eq [char]';') {
             $k = & $prevNonWs ($m.Index - 1)
             if ($k -ge 0 -and $s[$k] -eq [char]'}' -and $pair.ContainsKey(-1 - $k)) { $o = $pair[-1 - $k]; $d = & $prevNonWs ($o - 1); if ($d -ge 1 -and $s.Substring($d - 1, 2) -ceq 'do') { $bs = $o; $be = $k } }
         } else { $e = $s.IndexOf(';', $j); if ($e -gt 0) { $bs = $j; $be = $e } }
-        $loops.Add(@{ Index = $m.Index; Cond = $cond; CondAbs = $cabs; Start = $(if ($bs -ge 0) { [Math]::Min($bs, $m.Index) } else { $m.Index }); End = $(if ($be -ge 0) { $be } else { $sp.End }); Tick = $false })
+        $loops.Add(@{ Index = $m.Index; Cond = $cond; CondAbs = $cabs; Init = $init; InitAbs = $open + 1; Start = $(if ($bs -ge 0) { [Math]::Min($bs, $m.Index) } else { $m.Index }); End = $(if ($be -ge 0) { $be } else { $sp.End }); Tick = $false })
     }
     $byStart = @($loops | Sort-Object { $_.Start }, { - $_.End }); $lstarts = [int[]]@($byStart | ForEach-Object { $_.Start })
     $enclosing = { param([int]$Index) $k = [Array]::BinarySearch($lstarts, $Index); if ($k -lt 0) { $k = (-bnot $k) - 1 }
@@ -3142,11 +3163,19 @@ function Get-AvbHcCFile([string]$Path, [string]$Text) {
     $waits = New-Object System.Collections.Generic.List[object]
     foreach ($m in $script:HcWaitRx.Matches($s)) { $sp = Split-AvbCCall $s ($m.Index + $m.Length - 1); $ai = $script:HcWaitArg[$m.Groups[1].Value]
         if ($sp -and $sp.Args.Count -gt $ai) { $waits.Add(@{ Index = $m.Index; Arg = $sp.Args[$ai]; Loops = (& $enclosing $m.Index) }) } }
+    # assignments to a member that carries a duration or a count (G0c): the value up to ';', or ',' / '}' of an initializer
+    $members = New-Object System.Collections.Generic.List[object]
+    foreach ($m in [regex]::Matches($s, '(?:\.|->)\s*([A-Za-z_]\w*)\s*=(?!=)')) {
+        if (-not $script:HcStimRx.IsMatch($m.Groups[1].Value)) { continue }
+        $j = $m.Index + $m.Length; $k = $j; $d = 0
+        while ($k -lt $s.Length) { $ch = $s[$k]; if ($ch -eq [char]'(' -or $ch -eq [char]'[') { $d++ } elseif ($ch -eq [char]')' -or $ch -eq [char]']') { if ($d -eq 0) { break }; $d-- } elseif ($d -eq 0 -and ($ch -eq [char]';' -or $ch -eq [char]',' -or $ch -eq [char]'}' -or $ch -eq [char]'{')) { break }; $k++ }
+        if ($k -gt $j) { $members.Add(@{ Name = $m.Groups[1].Value; Index = $m.Index; Rhs = $s.Substring($j, $k - $j) }) }
+    }
     $defs = New-Object System.Collections.Generic.List[object]
     foreach ($m in [regex]::Matches($s, '(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([^\r\n]+?)[ \t]*\r?$')) { $defs.Add(@{ Name = $m.Groups[1].Value; Expr = $m.Groups[2].Value; Index = $m.Index }) }
     foreach ($m in [regex]::Matches($s, "(?<![\w.>])(?:(?:static|const|volatile|constexpr)\s+)*$($script:HcScalarRx)\s+(?:const\s+)?([A-Za-z_]\w*)\s*=\s*([^;,{}]+?)\s*[;,]")) { $defs.Add(@{ Name = $m.Groups[1].Value; Expr = $m.Groups[2].Value; Index = $m.Groups[1].Index }) }
     $c = @{ Text = $Text; S = $s; LineStarts = $ls.ToArray(); Funcs = $funcs; FuncStarts = [int[]]@($funcs | ForEach-Object { $_.Start }); Calls = $calls; CallIdx = [int[]]@($calls | ForEach-Object { $_.Index })
-            Loops = $loops; Ifs = $ifs; Waits = $waits; WaitIdx = [int[]]@($waits | ForEach-Object { $_.Index }); Defs = $defs
+            Loops = $loops; Ifs = $ifs; Waits = $waits; WaitIdx = [int[]]@($waits | ForEach-Object { $_.Index }); Defs = $defs; Members = $members
             TickCalls = [int[]]@($script:HcTickRx.Matches($s) | ForEach-Object { $_.Index })
             Qpc = @([regex]::Matches($s, '\bQueryPerformanceCounter\s*\(\s*&\s*(\w+)') | ForEach-Object { @{ Name = $_.Groups[1].Value; Index = $_.Index } })
             Assign = @([regex]::Matches($s, '\b([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)\s*([^;]+);') | ForEach-Object { @{ Name = $_.Groups[1].Value; Index = $_.Index; Rhs = $_.Groups[2].Value } })
@@ -3215,19 +3244,36 @@ function Get-AvbHcClosureFindings($CFiles) {
         if ($null -eq $Loop -or $T -notmatch '^[\s(!]*(?:\+\+|--)?\s*([A-Za-z_]\w*)\s*(?:\+\+|--)?[\s)]*$') { return $null }
         $n = [regex]::Escape($Matches[1]); $body = $A.S.Substring($Loop.Start, $Loop.End - $Loop.Start + 1)
         if ($body -cmatch "(?:\+\+|--)\s*$n\b|\b$n\s*(?:\+\+|--|[+-]=)") { return $Matches[0] }; return $null }
-    # constant parts of an expression used at $Index: @{ Path; Line; Name; Value }
-    $constParts = { param($CF, [int]$Index, [string]$Expr)
+    # constant parts of an expression used at $Index: @{ Path; Line; Name; Value }.  A local initialized from one named constant
+    # is a copy: the value is reported at that constant.  A local computed from other values is followed into its initializer
+    # (two levels, G0c): the constants it is computed from are the parts
+    $constParts = { param($CF, [int]$Index, [string]$Expr, [int]$Depth = 0)
         if ($Expr -match '\bAVB_PARAM_\w+') { return }
         $encl = Get-AvbHcFuncAt $CF.A $Index
         $e = [regex]::Replace($Expr, '\(\s*(?:const\s+)?(?:(?:unsigned|signed)\s+)?[A-Za-z_]\w*\s*\**\s*\)(?=\s*[\w(])', ' ')
-        if ($e -match '\bsizeof\b|\.|->') { return }
+        if ($e -match '\bsizeof\b|\.\s*[A-Za-z_]|->') { return }   # a member access (a decimal point is none, G0c)
         $all = New-Object System.Collections.Generic.List[string]; foreach ($m in [regex]::Matches($e, '\b[A-Za-z_]\w*\b')) { if (-not $all.Contains($m.Value)) { $all.Add($m.Value) } }
         $names = New-Object System.Collections.Generic.List[string]; foreach ($n in $all) { if (-not ($encl -and $encl.Params -ccontains $n)) { $names.Add($n) } }
         if ($all.Count -and -not $names.Count) { return }   # only parameters of the enclosing function: its callers' values count
         if (-not $names.Count) { $v = Get-AvbHcCValue $e { param($n) $null }; if ($null -ne $v) { @{ Path = $CF.Path; Line = (Get-AvbHcLine $CF.A $Index); Name = ''; Value = $v } }; return }
         foreach ($n in $names) { foreach ($d in (& $defsAt $CF.Path $Index $n)) {
             $v = Get-AvbHcCValue $d.Def.Expr $resolveGlobal
-            if ($null -ne $v) { @{ Path = $d.Path; Line = (Get-AvbHcLine $d.A $d.Def.Index); Name = $n; Value = $v } } } } }
+            if ($null -ne $v) {
+                $src = $d; $sn = $n
+                if ($d.Fn -and $d.Def.Expr -cmatch '^[\s(]*([A-Za-z_]\w*)[\s)]*$' -and $gdefs.ContainsKey($Matches[1]) -and $gdefs[$Matches[1]].Count -eq 1) { $sn = $Matches[1]; $src = $gdefs[$sn][0] }
+                @{ Path = $src.Path; Line = (Get-AvbHcLine $src.A $src.Def.Index); Name = $sn; Value = $v } }
+            elseif ($d.Fn -and $Depth -lt 2) { & $constParts @{ Path = $d.Path; A = $d.A } $d.Def.Index $d.Def.Expr ($Depth + 1) } } } }
+    # the value branches of a conditional, then its additive terms (a member access or a call term is no constant part)
+    $stimTerms = { param([string]$Rhs)
+        $t = $Rhs.Trim()
+        while ($t.Length -ge 2 -and $t[0] -eq [char]'(') { $d = 0; $end = -1; for ($k = 0; $k -lt $t.Length; $k++) { if ($t[$k] -eq [char]'(') { $d++ } elseif ($t[$k] -eq [char]')') { $d--; if ($d -eq 0) { $end = $k; break } } }; if ($end -ne $t.Length - 1) { break }; $t = $t.Substring(1, $t.Length - 2).Trim() }
+        $cuts = { param([string]$T, [char[]]$At) $r = New-Object System.Collections.Generic.List[string]; $d = 0; $st = 0
+            for ($k = 0; $k -lt $T.Length; $k++) { $ch = $T[$k]; if ($ch -eq [char]'(' -or $ch -eq [char]'[') { $d++ } elseif ($ch -eq [char]')' -or $ch -eq [char]']') { $d-- }
+                elseif ($d -eq 0 -and $At -contains $ch) { $p = $k - 1; while ($p -ge 0 -and [char]::IsWhiteSpace($T[$p])) { $p-- }
+                    if ($ch -eq [char]'?' -or $ch -eq [char]':' -or ($p -ge 0 -and ([char]::IsLetterOrDigit($T[$p]) -or $T[$p] -eq [char]'_' -or $T[$p] -eq [char]')'))) { $r.Add($T.Substring($st, $k - $st)); $st = $k + 1 } } }
+            $r.Add($T.Substring($st)); , $r }
+        $q = & $cuts $t ([char[]]'?'); $branches = if ($q.Count -gt 1) { & $cuts ($t.Substring($q[0].Length + 1)) ([char[]]':') } else { @($t) }
+        foreach ($b in $branches) { foreach ($x in (& $cuts $b ([char[]]'+-'))) { if ($x.Trim()) { $x } } } }
     $argsOf = { param($A, $C) if ($null -eq $C['Args']) { $sp = Split-AvbCCall $A.S $C.Open; if ($sp) { $C['Args'] = [string[]]$sp.Args } else { $C['Args'] = [string[]]@() } }; , ([string[]]$C['Args']) }
     $paramsIn = { param($F, [string]$Expr) @(for ($i = 0; $i -lt $F.Params.Count; $i++) { if ($F.Params[$i] -and $Expr -cmatch "\b$([regex]::Escape($F.Params[$i]))\b") { $i } }) }
     # time-bounded loops: their condition compares with a tick source, or an exiting if whose innermost loop they are does
@@ -3244,6 +3290,10 @@ function Get-AvbHcClosureFindings($CFiles) {
         $k = [Array]::BinarySearch($CF.A.CallIdx, $S0); if ($k -lt 0) { $k = -bnot $k }
         for (; $k -lt $CF.A.CallIdx.Length -and $CF.A.CallIdx[$k] -le $E0; $k++) { if ($waitFns.Contains($CF.A.Calls[$k].Name)) { return $true } }
         return $false }
+    $workCallIn = { param($CF, [int]$S0, [int]$E0)
+        $k = [Array]::BinarySearch($CF.A.CallIdx, $S0); if ($k -lt 0) { $k = -bnot $k }
+        for (; $k -lt $CF.A.CallIdx.Length -and $CF.A.CallIdx[$k] -le $E0; $k++) { if ($script:HcPlainCalls -cnotcontains $CF.A.Calls[$k].Name) { return $true } }
+        return $false }
     for ($pass = 0; $pass -lt 6; $pass++) { $grew = $false; foreach ($cf in $CFiles) { foreach ($f in $cf.A.Funcs) { if (-not $waitFns.Contains($f.Name) -and (& $rangeWaits $cf $f.Start $f.End)) { [void]$waitFns.Add($f.Name); $grew = $true } } }; if (-not $grew) { break } }
     # the conditions that bound a wait: every loop condition; an if inside a loop when its branch leaves the loop
     $condList = New-Object System.Collections.Generic.List[object]
@@ -3254,27 +3304,48 @@ function Get-AvbHcClosureFindings($CFiles) {
     foreach ($cd in $condList) { $cd.Waits = (& $rangeWaits $cd.CF $cd.Loop.Start $cd.Loop.End); $cd.Parts = @(& $relParts $cd.T $cd.Base) }
     # helper parameters used as a duration, deadline or wait count (fixpoint through calls)
     $helper = New-Object System.Collections.Hashtable ($cmp)
-    $markParams = { param($F, [string]$Expr) foreach ($i in (& $paramsIn $F $Expr)) { if (-not $helper.ContainsKey($F.Name)) { $helper[$F.Name] = New-Object 'System.Collections.Generic.HashSet[int]' }; if ($helper[$F.Name].Add($i)) { $script:HcGrew = $true } } }
+    # a function's local values: name -> initializers and assigned expressions (G0c: a parameter reaches a wait through them)
+    $rhsOf = { param($A, $F)
+        if (-not $A.ContainsKey('RhsDone')) {
+            foreach ($x in @(@($A.Assign | ForEach-Object { @{ Name = $_.Name; Index = $_.Index; Rhs = $_.Rhs } }) + @($A.Defs | ForEach-Object { @{ Name = $_.Name; Index = $_.Index; Rhs = $_.Expr } }))) {
+                $g = Get-AvbHcFuncAt $A $x.Index; if (-not $g) { continue }
+                if ($null -eq $g['Rhs']) { $g['Rhs'] = New-Object System.Collections.Hashtable ($cmp) }
+                if (-not $g['Rhs'].ContainsKey($x.Name)) { $g['Rhs'][$x.Name] = New-Object System.Collections.Generic.List[string] }; $g['Rhs'][$x.Name].Add($x.Rhs) }
+            $A['RhsDone'] = $true }
+        $F['Rhs'] }
+    $expand = { param($A, $F, [string]$Expr)
+        $map = & $rhsOf $A $F; if ($null -eq $map -or -not $map.Count) { return $Expr }
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ($cmp); $all = $Expr; $todo = $Expr
+        for ($k = 0; $k -lt 3; $k++) { $more = ''
+            foreach ($m in [regex]::Matches($todo, '\b[A-Za-z_]\w*\b')) { if ($map.ContainsKey($m.Value) -and $seen.Add($m.Value)) { $more += ' ' + ($map[$m.Value] -join ' ') } }
+            if (-not $more) { break }; $all += $more; $todo = $more }
+        $all }
+    $markParams = { param($A, $F, [string]$Expr) $Expr = & $expand $A $F $Expr; foreach ($i in (& $paramsIn $F $Expr)) { if (-not $helper.ContainsKey($F.Name)) { $helper[$F.Name] = New-Object 'System.Collections.Generic.HashSet[int]' }; if ($helper[$F.Name].Add($i)) { $script:HcGrew = $true } } }
     for ($pass = 0; $pass -lt 6; $pass++) {
         $script:HcGrew = $false
         foreach ($cf in $CFiles) {
             $A = $cf.A
-            foreach ($w in $A.Waits) { $f = Get-AvbHcFuncAt $A $w.Index; if ($f) { & $markParams $f $w.Arg } }
+            foreach ($w in $A.Waits) { $f = Get-AvbHcFuncAt $A $w.Index; if ($f) { & $markParams $A $f $w.Arg } }
+            foreach ($mb in $A.Members) { $f = Get-AvbHcFuncAt $A $mb.Index; if ($f) { & $markParams $A $f $mb.Rhs } }
             foreach ($c in $A.Calls) { if (-not $helper.ContainsKey($c.Name)) { continue }; $f = Get-AvbHcFuncAt $A $c.Index; if (-not $f) { continue }
-                $ca = & $argsOf $A $c; foreach ($i in $helper[$c.Name]) { if ($i -lt $ca.Count) { & $markParams $f $ca[$i] } } }
+                $ca = & $argsOf $A $c; foreach ($i in $helper[$c.Name]) { if ($i -lt $ca.Count) { & $markParams $A $f $ca[$i] } } }
         }
         foreach ($cd in $condList) { $f = Get-AvbHcFuncAt $cd.CF.A $cd.Base; if (-not $f) { continue }
             foreach ($rp in $cd.Parts) { $tl = & $tickIn $cd.CF.Path $rp.LS $rp.LE; $tr = & $tickIn $cd.CF.Path $rp.RS $rp.RE
-                if ($tl -xor $tr) { & $markParams $f $(if ($tl) { $rp.R } else { $rp.L }) }
-                elseif (-not $tl -and $cd.Waits) { if (& $counterOf $cd.CF.A $rp.L $cd.Loop) { & $markParams $f $rp.R } elseif (& $counterOf $cd.CF.A $rp.R $cd.Loop) { & $markParams $f $rp.L } } } }
+                if ($tl -xor $tr) { & $markParams $cd.CF.A $f $(if ($tl) { $rp.R } else { $rp.L }) }
+                elseif (-not $tl -and $cd.Waits) { if (& $counterOf $cd.CF.A $rp.L $cd.Loop) { & $markParams $cd.CF.A $f $rp.R } elseif (& $counterOf $cd.CF.A $rp.R $cd.Loop) { & $markParams $cd.CF.A $f $rp.L } } } }
         if (-not $script:HcGrew) { break }
     }
     $emit = { param($CP, [string]$Rule, $CF, [int]$UseIndex) $out.Add(@{ Path = $CP.Path; Line = $CP.Line; Rule = $Rule; Name = $CP.Name; Value = $CP.Value; Use = "$($CF.Path):$(Get-AvbHcLine $CF.A $UseIndex)" }) }
     foreach ($cf in $CFiles) {
         $A = $cf.A
         foreach ($w in $A.Waits) {
-            $polled = $false; foreach ($l in $w.Loops) { if ($l.Tick) { $polled = $true; break } }; if ($polled) { continue }   # polling period of a time-bounded loop
-            foreach ($cp in (& $constParts $cf $w.Index $w.Arg)) { & $emit $cp 'wait' $cf $w.Index }
+            $polled = $false; foreach ($l in $w.Loops) { if ($l.Tick) { $polled = $true; break } }   # polling period of a time-bounded loop (G0c: reported as poll)
+            foreach ($cp in (& $constParts $cf $w.Index $w.Arg)) { & $emit $cp $(if ($polled) { 'poll' } else { 'wait' }) $cf $w.Index }
+        }
+        foreach ($mb in $A.Members) {
+            $isCount = $script:HcCountMemberRx.IsMatch($mb.Name)
+            foreach ($term in (& $stimTerms $mb.Rhs)) { foreach ($cp in (& $constParts $cf $mb.Index $term)) { if ($isCount -and $cp.Value -lt 2) { continue }; & $emit $cp 'stimulus' $cf $mb.Index } }
         }
         # deadlines: a value added to a tick source
         foreach ($m in [regex]::Matches($A.S, '(?:\)|\b[A-Za-z_]\w*)\s*\+(?![+=])\s*')) {
@@ -3303,7 +3374,8 @@ function Get-AvbHcClosureFindings($CFiles) {
             foreach ($cp in (& $constParts $cf $cd.Base $side)) {
                 if ($cp.Value -lt 2) { continue }
                 if ($cd.Waits) { & $emit $cp 'wait-count' $cf $cd.Base; continue }
-                if (-not $cp.Name -or -not $cd.IsLoop) { continue }
+                if (-not $cd.IsLoop) { continue }
+                if (-not $cp.Name) { if (& $workCallIn $cf ($cd.Base + $cd.T.Length + 1) $cd.Loop.End) { & $emit $cp 'iterations' $cf $cd.Base }; continue }   # G0c: a literal count of a loop that does test work
                 # a named constant bounding a count loop without a wait: an iteration count when the loop calls a function,
                 # or when the name is no array dimension anywhere (otherwise it is the capacity the loop walks)
                 $callsIn = Test-AvbHcAnyIn $cf.A.CallIdx ($cd.Base + $cd.T.Length + 1) $cd.Loop.End
@@ -3311,6 +3383,16 @@ function Get-AvbHcClosureFindings($CFiles) {
             }
         }
     }
+    # G0c: a named start value of a count loop (the samples or tries it skips): as its bound
+    foreach ($cf in $CFiles) { foreach ($l in $cf.A.Loops) {
+        if (-not $l.Init -or $l.Init -notmatch '^\s*(?:[A-Za-z_][\w\s\*]*\s)?([A-Za-z_]\w*)\s*=\s*([^=].*)$') { continue }
+        $ie = $Matches[2]; if (-not (& $counterOf $cf.A $Matches[1] $l)) { continue }
+        $lw = & $rangeWaits $cf $l.Start $l.End
+        foreach ($cp in (& $constParts $cf $l.InitAbs $ie)) {
+            if (-not $cp.Name -or $cp.Value -lt 2) { continue }
+            if ($lw) { & $emit $cp 'wait-count' $cf $l.Index }
+            elseif ((Test-AvbHcAnyIn $cf.A.CallIdx $l.Start $l.End) -or $allBrackets -cnotmatch "\b$([regex]::Escape($cp.Name))\b") { & $emit $cp 'iterations' $cf $l.Index }
+        } } }
     return , $out
 }
 function Get-AvbHardcodedParameterFindings {
@@ -3350,12 +3432,18 @@ function Get-AvbHcPsFindings([string]$Text) {
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
     $defs = @{}
     foreach ($a in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Operator -eq 'Equals' }, $true)) {
-        $v = $null; try { $v = $a.Right.Expression.SafeGetValue() } catch { }; if ($v -is [ValueType] -and $v -isnot [bool]) { $n = $a.Left.VariablePath.UserPath.ToLowerInvariant(); if (-not $defs.ContainsKey($n)) { $defs[$n] = @() }; $defs[$n] += @{ Line = $a.Extent.StartLineNumber; Value = [double]$v } } }
+        $v = $null; try { $v = $a.Right.Expression.SafeGetValue() } catch { }; if ($v -is [ValueType] -and $v -isnot [bool]) { $n = $a.Left.VariablePath.UserPath.ToLowerInvariant(); if (-not $defs.ContainsKey($n)) { $defs[$n] = @() }; $defs[$n] += @{ Line = $a.Extent.StartLineNumber; Value = [double]$v; Name = $a.Left.VariablePath.UserPath } } }
     foreach ($pa in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParameterAst] -and $null -ne $n.DefaultValue }, $true)) {
-        $v = $null; try { $v = $pa.DefaultValue.SafeGetValue() } catch { }; if ($v -is [ValueType] -and $v -isnot [bool]) { $n = $pa.Name.VariablePath.UserPath.ToLowerInvariant(); if (-not $defs.ContainsKey($n)) { $defs[$n] = @() }; $defs[$n] += @{ Line = $pa.Extent.StartLineNumber; Value = [double]$v } } }
+        $v = $null; try { $v = $pa.DefaultValue.SafeGetValue() } catch { }; if ($v -is [ValueType] -and $v -isnot [bool]) { $n = $pa.Name.VariablePath.UserPath.ToLowerInvariant(); if (-not $defs.ContainsKey($n)) { $defs[$n] = @() }; $defs[$n] += @{ Line = $pa.Extent.StartLineNumber; Value = [double]$v; Name = $pa.Name.VariablePath.UserPath } } }
+    # copies ($b = $a, G0c): $b carries the values of $a, reported where $a got them
+    $copies = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Operator -eq 'Equals' -and $n.Right -is [System.Management.Automation.Language.CommandExpressionAst] -and $n.Right.Expression -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))
+    for ($pass = 0; $pass -lt 3; $pass++) { $grew = $false
+        foreach ($a in $copies) { $src = $a.Right.Expression.VariablePath.UserPath.ToLowerInvariant(); $dst = $a.Left.VariablePath.UserPath.ToLowerInvariant(); if ($src -eq $dst -or -not $defs.ContainsKey($src)) { continue }
+            foreach ($d in @($defs[$src])) { if (-not $defs.ContainsKey($dst)) { $defs[$dst] = @() }; if (-not @($defs[$dst] | Where-Object { $_.Line -eq $d.Line -and $_.Value -eq $d.Value }).Count) { $defs[$dst] += $d; $grew = $true } } }
+        if (-not $grew) { break } }
     $parts = { param($E, [string]$Rule)
         $vars = @($E.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))
-        if ($vars.Count) { foreach ($vx in $vars) { $n = $vx.VariablePath.UserPath.ToLowerInvariant(); if ($defs.ContainsKey($n)) { foreach ($d in $defs[$n]) { @{ Line = $d.Line; Rule = $Rule; Name = $vx.VariablePath.UserPath; Value = $d.Value; Use = $E.Extent.StartLineNumber } } } }; return }
+        if ($vars.Count) { foreach ($vx in $vars) { $n = $vx.VariablePath.UserPath.ToLowerInvariant(); if ($defs.ContainsKey($n)) { foreach ($d in $defs[$n]) { @{ Line = $d.Line; Rule = $Rule; Name = $d.Name; Value = $d.Value; Use = $E.Extent.StartLineNumber } } } }; return }
         $v = $null; try { $v = $E.SafeGetValue() } catch { }; if ($v -is [ValueType] -and $v -isnot [bool]) { @{ Line = $E.Extent.StartLineNumber; Rule = $Rule; Name = ''; Value = [double]$v; Use = $E.Extent.StartLineNumber } } }
     $isDeadlineSide = { param($E) $E.Extent.Text -match '\bElapsed\w*|\bTotal(?:Seconds|Milliseconds|Minutes)\b|Get-Date|\[DateTime\]::(?:Utc)?Now' }
     $loops = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.LoopStatementAst] }, $true))
@@ -3367,6 +3455,8 @@ function Get-AvbHcPsFindings([string]$Text) {
             if ($e -is [System.Management.Automation.Language.CommandParameterAst]) { if ($e.ParameterName -match '^(?:s|se|sec|seco|secon|second|seconds|m|mi|mil|milliseconds|milli\w*|duration)$') { $arg = if ($e.Argument) { $e.Argument } elseif ($i + 1 -lt $els.Count) { $els[$i + 1] } else { $null }; break } }
             elseif ($null -eq $arg) { $arg = $e; break } }
         if ($arg) { $sinks.Add(@{ Node = $c; Arg = $arg; Rule = 'wait' }) } }
+    $isWaitBlock = { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and $n.CommandElements.Count -ge 2 -and $n.CommandElements[0].Extent.Text -match '(?i)(?:^\$|\.)\w*(?:Sleep|Wait)\w*$' }
+    foreach ($c in $ast.FindAll($isWaitBlock, $true)) { if ($c.CommandElements[1] -isnot [System.Management.Automation.Language.CommandParameterAst]) { $sinks.Add(@{ Node = $c; Arg = $c.CommandElements[1]; Rule = 'wait' }) } }   # G0c: a waiting script block (& $Sys.Sleep 1)
     foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -in 'WaitForExit', 'WaitOne', 'Wait' -and $n.Arguments.Count -ge 1 }, $true)) { $sinks.Add(@{ Node = $c; Arg = $c.Arguments[0]; Rule = 'wait' }) }
     foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -in 'AddSeconds', 'AddMilliseconds', 'AddMinutes', 'FromSeconds', 'FromMilliseconds', 'FromMinutes' -and $n.Arguments.Count -ge 1 }, $true)) { $sinks.Add(@{ Node = $c; Arg = $c.Arguments[0]; Rule = 'deadline' }) }
     foreach ($b in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and $n.Operator -in 'Ilt', 'Ile', 'Igt', 'Ige' }, $true)) {
@@ -3374,7 +3464,7 @@ function Get-AvbHcPsFindings([string]$Text) {
         if ($dl -xor $dr) { $sinks.Add(@{ Node = $b; Arg = $(if ($dl) { $b.Right } else { $b.Left }); Rule = 'deadline' }); continue }
         $lp = @($loops | Where-Object { $null -ne $_.Condition -and $_.Condition.Extent.StartOffset -le $b.Extent.StartOffset -and $_.Condition.Extent.EndOffset -ge $b.Extent.EndOffset })
         if ($lp.Count -and -not $dl -and -not $dr) {
-            $body = $lp[0].Body; $waits = @($body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Start-Sleep', 'sleep') -or ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -in 'WaitForExit', 'WaitOne', 'Wait') }, $true)).Count
+            $body = $lp[0].Body; $waits = @($body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Start-Sleep', 'sleep') -or ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -in 'WaitForExit', 'WaitOne', 'Wait') -or (& $isWaitBlock $n) }, $true)).Count
             $side = if ($b.Left -is [System.Management.Automation.Language.VariableExpressionAst]) { $b.Right } elseif ($b.Right -is [System.Management.Automation.Language.VariableExpressionAst]) { $b.Left } else { $null }
             if ($waits -and $side) { $sinks.Add(@{ Node = $b; Arg = $side; Rule = 'wait-count' }) } } }
     foreach ($s in $sinks) {
@@ -3406,7 +3496,7 @@ $hcFiles = [ordered]@{
 #define BOUND_MS (60u * 1000u) /*@bound*/
 static const DWORD kPollMs = 250; /*@poll*/
 static DWORD g_dl = GetTickCount() + 9000; /*@filescope*/
-static void wait_link(HANDLE h, DWORD bound_ms) { DWORD t0 = GetTickCount(); while (GetTickCount() - t0 < bound_ms) { Sleep(10); } }
+static void wait_link(HANDLE h, DWORD bound_ms) { DWORD t0 = GetTickCount(); while (GetTickCount() - t0 < bound_ms) { Sleep(10); } } /*@wpoll*/
 static void ioctl_once(HANDLE h) { (void)h; }
 static void pause_ms(DWORD ms) { Sleep(ms); }
 #define SAMPLES_N 100 /*@samples*/
@@ -3426,6 +3516,41 @@ static void settle(int status) {
         if (status < 3) break;
         Sleep(100); /*@spoll*/
     }
+}
+#define EVT_WAIT_MS 4500 /*@evt*/
+#define HOLD_STIM_MS 400 /*@stim*/
+#define TERN_MS 4000 /*@tern*/
+#define KIND_HOLD 2
+#define LIFE_S 300 /*@life*/
+#define ARM_MS 5000 /*@arm*/
+#define ARG_ITER 50 /*@argiter*/
+#define ABORT_MS 3000 /*@abort*/
+#define DEF_INTERVAL_S 10 /*@interval*/
+#define WARM_N 5 /*@warm*/
+static LONG hctl(HANDLE h, DWORD hold_ms, DWORD arm_ms, REQ *out) { out->hold_ms = hold_ms; out->arm_timeout_ms = arm_ms; (void)h; return 0; }
+static DWORD left_of(DWORD t0, DWORD ms) { DWORD e = GetTickCount() - t0; return e >= ms ? 0 : ms - e; }
+static BOOL wait_left(HANDLE ev, DWORD t0, DWORD ms) { DWORD left = left_of(t0, ms); return WaitForSingleObject(ev, left) == 0; }
+static void stimuli(HANDLE h, int k) {
+    REQ r; ARGS a; FILETIME t; LONG acc = 0; int i;
+    r.hold_ms = HOLD_STIM_MS;
+    r.hold_ms = (k == KIND_HOLD) ? TERN_MS : 0u;
+    r.expiry_100ns = t.QuadPart + (unsigned __int64)LIFE_S * 10000000ULL;
+    r.sequence_id = 0xD100;
+    a.iterations = ARG_ITER;
+    if (r.hold_ms == HOLD_STIM_MS) { acc++; }
+    (void)hctl(h, 0, ARM_MS, &r);
+    (void)wait_left(h, GetTickCount(), ABORT_MS);
+    EvtNext(h, 1, &r, EVT_WAIT_MS, 0, &acc);
+    for (i = 0; i < 12; i++) { ioctl_once(h); } /*@lititer*/
+    for (i = 0; i < 7; i++) { printf("x\n"); }
+    for (i = WARM_N; i < 30; i++) { acc += i; }
+}
+static void sampler(int argc) {
+    int interval_s = DEF_INTERVAL_S; DWORD t0 = GetTickCount();
+    if (argc > 1) interval_s = 5;
+    int elapsed_ms = (int)(GetTickCount() - t0);
+    int sleep_ms = interval_s * 1000 - elapsed_ms;
+    if (sleep_ms > 0) Sleep((DWORD)sleep_ms);
 }
 int main(void) {
     unsigned char buf[BUF_N]; int cap[HDR_CAP]; int i; HANDLE h = 0; DWORD dl;
@@ -3471,6 +3596,10 @@ $deadline = (Get-Date).AddSeconds(45) #@psdl
 for ($i = 0; $i -lt 5; $i++) { #@psloop
     Start-Sleep -Milliseconds 200 #@psloopwait
 }
+$Wait2 = 12 #@pscopy
+$w = $Wait2
+$null = $p.WaitForExit($w * 1000)
+& $Sys.Sleep 3 #@pssys
 Write-Host 'Start-Sleep -Seconds 99'
 # Start-Sleep -Seconds 77
 Start-Sleep -Seconds 0
@@ -3488,7 +3617,13 @@ print("time.sleep(9)")
 $hcWant = [ordered]@{ hdr = 'wait=1500'; settle = 'wait=5000'; iter = 'iterations=200'; bound = 'helper=60000'; poll = 'wait=250'; lit = 'wait=3000'
                       loop = 'wait-count=40'; helperloop = 'wait-count=3'; helper = 'helper=7000'; onearg = 'helper=1200'; deadline = 'deadline=8000'; filescope = 'deadline=9000'; samples = 'iterations=100'; mloop = 'wait-count=5'; mwait = 'wait=2000'; spoll = 'wait=100'; man = 'wait=2500'
                       psparam = 'wait=600'; psvar = 'wait=10'; pslit = 'wait=1500'; psdl = 'deadline=45'; psloop = 'wait-count=5'; psloopwait = 'wait=200'
-                      pyvar = 'wait=4'; pylit = 'wait=3' }
+                      pyvar = 'wait=4'; pylit = 'wait=3'
+                      # #486 AC-16/17 G0c: polling periods, literal and start-value iteration counts, stimuli written to a time or count
+                      # member of a request (also through a helper), values reaching a wait through local variables, EvtNext,
+                      # PowerShell copies and a waiting script block
+                      wpoll = 'poll=10'; evt = 'wait=4500'; stim = 'stimulus=400'; tern = 'stimulus=4000'; life = 'stimulus=300'; arm = 'helper=5000'
+                      argiter = 'stimulus=50'; abort = 'helper=3000'; interval = 'wait=10'; warm = 'iterations=5'; lititer = 'iterations=12'
+                      pscopy = 'wait=12'; pssys = 'wait=3' }
 $hcMark = @{}
 foreach ($fp in $hcFiles.Keys) { $ln = 0; foreach ($l in ($hcFiles[$fp] -split "`r?`n")) { $ln++; foreach ($mm in [regex]::Matches($l, '[/#]\*?@(\w+)')) { $hcMark[$mm.Groups[1].Value] = "${fp}:$ln" } } }
 foreach ($k in $hcWant.Keys) { if (-not $hcMark.ContainsKey($k)) { $hcBad += "fixture: marker @$k not found" } }
