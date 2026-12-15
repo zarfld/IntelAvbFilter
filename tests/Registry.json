@@ -11318,6 +11318,34 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "DBGVERB_DEPLOY_TIMEOUT_S",
+          "value": 600,
+          "unit": "s",
+          "reason": "wait bound for one reinstall (the whole installer process; Install-Driver.ps1 bounds every native step itself at 180 s); a process still running then is left running and reported NEEDS_OPERATOR (formerly $DEPLOY_TIMEOUT_SECONDS = 600)",
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
+        },
+        {
+          "name": "DBGVERB_MARKER_WAIT_S",
+          "value": 10,
+          "unit": "s",
+          "reason": "after the END marker: how long the run log is polled for it, DebugView writes its log asynchronously (formerly $MARKER_WAIT_SECONDS = 10)",
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
+        }
       ]
     },
     {

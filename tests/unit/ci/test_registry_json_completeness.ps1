@@ -1909,6 +1909,18 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'budget-reserve-negative'; Expect = @('registry-schema'); Mutate = {
             param($r)   # a reserve that would shorten the derived budget
             $s = @($r.suites | Where-Object { $_.PSObject.Properties['budgetReservePercent'] }); if (-not $s.Count) { throw 'no suite declares budgetReservePercent (fixture coverage not established)' }; $s = $s[0]; $s.budgetReservePercent = -1; return "suite '$($s.id)': budgetReservePercent must be a non-negative integer" } },
+        # testParameters of a PowerShell test script's own record (#486 Increment 8, G0b): accepted with the rules of a
+        # program-source record's test parameters
+        @{ Name = 'script-test-parameters-accepted'; Expect = @(); Mutate = {
+            param($r)   # a valid count on the first script record without test parameters
+            $sp = @($r.programs | Where-Object { [string]$_.kind -ceq 'script' -and $null -eq $_.PSObject.Properties['testParameters'] })[0]
+            $sp | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject][ordered]@{ name = 'ZZ_COUNT'; value = 3; unit = 'count'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @(486) } })
+            return [string]$sp.id } },
+        @{ Name = 'script-test-parameter-bad-unit'; Expect = @('registry-schema'); Mutate = {
+            param($r)   # a unit outside count, ms, s on a script record
+            $sp = @($r.programs | Where-Object { [string]$_.kind -ceq 'script' -and $null -eq $_.PSObject.Properties['testParameters'] })[0]
+            $sp | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject][ordered]@{ name = 'ZZ_WAIT'; value = 3; unit = 'min'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @(486) } })
+            return "program '$([string]$sp.id)' test parameter 'ZZ_WAIT': unit 'min'" } },
         @{ Name = 'diagnostic-options-on-a-test-program'; Expect = @('registry-schema'); Mutate = {
             param($r)   # #486 E3 (Q 2026-12-14): an option record accounts only for an option of a program classified Diagnostic
             $p = @($r.programs | Where-Object { $_.kind -eq 'executable' -and $null -ne $_.artifact -and ($null -eq $_.artifact.PSObject.Properties['classification'] -or $null -eq $_.artifact.classification) })[0]
@@ -1939,12 +1951,14 @@ if ($selfCheck -and $script:failed -eq 0) {
             param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -ne 'program-source' })[0]
             $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @([pscustomobject]@{ input = '-Zz'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
             return "program '$($p.id)': operator inputs belong to a script or a program-source record" } },
-        # test parameters (#486 AC-16/17): only on a program-source record; name an upper-case C identifier, value inside its
-        # range, override one of the record's operator inputs, a duration budget never on a count
-        @{ Name = 'test-parameters-on-a-script'; Expect = @('registry-schema'); Mutate = {
-            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]
+        # test parameters (#486 AC-16/17): on a program-source record or a script's own record (#486 Increment 8, G0b: the
+        # script reads them through the shared reader), never on an executable record (its sources' records hold them); name
+        # an upper-case C identifier, value inside its range, override one of the record's operator inputs, a duration budget
+        # never on a count
+        @{ Name = 'test-parameters-on-an-executable'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'executable' })[0]
             $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ'; value = 1; unit = 'count'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
-            return "property 'testParameters' not allowed in a script record" } },
+            return "property 'testParameters' not allowed in a executable record" } },
         @{ Name = 'test-parameter-out-of-range'; Expect = @('registry-schema'); Mutate = {
             param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
             $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_N'; value = 12; minimum = 1; maximum = 10; unit = 'count'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
@@ -2657,12 +2671,27 @@ function Get-AvbTestParameterFindings($R, $Files) {
         foreach ($mm in [regex]::Matches($code, '#\s*define\s+(AVB_PARAM_\w+)')) { $out.Add("record '$rid': $path defines $($mm.Groups[1].Value) itself, a competing default (#486 AC-16: only the generated header defines it)") }
         foreach ($u in @([regex]::Matches($code, '\bAVB_PARAM_\w+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)) { if ($declared -cnotcontains $u) { $out.Add("record '$rid': $path uses $u, which no test parameter of its record declares") } }
     }
+    # a PowerShell test script's own test parameters (#486 Increment 8, G0b): read through the shared reader
+    # (Get-AvbTestScriptParameters), every declared name used, no name read that the record does not declare
+    foreach ($rec in $programs) {
+        if ([string](Get-P $rec 'kind') -ne 'script') { continue }
+        $tps = @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ }); if (-not $tps.Count) { continue }
+        $path = ([string](Get-P $rec 'script')).Replace('\', '/'); $rid = [string](Get-P $rec 'id')
+        $text = $null; foreach ($k in $Files.Keys) { if ($k -ieq $path) { $text = [string]$Files[$k]; break } }
+        if ($null -eq $text) { $out.Add("record '$rid': '$path' is no file of the checkout"); continue }
+        $code = [regex]::Replace($text, '(?m)#[^\r\n]*|<#[\s\S]*?#>', ' ')
+        if ($code -notmatch '\bGet-AvbTestScriptParameters\b') { $out.Add("record '$rid': $path does not read its test parameters through Get-AvbTestScriptParameters"); continue }
+        $names = @($tps | ForEach-Object { [string](Get-P $_ 'name') })
+        foreach ($n in $names) { if ($code -cnotmatch "['`"]$n['`"]") { $out.Add("record '$rid': test parameter $n is used nowhere in $path (a stale declaration)") } }
+        foreach ($u in @([regex]::Matches($code, "\[\s*['`"]([A-Z][A-Z0-9_]*)['`"]\s*\]") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)) { if ($names -cnotcontains $u) { $out.Add("record '$rid': $path reads test parameter $u, which its record does not declare") } }
+    }
     # budget consistency (#486 AC-16/17, Increment 7): the one shared calculation (Get-AvbTestDerivedBudget, shared reader)
     # at the supported worst case, for every scheduled invocation of every program whose build compiles a file with test
     # parameters and every adapter count up to its MaxAdapters, against the executor's own authored budget.
     $tpPaths = @(foreach ($rec in $programs) { if ([string](Get-P $rec 'kind') -eq 'source' -and [string](Get-P $rec 'role') -ceq 'program-source' -and @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ }).Count) { ([string](Get-P $rec 'path')).Replace('\', '/') } })
     foreach ($p in $programs) {
-        if ([string](Get-P $p 'kind') -ne 'executable') { continue }
+        $isScript = [string](Get-P $p 'kind') -eq 'script' -and @(Get-P $p 'testParameters' | Where-Object { $null -ne $_ }).Count -gt 0
+        if ([string](Get-P $p 'kind') -ne 'executable' -and -not $isScript) { continue }
         $builds = $false   # only programs whose compiled closure holds a file with test parameters have a derived budget
         # once per program and file set (the checkout is read for the real tree and both of its mutations), given to every
         # calculation below; keyed by the build definition, so a fixture's changed target never reuses another closure
@@ -2670,6 +2699,7 @@ function Get-AvbTestParameterFindings($R, $Files) {
         if (-not $script:TpClosureCache.ContainsKey($ck)) { $script:TpClosureCache[$ck] = [string[]](Get-AvbTestProgramClosure -Program $p -Files $Files) }
         $pClosure = $script:TpClosureCache[$ck]
         foreach ($sx in $pClosure) { foreach ($tpx0 in $tpPaths) { if ($sx -ieq $tpx0) { $builds = $true } } }
+        if ($isScript) { $builds = $true }   # a script's own record holds its test parameters (#486 Increment 8, G0b)
         if (-not $builds) { continue }
         foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) {
             $rk = [string](Get-P $v 'runnerKey')
@@ -2794,6 +2824,50 @@ if (Get-Command Get-AvbTestDerivedBudget -ErrorAction SilentlyContinue) {
         if ($null -ne $dn.DerivedSeconds -or $dn.NeedSeconds -ne 0) { $tpBad += "derived budget without durations: need $($dn.NeedSeconds), derived '$($dn.DerivedSeconds)', expected 0 and none" }
     } catch { $tpBad += "derived budget without durations: threw $($_.Exception.Message)" }
 } else { $tpBad += 'derived budget: Get-AvbTestDerivedBudget missing in the shared reader' }
+# A PowerShell test script's own test parameters (#486 Increment 8, G0b): the script reads them through the shared reader
+# (Get-AvbTestScriptParameters) and uses every declared name; controlled files, expectations written by hand.
+$spFx = { param([string]$Text, [string[]]$Names)
+    $fxb = New-FxSourceBase; $r = $fxb.R; $f = $fxb.F
+    $r.programs += [pscustomobject]@{ id = 'tests/fx/run.ps1'; kind = 'script'; script = 'tests/fx/run.ps1'; invocations = @()
+        testParameters = @(foreach ($n in $Names) { [pscustomobject][ordered]@{ name = $n; value = 7; unit = 's'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } } }) }
+    $f['tests/fx/run.ps1'] = $Text
+    return @{ R = $r; F = $f } }
+$spRead = "`$tp = Get-AvbTestScriptParameters -Script 'tests/fx/run.ps1' -RepoRoot `$repoRoot`n"
+$spx = @(
+    @{ Name = 'script-parameters-used'; Named = $null; Fx = (& $spFx ($spRead + "`$a = `$tp['ZZ_A']`n`$b = `$tp['ZZ_B']`n") @('ZZ_A', 'ZZ_B')) },
+    @{ Name = 'script-parameter-unused'; Named = "test parameter ZZ_B is used nowhere in tests/fx/run.ps1"; Fx = (& $spFx ($spRead + "`$a = `$tp['ZZ_A']`n") @('ZZ_A', 'ZZ_B')) },
+    @{ Name = 'script-without-reader'; Named = 'tests/fx/run.ps1 does not read its test parameters through Get-AvbTestScriptParameters'; Fx = (& $spFx "`$a = 7 # ZZ_A`n" @('ZZ_A')) },
+    @{ Name = 'script-undeclared-name'; Named = "tests/fx/run.ps1 reads test parameter ZZ_C, which its record does not declare"; Fx = (& $spFx ($spRead + "`$a = `$tp['ZZ_A']`n`$c = `$tp['ZZ_C']`n") @('ZZ_A')) }
+)
+foreach ($x in $spx) {
+    try { $got = @(Get-AvbTestParameterFindings $x.Fx.R $x.Fx.F) } catch { $tpBad += "$($x.Name): threw $($_.Exception.Message)"; continue }
+    if ($null -eq $x.Named) { if ($got.Count) { $tpBad += "$($x.Name): expected no finding, got: $($got -join ' | ')" } }
+    elseif (@($got | Where-Object { $_.Contains($x.Named) }).Count -ne 1 -or $got.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one finding naming '$($x.Named)', got: [$($got -join ' | ')]" }
+    Write-Host ("  script-parameter fixture {0}: {1}" -f $x.Name, $(if ($got.Count) { $got[0] } else { 'no finding' }))
+}
+# the reader itself on a controlled model: the values of the script's own record; refusals name their reason
+if (Get-Command Get-AvbTestScriptParameters -ErrorAction SilentlyContinue) {
+    $sr = (& $spFx '' @('ZZ_A', 'ZZ_B')).R; $sr.programs[-1].testParameters[1].value = 11
+    try { $sv = Get-AvbTestScriptParameters -Script 'tests\fx\run.ps1' -Registry $sr; $svt = (@($sv.Keys | ForEach-Object { "$_=$($sv[$_])" }) -join ',')
+          if ($svt -cne 'ZZ_A=7,ZZ_B=11') { $tpBad += "script reader: got <$svt>, expected <ZZ_A=7,ZZ_B=11>" } } catch { $tpBad += "script reader: threw $($_.Exception.Message)" }
+    foreach ($c in @(@{ S = 'tests/fx/none.ps1'; Want = "no script record 'tests/fx/none.ps1'" }, @{ S = 'tests/fx/app.c'; Want = "no script record 'tests/fx/app.c'" })) {
+        $msg = $null; try { $null = Get-AvbTestScriptParameters -Script $c.S -Registry $sr } catch { $msg = $_.Exception.Message }
+        if ($null -eq $msg -or -not $msg.Contains($c.Want)) { $tpBad += "script reader refusal: expected '$($c.Want)', got '$msg'" } }
+    $sr2 = (& $spFx '' @('ZZ_A')).R; $sr2.programs[-1].testParameters[0] | Add-Member -NotePropertyName override -NotePropertyValue 'env:ZZ'
+    $msg = $null; try { $null = Get-AvbTestScriptParameters -Script 'tests/fx/run.ps1' -Registry $sr2 } catch { $msg = $_.Exception.Message }
+    if ($null -eq $msg -or -not $msg.Contains("override")) { $tpBad += "script reader refusal: an override is not resolved for scripts and must be refused, got '$msg'" }
+    # the shared budget calculation for a script program (its own record, no compiled closure): 20 s per run, reserve 30 %
+    # -> need 20 s, derived ceiling(26) = 26 s, source the script (by hand)
+    try {
+        $sb = (& $spFx '' @('ZZ_A')).R; $sb.suites = @([pscustomobject]@{ id = 'FxSuite'; defaultTimeoutSeconds = 60; budgetReservePercent = 30 })
+        $sbp = $sb.programs[-1]; $sbp.testParameters[0].value = 20; $sbp.testParameters[0] | Add-Member -NotePropertyName budget -NotePropertyValue ([pscustomobject]@{ scope = 'run' })
+        $sbp.invocations = @([pscustomobject]@{ id = 'ps1:tests/fx/run.ps1'; runnerKey = 'ps1:tests/fx/run.ps1'; arguments = @(); suiteMemberships = @([pscustomobject]@{ suiteId = 'FxSuite'; disposition = 'scheduled'; order = 1 }); executionPolicy = [pscustomobject]@{ safetyClass = 'Safe'; fixedTimeoutSeconds = $null; perAdapterTimeout = $null } })
+        $sd = Get-AvbTestDerivedBudget -Registry $sb -RunnerKey 'ps1:tests/fx/run.ps1' -Suite FxSuite -WorstCase -Closure ([string[]]@())
+        $sdt = "need $($sd.NeedSeconds) derived $($sd.DerivedSeconds) sources $(@($sd.Sources) -join ',')"
+        if ($sdt -cne 'need 20 derived 26 sources tests/fx/run.ps1') { $tpBad += "script derived budget: got <$sdt>, expected <need 20 derived 26 sources tests/fx/run.ps1>" }
+        Write-Host "  script derived-budget fixture: $sdt"
+    } catch { $tpBad += "script derived budget: threw $($_.Exception.Message)" }
+} else { $tpBad += 'script reader: Get-AvbTestScriptParameters missing in the shared reader' }
 # The compiled closure (Get-AvbTestSourceClosure, #486 Increment 8) on controlled files, expectation written by hand:
 # a.c includes "sub/b.h" (its own directory) and "c.h" (found through -I inc); b.h includes "../d.h" (relative to sub/);
 # an angle-bracket include, an include inside no directive position and a missing file are not followed.

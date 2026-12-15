@@ -56,18 +56,19 @@ if ($parseErrors.Count -eq 0) {
     foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
         . ([scriptblock]::Create($f.Extent.Text))
     }
-    foreach ($s in @($ast.EndBlock.Statements)) {
-        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(DL_[A-Z]+|SENTINEL_PATTERN|DL_INFO_PATTERN|DEBUG_REG_KEY|DEBUG_REG_VALUE|DEPLOY_TIMEOUT_SECONDS|MARKER_WAIT_SECONDS)$') {
-            . ([scriptblock]::Create($s.Extent.Text))
-        }
-    }
     # The libraries exactly as the script loads them: its top-level dot-source statements (with $repoRoot = this
-    # repository), so the real-adapter case 017 proves the script's own loading, not one this test supplies.
+    # repository), so the real-adapter case 017 proves the script's own loading, not one this test supplies.  Loaded
+    # before the constants: the script reads its test parameters through the shared registry reader (#486 AC-16, G0b).
     $repoRoot = $RepoRoot
     foreach ($s in @($ast.EndBlock.Statements)) {
         if ($s -is [System.Management.Automation.Language.PipelineAst] -and @($s.PipelineElements).Count -eq 1 -and
             $s.PipelineElements[0] -is [System.Management.Automation.Language.CommandAst] -and
             $s.PipelineElements[0].InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot) {
+            . ([scriptblock]::Create($s.Extent.Text))
+        }
+    }
+    foreach ($s in @($ast.EndBlock.Statements)) {
+        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(DL_[A-Z]+|SENTINEL_PATTERN|DL_INFO_PATTERN|DEBUG_REG_KEY|DEBUG_REG_VALUE|TEST_PARAMETERS|DEPLOY_TIMEOUT_SECONDS|MARKER_WAIT_SECONDS)$') {
             . ([scriptblock]::Create($s.Extent.Text))
         }
     }

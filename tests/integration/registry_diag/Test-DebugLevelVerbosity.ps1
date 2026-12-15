@@ -50,9 +50,9 @@
     testcase was skipped (SKIP_ONLY), 0 = otherwise.
 
     Time budget (tests/Registry.json executionPolicy.fixedTimeoutSeconds 2500, #486): the bounded waits of the longest
-    path are, per reload case, 2 deployments x DEPLOY_TIMEOUT_SECONDS (600; test package, then restoration - after
-    NEEDS_OPERATOR there is no second one) + 5 s own capture start + 5 s settle + MARKER_WAIT_SECONDS (10) = 1220 s,
-    2440 s for both cases; the remaining 60 s cover the unbounded short steps (driver identity, package hashes, log
+    path are, per reload case, 2 deployments x DEPLOY_TIMEOUT_SECONDS (registry test parameter DBGVERB_DEPLOY_TIMEOUT_S,
+    600; test package, then restoration - after NEEDS_OPERATOR there is no second one) + 5 s own capture start + 5 s
+    settle + MARKER_WAIT_SECONDS (DBGVERB_MARKER_WAIT_S, 10) = 1220 s, 2440 s for both cases; the remaining 60 s cover the unbounded short steps (driver identity, package hashes, log
     reads of the run-scoped capture, TC-001).  TEST-DBGLVL-LC-018 keeps the budget at or above that sum.
 
 .PARAMETER DbgViewLogFile
@@ -98,13 +98,17 @@ $SENTINEL_PATTERN = "IntelAvbFilter: DebugLevel loaded from registry:\s*(\d+)"
 # (from avb_bar0_discovery.c: "AvbIsSupportedIntelController: Checking adapter:")
 $DL_INFO_PATTERN = "IntelAvbFilter:.*AvbIsSupportedIntelController"
 
+# Test parameters (#486 AC-16, G0b): this script's own record in tests/Registry.json, read through the shared reader.
+. (Join-Path $repoRoot 'tools\lib\AvbTestRegistry.ps1')
+$TEST_PARAMETERS = Get-AvbTestScriptParameters -Script 'tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1' -RepoRoot $repoRoot
+
 # One reinstall: Install-Driver.ps1 bounds every native step itself (180 s, NEEDS_OPERATOR when one does not finish);
 # this bound covers the whole installer process.  A process still running then is left running (killing netcfg while it
 # holds the INetCfg write lock can corrupt the network configuration) and reported as NEEDS_OPERATOR.
-$DEPLOY_TIMEOUT_SECONDS = 600
+$DEPLOY_TIMEOUT_SECONDS = $TEST_PARAMETERS['DBGVERB_DEPLOY_TIMEOUT_S']
 
 # After the END marker: how long the run log is polled for it (DebugView writes its log asynchronously).
-$MARKER_WAIT_SECONDS = 10
+$MARKER_WAIT_SECONDS = $TEST_PARAMETERS['DBGVERB_MARKER_WAIT_S']
 
 # Libraries, loaded at script level: the system adapter's members run after New-VerbSystem has returned and resolve
 # these functions then (2026-12-10: dot-sourced inside New-VerbSystem, Test-AvbDriverIdentity's helpers were gone by

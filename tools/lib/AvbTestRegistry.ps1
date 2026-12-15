@@ -97,7 +97,7 @@ function Test-AvbTestRegistry($Registry) {
     $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
         root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder', 'budgetReservePercent')
-        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs')
+        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs', 'testParameters')
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
         source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs', 'testParameters'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
         operator = @('input', 'class', 'reason', 'traceability')
@@ -270,9 +270,16 @@ function Test-AvbTestRegistry($Registry) {
             continue
         }
         else {
-            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions', 'operatorInputs') })))
+            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions', 'operatorInputs', 'testParameters') })))
             $q = $null; if ($isObj -and $kind -eq 'script') { $q = $pr['operatorInputs'] }
             if ($null -ne $q) { & $checkOperatorInputs $q.Value "program '$pid_'" }
+            # a PowerShell test script's own test parameters (#486 Increment 8, G0b): the rules of a program-source record's;
+            # the script reads them through Get-AvbTestScriptParameters
+            $tq = $null; if ($isObj -and $kind -eq 'script') { $tq = $pr['testParameters'] }
+            if ($null -ne $tq) {
+                $ins = @(if ($null -ne $q -and $q.Value -is [System.Array]) { foreach ($oi in $q.Value) { if ($oi -is $pso -and $null -ne $oi.PSObject.Properties['input']) { [string]$oi.input } } })
+                & $checkTestParameters $tq.Value "program '$pid_'" $ins
+            }
             # files the program needs that no build input or run definition names (#486 E1): optional, each { path, reason }
             $q = $null; if ($isObj) { $q = $pr['supportingFiles'] }
             if ($null -ne $q) {
@@ -564,6 +571,35 @@ function Get-AvbTestSourceClosure {
     return , $out.ToArray()
 }
 
+# The test parameters of a registered PowerShell test script (#486 AC-16, Increment 8, G0b): the testParameters of the
+# script's own record (kind script, field script), as an ordered dictionary name -> integer value in declaration order.
+# The script reads its parameters only through this function: tests/Registry.json is their one authored location.
+#   -Registry: a parsed model (the caller validated it); otherwise the file (-Path, or tests\Registry.json under -RepoRoot,
+#   or the default path) is read and validated here, and an invalid registry throws.  Throws when no script record names
+#   -Script or the record declares no test parameters, and for a declared override: no script resolves one, so a declared
+#   override would silently not apply.
+function Get-AvbTestScriptParameters {
+    param([Parameter(Mandatory)][string]$Script, $Registry, [string]$RepoRoot, [string]$Path)
+    $model = $Registry
+    if ($null -eq $model) {
+        $rp = if ($Path) { $Path } elseif ($RepoRoot) { Join-Path $RepoRoot 'tests\Registry.json' } else { Get-AvbTestRegistryPath }
+        $rd = Read-AvbTestRegistry -Path $rp
+        $bad = @(foreach ($k in @($rd.Problems.Keys)) { foreach ($m in @($rd.Problems[$k])) { "${k}: $m" } })
+        if ($bad.Count) { throw "Get-AvbTestScriptParameters: the test registry $rp is invalid: $($bad -join ' | ')" }
+        $model = $rd.Registry
+    }
+    $key = $Script.Replace('\', '/')
+    $rec = @(foreach ($p in @($model.programs)) { if ($null -ne $p -and [string]$p.kind -ceq 'script' -and $null -ne $p.PSObject.Properties['script'] -and ([string]$p.script).Replace('\', '/') -ieq $key) { $p } })
+    if ($rec.Count -ne 1) { throw "Get-AvbTestScriptParameters: no script record '$key' in the test registry" }
+    if ($null -eq $rec[0].PSObject.Properties['testParameters']) { throw "Get-AvbTestScriptParameters: the record of '$key' declares no test parameters" }
+    $out = [ordered]@{}
+    foreach ($tp in @($rec[0].testParameters | Where-Object { $null -ne $_ })) {
+        if ($null -ne $tp.PSObject.Properties['override']) { throw "Get-AvbTestScriptParameters: test parameter '$($tp.name)' of '$key' declares the override '$($tp.override)'; a script resolves no override" }
+        $out[[string]$tp.name] = [long]$tp.value
+    }
+    return $out
+}
+
 # The compiled closure of every build target of one program record (Get-AvbTestSourceClosure over each target's Source,
 # ExtraSources and Includes), without duplicates.
 function Get-AvbTestProgramClosure {
@@ -646,6 +682,8 @@ function Get-AvbTestDerivedBudget {
     $recs = @(foreach ($p in @($Registry.programs)) {
         if ($null -eq $p -or [string]$p.kind -cne 'source' -or [string]$p.role -cne 'program-source' -or $null -eq $p.PSObject.Properties['testParameters']) { continue }
         $pp = ([string]$p.path).Replace('\', '/'); foreach ($s in $srcs) { if ($pp -ieq $s) { $p; break } } })
+    # a script program's own test parameters (#486 Increment 8, G0b): its record is the file's record
+    if ([string]$prog.kind -ceq 'script' -and $null -ne $prog.PSObject.Properties['testParameters']) { $recs = @($recs) + @($prog) }
     # adapters (the authored per-adapter budget's rule)
     $pa = $null; if ($null -ne $inv.PSObject.Properties['executionPolicy'] -and $null -ne $inv.executionPolicy -and $null -ne $inv.executionPolicy.PSObject.Properties['perAdapterTimeout']) { $pa = $inv.executionPolicy.perAdapterTimeout }
     $maxA = if ($null -ne $pa -and $null -ne $pa.PSObject.Properties['MaxAdapters']) { [int]$pa.MaxAdapters } else { $null }
@@ -654,7 +692,7 @@ function Get-AvbTestDerivedBudget {
     $rows = New-Object System.Collections.Generic.List[object]
     $perAdapterMs = [decimal]0; $perRunMs = [decimal]0; $counted = $false
     foreach ($rec in $recs) {
-        $src = ([string]$rec.path).Replace('\', '/'); $tps = @($rec.testParameters | Where-Object { $null -ne $_ })
+        $src = $(if ($null -ne $rec.PSObject.Properties['path']) { [string]$rec.path } else { [string]$rec.script }).Replace('\', '/'); $tps = @($rec.testParameters | Where-Object { $null -ne $_ })
         $val = @{}; $org = @{}; $sel = @{}
         foreach ($tp in $tps) {
             $nm = [string]$tp.name; $v = [long]$tp.value; $o = 'registry'; $isCount = [string]$tp.unit -ceq 'count'
@@ -707,7 +745,7 @@ function Get-AvbTestDerivedBudget {
         $rp = [int]$suiteRec[0].budgetReservePercent; $rOrigin = "suites[$([string]$suiteRec[0].id)].budgetReservePercent"
         $derived = [int][Math]::Ceiling($needMs * (100 + $rp) / [decimal]100000)
     }
-    return [pscustomobject]@{ RunnerKey = $RunnerKey; Suite = [string]$suiteRec[0].id; Sources = [string[]]@($recs | ForEach-Object { ([string]$_.path).Replace('\', '/') })
+    return [pscustomobject]@{ RunnerKey = $RunnerKey; Suite = [string]$suiteRec[0].id; Sources = [string[]]@($recs | ForEach-Object { $(if ($null -ne $_.PSObject.Properties['path']) { [string]$_.path } else { [string]$_.script }).Replace('\', '/') })
         AdapterCount = $nA; AdapterOrigin = $aOrigin; Parameters = $rows.ToArray()
         PerAdapterSeconds = $perAdapterMs / 1000; PerRunSeconds = $perRunMs / 1000; NeedSeconds = $needMs / 1000
         ReservePercent = $rp; ReserveOrigin = $rOrigin; DerivedSeconds = $derived }
