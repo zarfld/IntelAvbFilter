@@ -12939,6 +12939,18 @@
               486
             ]
           }
+        },
+        {
+          "input": "env:AVB_TEST_QUICK",
+          "class": "OperatorInput",
+          "reason": "set (any value), TC-PTP-LAT-004 runs its stress receive for the quick duration instead of the full one (test_ptp_event_latency.c:74-77, 325-327); unset in every registered run",
+          "traceability": {
+            "issueRefs": [
+              177,
+              13,
+              486
+            ]
+          }
         }
       ]
     },
@@ -13083,6 +13095,64 @@
           "traceability": {
             "issueRefs": [
               199,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/event/test_event_nf_zero_polling.c",
+      "kind": "source",
+      "path": "tests/event/test_event_nf_zero_polling.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_event_nf_zero_polling (#486 AC-16/17 group C): the operator's quick-run switch",
+      "traceability": {
+        "issueRefs": [
+          241,
+          161,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_TEST_QUICK",
+          "class": "OperatorInput",
+          "reason": "set (any value), TC-NF-ZP-002, -003 and -005 measure over their quick durations instead of the full ones (test_event_nf_zero_polling.c:73-78, 300, 344, 485); unset in every registered run",
+          "traceability": {
+            "issueRefs": [
+              241,
+              161,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_control_device_lifecycle.c",
+      "kind": "source",
+      "path": "tests/hardware/test_control_device_lifecycle.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_control_device_lifecycle (#486 AC-16/17 group C): the operator's repetition count",
+      "traceability": {
+        "issueRefs": [
+          328,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:TC_CYCLES",
+          "class": "OperatorInput",
+          "reason": "number of service stop/start cycles (phase B+C) the operator asks for, accepted 1..10 (test_control_device_lifecycle.c:36, 141-143); unset in every registered run",
+          "traceability": {
+            "issueRefs": [
+              328,
               486
             ]
           }
