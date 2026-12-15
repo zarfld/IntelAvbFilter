@@ -736,6 +736,108 @@ try {
     }
 } catch { $b45 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-045-a-test-process-that-cannot-start-is-one-failed-entry-and-the-run-goes-on' ($b45.Count -eq 0) ($b45 -join ' ### ')
+# --- 046 (#486, Q 2026-12-15): a Python test reports one testcase per test function through the executor and JUnit ---
+# tests/status-generator/test_generate_readme_status.py and the generator it tests (scripts/generate-readme-status.py),
+# copied unchanged into a fixture tree with its own registry, run by the real executor (Invoke-AvbTestRun, as Run-Tests.ps1
+# loads it) and its JUnit conversion (tools/test/Convert-Logs-To-JUnit.ps1).  Contract: docs/testing/test-verdict-contract.md
+# ("[VERDICT] TC-ID: ..." per testcase).  N = the number of top-level test functions the script declares (def test_...).
+# (p) unchanged, suite FxPyPass: exit 0; record PASSED, executed, exit code 0; the record, the console and the JUnit file
+#     carry exactly TEST-README-STATUS-001..N, each once, each PASS; no <skipped>, no synthetic "(overall)" case.
+# (f) a copy that fails on purpose, suite FxPyFail: before its _TESTS list test_overall_pass_shown is rebound to one false
+#     check and test_overall_fail_warning to a function that raises.  Exit non-zero; record FAILED with exit code 1;
+#     testcase 001 FAIL carrying the check's detail, 002 FAIL carrying the exception text, 003..N PASS (an exception ends
+#     one testcase, not the run); JUnit: the same N testcases, 2 failures, 0 skipped.
+# Before (2026-12-15): the script printed no testcase line - the record had testcases [] and JUnit one "(overall)" case
+# marked <skipped/> for a run that passed.  python.exe on the PATH is a prerequisite: without it the case fails, never skips.
+$b46 = @()
+try {
+    if (-not (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue)) { throw 'python.exe is not on the PATH: the Python test cannot run here' }
+    $fx46 = New-AvbFxTree 'fx46'
+    $pySrc46 = Join-Path $RepoRoot 'tests\status-generator\test_generate_readme_status.py'
+    New-Item -ItemType Directory -Path (Join-Path $fx46 'tests\status-generator'), (Join-Path $fx46 'scripts') -Force | Out-Null
+    Copy-Item -LiteralPath $pySrc46 -Destination (Join-Path $fx46 'tests\status-generator\test_generate_readme_status.py')
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'scripts\generate-readme-status.py') -Destination (Join-Path $fx46 'scripts\generate-readme-status.py')
+    $pyText46 = [System.IO.File]::ReadAllText($pySrc46)
+    $n46 = ([regex]::Matches($pyText46, '(?m)^def test_\w+\(')).Count
+    if ($n46 -lt 3) { throw "the script declares $n46 test functions: too few for this case" }
+    $ids46 = @(1..$n46 | ForEach-Object { 'TEST-README-STATUS-{0:D3}' -f $_ })
+    # (f): the same directory depth as the original, so its path to scripts\generate-readme-status.py holds.
+    $iT46 = $pyText46.IndexOf("`n_TESTS = [")
+    if ($iT46 -lt 0) { throw 'no _TESTS list in the script: the failing copy cannot be made' }
+    $inj46 = "`ndef test_overall_pass_shown() -> None:`n    check(""fixture 046 injected check"", False, ""FX46-CHECK-DETAIL"")`n`n" +
+             "def test_overall_fail_warning() -> None:`n    raise RuntimeError(""FX46-EXCEPTION-TEXT"")`n"
+    [System.IO.File]::WriteAllText((Join-Path $fx46 'tests\fx\test_readme_status_fail.py'), $pyText46.Insert($iT46, $inj46), (New-Object System.Text.UTF8Encoding($false)))
+    $prog46 = { param([string]$Path, [string]$Suite) [ordered]@{ id = $Path; kind = 'script'; script = $Path; invocations = @([ordered]@{ id = "ps1:$Path"; runnerKey = "ps1:$Path"; arguments = @()
+        suiteMemberships = @([ordered]@{ suiteId = $Suite; disposition = 'scheduled'; order = 1 }); executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }
+        informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } }) } }
+    $reg46 = [ordered]@{ schemaVersion = 1
+        suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'Integration'; defaultTimeoutSeconds = 120 }, [ordered]@{ id = 'HardwareUnit'; defaultTimeoutSeconds = 300 },
+                   [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxPyPass'; defaultTimeoutSeconds = 120 }, [ordered]@{ id = 'FxPyFail'; defaultTimeoutSeconds = 120 })
+        programs = @((& $prog46 'tests/status-generator/test_generate_readme_status.py' 'FxPyPass'), (& $prog46 'tests/fx/test_readme_status_fail.py' 'FxPyFail')) }
+    [System.IO.File]::WriteAllText((Join-Path $fx46 'tests\Registry.json'), (ConvertTo-Json -InputObject $reg46 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    @('param([string]$Results, [string]$Logs, [string]$Suite)',
+      'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
+      '$ErrorActionPreference = ''Stop''',
+      '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
+      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = $false',
+      '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 046'' }',
+      '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
+      'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx46 'run-executor46.ps1') -Encoding UTF8
+    $run46 = {
+        param([string]$Suite)
+        $logs = Join-Path $fx46 "logs\$Suite"; $res = Join-Path $fx46 "results-$Suite.json"
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null
+        $ErrorActionPreference = 'Continue'   # the child's stderr (an error it reports) is recorded, never thrown here
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $fx46 'run-executor46.ps1') -Results $res -Logs $logs -Suite $Suite 2>&1 | Out-String
+        $ec = $LASTEXITCODE
+        $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
+        $junit = @(Get-ChildItem -LiteralPath $logs -Filter "junit-$Suite-Debug-*.xml" -ErrorAction SilentlyContinue)
+        return @{ Exit = $ec; Out = $out; Recs = @(if ($doc) { @($doc.records) | Where-Object { -not $_.check } })
+                  Junit = $(if ($junit.Count -eq 1) { Get-Content -LiteralPath $junit[0].FullName -Raw } else { '' }); JunitCount = $junit.Count }
+    }
+    # Checks shared by (p) and (f): the record's and the JUnit file's testcases against the expected verdict per id.
+    $chk46 = {
+        param([string]$Tag, $Run, [hashtable]$Want, [string]$RecVerdict, [int]$RecExit, [hashtable]$Frag)
+        $bad = @()
+        if ($Run.Recs.Count -ne 1) { return @("($Tag) $($Run.Recs.Count) records, expected 1: exit $($Run.Exit); $((($Run.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 6) -join ' | ')") }
+        $r = $Run.Recs[0]
+        if ($r.verdict -cne $RecVerdict -or -not $r.executed -or $r.exitCode -ne $RecExit) { $bad += "($Tag) record verdict $($r.verdict), executed $($r.executed), exit $($r.exitCode) - expected $RecVerdict, executed, exit $RecExit" }
+        $tc = @($r.testcases)
+        $recIds = @($tc | ForEach-Object { [string]$_.id })
+        if (($recIds -join ',') -cne ($ids46 -join ',')) { $bad += "($Tag) record testcases [$($recIds -join ',')], expected $($ids46[0])..$($ids46[-1]) once each, in order" }
+        foreach ($t in $tc) { $w = $Want[[string]$t.id]; if ($w -and [string]$t.verdict -cne $w) { $bad += "($Tag) record testcase $($t.id) verdict $($t.verdict), expected $w" } }
+        foreach ($id in $ids46) { if ($Run.Out -notmatch ('\[' + $Want[$id] + '\] ' + [regex]::Escape($id) + ':')) { $bad += "($Tag) the console has no line [$($Want[$id])] ${id}:" } }
+        foreach ($id in $Frag.Keys) {
+            $line = @(($Run.Out -split "`r?`n") | Where-Object { $_ -match ('\[FAIL\] ' + [regex]::Escape($id) + ':') })
+            if ($line.Count -ne 1 -or $line[0].IndexOf($Frag[$id]) -lt 0) { $bad += "($Tag) the FAIL line of $id does not carry '$($Frag[$id])': [$($line -join ' | ')]" }
+        }
+        if ($Run.JunitCount -ne 1) { $bad += "($Tag) $($Run.JunitCount) JUnit files, expected 1"; return $bad }
+        [xml]$x = $Run.Junit
+        $cases = @($x.SelectNodes('//testcase'))
+        $jIds = @($cases | ForEach-Object { if ($_.name -match '^(TEST-README-STATUS-\d{3})\b') { $Matches[1] } else { "<$($_.name)>" } })
+        if (($jIds -join ',') -cne ($ids46 -join ',')) { $bad += "($Tag) JUnit testcases [$($jIds -join ',')], expected $($ids46[0])..$($ids46[-1]) once each" }
+        $skips = @($x.SelectNodes('//testcase[skipped]')).Count
+        if ($skips -ne 0) { $bad += "($Tag) JUnit: $skips testcase(s) <skipped/> in a run that executed every test" }
+        foreach ($c in $cases) {
+            if ($c.name -notmatch '^(TEST-README-STATUS-\d{3})\b') { continue }
+            $id = $Matches[1]; $isFail = $null -ne $c.SelectSingleNode('failure')
+            if ($isFail -ne ($Want[$id] -ceq 'FAIL')) { $bad += "($Tag) JUnit $id failure=$isFail, expected $($Want[$id])" }
+            elseif ($Frag.ContainsKey($id) -and $c.SelectSingleNode('failure').OuterXml.IndexOf($Frag[$id]) -lt 0) { $bad += "($Tag) JUnit $id failure does not carry '$($Frag[$id])'" }
+        }
+        return $bad
+    }
+    # (p)
+    $p46 = & $run46 'FxPyPass'
+    if ($p46.Exit -ne 0) { $b46 += "(p) run exit $($p46.Exit), expected 0" }
+    $wantP = @{}; foreach ($id in $ids46) { $wantP[$id] = 'PASS' }
+    $b46 += & $chk46 'p' $p46 $wantP 'PASSED' 0 @{}
+    # (f)
+    $f46 = & $run46 'FxPyFail'
+    if ($f46.Exit -eq 0 -or $f46.Exit -ge 96) { $b46 += "(f) run exit $($f46.Exit), expected a failing run (not 0, not a fixture/runner abort 96/97)" }
+    $wantF = @{}; foreach ($id in $ids46) { $wantF[$id] = 'PASS' }; $wantF[$ids46[0]] = 'FAIL'; $wantF[$ids46[1]] = 'FAIL'
+    $b46 += & $chk46 'f' $f46 $wantF 'FAILED' 1 @{ $ids46[0] = 'FX46-CHECK-DETAIL'; $ids46[1] = 'FX46-EXCEPTION-TEXT' }
+} catch { $b46 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-046-a-python-test-reports-one-testcase-per-test-function-through-the-executor-and-junit' ($b46.Count -eq 0) ($b46 -join ' ### ')
 # --- 042 (#486, Q 2026-12-10): the acceptance call reaches the registered variant and starts it with its argument vector ---
 # Operator call: .\tools\test\Run-Tests-Elevated.ps1 -TestName test_local_suites.ps1 -TestArgs '-Acceptance' -CaptureDbgView
 # tests/Registry.json registers 'ps1:tests/unit/ci/test_local_suites.ps1 -Acceptance' (arguments [-Acceptance]) without a

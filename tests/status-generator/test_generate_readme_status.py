@@ -25,8 +25,10 @@ Exit 0 = all pass; exit 1 = failure(s).
 
 import importlib.util
 import os
+import re
 import sys
 import tempfile
+import traceback
 import types
 
 # â”€â”€ Load generator by file path (name contains hyphens) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -47,6 +49,7 @@ END_MARKER           = _mod.END_MARKER
 WORKFLOW_NAME        = _mod.WORKFLOW_NAME
 
 # â”€â”€ Test harness â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Each failed check (name and detail) and each exception a testcase raised; a non-empty list ends the run with exit 1.
 _FAILURES: list[str] = []
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -54,7 +57,7 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         print(f"  [PASS] {name}")
     else:
         print(f"  [FAIL] {name}" + (f" â€” {detail}" if detail else ""))
-        _FAILURES.append(name)
+        _FAILURES.append(name + (f" - {detail}" if detail else ""))
 
 
 # â”€â”€ Shared fixtures â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -711,50 +714,94 @@ def test_auth_header() -> None:
         check("No asterisk placeholder", "****" not in auth_val)
 
 
+# One testcase per test function (docs/testing/test-verdict-contract.md: "[VERDICT] TC-ID: ..."), so the executor's
+# record and the JUnit conversion carry each function's own verdict.  The ids are fixed here, one per function, never
+# derived from the list position: a function keeps its id when others are added, removed or reordered.  A new test
+# function takes the next unused number.
 _TESTS = [
-    test_overall_pass_shown,
-    test_overall_fail_warning,
-    test_all_jobs_in_table,
-    test_failed_job_appears,
-    test_no_job_name_semantic_inference,
-    test_merged_jobs,
-    test_new_job_appears,
-    test_extra_runners,
-    test_job_removed,
-    test_cancelled_workflow,
-    test_skipped_job_shown,
-    test_disclaimer_always_present,
-    test_no_inferred_hardware_claims,
-    test_empty_jobs,
-    test_malformed_jobs,
-    test_stale_detection,
-    test_no_stale_sha_matches,
-    test_no_stale_empty_master_sha,
-    test_idempotent,
-    test_markers_preserved,
-    test_idempotent_write,
-    test_freshness_guard_older_rejected,
-    test_freshness_guard_rerun_allowed,
-    test_freshness_guard_first_write,
-    test_parse_meta_round_trip,
-    test_parse_meta_absent,
-    test_is_newer_rules,
-    test_zero_step_job_included,
-    test_reports_section_present,
-    test_no_count_synthesis,
-    test_artefact_integrity_note,
-    test_28_jobs_run488_pattern,
-    test_attempt_isolation,
-    test_auth_header,
+    ("TEST-README-STATUS-001", test_overall_pass_shown),
+    ("TEST-README-STATUS-002", test_overall_fail_warning),
+    ("TEST-README-STATUS-003", test_all_jobs_in_table),
+    ("TEST-README-STATUS-004", test_failed_job_appears),
+    ("TEST-README-STATUS-005", test_no_job_name_semantic_inference),
+    ("TEST-README-STATUS-006", test_merged_jobs),
+    ("TEST-README-STATUS-007", test_new_job_appears),
+    ("TEST-README-STATUS-008", test_extra_runners),
+    ("TEST-README-STATUS-009", test_job_removed),
+    ("TEST-README-STATUS-010", test_cancelled_workflow),
+    ("TEST-README-STATUS-011", test_skipped_job_shown),
+    ("TEST-README-STATUS-012", test_disclaimer_always_present),
+    ("TEST-README-STATUS-013", test_no_inferred_hardware_claims),
+    ("TEST-README-STATUS-014", test_empty_jobs),
+    ("TEST-README-STATUS-015", test_malformed_jobs),
+    ("TEST-README-STATUS-016", test_stale_detection),
+    ("TEST-README-STATUS-017", test_no_stale_sha_matches),
+    ("TEST-README-STATUS-018", test_no_stale_empty_master_sha),
+    ("TEST-README-STATUS-019", test_idempotent),
+    ("TEST-README-STATUS-020", test_markers_preserved),
+    ("TEST-README-STATUS-021", test_idempotent_write),
+    ("TEST-README-STATUS-022", test_freshness_guard_older_rejected),
+    ("TEST-README-STATUS-023", test_freshness_guard_rerun_allowed),
+    ("TEST-README-STATUS-024", test_freshness_guard_first_write),
+    ("TEST-README-STATUS-025", test_parse_meta_round_trip),
+    ("TEST-README-STATUS-026", test_parse_meta_absent),
+    ("TEST-README-STATUS-027", test_is_newer_rules),
+    ("TEST-README-STATUS-028", test_zero_step_job_included),
+    ("TEST-README-STATUS-029", test_reports_section_present),
+    ("TEST-README-STATUS-030", test_no_count_synthesis),
+    ("TEST-README-STATUS-031", test_artefact_integrity_note),
+    ("TEST-README-STATUS-032", test_28_jobs_run488_pattern),
+    ("TEST-README-STATUS-033", test_attempt_isolation),
+    ("TEST-README-STATUS-034", test_auth_header),
 ]
 
+
+def _registration_errors() -> list[str]:
+    """Every test function of this module is in _TESTS exactly once, under an id of its own."""
+    ids  = [tid for tid, _ in _TESTS]
+    fns  = [fn for _, fn in _TESTS]
+    errs = [f"id {i} is used {ids.count(i)} times" for i in sorted(set(ids)) if ids.count(i) > 1]
+    errs += [f"id {i!r} is not of the form TEST-README-STATUS-nnn" for i in ids
+             if not re.fullmatch(r"TEST-README-STATUS-\d{3}", i)]
+    errs += [f"{fn.__name__} is listed {fns.count(fn)} times" for fn in dict.fromkeys(fns) if fns.count(fn) > 1]
+    errs += [f"{name} is not listed in _TESTS (no testcase id)" for name, obj in globals().items()
+             if name.startswith("test_") and isinstance(obj, types.FunctionType) and obj not in fns]
+    return errs
+
+
+def _run_testcase(tid: str, fn) -> bool:
+    """Runs one test function and prints its verdict line; an exception fails this testcase, not the run."""
+    before = len(_FAILURES)
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - any exception is this testcase's failure, reported with its traceback
+        traceback.print_exc(file=sys.stdout)
+        _FAILURES.append(f"{tid}: {fn.__name__} raised {type(exc).__name__}: {exc}")
+    failed = _FAILURES[before:]
+    if failed:
+        detail = " ".join("; ".join(failed).split())
+        print(f"[FAIL] {tid}: {fn.__name__} ({len(failed)} failure(s): {detail})")
+        return False
+    print(f"[PASS] {tid}: {fn.__name__}")
+    return True
+
+
 if __name__ == "__main__":
+    _errs = _registration_errors()
+    if _errs:
+        print("TESTS FAILED: the testcase registration in _TESTS is invalid:")
+        for e in _errs:
+            print(f"  - {e}")
+        sys.exit(2)
+
     print(f"Running {len(_TESTS)} regression tests"
           f" for generate-readme-status.py (Phase 1)\n")
-    for t in _TESTS:
-        t()
+    _passed = 0
+    for tid, t in _TESTS:
+        _passed += _run_testcase(tid, t)
         print()
 
+    print(f"Total: {len(_TESTS)}  Passed: {_passed}  Failed: {len(_TESTS) - _passed}  Skipped: 0")
     if _FAILURES:
         print("=" * 60)
         print(f"FAILURES ({len(_FAILURES)}):")
