@@ -1094,7 +1094,8 @@ function Get-AvbTestTimeoutSeconds {
 # calculation that refuses, gets no derived budget and says why (derivedNote) - never a silent default.
 function Get-AvbItemBudgetRecord {
     param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Entry, [Parameter(Mandatory)][string]$Suite, [int]$SuiteSeconds,
-          [string]$SuiteSecondsOrigin, [int]$AdapterCount = -1, [int]$AuthorizedSeconds, [bool]$Enforced, [System.Collections.IDictionary]$Environment)
+          [string]$SuiteSecondsOrigin, [int]$AdapterCount = -1, [int]$AuthorizedSeconds, [bool]$Enforced, [System.Collections.IDictionary]$Environment,
+          [Parameter(Mandatory)][string]$RepoRoot)
     $inputs = @("$SuiteSecondsOrigin ${SuiteSeconds}s")
     if ($script:IsSandbox) { $inputs += 'AVB_TEST_SANDBOX_TIMEOUTS' }
     else {
@@ -1105,7 +1106,7 @@ function Get-AvbItemBudgetRecord {
         adapterCount = $AdapterCount; adapterOrigin = $(if ($AdapterCount -lt 0) { 'not observed' } else { 'enumerated by the driver (latest observed state)' })
         derived = $null; derivedNote = $null }
     if ($null -eq (Get-AvbTestInvocation -Registry $Registry -RunnerKey $Entry)) { $rec.derivedNote = 'no registered invocation: no derived budget'; return $rec }
-    try { $d = Get-AvbTestDerivedBudget -Registry $Registry -RunnerKey $Entry -Suite $Suite -AdapterCount $AdapterCount -Environment $Environment }
+    try { $d = Get-AvbTestDerivedBudget -Registry $Registry -RunnerKey $Entry -Suite $Suite -AdapterCount $AdapterCount -Environment $Environment -RepoRoot $RepoRoot }
     catch { $rec.derivedNote = "derived budget not available: $($_.Exception.Message)"; return $rec }
     $rec.derived = [ordered]@{ suite = $d.Suite; sources = @($d.Sources); adapterCount = $d.AdapterCount; adapterOrigin = $d.AdapterOrigin
         perAdapterSeconds = $d.PerAdapterSeconds; perRunSeconds = $d.PerRunSeconds; needSeconds = $d.NeedSeconds
@@ -2253,7 +2254,7 @@ function Invoke-AvbTestWorkItem {
         $script:itemEnv = @{}   # case-insensitive, as Windows environment names: the environment the test process inherits
         foreach ($de in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $itemEnv[[string]$de.Key] = [string]$de.Value }
         $script:AvbItem.Budget = Get-AvbItemBudgetRecord -Registry $RegistryRead.Registry -Entry $TestName -Suite $SuiteSelection.Id -SuiteSeconds $TestTimeoutSeconds `
-            -SuiteSecondsOrigin $SuiteTimeoutOrigin -AdapterCount $enumeratedAdapters -AuthorizedSeconds $itemTimeoutSeconds -Enforced (-not $WaitForProcessEnd) -Environment $itemEnv
+            -SuiteSecondsOrigin $SuiteTimeoutOrigin -AdapterCount $enumeratedAdapters -AuthorizedSeconds $itemTimeoutSeconds -Enforced (-not $WaitForProcessEnd) -Environment $itemEnv -RepoRoot $repoRoot
         Write-AvbItemBudgetRecord -Display $exeName -Record $AvbItem.Budget
         if ($WaitForProcessEnd) {
             # Local executor (Run-Tests.ps1, Q 2026-12-10): a registry budget never ends a local test.  The run waits for the

@@ -510,7 +510,10 @@ foreach ($Test in $TestsToBuild) {
         # under build\generated\test-params and put on the include path.  A target without test parameters is unchanged.
         $ParamInclude = ''
         # (Get-AvbTestParameterHeader returns $null for a file without test parameters: never a header to write)
-        $ParamHeaders = @(@(foreach ($src in @(@($Test.Source) + @(([string]$Test.ExtraSources) -split '\s+')) | Where-Object { $_ }) { Get-AvbTestParameterHeader -Registry $RegistryRead.Registry -Source $src }) | Where-Object { $null -ne $_ })
+        # every program-source record of the target's compiled closure: its sources and the files they #include (a shared
+        # header may hold test parameters too; Get-AvbTestSourceClosure, shared reader)
+        $ParamSources = Get-AvbTestSourceClosure -Sources @(@($Test.Source) + @(([string]$Test.ExtraSources) -split '\s+') | Where-Object { $_ }) -Includes ([string]$Test.Includes) -RepoRoot $RepoRoot
+        $ParamHeaders = @(@(foreach ($src in $ParamSources) { Get-AvbTestParameterHeader -Registry $RegistryRead.Registry -Source $src }) | Where-Object { $null -ne $_ })
         if ($ParamHeaders.Count) {
             $ParamDir = Join-Path $RepoRoot 'build\generated\test-params'
             New-Item -ItemType Directory -Force -Path $ParamDir | Out-Null

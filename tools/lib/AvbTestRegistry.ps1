@@ -197,7 +197,16 @@ function Test-AvbTestRegistry($Registry) {
     foreach ($s in $suites) {
         if ($s -isnot $pso -or $null -eq $s.PSObject.Properties['budgetReservePercent']) { continue }
         $rv = $s.budgetReservePercent
-        if (-not ($rv -is [int] -or $rv -is [long]) -or $rv -lt 0) { $queue.Add("suite '$([string](Get-P $s 'id'))': budgetReservePercent must be a non-negative integer, not '$rv'") }
+        if (-not ($rv -is [int] -or $rv -is [long]) -or $rv -lt 0) { $queue.Add("suite '$(if ($null -ne $s.PSObject.Properties['id']) { [string]$s.id })': budgetReservePercent must be a non-negative integer, not '$rv'") }
+    }
+    # one generated test-parameter header per file (#486 Increment 8): <stem>_params.h of two program-source records with
+    # test parameters (tests/x/foo.c and tests/y/foo.h) would overwrite each other on the shared include path
+    $hdrOwner = @{}
+    foreach ($p in $programs) {
+        if ($p -isnot $pso -or $null -eq $p.PSObject.Properties['testParameters'] -or $null -eq $p.PSObject.Properties['path']) { continue }
+        $hn = [System.IO.Path]::GetFileNameWithoutExtension(([string]$p.path).Replace('\', '/')) + '_params.h'
+        $hid = if ($null -ne $p.PSObject.Properties['id']) { [string]$p.id } else { '' }
+        if ($hdrOwner.ContainsKey($hn)) { $queue.Add("program '$hid': its generated header $hn is also the header of '$($hdrOwner[$hn])'") } else { $hdrOwner[$hn] = $hid }
     }
     $ids = [ordered]@{}
     foreach ($n in 'program id', 'invocation id', 'runnerKey', 'build target id', 'artifact id', 'artifact fileName') { $ids[$n] = [System.Collections.Generic.List[string]]::new() }
@@ -225,7 +234,11 @@ function Test-AvbTestRegistry($Registry) {
             # build; the build definitions relate it, so it names no consumer, and it exists only for its inputs
             $q = $null; if ($isObj) { $q = $pr['operatorInputs'] }
             if ($role -ceq 'program-source') {
-                if ($null -eq $q -or $q.Value -isnot [System.Array] -or $q.Value.Count -eq 0) { $queue.Add("program '$pid_': a program-source record declares the inputs of its source, at least one") }
+                # operator inputs or test parameters (#486 Increment 8: a shared header may hold only test parameters)
+                $tq0 = $null; if ($isObj) { $tq0 = $pr['testParameters'] }
+                $hasQ = ($null -ne $q -and $q.Value -is [System.Array] -and $q.Value.Count -gt 0); $hasT = ($null -ne $tq0 -and $tq0.Value -is [System.Array] -and $tq0.Value.Count -gt 0)
+                if (-not $hasQ -and -not $hasT) { $queue.Add("program '$pid_': a program-source record declares the inputs of its source, at least one") }
+                if ($null -ne $q -and -not $hasQ) { $queue.Add("program '$pid_': operatorInputs must be a non-empty array when present") }
                 $cq = $null; if ($isObj) { $cq = $pr['consumer'] }; if ($null -ne $cq -and $null -ne $cq.Value) { $queue.Add("program '$pid_': a program-source record names no consumer (the build definitions of its programs relate it)") }
             } elseif ($null -ne $q) { $queue.Add("program '$pid_': operator inputs belong to a script or a program-source record, not to a $role source") }
             if ($null -ne $q -and $role -ceq 'program-source' -and $q.Value -is [System.Array]) { & $checkOperatorInputs $q.Value "program '$pid_'" }
@@ -516,6 +529,57 @@ function Get-AvbTestSuiteDefaultTimeoutSeconds {
     return [int]$r[0].defaultTimeoutSeconds
 }
 
+# The compiled closure of sources (#486 Increment 8: test parameters of a shared header): every repository file the given
+# sources reach through quoted #include directives, transitively, the sources included.  A name resolves against the
+# directory of the including file, then against each -I / /I directory of -Includes (repository-relative).  Conditional
+# includes count (an over-approximation: a header the preprocessor skips still gets its generated header); angle-bracket
+# includes are system headers and are not followed.  Text from -Files (repository-relative path -> text) or from disk
+# under -RepoRoot.  Returns repository-relative paths with forward slashes, sources first, in discovery order.
+function Get-AvbTestSourceClosure {
+    param([string[]]$Sources, [string]$Includes = '', [string]$RepoRoot, [System.Collections.IDictionary]$Files)
+    if (-not $RepoRoot -and $null -eq $Files) { throw 'Get-AvbTestSourceClosure: give -RepoRoot or -Files' }
+    $norm = { param([string]$P)   # repository-relative, forward slashes, '.' and '..' resolved
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($x in ($P.Replace('\', '/') -split '/')) { if (-not $x -or $x -eq '.') { continue }; if ($x -eq '..') { if ($parts.Count) { $parts.RemoveAt($parts.Count - 1) } ; continue }; $parts.Add($x) }
+        $parts -join '/' }
+    $idx = @{}   # case-insensitive, as Windows paths
+    if ($null -ne $Files) { foreach ($k in $Files.Keys) { $idx[(& $norm ([string]$k))] = [string]$k } }
+    $exists = { param([string]$P) if ($null -ne $Files) { return $idx.ContainsKey($P) }; return [System.IO.File]::Exists((Join-Path $RepoRoot $P)) }
+    $text = { param([string]$P) if ($null -ne $Files) { return [string]$Files[$idx[$P]] }; return [System.IO.File]::ReadAllText((Join-Path $RepoRoot $P)) }
+    $incDirs = @(foreach ($m in [regex]::Matches($Includes, '(?:^|\s)[-/]I\s*"?([^"\s]+)"?')) { & $norm $m.Groups[1].Value })
+    $out = New-Object System.Collections.Generic.List[string]; $seen = @{}
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    foreach ($s in @($Sources | Where-Object { $_ })) { $n = & $norm $s; if (-not $seen.ContainsKey($n)) { $seen[$n] = $true; $queue.Enqueue($n) } }
+    while ($queue.Count) {
+        $f = $queue.Dequeue()
+        if (-not (& $exists $f)) { continue }
+        $out.Add($(if ($null -ne $Files) { (& $norm $idx[$f]) } else { $f }))
+        $dir = if ($f.Contains('/')) { $f.Substring(0, $f.LastIndexOf('/')) } else { '' }
+        foreach ($m in [regex]::Matches((& $text $f), '(?m)^[ \t]*#[ \t]*include[ \t]*"([^"]+)"')) {
+            $name = $m.Groups[1].Value; $hit = $null
+            foreach ($base in @(@($dir) + $incDirs)) { $c = & $norm $(if ($base) { "$base/$name" } else { $name }); if (& $exists $c) { $hit = $c; break } }
+            if ($hit -and -not $seen.ContainsKey($hit)) { $seen[$hit] = $true; $queue.Enqueue($hit) }
+        }
+    }
+    return , $out.ToArray()
+}
+
+# The compiled closure of every build target of one program record (Get-AvbTestSourceClosure over each target's Source,
+# ExtraSources and Includes), without duplicates.
+function Get-AvbTestProgramClosure {
+    param([Parameter(Mandatory)]$Program, [string]$RepoRoot, [System.Collections.IDictionary]$Files)
+    $all = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Program.PSObject.Properties['build'] -or $null -eq $Program.build -or $null -eq $Program.build.PSObject.Properties['targets']) { return , $all.ToArray() }
+    foreach ($t in @($Program.build.targets)) {
+        if ($null -eq $t -or $null -eq $t.PSObject.Properties['properties'] -or $null -eq $t.properties) { continue }
+        $pr = $t.properties
+        $src = @(foreach ($n in 'Source', 'ExtraSources') { if ($null -ne $pr.PSObject.Properties[$n]) { ([string]$pr.$n) -split '\s+' | Where-Object { $_ } } })
+        $inc = if ($null -ne $pr.PSObject.Properties['Includes']) { [string]$pr.Includes } else { '' }
+        foreach ($x in (Get-AvbTestSourceClosure -Sources $src -Includes $inc -RepoRoot $RepoRoot -Files $Files)) { if (-not $all.Contains($x)) { $all.Add($x) } }
+    }
+    return , $all.ToArray()
+}
+
 # The header Build-Tests.ps1 compiles into the programs that build $Source (#486 AC-16/17: generated headers are derived
 # consumers): the testParameters of the program-source record of that file, as AVB_PARAM_<NAME> (and _MIN/_MAX when the
 # range is declared).  Pure function of a VALID parsed model; $null when the file has no record with test parameters.
@@ -568,23 +632,17 @@ function Get-AvbTestParameterHeader {
 # ReservePercent, ReserveOrigin, DerivedSeconds.
 function Get-AvbTestDerivedBudget {
     param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$RunnerKey, [Parameter(Mandatory)][string]$Suite,
-          [int]$AdapterCount = -1, [System.Collections.IDictionary]$Environment, [switch]$WorstCase)
+          [int]$AdapterCount = -1, [System.Collections.IDictionary]$Environment, [switch]$WorstCase, [string]$RepoRoot, [System.Collections.IDictionary]$Files, [string[]]$Closure)
     if (-not $WorstCase -and $null -eq $Environment) { throw 'Get-AvbTestDerivedBudget: give -Environment (the test''s environment) or -WorstCase' }
+    if (-not $RepoRoot -and $null -eq $Files -and $null -eq $Closure) { throw 'Get-AvbTestDerivedBudget: give -RepoRoot or -Files (the compiled closure of the sources decides which test parameters count), or -Closure (Get-AvbTestProgramClosure of the program)' }
     $prog = $null; $inv = $null
     foreach ($p in @($Registry.programs)) { if ($null -eq $p -or $null -eq $p.PSObject.Properties['invocations']) { continue }
         foreach ($v in @($p.invocations)) { if ($null -ne $v -and [string]$v.runnerKey -ceq $RunnerKey) { $prog = $p; $inv = $v } } }
     if ($null -eq $inv) { throw "Get-AvbTestDerivedBudget: no invocation '$RunnerKey' in the test registry" }
     $suiteRec = @($Registry.suites | Where-Object { $null -ne $_ -and [string]$_.id -eq $Suite })
     if ($suiteRec.Count -ne 1) { throw "Get-AvbTestDerivedBudget: suite '$Suite' is not declared exactly once in the test registry" }
-    # the sources the program's build targets compile
-    $srcs = New-Object System.Collections.Generic.List[string]
-    if ($null -ne $prog.PSObject.Properties['build'] -and $null -ne $prog.build -and $null -ne $prog.build.PSObject.Properties['targets']) {
-        foreach ($t in @($prog.build.targets)) {
-            if ($null -eq $t -or $null -eq $t.PSObject.Properties['properties'] -or $null -eq $t.properties) { continue }
-            foreach ($n in 'Source', 'ExtraSources') { if ($null -ne $t.properties.PSObject.Properties[$n]) {
-                foreach ($x in (([string]$t.properties.$n) -split '\s+')) { if ($x) { $nx = $x.Replace('\', '/'); if (-not $srcs.Contains($nx)) { $srcs.Add($nx) } } } } }
-        }
-    }
+    # the compiled closure of the program's build targets: their sources and every file they #include (Get-AvbTestSourceClosure)
+    $srcs = if ($null -ne $Closure) { $Closure } else { [string[]](Get-AvbTestProgramClosure -Program $prog -RepoRoot $RepoRoot -Files $Files) }   # never @(): the function returns its array as one object (unary comma)
     $recs = @(foreach ($p in @($Registry.programs)) {
         if ($null -eq $p -or [string]$p.kind -cne 'source' -or [string]$p.role -cne 'program-source' -or $null -eq $p.PSObject.Properties['testParameters']) { continue }
         $pp = ([string]$p.path).Replace('\', '/'); foreach ($s in $srcs) { if ($pp -ieq $s) { $p; break } } })

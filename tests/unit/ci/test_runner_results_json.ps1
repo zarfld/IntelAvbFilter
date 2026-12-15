@@ -339,7 +339,7 @@ if ($null -ne $fnBR) {
     else {
         $var = ([string]$pick.Cnt.override).Substring(4); $v0 = [long]$pick.Cnt.value
         $v1 = if ($null -ne $pick.Cnt.PSObject.Properties['maximum'] -and $v0 + 1 -le [long]$pick.Cnt.maximum) { $v0 + 1 } else { $v0 - 1 }
-        $common = @{ Registry = $regBR; Entry = $pick.Key; Suite = $pick.Suite; SuiteSeconds = 300; SuiteSecondsOrigin = 'fixture'; AdapterCount = 1; AuthorizedSeconds = 300; Enforced = $true }
+        $common = @{ RepoRoot = $RepoRoot; Registry = $regBR; Entry = $pick.Key; Suite = $pick.Suite; SuiteSeconds = 300; SuiteSecondsOrigin = 'fixture'; AdapterCount = 1; AuthorizedSeconds = 300; Enforced = $true }
         $b0 = Get-AvbItemBudgetRecord @common -Environment @{}
         $b1 = Get-AvbItemBudgetRecord @common -Environment @{ $var = [string]$v1 }
         $row = { param($b) if ($null -eq $b.derived) { $null } else { @($b.derived.parameters | Where-Object { $_.name -ceq [string]$pick.Cnt.name })[0] } }
@@ -353,7 +353,7 @@ if ($null -ne $fnBR) {
         if (($b0.authorizedInputs -join '|') -cne ($want -join '|')) { $brBad += "authorized inputs [$($b0.authorizedInputs -join ', ')], expected [$($want -join ', ')]" }
         Write-Host ("  budget record {0} ({1}): {2} {3} [{4}] -> {5} [{6}]; need {7} -> {8} s" -f $pick.Key, $pick.Suite, $pick.Cnt.name, $r0.value, $r0.origin, $r1.value, $r1.origin, $b0.derived.needSeconds, $b1.derived.needSeconds)
     }
-    $bU = Get-AvbItemBudgetRecord -Registry $regBR -Entry 'ps1:tests/zz/not_registered.ps1' -Suite HardwareUnit -SuiteSeconds 300 -SuiteSecondsOrigin 'fixture' -AuthorizedSeconds 300 -Enforced $false -Environment @{}
+    $bU = Get-AvbItemBudgetRecord -RepoRoot $RepoRoot -Registry $regBR -Entry 'ps1:tests/zz/not_registered.ps1' -Suite HardwareUnit -SuiteSeconds 300 -SuiteSecondsOrigin 'fixture' -AuthorizedSeconds 300 -Enforced $false -Environment @{}
     if ($null -ne $bU.derived -or $bU.derivedNote -cne 'no registered invocation: no derived budget' -or $bU.adapterOrigin -cne 'not observed' -or $bU.enforced) { $brBad += "unregistered: $($bU | ConvertTo-Json -Compress -Depth 2)" }
     tc_check 'TEST-RESULTSJSON-028-budget-record-keeps-canonical-and-override-values-with-their-origin' ($brBad.Count -eq 0) ($brBad -join ' ### ')
 } else {

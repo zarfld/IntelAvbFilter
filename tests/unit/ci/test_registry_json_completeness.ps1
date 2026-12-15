@@ -2632,9 +2632,12 @@ $tmoAst = $execAst.Find({ param($a) $a -is [System.Management.Automation.Languag
 if ($null -eq $tmoAst) { throw 'Get-AvbTestTimeoutSeconds not found in tools/lib/AvbTestExecution.ps1' }
 . ([scriptblock]::Create($tmoAst.Extent.Text))
 function ConvertTo-AvbParamSeconds([long]$Value, [string]$Unit) { if ($Unit -ceq 'ms') { return $Value / 1000.0 }; if ($Unit -ceq 's') { return [double]$Value }; return $null }
+$script:TpClosureCache = @{}
 function Get-AvbTestParameterFindings($R, $Files) {
     $out = New-Object System.Collections.Generic.List[string]
     if (-not (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue)) { $out.Add('the shared reader (tools/lib/AvbTestRegistry.ps1) has no Get-AvbTestParameterHeader'); return $out.ToArray() }
+    foreach ($fn in 'Get-AvbTestProgramClosure', 'Get-AvbTestSourceClosure', 'Get-AvbTestDerivedBudget') { if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) { $out.Add("the shared reader (tools/lib/AvbTestRegistry.ps1) has no $fn") } }
+    if ($out.Count) { return $out.ToArray() }
     $programs = @(Get-P $R 'programs' | Where-Object { $null -ne $_ })
     $HilTestTimeoutPerAdapter = Get-AvbTestPolicyTable -Registry $R -Table PerAdapterTimeout   # read by Get-AvbTestTimeoutSeconds
     $HilTestTimeoutSeconds = Get-AvbTestPolicyTable -Registry $R -Table FixedTimeout
@@ -2659,8 +2662,13 @@ function Get-AvbTestParameterFindings($R, $Files) {
     $tpPaths = @(foreach ($rec in $programs) { if ([string](Get-P $rec 'kind') -eq 'source' -and [string](Get-P $rec 'role') -ceq 'program-source' -and @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ }).Count) { ([string](Get-P $rec 'path')).Replace('\', '/') } })
     foreach ($p in $programs) {
         if ([string](Get-P $p 'kind') -ne 'executable') { continue }
-        $builds = $false   # only programs that compile a file with test parameters have a derived budget
-        foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { $pr = Get-P $t 'properties'; foreach ($sx in @(@([string](Get-P $pr 'Source')) + @(([string](Get-P $pr 'ExtraSources')) -split '\s+'))) { foreach ($tpx0 in $tpPaths) { if ($sx -and $sx.Replace('\', '/') -ieq $tpx0) { $builds = $true } } } }
+        $builds = $false   # only programs whose compiled closure holds a file with test parameters have a derived budget
+        # once per program and file set (the checkout is read for the real tree and both of its mutations), given to every
+        # calculation below; keyed by the build definition, so a fixture's changed target never reuses another closure
+        $ck = "$([System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($Files))|$([string](Get-P $p 'id'))|$((Get-P $p 'build') | ConvertTo-Json -Depth 6 -Compress)"
+        if (-not $script:TpClosureCache.ContainsKey($ck)) { $script:TpClosureCache[$ck] = [string[]](Get-AvbTestProgramClosure -Program $p -Files $Files) }
+        $pClosure = $script:TpClosureCache[$ck]
+        foreach ($sx in $pClosure) { foreach ($tpx0 in $tpPaths) { if ($sx -ieq $tpx0) { $builds = $true } } }
         if (-not $builds) { continue }
         foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) {
             $rk = [string](Get-P $v 'runnerKey')
@@ -2668,7 +2676,7 @@ function Get-AvbTestParameterFindings($R, $Files) {
                 $sid = [string]$m.suiteId; $suiteS = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $R -Suite $sid
                 $maxN = if ($HilTestTimeoutPerAdapter.Contains($rk) -and $HilTestTimeoutPerAdapter[$rk].Contains('MaxAdapters')) { [int]$HilTestTimeoutPerAdapter[$rk].MaxAdapters } else { 1 }
                 for ($n = 1; $n -le $maxN; $n++) {
-                    try { $d = Get-AvbTestDerivedBudget -Registry $R -RunnerKey $rk -Suite $sid -AdapterCount $n -WorstCase }
+                    try { $d = Get-AvbTestDerivedBudget -Registry $R -RunnerKey $rk -Suite $sid -AdapterCount $n -WorstCase -Closure $pClosure }
                     catch { $out.Add("invocation '$rk' (suite $sid): no derived budget: $($_.Exception.Message)"); break }
                     if ($null -eq $d.DerivedSeconds) { break }
                     $have = Get-AvbTestTimeoutSeconds -Entry $rk -SuiteSeconds $suiteS -AdapterCount $n
@@ -2685,7 +2693,7 @@ Write-Check 'test-parameters' $tpMain
 # program-source record of app.c with the operator input env:ZZ_N and the given test parameters; app.c #includes
 # app_params.h and uses the given macros.
 $tpBad = @()
-$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter, [int]$Reserve = 0, [switch]$NoReserve)
+$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter, [int]$Reserve = 0, [switch]$NoReserve, [object[]]$HeaderParams, [string]$HeaderUse)
     $fxb = New-FxSourceBase; $r = $fxb.R; $f = $fxb.F
     $r.suites = @([pscustomobject]@{ id = 'FxSuite'; defaultTimeoutSeconds = 60 })
     if (-not $NoReserve) { $r.suites[0] | Add-Member -NotePropertyName budgetReservePercent -NotePropertyValue $Reserve }
@@ -2695,6 +2703,10 @@ $tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter
         operatorInputs = @([pscustomobject]@{ input = 'env:ZZ_N'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } }); testParameters = @($Params) }
     $inc = if ($NoInclude) { '' } else { "#include `"app_params.h`"`n" }
     $f['tests/fx/app.c'] = $inc + $f['tests/fx/app.c'].Replace('    return 0;', "    k = (unsigned)($Use);`n    return 0;")
+    if ($HeaderParams) {   # test parameters of the shared header fx_cases.h, which app.c #includes (#486 Increment 8)
+        $r.programs += [pscustomobject]@{ id = 'tests/fx/fx_cases.h'; kind = 'source'; path = 'tests/fx/fx_cases.h'; role = 'program-source'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @(); testParameters = @($HeaderParams) }
+        $f['tests/fx/fx_cases.h'] = "#include `"fx_cases_params.h`"`nstatic const unsigned fx_header_use = (unsigned)($HeaderUse);`n" + $f['tests/fx/fx_cases.h']
+    }
     return @{ R = $r; F = $f } }
 $tpP = { param([string]$Name, [long]$Value, [string]$Unit, $Extra) $o = [ordered]@{ name = $Name; value = $Value; unit = $Unit }; if ($Extra) { foreach ($k in $Extra.Keys) { $o[$k] = $Extra[$k] } }; $o['reason'] = 'fixture'; $o['traceability'] = [pscustomobject]@{ issueRefs = @() }; [pscustomobject]$o }
 $cnt = { param([long]$Max) & $tpP 'N' 3 'count' @{ minimum = 1; maximum = $Max; override = 'env:ZZ_N' } }
@@ -2712,6 +2724,10 @@ $tpx = @(
     # the suite's reserve (#486 Increment 7, Q 2026-12-15: 30 %): 50 s need + 30 % = 65 s > 60 s; 46 s + 30 % = 59.8 s -> 60 s fits
     @{ Name = 'budget-reserve-exceeds'; Named = 'need 50 s for 1 adapter(s) at their supported worst case, 65 s with the 30 % reserve'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 50000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
     @{ Name = 'budget-reserve-fits-rounded-up'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 46000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -Reserve 30) },
+    # a shared header's test parameters count for every program that #includes it (#486 Increment 8)
+    @{ Name = 'header-parameters-count'; Named = 'tests/fx/fx_cases.h need 70 s for 1 adapter(s)'; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 70000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) -HeaderUse 'AVB_PARAM_HW') },
+    @{ Name = 'header-parameters-fit'; Named = $null; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 50000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) -HeaderUse 'AVB_PARAM_HW') },
+    @{ Name = 'header-parameter-header-not-included'; Named = 'tests/fx/fx_cases.h does not #include "fx_cases_params.h"'; Fx = (& { $x = & $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 1000 'ms' @{})) -HeaderUse 'AVB_PARAM_HW'; $x.F['tests/fx/fx_cases.h'] = $x.F['tests/fx/fx_cases.h'].Replace('#include "fx_cases_params.h"', ''); $x }) },
     @{ Name = 'budget-reserve-missing'; Named = "suite 'FxSuite' declares no budgetReservePercent"; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -NoReserve) }
 )
 foreach ($x in $tpx) {
@@ -2738,8 +2754,8 @@ if (Get-Command Get-AvbTestDerivedBudget -ErrorAction SilentlyContinue) {
     )
     foreach ($c in $dbCases) {
         try {
-            $d = if ($null -eq $c.Env) { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -AdapterCount $c.N -WorstCase }
-                 else { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -AdapterCount $c.N -Environment $c.Env }
+            $d = if ($null -eq $c.Env) { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -AdapterCount $c.N -WorstCase -Files $dbFx.F }
+                 else { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -AdapterCount $c.N -Environment $c.Env -Files $dbFx.F }
             $row = @{}; foreach ($x in @($d.Parameters)) { $row[$x.Name] = $x }
             $got = "need $($d.NeedSeconds) derived $($d.DerivedSeconds) N $($row['N'].Value) [$($row['N'].Origin)] adapters [$($d.AdapterOrigin)] S $($row['S'].Counted) SQ $($row['SQ'].Counted) reserve $($d.ReservePercent)"
             $want = "need $($c.Need) derived $($c.Derived) N $($c.Count) [$($c.COrigin)] adapters [$($c.AOrigin)] S $($c.S) SQ $($c.SQ) reserve 30"
@@ -2750,13 +2766,39 @@ if (Get-Command Get-AvbTestDerivedBudget -ErrorAction SilentlyContinue) {
     # refusals: neither environment nor worst case; an override no executor can resolve; no reserve; no duration -> no budget
     $refuse = @(
         @{ Name = 'no mode'; Want = 'give -Environment'; Do = { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite } },
-        @{ Name = 'non-environment override'; Want = 'is no environment variable'; Do = { $c2 = & $tpFx @((& $tpP 'N' 3 'count' @{ minimum = 1; maximum = 5; override = 'arg:--n' }), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) $useAll -Reserve 30; Get-AvbTestDerivedBudget -Registry $c2.R -RunnerKey $dbK -Suite FxSuite -Environment @{} } },
-        @{ Name = 'unknown invocation'; Want = "no invocation 'zz_none.exe'"; Do = { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey 'zz_none.exe' -Suite FxSuite -WorstCase } }
+        @{ Name = 'non-environment override'; Want = 'is no environment variable'; Do = { $c2 = & $tpFx @((& $tpP 'N' 3 'count' @{ minimum = 1; maximum = 5; override = 'arg:--n' }), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) $useAll -Reserve 30; Get-AvbTestDerivedBudget -Registry $c2.R -RunnerKey $dbK -Suite FxSuite -Environment @{} -Files $c2.F } },
+        @{ Name = 'no closure input'; Want = 'give -RepoRoot or -Files'; Do = { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey $dbK -Suite FxSuite -WorstCase } },
+        @{ Name = 'unknown invocation'; Want = "no invocation 'zz_none.exe'"; Do = { Get-AvbTestDerivedBudget -Registry $dbR -RunnerKey 'zz_none.exe' -Suite FxSuite -WorstCase -Files $dbFx.F } }
     )
     foreach ($c in $refuse) { $msg = $null; try { $null = & $c.Do } catch { $msg = $_.Exception.Message }; if ($null -eq $msg -or -not $msg.Contains($c.Want)) { $tpBad += "derived budget refusal '$($c.Name)': expected a refusal naming '$($c.Want)', got '$msg'" } }
-    $dn = Get-AvbTestDerivedBudget -Registry (& $tpFx @((& $cnt 5)) $useAll -NoReserve).R -RunnerKey $dbK -Suite FxSuite -WorstCase
-    if ($null -ne $dn.DerivedSeconds -or $dn.NeedSeconds -ne 0) { $tpBad += "derived budget without durations: need $($dn.NeedSeconds), derived '$($dn.DerivedSeconds)', expected 0 and none" }
+    try {
+        $dnFx = & $tpFx @((& $cnt 5)) $useAll -NoReserve; $dn = Get-AvbTestDerivedBudget -Registry $dnFx.R -RunnerKey $dbK -Suite FxSuite -WorstCase -Files $dnFx.F
+        if ($null -ne $dn.DerivedSeconds -or $dn.NeedSeconds -ne 0) { $tpBad += "derived budget without durations: need $($dn.NeedSeconds), derived '$($dn.DerivedSeconds)', expected 0 and none" }
+    } catch { $tpBad += "derived budget without durations: threw $($_.Exception.Message)" }
 } else { $tpBad += 'derived budget: Get-AvbTestDerivedBudget missing in the shared reader' }
+# The compiled closure (Get-AvbTestSourceClosure, #486 Increment 8) on controlled files, expectation written by hand:
+# a.c includes "sub/b.h" (its own directory) and "c.h" (found through -I inc); b.h includes "../d.h" (relative to sub/);
+# an angle-bracket include, an include inside no directive position and a missing file are not followed.
+if (Get-Command Get-AvbTestSourceClosure -ErrorAction SilentlyContinue) {
+    $clF = [ordered]@{
+        'tests/zz/a.c' = "#include <windows.h>`n#include `"sub/b.h`"`n  #  include `"c.h`"`nint x; /* x #include `"never.h`" */`n#include `"missing.h`"`n"
+        'tests/zz/sub/b.h' = "#include `"../d.h`"`n"; 'tests/zz/inc/c.h' = "/* c */`n"; 'tests/zz/d.h' = "#include `"sub/b.h`"`n"; 'tests/zz/never.h' = ''; 'tests/zz/other.c' = '' }
+    $clGot = [string[]](Get-AvbTestSourceClosure -Sources @('tests\zz\a.c') -Includes '-I tests/zz/inc' -Files $clF)   # the array is returned as one object
+    $clWant = @('tests/zz/a.c', 'tests/zz/sub/b.h', 'tests/zz/inc/c.h', 'tests/zz/d.h')
+    if (($clGot -join '|') -cne ($clWant -join '|')) { $tpBad += "closure: [$($clGot -join ', ')], expected [$($clWant -join ', ')]" }
+    $clNo = [string[]](Get-AvbTestSourceClosure -Sources @('tests/zz/a.c') -Files $clF)   # without -I inc: c.h is not reached
+    if ($clNo -contains 'tests/zz/inc/c.h') { $tpBad += "closure: c.h reached without its -I directory: [$($clNo -join ', ')]" }
+} else { $tpBad += 'closure: Get-AvbTestSourceClosure missing in the shared reader' }
+# One generated header per file: two program-source records with test parameters and one stem are refused (registry-schema).
+$dupR = (Read-AvbTestRegistry -Path $RegistryPath).Registry
+$dupSrc = @($dupR.programs | Where-Object { $_.kind -eq 'source' -and [string]$_.role -ceq 'program-source' -and $_.PSObject.Properties['testParameters'] })
+if (-not $dupSrc.Count) { $tpBad += 'duplicate header: no program-source record with test parameters (coverage not established)' }
+else {
+    $dupPath = 'tests/zz_other_dir/' + [System.IO.Path]::GetFileName(([string]$dupSrc[0].path).Replace('\', '/'))
+    $dupR.programs += [pscustomobject]@{ id = $dupPath; kind = 'source'; path = $dupPath; role = 'program-source'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @(); testParameters = @($dupSrc[0].testParameters) }
+    $dupRes = Test-AvbTestRegistry $dupR
+    if (-not @($dupRes['registry-schema'] | Where-Object { $_.Contains("program '$dupPath': its generated header") -and $_.Contains("is also the header of '$([string]$dupSrc[0].id)'") }).Count) { $tpBad += "duplicate header: not refused: [$(@($dupRes['registry-schema']) -join ' | ')]" }
+}
 # the generated header of parameters-used, against an independently written expectation
 if (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue) {
     $h = Get-AvbTestParameterHeader -Registry $tpx[0].Fx.R -Source 'tests/fx/app.c'
