@@ -18,6 +18,7 @@
 typedef ULONG NDIS_STATUS;
 
 #include "../../include/avb_ioctl.h"
+#include "test_send_ptp_debug_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 int main(void) {
     printf("====================================================================\n");
@@ -48,7 +49,7 @@ int main(void) {
     int totalAdapters = 0;
     int failCount = 0;
 
-    for (UINT32 i = 0; i < 16; i++) {
+    for (UINT32 i = 0; i < AVB_PARAM_PTPDBG_MAX_ADAPTERS; i++) {
         AVB_ENUM_REQUEST enum_req = {0};
         enum_req.index = i;
 

@@ -403,18 +403,18 @@ static int TC_NF_ZP_004_PostUnsubscribeDecay(HANDLE h, const AdapterInfo *a) {
     /* Step 1: unsubscribed baseline */
     CpuSample before_base, after_base;
     CaptureCpu(&before_base);
-    Sleep(5000);
+    Sleep(AVB_PARAM_NFZP004_BASELINE_MS);
     CaptureCpu(&after_base);
     double cpu_baseline = CpuPercent(&before_base, &after_base, &freq);
-    printf("    Baseline (unsubscribed, 5 s): CPU%% = %.4f%%\n", cpu_baseline);
+    printf("    Baseline (unsubscribed, %d ms): CPU%% = %.4f%%\n", AVB_PARAM_NFZP004_BASELINE_MS, cpu_baseline);
 
     /* Step 2: subscribe, hold for 5 s, then unsubscribe */
     UINT32 ring_id = Subscribe(h);
     if (ring_id == 0) {
         return TEST_SKIP;
     }
-    printf("    Subscribed ring_id=%u; sleeping 5 s...\n", ring_id);
-    Sleep(5000);
+    printf("    Subscribed ring_id=%u; sleeping %d ms...\n", ring_id, AVB_PARAM_NFZP004_SUBSCRIBED_MS);
+    Sleep(AVB_PARAM_NFZP004_SUBSCRIBED_MS);
     Unsubscribe(h, ring_id);
     printf("    Unsubscribed — measuring 3 s post-decay window...\n");
 

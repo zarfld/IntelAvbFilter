@@ -31,6 +31,7 @@
 #include <time.h>
 #include <assert.h>
 #include "../../include/avb_ioctl.h"  // SSOT: IOCTL_AVB_GET_VERSION and related definitions
+#include "test_event_log_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 #pragma comment(lib, "wevtapi.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -53,13 +54,13 @@
 
 // Test configuration
 #define MAX_EVENTS 1000
-#define CONCURRENT_THREADS 10
-#define QUERY_TIMEOUT_MS 5000
+#define CONCURRENT_THREADS AVB_PARAM_EVTLOG_CONCURRENT_THREADS
+#define QUERY_TIMEOUT_MS AVB_PARAM_EVTLOG_QUERY_TIMEOUT_MS
 /* ETW→Application.evtx write is asynchronous: the kernel ETW session flushes on a
  * periodic timer (default 1 s, can be up to 4 s).  QueryEventLog polls until the
  * event appears or ETW_DELIVERY_TIMEOUT_MS is exhausted. */
 #define ETW_POLL_INTERVAL_MS   500   /* retry every 500 ms */
-#define ETW_DELIVERY_TIMEOUT_MS 30000 /* give ETW up to 30 s to flush to .evtx */
+#define ETW_DELIVERY_TIMEOUT_MS AVB_PARAM_EVTLOG_ETW_DELIVERY_TIMEOUT_MS /* give ETW up to 30 s to flush to .evtx */
                                       /* Observed worst-case: ~20-25 s on cold driver path */
 #define ETW_PERF_TIMEOUT_MS     100   /* TC-5: one-shot query; events must already be in log */
 
@@ -407,7 +408,7 @@ typedef struct {
 DWORD WINAPI ConcurrentEventWriteThread(LPVOID param) {
     ThreadParam* p = (ThreadParam*)param;
 
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < AVB_PARAM_EVTLOG_WRITES_PER_THREAD; i++) {
         if (TriggerDriverEvent(p->hDevice, EVENT_ID_ERROR, NULL)) {
             InterlockedIncrement(p->pSuccessCount);
         } else {
@@ -618,7 +619,7 @@ BOOL TC_EventLog_008_ConcurrentWrites(HANDLE hDevice, TestResult* result) {
     printf("%s[INFO] Concurrent writes: %ld success, %ld errors%s\n",
            COLOR_CYAN, successCount, errorCount, COLOR_RESET);
 
-    BOOL passed = (successCount >= CONCURRENT_THREADS * 5);  // At least 50% success rate
+    BOOL passed = (successCount >= CONCURRENT_THREADS * AVB_PARAM_EVTLOG_WRITES_PER_THREAD / 2);  // At least 50% success rate
 
     PrintTestResult(passed, "TC-8: Concurrent Writes");
     result->total_tests++;
@@ -904,7 +905,7 @@ BOOL TC_EventLog_011_WevtutilEventIds(HANDLE hDevice, TestResult* result) {
      * EventWriteEVT_DRIVER_INIT_AssumeEnabled() on every IOCTL_AVB_GET_VERSION. */
     TriggerDriverEvent(hDevice, EVENT_ID_DRIVER_INIT, "wevtutil pre-trigger");
     TriggerDriverEvent(hDevice, EVENT_ID_ERROR,       "wevtutil pre-trigger");
-    Sleep(3000); /* ETW async flush: worst-case ~3 s; 3 s provides adequate margin */
+    Sleep(AVB_PARAM_EVTLOG_WEVTUTIL_FLUSH_MS); /* ETW async flush: worst-case ~3 s; 3 s provides adequate margin */
 
     /* Step 3: Query ONLY the last 120 seconds.  This excludes stale events from
      * previous test runs and manually-injected events that pre-date this run. */

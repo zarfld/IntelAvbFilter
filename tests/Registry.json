@@ -12791,6 +12791,63 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "AEN001_POLL_MS",
+          "value": 80000,
+          "unit": "ms",
+          "reason": "TC-AEN-001 polling bound for IDENTIFY_NOTIFICATION: IEEE 1722.1 valid_time=6 (64 s announce interval) + margin (formerly literal 80000u); no budget annotation: see the ATDECC budget finding of #486",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "AEN002_POLL_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "TC-AEN-002 polling bound for a live ENTITY_AVAILABLE (formerly literal 30000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "AEN005_POLL_MS",
+          "value": 60000,
+          "unit": "ms",
+          "reason": "TC-AEN-005 polling bound for the sequence sample (formerly literal 60000u)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "AEN005_EVENTS",
+          "value": 100,
+          "unit": "count",
+          "reason": "TC-AEN-005 events collected for the monotonicity check (formerly literal 100)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "AEN006_IDLE_MS",
+          "value": 31000,
+          "unit": "ms",
+          "reason": "TC-AEN-006 idle time without polling; must exceed the driver subscription expiry of 30 s (formerly literal Sleep(31000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -12871,6 +12928,30 @@
             ]
           }
         }
+      ],
+      "testParameters": [
+        {
+          "name": "LAT4_002_COLLECT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "TC-LAT4-002 observation window for live events on the open channels (formerly literal Sleep(5000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "LAT4_005_COLLECT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "TC-LAT4-005 observation window for live events in subscription order (formerly literal Sleep(5000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -12897,6 +12978,63 @@
             "issueRefs": [
               245,
               165,
+              486
+            ]
+          }
+        }
+      ],
+      "testParameters": [
+        {
+          "name": "NFLAT002_ROUNDS",
+          "value": 10,
+          "unit": "count",
+          "reason": "TC-NF-LAT-002 subscribe/unsubscribe rounds measured (formerly #define ROUNDS 10 and the literal 10 of its max/mean loop)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFLAT003_PARTIAL_JOIN_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "TC-NF-LAT-003 teardown bound: join of each stress thread after a partial spawn (formerly literal 2000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFLAT003_STRESS_JOIN_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "TC-NF-LAT-003 teardown bound: join of each stress thread after the stressed samples (formerly literal 3000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFLAT004_TOTAL_SAMPLES",
+          "value": 1000,
+          "unit": "count",
+          "reason": "TC-NF-LAT-004 rapid ring-map calls measured (formerly #define TOTAL_SAMPLES 1000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFLAT004_WINDOW_SAMPLES",
+          "value": 100,
+          "unit": "count",
+          "reason": "TC-NF-LAT-004 samples per compared P99 window (formerly #define WINDOW_SIZE 100)",
+          "traceability": {
+            "issueRefs": [
               486
             ]
           }
@@ -12991,6 +13129,34 @@
               486
             ]
           }
+        },
+        {
+          "name": "PTP_LAT002_POLL_MS",
+          "value": 5000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "TC-PTP-LAT-002 polling window for live 802.1AS events (formerly literal GetTickCount() + 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTP_LAT005_COLLECT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "TC-PTP-LAT-005 collection window of the subscribed observers (formerly literal Sleep(5000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },
@@ -13018,6 +13184,52 @@
             "issueRefs": [
               178,
               13,
+              486
+            ]
+          }
+        }
+      ],
+      "testParameters": [
+        {
+          "name": "ZP003_PASSIVE_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "TC-ZP-003 sleep without polling while events arrive in the ring (formerly literal Sleep(5000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ZP004_IDLE_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "TC-ZP-004 idle subscribed observation window of the CPU overhead measurement (formerly literal Sleep(5000)); the < 0.5 % limit stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ZP005_WPR_WAIT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "TC-ZP-005 worker-wait bound for wpr.exe (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "ZP006_SUBSCRIBED_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "TC-ZP-006 subscribed period before the unsubscribe (formerly literal Sleep(2000))",
+          "traceability": {
+            "issueRefs": [
               486
             ]
           }
@@ -13277,6 +13489,34 @@
               486
             ]
           }
+        },
+        {
+          "name": "NFZP004_BASELINE_MS",
+          "value": 5000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "TC-NF-ZP-004 unsubscribed CPU baseline window (formerly literal Sleep(5000)); the 3 s decay window is the acceptance criterion and stays in the source",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "NFZP004_SUBSCRIBED_MS",
+          "value": 5000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "TC-NF-ZP-004 subscribed hold before the unsubscribe (formerly literal Sleep(5000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },
@@ -13383,6 +13623,104 @@
           "traceability": {
             "issueRefs": [
               328,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/event-logging/test_event_log.c",
+      "kind": "source",
+      "path": "tests/event-logging/test_event_log.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_event_log (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "EVTLOG_CONCURRENT_THREADS",
+          "value": 10,
+          "unit": "count",
+          "reason": "TC-8 stimulus: concurrent event-writer threads (formerly #define CONCURRENT_THREADS 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "EVTLOG_WRITES_PER_THREAD",
+          "value": 10,
+          "unit": "count",
+          "reason": "TC-8 stimulus: events each writer thread triggers; the 50 % success rule takes half of threads x writes (formerly literal 10 and 5)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "EVTLOG_QUERY_TIMEOUT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "worker-wait bound of one EvtNext call (formerly #define QUERY_TIMEOUT_MS 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "EVTLOG_ETW_DELIVERY_TIMEOUT_MS",
+          "value": 30000,
+          "unit": "ms",
+          "reason": "wait bound for ETW to flush an event to Application.evtx; observed worst case ~20-25 s on the cold driver path (formerly #define ETW_DELIVERY_TIMEOUT_MS 30000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "EVTLOG_WEVTUTIL_FLUSH_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "TC-11 settle time for the ETW flush before wevtutil reads the log (formerly literal Sleep(3000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/diagnostic/test_send_ptp_debug.c",
+      "kind": "source",
+      "path": "tests/diagnostic/test_send_ptp_debug.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_send_ptp_debug (#486 AC-16): its test parameters",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "testParameters": [
+        {
+          "name": "PTPDBG_MAX_ADAPTERS",
+          "value": 16,
+          "unit": "count",
+          "reason": "cap of the adapter indexes enumerated (formerly literal 16)",
+          "traceability": {
+            "issueRefs": [
               486
             ]
           }
