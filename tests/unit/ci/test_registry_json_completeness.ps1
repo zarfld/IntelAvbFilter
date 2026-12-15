@@ -48,6 +48,16 @@
 # each value position the parameter's branch reads - fewer is a program-modes finding; no value is registered, and a
 # parameter without a record stays an open AC-16/17 line.  diagnostic-option-real-tree removes the record with the most
 # value positions (its lines must open again) and cuts its usage to one placeholder (program-modes must name it).
+# An input that no registered invocation, runner or diagnostic option gives - an environment variable, a parameter that
+# takes a value, a free script parameter, a lone positional value - is accounted for by an operatorInputs declaration
+# (#486 AC-16/17 group C) in the record of the file that reads it: a script's own record, or the program-source record
+# of a C/C++ source that registered executables build (one per file, no consumer, no value).  The declaration is looked
+# up by that file's path, so it covers every program building the file whatever the record order; a declaration no
+# program's reading of its file matches is stale, one also given by an invocation, the runner or a diagnostic option is
+# a second authority (program-modes); a second program-source record of a file, one of a script, or one of a file no
+# registered executable builds is a source-inventory finding.  operator-input-real-tree reverses programs[] (same
+# result), removes the declaration shared by the most programs (exactly its lines open again) and adds a second
+# program-source record of its file (source-inventory names it).
 # suite-placement (#486 comment 7349333655) refuses a hardware test - a safety class, or an executable whose own sources
 # open \\.\IntelAvbFilter - without a membership in HardwareUnit, HardwareIntegration or HardwareManualExecution, and in
 # Unit or Integration, where the executor runs a classified member offline: accepted only when the executable's compiled
@@ -902,7 +912,7 @@ function Find-AvbTreeFile($Idx, [string[]]$Bases, [string]$Name) {
 # for the same map object and the same texts (reference identity), so only the registry-dependent part is recomputed.
 $script:FileState = $null; $script:EdgeState = $null; $script:ModeCache = @{}
 function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
-    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]; $envAcc = New-Object System.Collections.Generic.List[object]; $diagAcc = New-Object System.Collections.Generic.List[object]
+    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]; $envAcc = New-Object System.Collections.Generic.List[object]; $diagAcc = New-Object System.Collections.Generic.List[object]; $opAcc = New-Object System.Collections.Generic.List[object]
     $cons = New-Object System.Collections.Generic.List[string]; $openTests = New-Object System.Collections.Generic.List[string]
     $fs = $script:FileState
     if (-not ($fs -and [object]::ReferenceEquals($fs.Files, $Files) -and $fs.Count -eq $Files.Count)) {
@@ -988,6 +998,7 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
     # excluded from build; a None item compiles nothing, so it does not carry a build-input).  Recorded files are reached,
     # with what they include or name.
     $pending = New-Object System.Collections.Generic.List[object]
+    $psPaths = @{}   # checkout path -> id of its program-source record (#486 AC-16/17 group C)
     foreach ($p in $programs) {
         $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
         foreach ($sf in @(Get-P $p 'supportingFiles' | Where-Object { $null -ne $_ })) {
@@ -1003,6 +1014,13 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
         $v = [string](Get-P $p 'path'); $rp = Resolve-AvbTreePath '' $v
         if (-not $rp -or -not $idx.ContainsKey($rp)) { $inv.Add("source '$pid_': path '$v' is no file of the checkout below tests/"); continue }
         $rp = $idx[$rp]
+        # A program-source record declares the inputs of a C/C++ source that registered executables build (#486 AC-16/17
+        # group C): it relates nothing (their build definitions do), there is one per source file, and the file must be
+        # one a registered executable builds - checked below, after the program closures.
+        if ([string](Get-P $p 'role') -ceq 'program-source') {
+            if ($psPaths.ContainsKey($rp)) { $inv.Add("source '$pid_': '$rp' has a second program-source record ('$($psPaths[$rp])'): the inputs of a source are declared once"); continue }
+            $psPaths[$rp] = $pid_; continue
+        }
         if ($reached.ContainsKey($rp)) { $inv.Add("source '$pid_': '$rp' is already reached ($($reached[$rp])): one relation is recorded once"); continue }
         $role = [string](Get-P $p 'role'); $c = Get-P $p 'consumer'
         if ($null -ne $c) {
@@ -1028,6 +1046,24 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
     }
     # selectable arguments per registered program
     $closureOf = @{}   # program id -> its own code files (the closure below), for the suite placement rule
+    # Operator inputs (#486 AC-16/17 group C): declared in the record of the source file that reads them - a script's own
+    # record, or the program-source record of a C/C++ source - and looked up by that file's path, so the declaration
+    # accounts for the input in every program that builds the file, whatever the order of the records.
+    $opDecl = @{}   # checkout path -> declarations @{ Owner; Path; Input; Used }
+    foreach ($p in $programs) {
+        $k = [string](Get-P $p 'kind'); $dp = if ($k -eq 'script') { [string](Get-P $p 'script') } elseif ($k -eq 'source' -and [string](Get-P $p 'role') -ceq 'program-source') { [string](Get-P $p 'path') } else { $null }
+        if (-not $dp) { continue }
+        $rp = Resolve-AvbTreePath '' $dp; $rp = if ($rp -and $idx.ContainsKey($rp)) { $idx[$rp] } else { $dp }
+        foreach ($oi in @(Get-P $p 'operatorInputs')) {
+            if ($null -eq $oi) { continue }
+            if (-not $opDecl.ContainsKey($rp)) { $opDecl[$rp] = New-Object System.Collections.Generic.List[object] }
+            $opDecl[$rp].Add(@{ Owner = [string](Get-P $p 'id'); Path = $rp; Input = [string](Get-P $oi 'input'); Used = $false })
+        }
+    }
+    $opFind = { param([string]$Path, [string[]]$Cands, [bool]$Ins)
+        if (-not $opDecl.ContainsKey($Path)) { return $null }
+        foreach ($d in $opDecl[$Path]) { foreach ($c in $Cands) { if (($Ins -and [string]::Equals($d.Input, $c, [System.StringComparison]::OrdinalIgnoreCase)) -or ((-not $Ins) -and [string]::Equals($d.Input, $c, [System.StringComparison]::Ordinal))) { return $d } } }
+        return $null }
     foreach ($p in $programs) {
         $pid_ = [string](Get-P $p 'id'); $kind = [string](Get-P $p 'kind')
         $mine = $byProg[$pid_]; if ($null -eq $mine -or $mine.Count -eq 0) { continue }
@@ -1051,6 +1087,7 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
         for ($i = 0; $valid -and $i -lt $pf.Count; $i++) { $valid = $mc.Paths[$i] -ceq $pf[$i] -and [object]::ReferenceEquals($mc.Texts[$i], $Files[$pf[$i]]) }
         if (-not $valid) {
             $found = [ordered]@{}; $pinfo = New-Object System.Collections.Generic.List[string]; $unrec = New-Object System.Collections.Generic.List[string]
+            $pinputs = New-Object System.Collections.Generic.List[object]   # free script parameters and lone positional values: @{ Text; Path; Cands; Ins }
             $params = New-Object System.Collections.Generic.List[object]   # parameters that take a value, judged against the invocations below
             $envReads = New-Object System.Collections.Generic.List[object]   # environment reads, judged against the runner's environment below
             $allowed = @{}; $delegFlag = $false   # -Name -> the values a delegated selector accepts (cases of the model + default)
@@ -1093,7 +1130,7 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
                                 continue
                             }
                             $vals = @($sr.Compares | Where-Object { $_.Var -ieq $n })
-                            if (-not $vals.Count) { $pinfo.Add("${pid_}: script parameter -$n takes a free value ($where): open AC-16/17 parameter"); continue }
+                            if (-not $vals.Count) { $pinputs.Add(@{ Text = "${pid_}: script parameter -$n takes a free value ($where): open AC-16/17 parameter"; Path = $sp; Cands = @("-$n"); Ins = $true }); continue }
                             foreach ($c in $vals) {
                                 if ($null -ne $prm.Default -and $c.Value -ieq $prm.Default) { continue }   # the default: the call without -Name selects it
                                 if (-not $found.Contains("-$n $($c.Value)")) { $found["-$n $($c.Value)"] = @{ Kind = "value of -$n"; Alternatives = @($c.Value); Where = "${sp}:$($c.Line)"; Insensitive = (-not $c.Sensitive); Prefix = $false } }
@@ -1113,7 +1150,7 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
                         if ($raw -match '^L?"(.*)"$') { $res = $Matches[1] } elseif ($prog.Defines.ContainsKey($raw) -and [string]$prog.Defines[$raw] -match '^L?"(.*)"$') { $res = $Matches[1] }
                         $envReads.Add(@{ Text = "${pid_}: environment variable $raw ($($f.Path):$($n.Line)): open AC-16/17 parameter"; Name = $res; Where = "$($f.Path):$($n.Line)" })
                     }
-                    if (-not $cli) { foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }; continue }
+                    if (-not $cli) { foreach ($n in $f.A.NumArgv) { $pinputs.Add(@{ Text = "${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter"; Path = $f.Path; Cands = @([regex]::Match($n.Form, 'argv\[[^\]]*\]').Value); Ins = $false }) }; continue }
                     foreach ($g in $f.A.Groups) {
                         $alts = @(); $helpVals = @(); $gk = $null; $gIns = $false; $gPre = $false; $line = $g.Calls[0].Line; $form = 'literal'
                         foreach ($cl in $g.Calls) {
@@ -1153,15 +1190,19 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
                     foreach ($n in $f.A.NumArgv) {
                         $own = @($fParams | Where-Object { $n.Index -ge $_.Start -and $n.Index -lt $_.End } | Sort-Object { $_.Start } -Descending)
                         $nt = "${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter"
-                        if ($own.Count) { $own[0].Values.Add(@{ Text = $nt; Form = $n.Form; Where = "$($f.Path):$($n.Line)"; Fn = $n.Fn; Arg = $n.Arg; Base = $n.Base }) } else { $pinfo.Add($nt) }
+                        if ($own.Count) { $own[0].Values.Add(@{ Text = $nt; Form = $n.Form; Where = "$($f.Path):$($n.Line)"; Fn = $n.Fn; Arg = $n.Arg; Base = $n.Base }) } else { $pinputs.Add(@{ Text = $nt; Path = $f.Path; Cands = @([regex]::Match($n.Form, 'argv\[[^\]]*\]').Value); Ins = $false }) }
                     }
                     foreach ($x in $fParams) { $params.Add($x) }
                 }
             }
-            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Params = $params.ToArray(); EnvReads = $envReads.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
+            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Inputs = $pinputs.ToArray(); Params = $params.ToArray(); EnvReads = $envReads.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
             $script:ModeCache[$pid_] = $mc
         }
         foreach ($m in $mc.Info) { $info.Add($m) }
+        foreach ($oi in @($mc.Inputs)) {
+            $d = & $opFind $oi.Path $oi.Cands $oi.Ins
+            if ($d) { $d.Used = $true; $opAcc.Add(@{ Program = $pid_; Key = "$($d.Path)|$($d.Input)"; Texts = @($oi.Text) }) } else { $info.Add($oi.Text) }
+        }
         foreach ($m in $mc.Unrecognized) { $modes.Add($m) }
         $invs = @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })
         # a registered value of a delegated testcase selection must be a case of the model, and never its default (the call
@@ -1199,11 +1240,23 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
         # values stay listed as open AC-16/17 parameters; a registered value that does not convert is a finding.
         # An environment variable the runner provides to the started test (Get-AvbRunnerEnvironment) is a runtime input of
         # the runner's contract, accounted for; any other one stays an open AC-16/17 parameter (#486 group A, Q 2026-12-15).
+        # An environment variable declared as an operator input of the file that reads it is accounted for as well (group
+        # C); declared and provided by the runner at once is a finding (one authority per input).
         foreach ($er in @($mc.EnvReads)) {
-            if ($er.Name -and $null -ne $RunnerEnv -and $RunnerEnv.Contains($er.Name)) { $envAcc.Add(@{ Program = $pid_; Name = $er.Name; Text = $er.Text }) } else { $info.Add($er.Text) }
+            $ep = $er.Where -replace ':\d+$', ''
+            $d = if ($er.Name) { & $opFind $ep @("env:$($er.Name)") $true } else { $null }
+            if ($d) { $d.Used = $true }
+            if ($er.Name -and $null -ne $RunnerEnv -and $RunnerEnv.Contains($er.Name)) {
+                $envAcc.Add(@{ Program = $pid_; Name = $er.Name; Text = $er.Text })
+                if ($d) { $modes.Add("program '$pid_': operator input 'env:$($er.Name)' of '$ep' is also provided by the runner (one authority per input)") }
+            }
+            elseif ($d) { $opAcc.Add(@{ Program = $pid_; Key = "$($d.Path)|$($d.Input)"; Texts = @($er.Text) }) }
+            else { $info.Add($er.Text) }
         }
         foreach ($pm in @($mc.Params)) {
             $cmpT = if ($pm.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+            $pmPath = $pm.Where -replace ':\d+$', ''; $od = & $opFind $pmPath ([string[]]@($pm.Alternatives)) ([bool]$pm.Insensitive)
+            if ($od) { $od.Used = $true }
             $hits = @()
             foreach ($v in $invs) {
                 $a = @(@(Get-P $v 'arguments') | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
@@ -1225,10 +1278,13 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
                     if ($at -ge 0) { for ($q = $at + 1; $q -lt $tok.Count -and $tok[$q] -match '^<[^<>]+>$'; $q++) { $shown++ } }
                     if ($shown -lt $need) { $modes.Add("program '$pid_': diagnostic option '$da' takes $need value(s), its usage '$usage' shows $shown ($($pm.Where))") }
                     $diagAcc.Add(@{ Program = $pid_; Argument = $da; Need = $need; Texts = @(@($pm.Text) + @($pm['Values'].ToArray() | ForEach-Object { $_.Text })) })
+                    if ($od) { $modes.Add("program '$pid_': operator input '$($od.Input)' of '$pmPath' is also a diagnostic option (one authority per input)") }
                     continue
                 }
+                if ($od) { $opAcc.Add(@{ Program = $pid_; Key = "$($od.Path)|$($od.Input)"; Texts = @(@($pm.Text) + @($pm['Values'].ToArray() | ForEach-Object { $_.Text })) }); continue }
                 $info.Add($pm.Text); foreach ($n in $pm.Values) { $info.Add($n.Text) }; continue
             }
+            if ($od) { $modes.Add("program '$pid_': operator input '$($od.Input)' of '$pmPath' is also given by a registered invocation ('$($hits[0].Key)'): one authority per input") }
             $paramsAcc.Add(@{ Program = $pid_; Kind = $kind; Script = [string](Get-P $p 'script'); Name = $pm.Name; Text = $pm.Text; Values = $pm['Values'].ToArray(); Hits = $hits })   # @() of a List value fails in Windows PowerShell 5.1
             foreach ($n in $pm.Values) {
                 $rx = switch -Regex ($n.Fn) {
@@ -1258,6 +1314,21 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
             }
         }
     }
+    # Operator inputs (#486 AC-16/17 group C): a declaration that no registered program's reading of its file matches is
+    # stale; a program-source record belongs to a C/C++ file that a registered executable builds - a script declares its
+    # inputs in its own record.
+    $exeFiles = @{}; $scriptFiles = @{}; $psBad = @{}
+    foreach ($p in $programs) {
+        $k = [string](Get-P $p 'kind'); $pid_ = [string](Get-P $p 'id')
+        if ($k -eq 'executable' -and $null -ne $closureOf[$pid_]) { foreach ($x in $closureOf[$pid_]) { $exeFiles[$x] = $true } }
+        elseif ($k -eq 'script') { $sp = Resolve-AvbTreePath '' ([string](Get-P $p 'script')); if ($sp -and $idx.ContainsKey($sp)) { $scriptFiles[$idx[$sp]] = $true } }
+    }
+    foreach ($rp in @($psPaths.Keys | Sort-Object)) {
+        if ($scriptFiles.ContainsKey($rp)) { $inv.Add("source '$($psPaths[$rp])': '$rp' is a registered script: its own record declares its inputs"); $psBad[$psPaths[$rp]] = $true }
+        elseif (-not $exeFiles.ContainsKey($rp)) { $inv.Add("source '$($psPaths[$rp])': '$rp' is built by no registered executable: a program-source record declares the inputs of a built source only"); $psBad[$psPaths[$rp]] = $true }
+    }
+    # one finding per defect: a misplaced program-source record is already named above
+    foreach ($key in @($opDecl.Keys | Sort-Object)) { foreach ($d in $opDecl[$key]) { if (-not $d.Used -and -not $psBad.ContainsKey($d.Owner)) { $modes.Add("record '$($d.Owner)': operator input '$($d.Input)' of '$($d.Path)' is read by no registered program that reaches that file (a stale declaration)") } } }
     # Suite placement (#486 comment 7349333655: "Hardware tests must be registered in HardwareUnit or HardwareIntegration
     # or HardwareManualExecution", "Hardware Tests must not be registered in -Suite Unit or Integration").  A registered
     # invocation is a hardware test when it declares a safety class (the executor's hardware need, AvbTestExecution.ps1
@@ -1288,7 +1359,7 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
         }
     }
     return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object)
-              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray(); EnvAccounted = $envAcc.ToArray(); DiagnosticAccounted = $diagAcc.ToArray() }
+              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray(); EnvAccounted = $envAcc.ToArray(); DiagnosticAccounted = $diagAcc.ToArray(); OperatorAccounted = $opAcc.ToArray() }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1833,6 +1904,31 @@ if ($selfCheck -and $script:failed -eq 0) {
             $p = @($r.programs | Where-Object { $_.kind -eq 'executable' -and $null -ne $_.artifact -and ($null -eq $_.artifact.PSObject.Properties['classification'] -or $null -eq $_.artifact.classification) })[0]
             $p | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz'; usage = 'x --zz'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
             return "program '$($p.id)': diagnosticOptions need an artifact classified Diagnostic" } },
+        # operator inputs (#486 AC-16/17 group C): only in the record of their source file - a script, or a program-source
+        # record - closed { input, class, reason, traceability }, never a value
+        @{ Name = 'operator-inputs-on-an-executable'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'executable' })[0]
+            $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @([pscustomobject]@{ input = '--zz'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "program '$($p.id)': property 'operatorInputs' not allowed" } },
+        @{ Name = 'operator-input-unknown-class'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]
+            $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @([pscustomobject]@{ input = '-Zz'; class = 'Default'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "operator input '-Zz': class 'Default' is none of" } },
+        @{ Name = 'operator-input-with-a-value'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]
+            $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @([pscustomobject]@{ input = '-Zz'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; value = '5' })
+            return "property 'value' not allowed in a operator record" } },
+        @{ Name = 'operator-input-declared-twice-in-a-record'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]; $o = { [pscustomobject]@{ input = '-Zz'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } } }
+            $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @((& $o), (& $o))
+            return "operator input '-Zz' declared twice" } },
+        @{ Name = 'program-source-without-inputs'; Expect = @('registry-schema'); Mutate = {
+            param($r) $r.programs += [pscustomobject]@{ id = 'zz-ps'; kind = 'source'; path = 'tests/zz.c'; role = 'program-source'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @(); operatorInputs = @() }
+            return "program 'zz-ps': a program-source record declares the inputs of its source, at least one" } },
+        @{ Name = 'operator-inputs-on-a-historical-source'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -ne 'program-source' })[0]
+            $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @([pscustomobject]@{ input = '-Zz'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "program '$($p.id)': operator inputs belong to a script or a program-source record" } },
         @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
             param($r)   # an effective build parameter of the first build target with include paths changes
             $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
@@ -2016,6 +2112,14 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
             invocations = @(@(& $mk 'ps1:tests/fx/Test-FxSel.ps1' @()) + @(foreach ($v in $Variants) { & $mk "ps1:tests/fx/Test-FxSel.ps1 -Case $v" @('-Case', $v) })) }
     }
     function Edit-FxText($F, [string]$Path, [string]$Old, [string]$New) { if (-not $F[$Path].Contains($Old)) { throw "fixture text '$Old' not in $Path" }; $F[$Path] = $F[$Path].Replace($Old, $New) }
+    # operator inputs (#486 AC-16/17 group C): a program-source record of a source file, and one declared input
+    $srcRec = { param([string]$Path, $Inputs, [string]$Id = $Path) [pscustomobject]@{ id = $Id; kind = 'source'; path = $Path; role = 'program-source'; consumer = $null; reason = 'fixture: the inputs of a program source'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @(); operatorInputs = @($Inputs) } }
+    $opIn = { param([string]$In, [string]$Cls = 'OperatorInput') [pscustomobject]@{ input = $In; class = $Cls; reason = 'fixture: operator input'; traceability = [pscustomobject]@{ issueRefs = @() } } }
+    # a second executable built from the same source as fx_app, with fx_app's invocations under its own key
+    $fxTwin = { param($r) $t = (ConvertTo-Json -InputObject $r.programs[0] -Depth 20 | ConvertFrom-Json); $t.id = 'fx_app2'; $t.artifact.id = 'fx_app2'; $t.artifact.fileName = 'fx_app2.exe'; $t.artifact.buildTargetId = 'fx_app2'
+        $t.build.targets[0].id = 'fx_app2'; $t.build.targets[0].properties.Name = 'fx_app2'
+        foreach ($v in @($t.invocations)) { $v.id = ([string]$v.id).Replace('fx_app.exe', 'fx_app2.exe'); $v.runnerKey = ([string]$v.runnerKey).Replace('fx_app.exe', 'fx_app2.exe') }
+        $r.programs += $t }
     $sfx = @(
         @{ Name = 'base'; Expect = @(); Mutate = { param($r, $f) 'base' } },
         @{ Name = 'c-source-with-main-unregistered'; Expect = @('source-inventory'); Mutate = { param($r, $f)   # the .c probe that passed at 3f35b02
@@ -2173,7 +2277,33 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         @{ Name = 'delegated-selector-variants-registered'; Expect = @(); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--case' @('TC-FX-001'); 'Test-FxSel' } },
         @{ Name = 'delegated-selector-case-not-in-model'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--case' @('TC-FX-001', 'TC-FX-002'); "'TC-FX-002'" } },
         @{ Name = 'delegated-selector-default-duplicated'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-001' '--case' @('TC-FX-001'); "duplicates the call without arguments" } },
-        @{ Name = 'delegated-selector-unresolved'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--zz' @(); "unresolved selector" } }
+        @{ Name = 'delegated-selector-unresolved'; Expect = @('program-modes'); Mutate = { param($r, $f) & $fxSel $r $f 'TC-FX-009' '--zz' @(); "unresolved selector" } },
+        # Operator inputs (#486 AC-16/17 group C, Q 2026-12-15: "stable source-based ownership ... Register shared input
+        # definitions exactly once ... Reject duplicate, stale and inconsistent declarations"): an input a source reads is
+        # declared once, in the record of that source file - the script's own record, or a program-source record of a C/C++
+        # source - and accounts for that input in every program that builds the source; no value is registered.
+        @{ Name = 'operator-input-env-declared'; Expect = @(); NoInfo = @('"ZZ_LAB"'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_LAB`")) { }`n    return 0;"
+            $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'env:ZZ_LAB' 'LabEquipment')); 'ZZ_LAB' } },
+        @{ Name = 'operator-input-env-not-declared'; Expect = @(); Info = @('environment variable "ZZ_LAB"'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_LAB`")) { }`n    return 0;"; 'ZZ_LAB' } },
+        @{ Name = 'operator-input-parameter-declared'; Expect = @(); NoInfo = @("'--zz-win'", 'strtoul(argv[2])', 'strtoul(argv[3])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 4 && strcmp(argv[1], `"--zz-win`") == 0) { k = strtoul(argv[2], NULL, 10); k = strtoul(argv[3], NULL, 10); }`n    return 0;"
+            $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn '--zz-win' 'HardwareRegisterInput')); '--zz-win' } },
+        @{ Name = 'operator-input-positional-declared'; Expect = @(); NoInfo = @('atoi(argv[1])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    k = atoi(argv[1]);`n    return 0;"
+            $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'argv[1]')); 'argv[1]' } },
+        @{ Name = 'operator-input-script-parameter-declared'; Expect = @(); NoInfo = @('-Free takes a free value'); Mutate = { param($r, $f)
+            $s = @($r.programs | Where-Object { $_.id -eq 'tests/fx/Test-Fx.ps1' })[0]; $s | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @(& $opIn '-Free'); '-Free' } },
+        @{ Name = 'operator-input-shared-source-declared-once'; Expect = @(); NoInfo = @('"ZZ_LAB"'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_LAB`")) { }`n    return 0;"
+            & $fxTwin $r; $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'env:ZZ_LAB' 'LabEquipment')); 'ZZ_LAB' } },
+        @{ Name = 'operator-input-source-recorded-twice'; Expect = @('source-inventory'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_LAB`")) { if (getenv(`"ZZ_LAB2`")) { } }`n    return 0;"
+            $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'env:ZZ_LAB' 'LabEquipment')); $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'env:ZZ_LAB2' 'LabEquipment') 'zz-second-record'); "'tests/fx/app.c' has a second program-source record" } },
+        @{ Name = 'operator-input-stale'; Expect = @('program-modes'); Mutate = { param($r, $f) $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'env:ZZ_NONE' 'LabEquipment')); "operator input 'env:ZZ_NONE'" } },
+        @{ Name = 'operator-input-declared-in-another-source'; Expect = @('program-modes'); Info = @('environment variable "ZZ_LAB"'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_LAB`")) { }`n    return 0;"
+            $r.programs += (& $srcRec 'tests/fx/fx_cases.h' @(& $opIn 'env:ZZ_LAB' 'LabEquipment')); "operator input 'env:ZZ_LAB' of 'tests/fx/fx_cases.h'" } },
+        @{ Name = 'operator-input-also-registered'; Expect = @('program-modes'); Mutate = { param($r, $f) $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn '--case')); "operator input '--case' of 'tests/fx/app.c' is also given by a registered invocation" } },
+        @{ Name = 'operator-input-also-provided-by-runner'; Expect = @('program-modes'); RunnerEnv = @('ZZ_RUN'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (getenv(`"ZZ_RUN`")) { }`n    return 0;"
+            $r.programs += (& $srcRec 'tests/fx/app.c' @(& $opIn 'env:ZZ_RUN')); "operator input 'env:ZZ_RUN' of 'tests/fx/app.c' is also provided by the runner" } },
+        @{ Name = 'program-source-of-a-file-no-program-builds'; Expect = @('source-inventory'); Mutate = { param($r, $f) $f['tests/fx/zz_other.c'] = "int zz(void) { return getenv(`"ZZ_X`") != 0; }`n"
+            $r.programs += (& $srcRec 'tests/fx/zz_other.c' @(& $opIn 'env:ZZ_X')); "'tests/fx/zz_other.c' is built by no registered executable" } },
+        @{ Name = 'program-source-of-a-script'; Expect = @('source-inventory'); Mutate = { param($r, $f) $r.programs += (& $srcRec 'tests/fx/Test-Fx.ps1' @(& $opIn '-Free') 'zz-script-source'); "'tests/fx/Test-Fx.ps1' is a registered script: its own record declares its inputs" } }
     )
     $sfBad = @()
     foreach ($fx in $sfx) {
@@ -2402,6 +2532,42 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         if (-not $dv.Count) { Write-Host "  real-tree diagnostic-option fixture ($($dc.Program) $($dc.Argument), $($dc.Need) value(s)): record removed -> $($wantB.Count) open line(s); usage '$($pd[1].usage)' -> program-modes" }
     }
     Write-Check 'diagnostic-option-real-tree' $dv
+    # Operator inputs on the real tree (#486 group C, Q 2026-12-15: "Verify that reordering programs does not change
+    # semantics ... Register shared input definitions exactly once ... Reject duplicate, stale and inconsistent
+    # declarations"), on copies of the registry:
+    #   (a) programs[] in reverse order: inventory, program-modes, open lines and accounted inputs are the same;
+    #   (b) the declaration that accounts for an input in the most programs removed: exactly its lines open again;
+    #   (c) a second program-source record of that declaration's file: source-inventory names it.
+    $ov = @()
+    $byKey = [ordered]@{}; foreach ($x in @($mainAccounting.OperatorAccounted)) { if (-not $byKey.Contains($x.Key)) { $byKey[$x.Key] = @{ Programs = @{}; Texts = @() } }; $byKey[$x.Key].Programs[$x.Program] = $true; $byKey[$x.Key].Texts += @($x.Texts) }
+    $top = $null; foreach ($k in @($byKey.Keys | Sort-Object)) { if ($null -eq $top -or $byKey[$k].Programs.Count -gt $byKey[$top].Programs.Count) { $top = $k } }
+    $sig = { param($sa) @(@($sa.Inventory | Sort-Object) -join "`n"; @($sa.Modes | Sort-Object) -join "`n"; @($sa.Info | Sort-Object) -join "`n"; @(@($sa.OperatorAccounted) | ForEach-Object { "$($_.Program)|$($_.Key)|$(@($_.Texts) -join '+')" } | Sort-Object) -join "`n") }
+    if (@($mainAccounting.Modes).Count -or @($mainAccounting.Inventory).Count) { $ov += 'not run: the checkout has source findings' }
+    elseif ($null -eq $top -or $byKey[$top].Programs.Count -lt 2) { $ov += 'no operator input is accounted for in two programs that build the same source (coverage of shared ownership not established)' }
+    else {
+        $tPath, $tIn = $top -split '\|', 2
+        # (a) reverse order
+        $cA = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $arr = @($cA.programs); [Array]::Reverse($arr); $cA.programs = $arr
+        $sA = & $sig (Get-AvbSourceAccounting $cA $script:CheckoutFiles); $s0 = & $sig $mainAccounting
+        for ($i = 0; $i -lt 4; $i++) { if ($sA[$i] -cne $s0[$i]) { $ov += "(a) reversed programs[]: $(@('inventory', 'program-modes', 'open lines', 'accounted inputs')[$i]) differ" } }
+        # (b) that declaration removed
+        $cB = (Read-AvbTestRegistry -Path $RegistryPath).Registry
+        foreach ($p in @($cB.programs)) {
+            $own = if ($p.kind -eq 'script') { [string]$p.script } elseif ($p.kind -eq 'source' -and [string]$p.role -ceq 'program-source') { [string]$p.path } else { $null }
+            if ($own -and $own -ieq $tPath) { $p.operatorInputs = @(@($p.operatorInputs) | Where-Object { [string]$_.input -cne $tIn }) }
+        }
+        $saB = Get-AvbSourceAccounting $cB $script:CheckoutFiles
+        $newB = @(@($saB.Info) | Where-Object { @($mainAccounting.Info) -cnotcontains $_ } | Sort-Object); $wantB = @($byKey[$top].Texts | Sort-Object -Unique)
+        if (($newB -join "`n") -cne ($wantB -join "`n")) { $ov += "(b) open lines after removing '$tIn' of '$tPath': [$($newB -join ' | ')], expected [$($wantB -join ' | ')]" }
+        if (@(@($saB.Modes) + @($saB.Inventory)).Count) { $ov += "(b) findings after removing the declaration: $(@(@($saB.Modes) + @($saB.Inventory)) -join ' | ')" }
+        # (c) a second record of the same file
+        $cC = (Read-AvbTestRegistry -Path $RegistryPath).Registry
+        $cC.programs = @(@($cC.programs) + @([pscustomobject]@{ id = 'zz-second-program-source'; kind = 'source'; path = $tPath; role = 'program-source'; consumer = $null; reason = 'probe'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @(); operatorInputs = @([pscustomobject]@{ input = $tIn; class = 'OperatorInput'; reason = 'probe'; traceability = [pscustomobject]@{ issueRefs = @() } }) }))
+        $saC = Get-AvbSourceAccounting $cC $script:CheckoutFiles
+        if (-not @($saC.Inventory | Where-Object { $_.Contains("'$tPath' has a second program-source record") }).Count) { $ov += "(c) source-inventory does not name the second record of '$tPath': $(@($saC.Inventory) -join ' | ')" }
+        if (-not $ov.Count) { Write-Host "  real-tree operator-input fixture ($tIn of $tPath, $($byKey[$top].Programs.Count) programs): reversed programs[] -> same result; removed -> $($wantB.Count) open line(s); second record -> source-inventory" }
+    }
+    Write-Check 'operator-input-real-tree' $ov
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

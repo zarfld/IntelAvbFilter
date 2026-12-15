@@ -11157,6 +11157,28 @@
             ]
           }
         }
+      ],
+      "operatorInputs": [
+        {
+          "input": "-RegistryPath",
+          "class": "OperatorInput",
+          "reason": "checks another registry file instead of tests/Registry.json, for a reviewer's draft (test_registry_json_completeness.ps1:79, 85-87); the registered call checks the repository registry",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "input": "-BaselineRef",
+          "class": "OperatorInput",
+          "reason": "git revision whose committed runner scripts and registry are a preservation reference; the check baseline-preserved runs only when it is given (test_registry_json_completeness.ps1:71, 79, 2693-2711)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
       ]
     },
     {
@@ -11277,6 +11299,18 @@
             "issueRefs": [
               95,
               247,
+              486
+            ]
+          }
+        }
+      ],
+      "operatorInputs": [
+        {
+          "input": "-DbgViewLogFile",
+          "class": "OperatorInput",
+          "reason": "offline mode: a DebugView log the operator gives instead of this run's capture AVB_DBGVIEW_LOG (Test-DebugLevelVerbosity.ps1:58, 71, 241-249, 411)",
+          "traceability": {
+            "issueRefs": [
               486
             ]
           }
@@ -12579,6 +12613,481 @@
         "issueRefs": []
       },
       "invocations": []
+    },
+    {
+      "id": "tests/integration/avb/avb_test_um.c",
+      "kind": "source",
+      "path": "tests/integration/avb/avb_test_um.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "user-mode AVB test tool source built by avb_test_i210, avb_test_i226 and avb_test_project (#486 AC-16/17 group C): the register inputs of its manual subcommands, declared once for every program that builds it",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "ptp-timinca",
+          "class": "HardwareRegisterInput",
+          "reason": "ptp-timinca <hex>: TIMINCA value the operator writes (strtoul base 16, avb_test_um.c:322); no value is registered (E2)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "input": "reg-read",
+          "class": "HardwareRegisterInput",
+          "reason": "reg-read <hex offset>: register offset the operator reads (strtoul base 16, avb_test_um.c:328); no value is registered (E2)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "input": "reg-write",
+          "class": "HardwareRegisterInput",
+          "reason": "reg-write <hex offset> <hex value>: register offset and value the operator writes (strtoul base 16, avb_test_um.c:329); no value is registered (E2)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/device_specific/i226/avb_i226_test.c",
+      "kind": "source",
+      "path": "tests/device_specific/i226/avb_i226_test.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of avb_i226_test (#486 AC-16/17 group C): the register inputs of its manual subcommands",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "reg-read",
+          "class": "HardwareRegisterInput",
+          "reason": "reg-read <hex offset>: I226 register offset the operator reads (strtoul base 16, avb_i226_test.c:269-270); no value is registered (E2)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "input": "reg-write",
+          "class": "HardwareRegisterInput",
+          "reason": "reg-write <hex offset> <hex value>: I226 register offset and value the operator writes (strtoul base 16, avb_i226_test.c:278-280); no value is registered (E2)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/AvbIntegrationTests.cpp",
+      "kind": "source",
+      "path": "tests/integration/AvbIntegrationTests.cpp",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of integration_suite (#486 AC-16/17 group C): the host's interface name",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_ADAPTER_NAME",
+          "class": "OperatorInput",
+          "reason": "friendly interface name of the adapter whose disable/enable error path runs; unset, the case reports SKIP (AvbIntegrationTests.cpp:138-142)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/taef/AvbTaefTests.cpp",
+      "kind": "source",
+      "path": "tests/taef/AvbTaefTests.cpp",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of taef_tests (#486 AC-16/17 group C): the host's interface name",
+      "traceability": {
+        "issueRefs": [
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_ADAPTER_NAME",
+          "class": "OperatorInput",
+          "reason": "friendly interface name of the adapter whose disable/enable error path runs; unset, the case logs the request and does not run (AvbTaefTests.cpp:164-168)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/atdecc/test_atdecc_aen_protocol.c",
+      "kind": "source",
+      "path": "tests/atdecc/test_atdecc_aen_protocol.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_atdecc_aen_protocol (#486 AC-16/17 group C): lab equipment present on the host",
+      "traceability": {
+        "issueRefs": [
+          176,
+          13,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_TEST_HAS_ATDECC_CONTROLLER",
+          "class": "LabEquipment",
+          "reason": "set when a Milan/ATDECC controller is on the link; unset, TC-AEN-001 reports SKIP (test_atdecc_aen_protocol.c:63-65). The CI budget assumes it unset - see the separate ATDECC timeout finding",
+          "traceability": {
+            "issueRefs": [
+              176,
+              13,
+              486
+            ]
+          }
+        },
+        {
+          "input": "env:AVB_TEST_HAS_STREAM_SOURCE",
+          "class": "LabEquipment",
+          "reason": "set when an AVB stream source is on the link; unset, its cases report SKIP (test_atdecc_aen_protocol.c:67-69)",
+          "traceability": {
+            "issueRefs": [
+              176,
+              13,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/hardware/test_device_idle_regression.c",
+      "kind": "source",
+      "path": "tests/hardware/test_device_idle_regression.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_device_idle_regression (#486 AC-16/17 group C): the operator's idle window",
+      "traceability": {
+        "issueRefs": [
+          328,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "argv[1]",
+          "class": "OperatorInput",
+          "reason": "seconds the test waits for the operator's lock/idle action, default 120 in the source (test_device_idle_regression.c:337-338)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        },
+        {
+          "input": "env:TC_IDLE_TIMEOUT_S",
+          "class": "OperatorInput",
+          "reason": "the same idle window as an environment value, overriding argv[1] when positive (test_device_idle_regression.c:339-342)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        },
+        {
+          "input": "env:TC_IDLE_AUTO",
+          "class": "OperatorInput",
+          "reason": "0 makes the test wait for the operator's Enter instead of the timeout only; default automatic (test_device_idle_regression.c:343-346)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/event/test_event_latency_4ch.c",
+      "kind": "source",
+      "path": "tests/event/test_event_latency_4ch.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_event_latency_4ch (#486 AC-16/17 group C): lab equipment present on the host",
+      "traceability": {
+        "issueRefs": [
+          179,
+          13,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_TEST_HAS_OSCILLOSCOPE",
+          "class": "LabEquipment",
+          "reason": "set when an oscilloscope measures the event outputs; unset, its cases report SKIP (test_event_latency_4ch.c:76-78)",
+          "traceability": {
+            "issueRefs": [
+              179,
+              13,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/event/test_event_nf_latency.c",
+      "kind": "source",
+      "path": "tests/event/test_event_nf_latency.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_event_nf_latency (#486 AC-16/17 group C): lab equipment present on the host",
+      "traceability": {
+        "issueRefs": [
+          245,
+          165,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_TEST_HAS_OSCILLOSCOPE",
+          "class": "LabEquipment",
+          "reason": "set when an oscilloscope measures the event latency; unset, its cases report SKIP (test_event_nf_latency.c:90-92)",
+          "traceability": {
+            "issueRefs": [
+              245,
+              165,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/event/test_ptp_event_latency.c",
+      "kind": "source",
+      "path": "tests/event/test_ptp_event_latency.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_ptp_event_latency (#486 AC-16/17 group C): lab equipment present on the host",
+      "traceability": {
+        "issueRefs": [
+          177,
+          13,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_TEST_HAS_OSCILLOSCOPE",
+          "class": "LabEquipment",
+          "reason": "set when an oscilloscope measures the event latency; unset, its cases report SKIP (test_ptp_event_latency.c:69-71)",
+          "traceability": {
+            "issueRefs": [
+              177,
+              13,
+              486
+            ]
+          }
+        },
+        {
+          "input": "env:AVB_TEST_HAS_WPR",
+          "class": "LabEquipment",
+          "reason": "set when Windows Performance Recorder is available for the trace cases; unset, they report SKIP (test_ptp_event_latency.c:72-74)",
+          "traceability": {
+            "issueRefs": [
+              177,
+              13,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/event/test_zero_polling_overhead.c",
+      "kind": "source",
+      "path": "tests/event/test_zero_polling_overhead.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_zero_polling_overhead (#486 AC-16/17 group C): lab equipment present on the host",
+      "traceability": {
+        "issueRefs": [
+          178,
+          13,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:AVB_TEST_HAS_WPR",
+          "class": "LabEquipment",
+          "reason": "set when Windows Performance Recorder is available for the trace cases; unset, they report SKIP (test_zero_polling_overhead.c:76-78)",
+          "traceability": {
+            "issueRefs": [
+              178,
+              13,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/test_exit_code_propagation.c",
+      "kind": "source",
+      "path": "tests/unit/test_exit_code_propagation.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_exit_code_propagation, the mock of Run-Tests exit-code propagation (#486 AC-16/17 group C)",
+      "traceability": {
+        "issueRefs": [
+          328,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "--exit",
+          "class": "FixtureInput",
+          "reason": "--exit <0..4> (also -exit) chooses only the simulated outcome: the verdict line it prints and the code it returns (test_exit_code_propagation.c:36-41, 48-70, 79); it selects no test of the product. The registered call without arguments returns 0 (PASS)",
+          "traceability": {
+            "issueRefs": [
+              328,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/ioctl/test_tx_timestamp_provenance.c",
+      "kind": "source",
+      "path": "tests/unit/ioctl/test_tx_timestamp_provenance.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_tx_timestamp_provenance (#486 AC-16/17 group C): the host expectation",
+      "traceability": {
+        "issueRefs": [
+          317,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "env:HIL_MULTI_ADAPTER_REQUIRED",
+          "class": "OperatorInput",
+          "reason": "1 declares a host configured with at least two adapters: fewer is then INFRA_FAILURE of TEST-PROV-H03 instead of a capability gap (test_tx_timestamp_provenance.c:736-746); no runner sets it",
+          "traceability": {
+            "issueRefs": [
+              317,
+              486
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tests/integration/ptp_corr/test_vv_corr_001_stability.c",
+      "kind": "source",
+      "path": "tests/integration/ptp_corr/test_vv_corr_001_stability.c",
+      "role": "program-source",
+      "consumer": null,
+      "reason": "source of test_vv_corr_001_stability (#486 AC-16/17 group C): the operator's run window; the acceptance defaults (24 h, 10 s interval, #199 / TP-HARNESS-001 Track E) stay in the source",
+      "traceability": {
+        "issueRefs": [
+          199,
+          486
+        ]
+      },
+      "invocations": [],
+      "operatorInputs": [
+        {
+          "input": "--hours",
+          "class": "OperatorInput",
+          "reason": "run duration in hours, default 24 in the source (#199 acceptance run) (test_vv_corr_001_stability.c:300-301)",
+          "traceability": {
+            "issueRefs": [
+              199,
+              486
+            ]
+          }
+        },
+        {
+          "input": "--minutes",
+          "class": "OperatorInput",
+          "reason": "shorter run in minutes, overriding --hours (test_vv_corr_001_stability.c:302-303)",
+          "traceability": {
+            "issueRefs": [
+              199,
+              486
+            ]
+          }
+        },
+        {
+          "input": "--interval-sec",
+          "class": "OperatorInput",
+          "reason": "sampling interval in seconds, default 10 in the source (test_vv_corr_001_stability.c:304-305)",
+          "traceability": {
+            "issueRefs": [
+              199,
+              486
+            ]
+          }
+        },
+        {
+          "input": "--adapter",
+          "class": "OperatorInput",
+          "reason": "adapter index to observe, default all (test_vv_corr_001_stability.c:306-307)",
+          "traceability": {
+            "issueRefs": [
+              199,
+              486
+            ]
+          }
+        }
+      ]
     }
   ]
 }

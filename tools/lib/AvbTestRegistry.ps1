@@ -95,15 +95,35 @@ function Test-AvbTestRegistry($Registry) {
     $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
         root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder')
-        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles')
+        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs')
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
-        source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
+        source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
+        operator = @('input', 'class', 'reason', 'traceability')
         artifact = @('id', 'fileName', 'buildTargetId', 'classification'); build = @('targets'); target = @('id', 'properties')
         invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
         membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
         info = @('setId', 'order'); traceability = @('issueRefs')
     }
     $dispositions = @('scheduled', 'coverage-gap', 'attended-only')
+    $operatorClasses = @('OperatorInput', 'LabEquipment', 'HardwareRegisterInput', 'FixtureInput')
+    # Inputs a source file reads that no registered invocation, runner or diagnostic option gives (#486 AC-16/17 group C):
+    # declared once, in the record of that file - a script's own record or a program-source record - each closed
+    # { input, class, reason, traceability }; no value and no default (the source keeps its defaults).
+    $checkOperatorInputs = {
+        param($Value, [string]$Owner)
+        if ($Value -isnot [System.Array]) { $queue.Add("${Owner}: operatorInputs must be an array"); return }
+        $seenIn = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($oi in $Value) {
+            $queue.Add([object[]]@($oi, 'operator', "$Owner operator input", [string[]]$schema['operator']))
+            if ($oi -isnot $pso) { continue }
+            foreach ($n in 'input', 'reason') { $op = $oi.PSObject.Properties[$n]; if ($null -ne $op -and ($op.Value -isnot [string] -or -not ([string]$op.Value).Trim())) { $queue.Add("$Owner operator input: $n must be a non-empty string") } }
+            $op = $oi.PSObject.Properties['input']; $inName = if ($null -ne $op) { [string]$op.Value } else { '' }
+            if ($inName -match '\s') { $queue.Add("$Owner operator input '$inName': an input name has no blank") }
+            if ($inName -and -not $seenIn.Add($inName)) { $queue.Add("$Owner operator input '$inName' declared twice") }
+            $op = $oi.PSObject.Properties['class']; if ($null -ne $op -and $operatorClasses -cnotcontains [string]$op.Value) { $queue.Add("$Owner operator input '$inName': class '$($op.Value)' is none of $($operatorClasses -join ', ')") }
+            $op = $oi.PSObject.Properties['traceability']; if ($null -ne $op) { $queue.Add([object[]]@($op.Value, 'traceability', "$Owner operator input traceability", [string[]]$schema['traceability'])) }
+        }
+    }
     function Get-P($Object, [string]$Name) {
         if ($null -eq $Object -or $Object -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         $p = $Object.PSObject.Properties[$Name]; if ($null -eq $p) { return $null }; return $p.Value
@@ -141,12 +161,20 @@ function Test-AvbTestRegistry($Registry) {
         if ($kindBad) { $queue.Add("program '$pid_': kind '$kind' is neither executable, script nor source") }
         elseif ($kind -eq 'source') {
             # a file without a program of its own (#486 E1): every property required; it starts nothing
-            $queue.Add([object[]]@($p, 'source', "program '$pid_'", [string[]]$schema['source']))
+            $queue.Add([object[]]@($p, 'source', "program '$pid_'", [string[]]@($schema['source'] | Where-Object { $_ -cne 'operatorInputs' })))
             $q = $null; if ($isObj) { $q = $pr['path'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
             if ($null -ne $q -and ($x -isnot [string] -or -not $x)) { $queue.Add("program '$pid_': path must be a non-empty string") }
             $q = $null; if ($isObj) { $q = $pr['role'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
-            if ($null -ne $q -and @('build-input', 'documentation', 'historical', 'test') -cnotcontains [string]$x) { $queue.Add("program '$pid_': role '$x' is none of build-input, documentation, historical, test") }
+            if ($null -ne $q -and @('build-input', 'documentation', 'historical', 'test', 'program-source') -cnotcontains [string]$x) { $queue.Add("program '$pid_': role '$x' is none of build-input, documentation, historical, test, program-source") }
             $role = [string]$x
+            # a program-source record (#486 AC-16/17 group C) holds the inputs of a C/C++ source that registered programs
+            # build; the build definitions relate it, so it names no consumer, and it exists only for its inputs
+            $q = $null; if ($isObj) { $q = $pr['operatorInputs'] }
+            if ($role -ceq 'program-source') {
+                if ($null -eq $q -or $q.Value -isnot [System.Array] -or $q.Value.Count -eq 0) { $queue.Add("program '$pid_': a program-source record declares the inputs of its source, at least one") }
+                $cq = $null; if ($isObj) { $cq = $pr['consumer'] }; if ($null -ne $cq -and $null -ne $cq.Value) { $queue.Add("program '$pid_': a program-source record names no consumer (the build definitions of its programs relate it)") }
+            } elseif ($null -ne $q) { $queue.Add("program '$pid_': operator inputs belong to a script or a program-source record, not to a $role source") }
+            if ($null -ne $q -and $role -ceq 'program-source' -and $q.Value -is [System.Array]) { & $checkOperatorInputs $q.Value "program '$pid_'" }
             $q = $null; if ($isObj) { $q = $pr['reason'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
             if ($null -ne $q -and ($x -isnot [string] -or -not $x.Trim())) { $queue.Add("program '$pid_': reason must be a non-empty string") }
             $q = $null; if ($isObj) { $q = $pr['consumer'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
@@ -166,7 +194,9 @@ function Test-AvbTestRegistry($Registry) {
             continue
         }
         else {
-            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions') })))
+            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions', 'operatorInputs') })))
+            $q = $null; if ($isObj -and $kind -eq 'script') { $q = $pr['operatorInputs'] }
+            if ($null -ne $q) { & $checkOperatorInputs $q.Value "program '$pid_'" }
             # files the program needs that no build input or run definition names (#486 E1): optional, each { path, reason }
             $q = $null; if ($isObj) { $q = $pr['supportingFiles'] }
             if ($null -ne $q) {
