@@ -43,6 +43,11 @@
 # first registered parameter on a copy of the registry and follows it through the source accounting and the runner's
 # argument resolution; runner-environment-derivation (synthetic runner tree) and runner-environment-real-tree (each
 # variable the runner provides, its assignments removed) prove the group A rule below.
+# A parameter that takes a value in a program classified Diagnostic is accounted for by that program's diagnosticOptions
+# record of the same argument (#486 AC-16/17 group B): the record's usage shows one <placeholder> after the argument for
+# each value position the parameter's branch reads - fewer is a program-modes finding; no value is registered, and a
+# parameter without a record stays an open AC-16/17 line.  diagnostic-option-real-tree removes the record with the most
+# value positions (its lines must open again) and cuts its usage to one placeholder (program-modes must name it).
 # suite-placement (#486 comment 7349333655) refuses a hardware test - a safety class, or an executable whose own sources
 # open \\.\IntelAvbFilter - without a membership in HardwareUnit, HardwareIntegration or HardwareManualExecution, and in
 # Unit or Integration, where the executor runs a classified member offline: accepted only when the executable's compiled
@@ -897,7 +902,7 @@ function Find-AvbTreeFile($Idx, [string[]]$Bases, [string]$Name) {
 # for the same map object and the same texts (reference identity), so only the registry-dependent part is recomputed.
 $script:FileState = $null; $script:EdgeState = $null; $script:ModeCache = @{}
 function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
-    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]; $envAcc = New-Object System.Collections.Generic.List[object]
+    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]; $envAcc = New-Object System.Collections.Generic.List[object]; $diagAcc = New-Object System.Collections.Generic.List[object]
     $cons = New-Object System.Collections.Generic.List[string]; $openTests = New-Object System.Collections.Generic.List[string]
     $fs = $script:FileState
     if (-not ($fs -and [object]::ReferenceEquals($fs.Files, $Files) -and $fs.Count -eq $Files.Count)) {
@@ -1179,6 +1184,12 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
                 foreach ($alt in $e.Alternatives) { if (($e.Prefix -and $d.StartsWith($alt, $cmpT)) -or ((-not $e.Prefix) -and $d.Equals($alt, $cmpT))) { $sel = $true; break } }
                 if ($sel) { break }
             }
+            # a parameter that takes a value is selected by its comparison as well (group B, Q 2026-12-15)
+            foreach ($pm in @($mc.Params)) {
+                if ($sel) { break }
+                $cmpT = if ($pm.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+                foreach ($alt in $pm.Alternatives) { if (($pm.Prefix -and $d.StartsWith($alt, $cmpT)) -or ((-not $pm.Prefix) -and $d.Equals($alt, $cmpT))) { $sel = $true; break } }
+            }
             if (-not $sel) { $modes.Add("program '$pid_': diagnostic option '$d' is selected by no comparison in the program's source (a stale record)") }
         }
         # A parameter that takes a value (#486 AC-16/17 class 1a, Q 2026-12-15) is accounted for when a registered invocation
@@ -1201,7 +1212,23 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
                     if ($ok) { $hits += ,@{ Key = [string](Get-P $v 'runnerKey'); Args = $a; Pos = $q }; break }
                 }
             }
-            if (-not $hits.Count) { $info.Add($pm.Text); foreach ($n in $pm.Values) { $info.Add($n.Text) }; continue }
+            if (-not $hits.Count) {
+                # A parameter of a program classified Diagnostic is accounted for by its diagnosticOptions record (#486 group
+                # B, Q 2026-12-15; the schema allows the records only there): the record's usage shows a <placeholder> after
+                # the argument for each value position its branch reads, at least one - no value is registered.
+                $drec = @(foreach ($d in @(Get-P $p 'diagnosticOptions')) { if ($null -eq $d) { continue }; $da = [string](Get-P $d 'argument')
+                          foreach ($alt in $pm.Alternatives) { if (($pm.Prefix -and $da.StartsWith($alt, $cmpT)) -or ((-not $pm.Prefix) -and $da.Equals($alt, $cmpT))) { $d; break } } })
+                if ($drec.Count) {
+                    $need = [Math]::Max(1, @($pm['Values'].ToArray() | ForEach-Object { if ($_.Arg -match '^\s*(\d+)\s*$') { "abs$($Matches[1])" } else { 'next' } } | Sort-Object -Unique).Count)
+                    $usage = [string](Get-P $drec[0] 'usage'); $tok = @($usage -split '\s+' | Where-Object { $_ }); $da = [string](Get-P $drec[0] 'argument'); $shown = 0
+                    $at = [Array]::IndexOf([string[]]$tok, $da)
+                    if ($at -ge 0) { for ($q = $at + 1; $q -lt $tok.Count -and $tok[$q] -match '^<[^<>]+>$'; $q++) { $shown++ } }
+                    if ($shown -lt $need) { $modes.Add("program '$pid_': diagnostic option '$da' takes $need value(s), its usage '$usage' shows $shown ($($pm.Where))") }
+                    $diagAcc.Add(@{ Program = $pid_; Argument = $da; Need = $need; Texts = @(@($pm.Text) + @($pm['Values'].ToArray() | ForEach-Object { $_.Text })) })
+                    continue
+                }
+                $info.Add($pm.Text); foreach ($n in $pm.Values) { $info.Add($n.Text) }; continue
+            }
             $paramsAcc.Add(@{ Program = $pid_; Kind = $kind; Script = [string](Get-P $p 'script'); Name = $pm.Name; Text = $pm.Text; Values = $pm['Values'].ToArray(); Hits = $hits })   # @() of a List value fails in Windows PowerShell 5.1
             foreach ($n in $pm.Values) {
                 $rx = switch -Regex ($n.Fn) {
@@ -1261,7 +1288,7 @@ function Get-AvbSourceAccounting($R, $Files, $RunnerEnv = $script:RunnerEnv) {
         }
     }
     return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object)
-              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray(); EnvAccounted = $envAcc.ToArray() }
+              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray(); EnvAccounted = $envAcc.ToArray(); DiagnosticAccounted = $diagAcc.ToArray() }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2054,6 +2081,18 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         @{ Name = 'diagnostic-option-recorded'; Expect = @(); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-diag") == 0) { }'
             $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
             $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz-diag'; usage = 'fx_app --zz-diag'; reason = 'fixture: prints'; traceability = [pscustomobject]@{ issueRefs = @() } }); 'no finding' } },
+        # a parameter of a program classified Diagnostic is accounted for by its diagnosticOptions record (#486 AC-16/17 group
+        # B, Q 2026-12-15): the record's argument names the parameter, and its usage shows one <placeholder> after it for each
+        # value position the parameter's branch reads (at least one); missing values in the usage are a finding, an
+        # unrecorded parameter stays open, a record naming nothing stays a stale record (diagnostic-option-record-names-nothing)
+        @{ Name = 'diagnostic-parameter-recorded'; Expect = @(); NoInfo = @("'--zz-win'", 'strtoul(argv[2])', 'strtoul(argv[3])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 4 && strcmp(argv[1], `"--zz-win`") == 0) { k = strtoul(argv[2], NULL, 10); k = strtoul(argv[3], NULL, 10); }`n    return 0;"
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
+            $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz-win'; usage = 'fx_app --zz-win <startMs> <endMs>'; reason = 'fixture: diagnostic parameter'; traceability = [pscustomobject]@{ issueRefs = @() } }); '--zz-win' } },
+        @{ Name = 'diagnostic-parameter-not-recorded'; Expect = @(); Info = @("parameter '--zz-win'", 'positional value strtoul(argv[2])', 'positional value strtoul(argv[3])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 4 && strcmp(argv[1], `"--zz-win`") == 0) { k = strtoul(argv[2], NULL, 10); k = strtoul(argv[3], NULL, 10); }`n    return 0;"
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force; '--zz-win' } },
+        @{ Name = 'diagnostic-parameter-usage-misses-a-value'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 4 && strcmp(argv[1], `"--zz-win`") == 0) { k = strtoul(argv[2], NULL, 10); k = strtoul(argv[3], NULL, 10); }`n    return 0;"
+            $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
+            $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz-win'; usage = 'fx_app --zz-win <startMs>'; reason = 'fixture: diagnostic parameter'; traceability = [pscustomobject]@{ issueRefs = @() } }); "diagnostic option '--zz-win' takes 2 value(s)" } },
         @{ Name = 'diagnostic-option-record-names-nothing'; Expect = @('program-modes'); Mutate = { param($r, $f)
             $r.programs[0].artifact | Add-Member -NotePropertyName classification -NotePropertyValue 'Diagnostic: fixture' -Force
             $r.programs[0] | Add-Member -NotePropertyName diagnosticOptions -NotePropertyValue @([pscustomobject]@{ argument = '--zz-gone'; usage = 'fx_app --zz-gone'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
@@ -2330,6 +2369,39 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         if (-not $ev.Count) { Write-Host "  real-tree runner-environment fixture ${nm}: $(@($cut.Keys | Sort-Object) -join ', ') without its assignment(s) -> $($newX.Count) read(s) open again" }
     }
     Write-Check 'runner-environment-real-tree' $ev
+    # diagnosticOptions records on the real tree (#486 group B, Q 2026-12-15: "Preserve detection of new, missing and stale
+    # options"): the record, in registry order, that accounts for the most value positions; on a copy of the registry
+    #   (b) the record removed: exactly the parameter and its values are listed again as open AC-16/17 parameters;
+    #   (c) its usage cut after the first placeholder (one value position shown): program-modes names the missing values.
+    # A new mode of a diagnostic program stays a finding (source-accounting-real-tree, new-diagnostic-mode); a record naming
+    # nothing stays a stale record (diagnostic-option-record-names-nothing).
+    $dv = @()
+    $dc = @(); foreach ($x in @($mainAccounting.DiagnosticAccounted)) { if (-not $dc.Count -or $x.Need -gt $dc[0].Need) { $dc = @($x) } }   # first in registry order with the most value positions
+    if (@($mainAccounting.Modes).Count) { $dv += 'not run: the checkout has program-modes findings' }
+    elseif (-not $dc.Count) { $dv += 'no parameter of the checkout is accounted for by a diagnosticOptions record (coverage not established)' }
+    elseif ($dc[0].Need -lt 2) { $dv += "no diagnosticOptions record accounts for more than one value position (coverage of (c) not established)" }
+    else {
+        $dc = $dc[0]
+        $cutRec = { param($Reg) foreach ($p in @($Reg.programs)) { if ([string]$p.id -cne $dc.Program) { continue }; foreach ($d in @($p.diagnosticOptions)) { if ([string]$d.argument -ceq $dc.Argument) { return @($p, $d) } } } }
+        # (b) the record removed
+        $cB = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $pd = & $cutRec $cB
+        $pd[0].diagnosticOptions = @(@($pd[0].diagnosticOptions) | Where-Object { [string]$_.argument -cne $dc.Argument })
+        $saB = Get-AvbSourceAccounting $cB $script:CheckoutFiles
+        $newB = @(@($saB.Info) | Where-Object { @($mainAccounting.Info) -cnotcontains $_ } | Sort-Object); $wantB = @($dc.Texts | Sort-Object -Unique)
+        if (($newB -join "`n") -cne ($wantB -join "`n")) { $dv += "(b) open AC-16/17 lines after removing the record: [$($newB -join ' | ')], expected [$($wantB -join ' | ')]" }
+        if (@(@($saB.Modes) | Where-Object { @($mainAccounting.Modes) -cnotcontains $_ }).Count) { $dv += "(b) program-modes changed: $(@($saB.Modes) -join ' | ')" }
+        # (c) one value position shown
+        $cC = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $pd = & $cutRec $cC
+        $tok = @(([string]$pd[1].usage) -split '\s+' | Where-Object { $_ }); $at = [Array]::IndexOf([string[]]$tok, $dc.Argument)
+        if ($at -lt 0 -or $at + 1 -ge $tok.Count) { $dv += "(c) usage '$($pd[1].usage)' shows no placeholder after '$($dc.Argument)'" }
+        else {
+            $pd[1].usage = ($tok[0..($at + 1)] -join ' ')
+            $saC = Get-AvbSourceAccounting $cC $script:CheckoutFiles
+            if (-not @($saC.Modes | Where-Object { $_.Contains("program '$($dc.Program)'") -and $_.Contains("diagnostic option '$($dc.Argument)' takes $($dc.Need) value(s)") -and $_.Contains('shows 1') }).Count) { $dv += "(c) program-modes does not name the missing values: $(@($saC.Modes) -join ' | ')" }
+        }
+        if (-not $dv.Count) { Write-Host "  real-tree diagnostic-option fixture ($($dc.Program) $($dc.Argument), $($dc.Need) value(s)): record removed -> $($wantB.Count) open line(s); usage '$($pd[1].usage)' -> program-modes" }
+    }
+    Write-Check 'diagnostic-option-real-tree' $dv
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

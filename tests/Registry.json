@@ -1844,9 +1844,39 @@
       "invocations": [],
       "diagnosticOptions": [
         {
+          "argument": "--apply",
+          "usage": "tas_gate_investigation --apply <letters>",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): writes only the named register groups (any of w, s, b) in one step from a fresh NIC cycle; the value is a letter set checked by strspn, never a register value (tests/diagnostic/tas_gate_investigation.c:1063)",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--pattern",
+          "usage": "tas_gate_investigation --pattern <startMs> <endMs>",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): applies one gate window start < end <= PATTERN_MAX_END_MS within the cycle and checks whether the adapter obeys it; the two values are the operator's window in ms (tests/diagnostic/tas_gate_investigation.c:1065)",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
           "argument": "--disarm",
           "usage": "tas_gate_investigation --disarm",
           "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): opens egress, writes the original register values back without a NIC cycle and checks TX, PHC and driver state against the transmit-mode guideline; a good result is no supported sequence (tests/diagnostic/tas_gate_investigation.c:1100)",
+          "traceability": {
+            "issueRefs": [
+              328
+            ]
+          }
+        },
+        {
+          "argument": "--rearm",
+          "usage": "tas_gate_investigation --rearm <n>",
+          "reason": "exploratory #328 register investigation through the Debug-only WRITE_REGISTER, no testcase verdict, LOCAL_DIAGNOSTIC output (header of tests/diagnostic/tas_gate_investigation.c): disarms in place and arms again n times (1..MAX_REARM_CYCLES) without a NIC cycle; the value is the operator's cycle count (tests/diagnostic/tas_gate_investigation.c:1103)",
           "traceability": {
             "issueRefs": [
               328
