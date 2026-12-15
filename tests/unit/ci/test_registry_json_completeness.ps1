@@ -1929,6 +1929,32 @@ if ($selfCheck -and $script:failed -eq 0) {
             param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -ne 'program-source' })[0]
             $p | Add-Member -NotePropertyName operatorInputs -NotePropertyValue @([pscustomobject]@{ input = '-Zz'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
             return "program '$($p.id)': operator inputs belong to a script or a program-source record" } },
+        # test parameters (#486 AC-16/17): only on a program-source record; name an upper-case C identifier, value inside its
+        # range, override one of the record's operator inputs, a duration budget never on a count
+        @{ Name = 'test-parameters-on-a-script'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'script' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ'; value = 1; unit = 'count'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "property 'testParameters' not allowed in a script record" } },
+        @{ Name = 'test-parameter-out-of-range'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_N'; value = 12; minimum = 1; maximum = 10; unit = 'count'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_N': value 12 is outside 1..10" } },
+        @{ Name = 'test-parameter-override-unknown'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_N'; value = 1; unit = 'count'; override = 'env:ZZ_NONE'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_N': override 'env:ZZ_NONE' names no operator input of the record" } },
+        @{ Name = 'test-parameter-budget-on-a-count'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_N'; value = 1; unit = 'count'; budget = [pscustomobject]@{ scope = 'run' }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_N': a count has no duration budget" } },
+        @{ Name = 'test-parameter-name-not-an-identifier'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'zz-n'; value = 1; unit = 'count'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'zz-n': name is no upper-case C identifier" } },
+        @{ Name = 'test-parameter-repeat-unknown'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; budget = [pscustomobject]@{ scope = 'run'; repeat = 'ZZ_X' }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_W': repeat 'ZZ_X' names no count parameter of the record" } },
         @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
             param($r)   # an effective build parameter of the first build target with include paths changes
             $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
@@ -2569,6 +2595,126 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
     }
     Write-Check 'operator-input-real-tree' $ov
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Test parameters (#486 AC-16/17, Q 2026-12-15: "the smallest registry-derived mechanism for configurable iteration counts
+# and test stimuli. Generated headers are explicitly permitted by AC-16"): the canonical default of a configurable
+# iteration count or stimulus is authored once, as testParameters of the program-source record of the file that uses it;
+# Build-Tests.ps1 writes the header Get-AvbTestParameterHeader (shared reader) generates from it, and the source uses its
+# AVB_PARAM_<NAME> macros only.  test-parameters checks the real tree:
+#   the source #includes the generated header; every declared macro (and its _MIN/_MAX) is used; the source defines no
+#   AVB_PARAM_ macro itself (a competing default) and uses none that its record does not declare;
+#   budget consistency (AC-17): the durations the record declares, at their supported worst case (an operator-overridable
+#   value at its maximum, the longer of alternatives in one group, times a repeating count at its worst case), per adapter
+#   for every adapter count up to the invocation's MaxAdapters plus per run, fit the budget the executor's own
+#   calculation (Get-AvbTestTimeoutSeconds, read from AvbTestExecution.ps1, not copied) gives every scheduled invocation of
+#   every program whose build target compiles the file.  The declared durations are a lower bound of the run time.
+# ---------------------------------------------------------------------------------------------------------------------
+$script:IsSandbox = $false   # Get-AvbTestTimeoutSeconds reads it: the checker never runs in the HIL sandbox
+$execAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)
+$tmoAst = $execAst.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
+if ($null -eq $tmoAst) { throw 'Get-AvbTestTimeoutSeconds not found in tools/lib/AvbTestExecution.ps1' }
+. ([scriptblock]::Create($tmoAst.Extent.Text))
+function ConvertTo-AvbParamSeconds([long]$Value, [string]$Unit) { if ($Unit -ceq 'ms') { return $Value / 1000.0 }; if ($Unit -ceq 's') { return [double]$Value }; return $null }
+function Get-AvbTestParameterFindings($R, $Files) {
+    $out = New-Object System.Collections.Generic.List[string]
+    if (-not (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue)) { $out.Add('the shared reader (tools/lib/AvbTestRegistry.ps1) has no Get-AvbTestParameterHeader'); return $out.ToArray() }
+    $programs = @(Get-P $R 'programs' | Where-Object { $null -ne $_ })
+    $HilTestTimeoutPerAdapter = Get-AvbTestPolicyTable -Registry $R -Table PerAdapterTimeout   # read by Get-AvbTestTimeoutSeconds
+    $HilTestTimeoutSeconds = Get-AvbTestPolicyTable -Registry $R -Table FixedTimeout
+    foreach ($rec in $programs) {
+        if ([string](Get-P $rec 'kind') -ne 'source' -or [string](Get-P $rec 'role') -cne 'program-source') { continue }
+        $tps = @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ }); if (-not $tps.Count) { continue }
+        $path = ([string](Get-P $rec 'path')).Replace('\', '/'); $rid = [string](Get-P $rec 'id')
+        $text = $null; foreach ($k in $Files.Keys) { if ($k -ieq $path) { $text = [string]$Files[$k]; break } }
+        if ($null -eq $text) { $out.Add("record '$rid': '$path' is no file of the checkout"); continue }
+        $code = [regex]::Replace($text, '/\*[\s\S]*?\*/|//[^\r\n]*', ' ')
+        $hdr = Get-AvbTestParameterHeader -Registry $R -Source $path
+        if ($null -eq $hdr) { $out.Add("record '$rid': no header is generated for '$path'"); continue }
+        if ($code -notmatch ('#\s*include\s*"' + [regex]::Escape($hdr.FileName) + '"')) { $out.Add("record '$rid': $path does not #include `"$($hdr.FileName)`", the header generated from its test parameters") }
+        $declared = @(foreach ($tp in $tps) { "AVB_PARAM_$($tp.name)"; if ($null -ne (Get-P $tp 'minimum')) { "AVB_PARAM_$($tp.name)_MIN" }; if ($null -ne (Get-P $tp 'maximum')) { "AVB_PARAM_$($tp.name)_MAX" } })
+        foreach ($m in $declared) { if ($code -cnotmatch "\b$m\b") { $out.Add("record '$rid': test parameter macro $m is used nowhere in $path (a stale declaration)") } }
+        foreach ($mm in [regex]::Matches($code, '#\s*define\s+(AVB_PARAM_\w+)')) { $out.Add("record '$rid': $path defines $($mm.Groups[1].Value) itself, a competing default (#486 AC-16: only the generated header defines it)") }
+        foreach ($u in @([regex]::Matches($code, '\bAVB_PARAM_\w+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)) { if ($declared -cnotcontains $u) { $out.Add("record '$rid': $path uses $u, which no test parameter of its record declares") } }
+        # budget consistency
+        $byName = @{}; foreach ($tp in $tps) { $byName[[string]$tp.name] = $tp }
+        $worst = { param($tp) if ((Get-P $tp 'override') -and $null -ne (Get-P $tp 'maximum')) { [long]$tp.maximum } else { [long]$tp.value } }
+        $adapter = 0.0; $run = 0.0; $groups = @{}
+        foreach ($tp in $tps) {
+            $b = Get-P $tp 'budget'; if ($null -eq $b) { continue }
+            $sec = ConvertTo-AvbParamSeconds (& $worst $tp) ([string]$tp.unit); if ($null -eq $sec) { continue }   # the schema refuses a budget on a count
+            if ($null -ne (Get-P $b 'times')) { $sec *= [long]$b.times }
+            $rep = [string](Get-P $b 'repeat'); if ($rep -and $byName.ContainsKey($rep)) { $sec *= & $worst $byName[$rep] }
+            $scope = [string](Get-P $b 'scope'); $g = [string](Get-P $b 'group')
+            if ($g) { $gk = "$scope|$g"; if (-not $groups.ContainsKey($gk) -or $groups[$gk] -lt $sec) { $groups[$gk] = $sec } }
+            elseif ($scope -ceq 'adapter') { $adapter += $sec } else { $run += $sec }
+        }
+        foreach ($gk in $groups.Keys) { if ($gk.StartsWith('adapter|')) { $adapter += $groups[$gk] } else { $run += $groups[$gk] } }
+        if ($adapter -eq 0 -and $run -eq 0) { continue }
+        foreach ($p in $programs) {
+            if ([string](Get-P $p 'kind') -ne 'executable') { continue }
+            $builds = $false
+            foreach ($t in @(Get-P (Get-P $p 'build') 'targets')) { $pr = Get-P $t 'properties'; foreach ($sx in @(@([string](Get-P $pr 'Source')) + @(([string](Get-P $pr 'ExtraSources')) -split '\s+'))) { if ($sx -and $sx.Replace('\', '/') -ieq $path) { $builds = $true } } }
+            if (-not $builds) { continue }
+            foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) {
+                $rk = [string](Get-P $v 'runnerKey')
+                foreach ($m in @(Get-P $v 'suiteMemberships' | Where-Object { $null -ne $_ -and [string]$_.disposition -ceq 'scheduled' })) {
+                    $sid = [string]$m.suiteId; $suiteS = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $R -Suite $sid
+                    $maxN = if ($HilTestTimeoutPerAdapter.Contains($rk) -and $HilTestTimeoutPerAdapter[$rk].Contains('MaxAdapters')) { [int]$HilTestTimeoutPerAdapter[$rk].MaxAdapters } else { 1 }
+                    for ($n = 1; $n -le $maxN; $n++) {
+                        $need = [int][Math]::Ceiling($n * $adapter + $run); $have = Get-AvbTestTimeoutSeconds -Entry $rk -SuiteSeconds $suiteS -AdapterCount $n
+                        if ($need -gt $have) { $out.Add("invocation '$rk' (suite $sid): the test parameters of $path need $need s for $n adapter(s) at their supported worst case, its budget is $have s"); break }
+                    }
+                }
+            }
+        }
+    }
+    return $out.ToArray()
+}
+$tpMain = @(Get-AvbTestParameterFindings $R $script:CheckoutFiles)   # @(): an empty result is no $null (Write-Check, StrictMode)
+Write-Check 'test-parameters' $tpMain
+# Synthetic: fx_app (tests/fx/app.c) scheduled in suite FxSuite (60 s), a program-source record of app.c with the operator
+# input env:ZZ_N and the given test parameters; app.c #includes app_params.h and uses the given macros.
+$tpBad = @()
+$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter)
+    $fxb = New-FxSourceBase; $r = $fxb.R; $f = $fxb.F
+    $r.suites = @([pscustomobject]@{ id = 'FxSuite'; defaultTimeoutSeconds = 60 })
+    $v0 = $r.programs[0].invocations[0]; $v0.suiteMemberships = @([pscustomobject]@{ suiteId = 'FxSuite'; disposition = 'scheduled'; order = 1 })
+    if ($PerAdapter) { $v0.executionPolicy.perAdapterTimeout = $PerAdapter }
+    $r.programs += [pscustomobject]@{ id = 'tests/fx/app.c'; kind = 'source'; path = 'tests/fx/app.c'; role = 'program-source'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @()
+        operatorInputs = @([pscustomobject]@{ input = 'env:ZZ_N'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } }); testParameters = @($Params) }
+    $inc = if ($NoInclude) { '' } else { "#include `"app_params.h`"`n" }
+    $f['tests/fx/app.c'] = $inc + $f['tests/fx/app.c'].Replace('    return 0;', "    k = (unsigned)($Use);`n    return 0;")
+    return @{ R = $r; F = $f } }
+$tpP = { param([string]$Name, [long]$Value, [string]$Unit, $Extra) $o = [ordered]@{ name = $Name; value = $Value; unit = $Unit }; if ($Extra) { foreach ($k in $Extra.Keys) { $o[$k] = $Extra[$k] } }; $o['reason'] = 'fixture'; $o['traceability'] = [pscustomobject]@{ issueRefs = @() }; [pscustomobject]$o }
+$cnt = { param([long]$Max) & $tpP 'N' 3 'count' @{ minimum = 1; maximum = $Max; override = 'env:ZZ_N' } }
+$useAll = 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX + AVB_PARAM_W'
+$tpx = @(
+    @{ Name = 'parameters-used'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) $useAll) },
+    @{ Name = 'parameter-unused'; Named = 'AVB_PARAM_W is used nowhere'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX') },
+    @{ Name = 'header-not-included'; Named = 'does not #include "app_params.h"'; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -NoInclude) },
+    @{ Name = 'competing-define'; Named = 'defines AVB_PARAM_N itself'; Fx = (& $tpFx @((& $cnt 5)) "AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX);`n#define AVB_PARAM_N 3`n    k = (0") },
+    @{ Name = 'undeclared-macro'; Named = 'uses AVB_PARAM_ZZ, which no test parameter'; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX + AVB_PARAM_ZZ') },
+    @{ Name = 'budget-override-maximum-exceeds'; Named = 'need 80 s for 1 adapter(s)'; Fx = (& $tpFx @((& $cnt 40), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; repeat = 'N' } })) $useAll) },
+    @{ Name = 'budget-alternatives-take-the-longer'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 55000 'ms' @{ budget = [pscustomobject]@{ scope = 'run'; group = 'stim' } }), (& $tpP 'WQ' 10000 'ms' @{ override = 'env:ZZ_N'; budget = [pscustomobject]@{ scope = 'run'; group = 'stim' } })) "$useAll + AVB_PARAM_WQ") },
+    @{ Name = 'budget-scales-per-adapter'; Named = 'need 70 s for 2 adapter(s)'; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 35000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) },
+    @{ Name = 'budget-per-adapter-fits'; Named = $null; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 25000 'ms' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 })) }
+)
+foreach ($x in $tpx) {
+    $got = @(Get-AvbTestParameterFindings $x.Fx.R $x.Fx.F)
+    if ($null -eq $x.Named) { if ($got.Count) { $tpBad += "$($x.Name): expected no finding, got: $($got -join ' | ')" } }
+    elseif (@($got | Where-Object { $_.Contains($x.Named) }).Count -ne 1 -or $got.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one finding naming '$($x.Named)', got: [$($got -join ' | ')]" }
+    Write-Host ("  test-parameter fixture {0}: {1}" -f $x.Name, $(if ($got.Count) { $got[0] } else { 'no finding' }))
+}
+# the generated header of parameters-used, against an independently written expectation
+if (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue) {
+    $h = Get-AvbTestParameterHeader -Registry $tpx[0].Fx.R -Source 'tests/fx/app.c'
+    $wantLines = @('#define AVB_PARAM_N 3', '#define AVB_PARAM_N_MIN 1', '#define AVB_PARAM_N_MAX 5', '#define AVB_PARAM_W 2000')
+    if ($null -eq $h -or $h.FileName -cne 'app_params.h') { $tpBad += "generator: header of tests/fx/app.c is '$($h.FileName)', expected 'app_params.h'" }
+    else { $gotLines = @(($h.Text -split "`r?`n") | Where-Object { $_ -like '#define AVB_PARAM_*' }); if (($gotLines -join '|') -cne ($wantLines -join '|')) { $tpBad += "generator: [$($gotLines -join ' | ')], expected [$($wantLines -join ' | ')]" } }
+    if ($null -ne (Get-AvbTestParameterHeader -Registry $tpx[0].Fx.R -Source 'tests/fx/zz_none.c')) { $tpBad += 'generator: a header for a file without test parameters' }
+} else { $tpBad += 'generator: Get-AvbTestParameterHeader missing in the shared reader' }
+Write-Check 'test-parameters-fixtures' $tpBad
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Reader contract (#486 comment 7447283608): Read-AvbTestRegistry returns the file's model complete and unchanged

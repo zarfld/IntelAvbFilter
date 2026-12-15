@@ -97,8 +97,9 @@ function Test-AvbTestRegistry($Registry) {
         root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder')
         executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs')
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
-        source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
+        source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs', 'testParameters'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
         operator = @('input', 'class', 'reason', 'traceability')
+        parameter = @('name', 'value', 'minimum', 'maximum', 'unit', 'override', 'budget', 'reason', 'traceability'); budget = @('scope', 'group', 'times', 'repeat')
         artifact = @('id', 'fileName', 'buildTargetId', 'classification'); build = @('targets'); target = @('id', 'properties')
         invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
         membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
@@ -106,6 +107,48 @@ function Test-AvbTestRegistry($Registry) {
     }
     $dispositions = @('scheduled', 'coverage-gap', 'attended-only')
     $operatorClasses = @('OperatorInput', 'LabEquipment', 'HardwareRegisterInput', 'FixtureInput')
+    # Canonical defaults of configurable iteration counts and test stimuli (#486 AC-16/17): testParameters of a
+    # program-source record, each { name, value, unit, reason, traceability } and optionally minimum/maximum (the range an
+    # operator override may take), override (one of the record's operator inputs) and budget { scope adapter|run, group,
+    # times, repeat } (how a duration adds to the run time: per adapter or per run, the longer of one group, times a fixed
+    # count, times a count parameter).  Build-Tests.ps1 compiles them through Get-AvbTestParameterHeader.
+    $checkTestParameters = {
+        param($Value, [string]$Owner, [string[]]$Inputs)
+        if ($Value -isnot [System.Array] -or $Value.Count -eq 0) { $queue.Add("${Owner}: testParameters must be a non-empty array"); return }
+        $tpNames = @{}; foreach ($tp in $Value) { if ($tp -is $pso -and $null -ne $tp.PSObject.Properties['name']) { $tpNames[[string]$tp.name] = $tp } }
+        $seenTp = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($tp in $Value) {
+            $queue.Add([object[]]@($tp, 'parameter', "$Owner test parameter", [string[]]@('name', 'value', 'unit', 'reason', 'traceability')))
+            if ($tp -isnot $pso) { continue }
+            $tr = $tp.PSObject.Properties
+            $nm = if ($null -ne $tr['name']) { [string]$tr['name'].Value } else { '' }; $w = "$Owner test parameter '$nm'"
+            if ($nm -cnotmatch '^[A-Z][A-Z0-9_]*$') { $queue.Add("${w}: name is no upper-case C identifier") }
+            elseif (-not $seenTp.Add($nm)) { $queue.Add("${w}: declared twice") }
+            $num = { param($x) $x -is [int] -or $x -is [long] }
+            foreach ($n in 'value', 'minimum', 'maximum') { if ($null -ne $tr[$n] -and -not (& $num $tr[$n].Value)) { $queue.Add("${w}: $n must be an integer") } }
+            $val = if ($null -ne $tr['value'] -and (& $num $tr['value'].Value)) { [long]$tr['value'].Value } else { $null }
+            $lo = if ($null -ne $tr['minimum'] -and (& $num $tr['minimum'].Value)) { [long]$tr['minimum'].Value } else { $null }
+            $hi = if ($null -ne $tr['maximum'] -and (& $num $tr['maximum'].Value)) { [long]$tr['maximum'].Value } else { $null }
+            if ($null -ne $val -and (($null -ne $lo -and $val -lt $lo) -or ($null -ne $hi -and $val -gt $hi))) { $queue.Add("${w}: value $val is outside $(if ($null -ne $lo) { $lo } else { '' })..$(if ($null -ne $hi) { $hi } else { '' })") }
+            $unit = if ($null -ne $tr['unit']) { [string]$tr['unit'].Value } else { '' }
+            if ($null -ne $tr['unit'] -and @('count', 'ms', 's') -cnotcontains $unit) { $queue.Add("${w}: unit '$unit' is none of count, ms, s") }
+            if ($null -ne $tr['reason'] -and ($tr['reason'].Value -isnot [string] -or -not ([string]$tr['reason'].Value).Trim())) { $queue.Add("${w}: reason must be a non-empty string") }
+            if ($null -ne $tr['override'] -and @($Inputs) -cnotcontains [string]$tr['override'].Value) { $queue.Add("${w}: override '$($tr['override'].Value)' names no operator input of the record") }
+            if ($null -ne $tr['traceability']) { $queue.Add([object[]]@($tr['traceability'].Value, 'traceability', "$w traceability", [string[]]$schema['traceability'])) }
+            if ($null -ne $tr['budget']) {
+                $bv = $tr['budget'].Value
+                $queue.Add([object[]]@($bv, 'budget', "$w budget", [string[]]@('scope')))
+                if ($unit -ceq 'count') { $queue.Add("${w}: a count has no duration budget") }
+                if ($bv -is $pso) {
+                    $br = $bv.PSObject.Properties
+                    if ($null -ne $br['scope'] -and @('adapter', 'run') -cnotcontains [string]$br['scope'].Value) { $queue.Add("${w}: budget scope '$($br['scope'].Value)' is none of adapter, run") }
+                    if ($null -ne $br['times'] -and (-not (& $num $br['times'].Value) -or [long]$br['times'].Value -lt 1)) { $queue.Add("${w}: budget times must be a positive integer") }
+                    if ($null -ne $br['group'] -and ($br['group'].Value -isnot [string] -or -not $br['group'].Value)) { $queue.Add("${w}: budget group must be a non-empty string") }
+                    if ($null -ne $br['repeat']) { $rp = [string]$br['repeat'].Value; if (-not $tpNames.ContainsKey($rp) -or [string]$tpNames[$rp].unit -cne 'count') { $queue.Add("${w}: repeat '$rp' names no count parameter of the record") } }
+                }
+            }
+        }
+    }
     # Inputs a source file reads that no registered invocation, runner or diagnostic option gives (#486 AC-16/17 group C):
     # declared once, in the record of that file - a script's own record or a program-source record - each closed
     # { input, class, reason, traceability }; no value and no default (the source keeps its defaults).
@@ -161,7 +204,7 @@ function Test-AvbTestRegistry($Registry) {
         if ($kindBad) { $queue.Add("program '$pid_': kind '$kind' is neither executable, script nor source") }
         elseif ($kind -eq 'source') {
             # a file without a program of its own (#486 E1): every property required; it starts nothing
-            $queue.Add([object[]]@($p, 'source', "program '$pid_'", [string[]]@($schema['source'] | Where-Object { $_ -cne 'operatorInputs' })))
+            $queue.Add([object[]]@($p, 'source', "program '$pid_'", [string[]]@($schema['source'] | Where-Object { $_ -cnotin @('operatorInputs', 'testParameters') })))
             $q = $null; if ($isObj) { $q = $pr['path'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
             if ($null -ne $q -and ($x -isnot [string] -or -not $x)) { $queue.Add("program '$pid_': path must be a non-empty string") }
             $q = $null; if ($isObj) { $q = $pr['role'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
@@ -175,6 +218,15 @@ function Test-AvbTestRegistry($Registry) {
                 $cq = $null; if ($isObj) { $cq = $pr['consumer'] }; if ($null -ne $cq -and $null -ne $cq.Value) { $queue.Add("program '$pid_': a program-source record names no consumer (the build definitions of its programs relate it)") }
             } elseif ($null -ne $q) { $queue.Add("program '$pid_': operator inputs belong to a script or a program-source record, not to a $role source") }
             if ($null -ne $q -and $role -ceq 'program-source' -and $q.Value -is [System.Array]) { & $checkOperatorInputs $q.Value "program '$pid_'" }
+            # canonical defaults of configurable iteration counts and stimuli (#486 AC-16/17): a program-source record only
+            $tq = $null; if ($isObj) { $tq = $pr['testParameters'] }
+            if ($null -ne $tq) {
+                if ($role -cne 'program-source') { $queue.Add("program '$pid_': test parameters belong to a program-source record, not to a $role source") }
+                else {
+                    $ins = @(if ($null -ne $q -and $q.Value -is [System.Array]) { foreach ($oi in $q.Value) { if ($oi -is $pso -and $null -ne $oi.PSObject.Properties['input']) { [string]$oi.input } } })
+                    & $checkTestParameters $tq.Value "program '$pid_'" $ins
+                }
+            }
             $q = $null; if ($isObj) { $q = $pr['reason'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
             if ($null -ne $q -and ($x -isnot [string] -or -not $x.Trim())) { $queue.Add("program '$pid_': reason must be a non-empty string") }
             $q = $null; if ($isObj) { $q = $pr['consumer'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
@@ -451,6 +503,32 @@ function Get-AvbTestSuiteDefaultTimeoutSeconds {
     $r = @($Registry.suites | Where-Object { $null -ne $_ -and [string]$_.id -eq $Suite })
     if ($r.Count -ne 1) { throw "suite '$Suite' is not declared exactly once in the test registry (suites[].id)" }
     return [int]$r[0].defaultTimeoutSeconds
+}
+
+# The header Build-Tests.ps1 compiles into the programs that build $Source (#486 AC-16/17: generated headers are derived
+# consumers): the testParameters of the program-source record of that file, as AVB_PARAM_<NAME> (and _MIN/_MAX when the
+# range is declared).  Pure function of a VALID parsed model; $null when the file has no record with test parameters.
+# Returns @{ FileName = '<stem>_params.h'; Text }.
+function Get-AvbTestParameterHeader {
+    param([Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$Source)
+    $norm = $Source.Replace('\', '/')
+    $rec = @($Registry.programs | Where-Object { $null -ne $_ -and [string]$_.kind -eq 'source' -and [string]$_.role -ceq 'program-source' -and ([string]$_.path).Replace('\', '/') -ieq $norm })
+    if ($rec.Count -ne 1 -or $null -eq $rec[0].PSObject.Properties['testParameters']) { return $null }
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($norm)
+    $guard = 'AVB_TEST_PARAMS_' + ($stem.ToUpperInvariant() -replace '[^A-Z0-9]', '_') + '_H'
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("/* Generated by tools/build/Build-Tests.ps1 from tests/Registry.json, program-source '$([string]$rec[0].path)'.")
+    $lines.Add(' * Do not edit: the registry is the only authored source of these values (#486 AC-16). */')
+    $lines.Add("#ifndef $guard"); $lines.Add("#define $guard")
+    foreach ($tp in @($rec[0].testParameters)) {
+        $ov = if ($null -ne $tp.PSObject.Properties['override']) { ", override $($tp.override)" } else { '' }
+        $lines.Add("/* $($tp.name): $($tp.unit)$ov */")
+        $lines.Add("#define AVB_PARAM_$($tp.name) $([long]$tp.value)")
+        if ($null -ne $tp.PSObject.Properties['minimum']) { $lines.Add("#define AVB_PARAM_$($tp.name)_MIN $([long]$tp.minimum)") }
+        if ($null -ne $tp.PSObject.Properties['maximum']) { $lines.Add("#define AVB_PARAM_$($tp.name)_MAX $([long]$tp.maximum)") }
+    }
+    $lines.Add("#endif"); $lines.Add('')
+    return [pscustomobject]@{ FileName = "${stem}_params.h"; Text = ($lines -join "`r`n") }
 }
 
 # One invocation of a VALID parsed model by its exact runnerKey (ordinal; a membership spelling is no key here), or $null.

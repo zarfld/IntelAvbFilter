@@ -505,16 +505,32 @@ foreach ($Test in $TestsToBuild) {
             continue
         }
         
+        # Test parameters (#486 AC-16/17): the canonical defaults of a source's configurable iteration counts and stimuli
+        # are authored only in tests/Registry.json; the header generated from them (Get-AvbTestParameterHeader) is written
+        # under build\generated\test-params and put on the include path.  A target without test parameters is unchanged.
+        $ParamInclude = ''
+        # (Get-AvbTestParameterHeader returns $null for a file without test parameters: never a header to write)
+        $ParamHeaders = @(@(foreach ($src in @(@($Test.Source) + @(([string]$Test.ExtraSources) -split '\s+')) | Where-Object { $_ }) { Get-AvbTestParameterHeader -Registry $RegistryRead.Registry -Source $src }) | Where-Object { $null -ne $_ })
+        if ($ParamHeaders.Count) {
+            $ParamDir = Join-Path $RepoRoot 'build\generated\test-params'
+            New-Item -ItemType Directory -Force -Path $ParamDir | Out-Null
+            foreach ($ph in $ParamHeaders) {
+                [System.IO.File]::WriteAllText((Join-Path $ParamDir $ph.FileName), $ph.Text, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "  Test parameters: $(Join-Path $ParamDir $ph.FileName) (from $($RegistryRead.Path))" -ForegroundColor Gray
+            }
+            $ParamInclude = " -I `"$ParamDir`""
+        }
+
         # Build command with full output path
         # Check if compile-only (produces .obj) or executable (produces .exe)
         $ExtraSrc = if ($Test.ExtraSources) { " $($Test.ExtraSources)" } else { "" }
         if ($Test.CompileOnly) {
             # Compile-only: use /Fo for object file output
             $CompilerFlags = if ($Test.CompilerFlags) { $Test.CompilerFlags } else { "/c" }
-            $BuildCmd = "cl /nologo /W4 /Zi $CompilerFlags $($Test.Includes) $($Test.Source)$ExtraSrc /Fo:`"$OutputPath`""
+            $BuildCmd = "cl /nologo /W4 /Zi $CompilerFlags $($Test.Includes)$ParamInclude $($Test.Source)$ExtraSrc /Fo:`"$OutputPath`""
         } else {
             # Executable: use /Fe for executable output
-            $BuildCmd = "cl /nologo /W4 /Zi $($Test.Includes) $($Test.Source)$ExtraSrc /Fe:`"$OutputPath`""
+            $BuildCmd = "cl /nologo /W4 /Zi $($Test.Includes)$ParamInclude $($Test.Source)$ExtraSrc /Fe:`"$OutputPath`""
             if ($Test.Libs) {
                 $BuildCmd += " /link $($Test.Libs)"
             }
