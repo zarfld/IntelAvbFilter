@@ -1147,14 +1147,14 @@ void Test_TargetTimeReachedEvent(TestContext *ctx) {
     }
     
     printf("✓ Target time set to %llu ns (+ 2.0s)\n", target_time_ns);
-    printf("  Polling ring buffer for 3 seconds...\n");
+    printf("  Polling ring buffer for %d ms...\n", AVB_PARAM_TSSUB_TARGET_WAIT_MS);
     
-    /* Step 5: Poll ring buffer for 3 seconds */
+    /* Step 5: Poll ring buffer (TSSUB_TARGET_WAIT_MS) */
     BOOL event_received = FALSE;
     DWORD start_tick = GetTickCount();
     UINT32 consumer_idx = hdr->consumer_index;
     
-    while ((GetTickCount() - start_tick) < 3000) {
+    while ((GetTickCount() - start_tick) < (DWORD)AVB_PARAM_TSSUB_TARGET_WAIT_MS) {
         UINT32 producer_idx = hdr->producer_index;
         
         if (consumer_idx != producer_idx) {

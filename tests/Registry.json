@@ -11345,6 +11345,32 @@
               486
             ]
           }
+        },
+        {
+          "name": "DBGVERB_CAPTURE_START_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "own DebugView capture: how long its log file may take to appear, polled every 500 ms (formerly 10 polls x 500 ms, \"within 5 s\")",
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
+        },
+        {
+          "name": "DBGVERB_SETTLE_S",
+          "value": 5,
+          "unit": "s",
+          "reason": "after the reload with the test package: FilterAttach / FilterReadDebugSettings before the END marker (formerly & $Sys.Sleep 5)",
+          "traceability": {
+            "issueRefs": [
+              95,
+              247,
+              486
+            ]
+          }
         }
       ]
     },
@@ -14516,6 +14542,17 @@
               486
             ]
           }
+        },
+        {
+          "name": "TXTS_LATENCY_RETRIES",
+          "value": 10,
+          "unit": "count",
+          "reason": "polls (1 ms apart) for the TX timestamp of one latency sample; a sample without one is skipped (formerly literal 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },
@@ -14783,6 +14820,17 @@
               486
             ]
           }
+        },
+        {
+          "name": "PTPFREQ_CONCURRENT_ITERATIONS",
+          "value": 10,
+          "unit": "count",
+          "reason": "UT-PTP-FREQ-012 frequency adjustments per concurrent thread (formerly literal 10)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },
@@ -14827,6 +14875,17 @@
           "value": 5000,
           "unit": "ms",
           "reason": "worker-wait bound for the serialization threads (formerly literal 5000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPGS_CONCURRENT_READS",
+          "value": 10,
+          "unit": "count",
+          "reason": "UT-PTP-GETSET-012 timestamp reads per concurrent thread; all 4 x reads must succeed (formerly literal 10 and the expected 40)",
           "traceability": {
             "issueRefs": [
               486
@@ -14963,6 +15022,20 @@
             "scope": "adapter"
           },
           "reason": "TX timestamp event wait bound, polled every 100 ms (formerly 300 iterations x 100 ms)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TSSUB_TARGET_WAIT_MS",
+          "value": 3000,
+          "unit": "ms",
+          "budget": {
+            "scope": "adapter"
+          },
+          "reason": "UT-TS-EVENT-003 window for the target-time event (the target is set 2.0 s ahead, polled every 10 ms; formerly literal 3000)",
           "traceability": {
             "issueRefs": [
               486
@@ -15868,6 +15941,28 @@
           "value": 70000,
           "unit": "ms",
           "reason": "META-007 wait for the PHC one cycle past BaseT (formerly #define M7_PAST_BOUND_MS 70000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_HOLDCTL_ARM_TIMEOUT_MS",
+          "value": 5000,
+          "unit": "ms",
+          "reason": "arm_timeout_ms of a hold-control case's own ARM (read-only and unbound refusals, TEARDOWN/PAUSE_HOLDING setup, comparison, ARM, DISARM, ACTIVATE_ARRIVAL): longer than the case's steps (formerly literal 5000u at 9 calls)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TASACT_HOLDCTL_HOLDING_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "bound for observing HOLDING after a hold-control case started its held reseed (TEARDOWN_HOLDING, PAUSE_HOLDING, comparison, HOLD; formerly literal 3000u in 4 loops)",
           "traceability": {
             "issueRefs": [
               486

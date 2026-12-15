@@ -51,8 +51,8 @@
 
     Time budget (tests/Registry.json executionPolicy.fixedTimeoutSeconds 2500, #486): the bounded waits of the longest
     path are, per reload case, 2 deployments x DEPLOY_TIMEOUT_SECONDS (registry test parameter DBGVERB_DEPLOY_TIMEOUT_S,
-    600; test package, then restoration - after NEEDS_OPERATOR there is no second one) + 5 s own capture start + 5 s
-    settle + MARKER_WAIT_SECONDS (DBGVERB_MARKER_WAIT_S, 10) = 1220 s, 2440 s for both cases; the remaining 60 s cover the unbounded short steps (driver identity, package hashes, log
+    600; test package, then restoration - after NEEDS_OPERATOR there is no second one) + own capture start
+    (DBGVERB_CAPTURE_START_MS, 5 s) + settle (DBGVERB_SETTLE_S, 5 s) + MARKER_WAIT_SECONDS (DBGVERB_MARKER_WAIT_S, 10) = 1220 s, 2440 s for both cases; the remaining 60 s cover the unbounded short steps (driver identity, package hashes, log
     reads of the run-scoped capture, TC-001).  TEST-DBGLVL-LC-018 keeps the budget at or above that sum.
 
 .PARAMETER DbgViewLogFile
@@ -109,6 +109,12 @@ $DEPLOY_TIMEOUT_SECONDS = $TEST_PARAMETERS['DBGVERB_DEPLOY_TIMEOUT_S']
 
 # After the END marker: how long the run log is polled for it (DebugView writes its log asynchronously).
 $MARKER_WAIT_SECONDS = $TEST_PARAMETERS['DBGVERB_MARKER_WAIT_S']
+
+# Own DebugView capture: how long its log file may take to appear (polled every 500 ms).
+$CAPTURE_START_MS = $TEST_PARAMETERS['DBGVERB_CAPTURE_START_MS']
+
+# After the reload with the test package: FilterAttach / FilterReadDebugSettings before the END marker.
+$SETTLE_SECONDS = $TEST_PARAMETERS['DBGVERB_SETTLE_S']
 
 # Libraries, loaded at script level: the system adapter's members run after New-VerbSystem has returned and resolve
 # these functions then (2026-12-10: dot-sourced inside New-VerbSystem, Test-AvbDriverIdentity's helpers were gone by
@@ -193,7 +199,7 @@ function New-VerbSystem {
     $stopCap   = Join-Path $RepoRoot '.github\skills\DbgView\Stop-DbgViewCapture.ps1'
     # Members that call library functions (DriverIdentity.ps1, DbgViewSection.ps1, loaded at script level) are not
     # closures: a closure's module scope does not see script-level functions.
-    $regKey = $DEBUG_REG_KEY; $regValue = $DEBUG_REG_VALUE; $deployTimeout = $DEPLOY_TIMEOUT_SECONDS
+    $regKey = $DEBUG_REG_KEY; $regValue = $DEBUG_REG_VALUE; $deployTimeout = $DEPLOY_TIMEOUT_SECONDS; $captureStartMs = $CAPTURE_START_MS
     return @{
         IsElevated   = { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
         GetLevel     = { $k = Get-Item -LiteralPath $regKey -ErrorAction SilentlyContinue; if ($null -eq $k) { return $null }; $v = $k.GetValue($regValue, $null); if ($null -eq $v) { return $null }; return [int]$v }.GetNewClosure()
@@ -226,9 +232,9 @@ function New-VerbSystem {
             $log = Join-Path $logsDir ("{0}_{1}.log" -f $Stem, (Get-Date -Format 'yyyyMMdd_HHmmss'))
             $proc = $null; try { $proc = & $startCap -LogFile $log } catch { return @{ Ok = $false; Handle = $null; Log = $log; Error = "start script threw: $($_.Exception.Message)" } }
             if ($null -eq $proc) { return @{ Ok = $false; Handle = $null; Log = $log; Error = 'DebugView not started (Dbgview.exe missing or launch refused)' } }
-            for ($i = 0; $i -lt 10 -and -not (Test-Path -LiteralPath $log); $i++) { Start-Sleep -Milliseconds 500 }
+            for ($i = 0; $i -lt [Math]::Ceiling($captureStartMs / 500) -and -not (Test-Path -LiteralPath $log); $i++) { Start-Sleep -Milliseconds 500 }
             if ($proc.HasExited) { return @{ Ok = $false; Handle = $null; Log = $log; Error = "DebugView PID $($proc.Id) exited at once (exit $($proc.ExitCode))" } }
-            if (-not (Test-Path -LiteralPath $log)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; return @{ Ok = $false; Handle = $null; Log = $log; Error = "DebugView PID $($proc.Id) created no log $log within 5 s" } }
+            if (-not (Test-Path -LiteralPath $log)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; return @{ Ok = $false; Handle = $null; Log = $log; Error = "DebugView PID $($proc.Id) created no log $log within $captureStartMs ms" } }
             return @{ Ok = $true; Handle = $proc.Id; Log = $log; Error = '' }
         }.GetNewClosure()
         StopCapture  = { param($Handle) if ($null -eq $Handle) { return }; if (Test-Path -LiteralPath $stopCap) { & $stopCap -ProcessId $Handle } else { Stop-Process -Id $Handle -Force -ErrorAction SilentlyContinue } }.GetNewClosure()
@@ -316,7 +322,7 @@ function Invoke-VerbReloadCase {
             Write-TestResult FAIL "${Id}: driver reload with the test package failed: $(Format-VerbDeploy $deploy)"
             $rec.Functional = 'FAIL'
         } else {
-            & $Sys.Sleep 5   # FilterAttach / FilterReadDebugSettings
+            & $Sys.Sleep $SETTLE_SECONDS   # FilterAttach / FilterReadDebugSettings
             $lines = $null; $where = ''
             if ($nonce) {
                 & $Sys.EmitMarker (Get-AvbDbgMarkerText -Kind END -Section $Id -Nonce $nonce); $endSent = $true

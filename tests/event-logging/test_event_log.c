@@ -716,7 +716,7 @@ BOOL TC_EventLog_007_EventFiltering(HANDLE hDevice, TestResult* result) {
         // Count error-level events
         EVT_HANDLE hEvents[10];
         DWORD returned = 0;
-        if (EvtNext(hResults, 10, hEvents, 5000, 0, &returned) && returned > 0) {
+        if (EvtNext(hResults, 10, hEvents, QUERY_TIMEOUT_MS, 0, &returned) && returned > 0) {
             printf("%s[INFO] Found %lu error-level events%s\n", COLOR_CYAN, returned, COLOR_RESET);
             for (DWORD i = 0; i < returned; i++) {
                 EvtClose(hEvents[i]);

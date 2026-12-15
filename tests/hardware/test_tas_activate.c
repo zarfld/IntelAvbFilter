@@ -3889,6 +3889,8 @@ static BOOL holdctl_step(avb_u64 luid, INT64 ns, HOLDCTL_PHC_JOB *job)
 
 #define HOLDCTL_WORKER_MS   ((unsigned)AVB_PARAM_TASACT_HOLDCTL_WORKER_MS)   /* the held reseed: the driver holds at most 2000 ms */
 #define HOLDCTL_SETTLE_MS   ((unsigned)AVB_PARAM_TASACT_HOLDCTL_SETTLE_MS)   /* further bounded wait for a reseed that has not completed by then */
+#define HOLDCTL_ARM_TIMEOUT_MS ((unsigned)AVB_PARAM_TASACT_HOLDCTL_ARM_TIMEOUT_MS)   /* a hold-control case's own ARM: its arm_timeout_ms, longer than the case's steps */
+#define HOLDCTL_HOLDING_MS  ((unsigned)AVB_PARAM_TASACT_HOLDCTL_HOLDING_MS)   /* bound for observing HOLDING after a case's held reseed was started */
 
 /* TRUE while a PHC_OFFSET_ADJUST this test sent has not been observed to complete. A completion established here is collected: its
  * real result is printed and a completed step is added to *net_ns, so the cleanup compensates it */
@@ -4608,7 +4610,7 @@ static void holdctl_access(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
         CloseHandle(hw);
         return;
     }
-    sta = holdctl(hr, AVB_DEBUG_PHC_HOLD_ARM, 400u, 5000u, &x, &ia);
+    sta = holdctl(hr, AVB_DEBUG_PHC_HOLD_ARM, 400u, HOLDCTL_ARM_TIMEOUT_MS, &x, &ia);
     printf("    [EVIDENCE] ARM on the read-only handle: ntstatus=0x%08lX information=%lu\n", (unsigned long)sta, (unsigned long)ia);
     stq = holdctl(hr, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &y, &iq);
     printf("    [EVIDENCE] QUERY on the read-only handle: ntstatus=0x%08lX information=%lu\n", (unsigned long)stq, (unsigned long)iq);
@@ -4985,7 +4987,7 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     ZeroMemory(&r, sizeof(r));
     ZeroMemory(&res, sizeof(res));
     c.h = INVALID_HANDLE_VALUE;
-    if (!holdctl_teardown_setup("TEARDOWN_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, 5000u, &inst, &h, &a, &qa0)) {
+    if (!holdctl_teardown_setup("TEARDOWN_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &inst, &h, &a, &qa0)) {
         holdctl_lines(rest, 5, "INCONCLUSIVE", index, id, "the case's own arm is not established (see TEARDOWN_HOLDING_OBSERVED): not exercised (never PASS)");
         holdctl_teardown_final("TEARDOWN_HOLDING_CLEANUP", index, id, &c, FALSE);
         return;
@@ -4995,7 +4997,7 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     start.offset_ns = 1000;
     started = owned_worker_start(&w, holdctl_phc_worker, &start, sizeof(start));
     t0 = GetTickCount();
-    while (started && GetTickCount() - t0 < 3000u) {
+    while (started && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
         qq0 = holdctl_qpc();
         st = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
         qq1 = holdctl_qpc();
@@ -5642,7 +5644,7 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     ZeroMemory(&qf, sizeof(qf));
     ZeroMemory(&res, sizeof(res));
     ZeroMemory(&le, sizeof(le));
-    if (!holdctl_teardown_setup("PAUSE_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, 5000u, &inst, &h, &a, &qa0)) {
+    if (!holdctl_teardown_setup("PAUSE_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &inst, &h, &a, &qa0)) {
         holdctl_lines(rest, 5, "INCONCLUSIVE", index, id, "the case's own arm is not established (see PAUSE_HOLDING_OBSERVED): not exercised (never PASS)");
         verdict("INCONCLUSIVE", "PAUSE_HOLDING_CLEANUP", index, id->device_id, "no arm, request or trigger of this case: nothing of it to verify (never "
                 "PASS)");
@@ -5674,7 +5676,7 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     start.offset_ns = HOLDCTL_PAUSE_STEP_NS;
     started = owned_worker_start(&held, holdctl_phc_worker, &start, sizeof(start));
     t0 = GetTickCount();
-    while (started && GetTickCount() - t0 < 3000u) {
+    while (started && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
         st1 = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &q1, &i1);
         if (st1 == 0 && i1 == sizeof(q1) && q1.state == AVB_DEBUG_PHC_HOLD_HOLDING) {
             seen = q1.context_epoch == a.context_epoch && q1.arm_id == a.arm_id && q1.hold_begin_seq != 0 && q1.hold_end_seq == 0;
@@ -6451,7 +6453,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
         stafter = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &after, &info);
         holdctl_print("QUERY after the unheld request", stafter, info, &after);
     } else {
-        sta = holdctl(h, AVB_DEBUG_PHC_HOLD_ARM, HOLDCTL_CMP_HOLD_MS, 5000u, &a, &info);
+        sta = holdctl(h, AVB_DEBUG_PHC_HOLD_ARM, HOLDCTL_CMP_HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &a, &info);
         holdctl_print("the case's own ARM", sta, info, &a);
         armed_own = sta == 0 && info == sizeof(a) && a.state == AVB_DEBUG_PHC_HOLD_ARMED && a.arm_id != 0 && a.arm_id != q.arm_id &&
                     a.context_epoch == q.context_epoch && a.net_luid == id->net_luid;
@@ -6459,7 +6461,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
             m0 = holdctl_m_take(&m, &d, "M0 before the request");
             sent = owned_worker_start(&w, holdctl_phc_worker, &start, sizeof(start));
             t0 = GetTickCount();
-            while (sent && GetTickCount() - t0 < 3000u) {
+            while (sent && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
                 st = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
                 if (st == 0 && r.state == AVB_DEBUG_PHC_HOLD_HOLDING) {
                     seen = TRUE;
@@ -6857,7 +6859,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
 
     /* UNBOUND: an unbound handle is refused STATUS_INVALID_DEVICE_STATE with no control-state change */
     hu = open_device(GENERIC_READ | GENERIC_WRITE);
-    st = (hu != INVALID_HANDLE_VALUE) ? holdctl(hu, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &r, &info) : (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    st = (hu != INVALID_HANDLE_VALUE) ? holdctl(hu, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &r, &info) : (LONG)AVB_NTSTATUS_UNAVAILABLE;
     holdctl_print("ARM on an unbound handle", st, info, &r);
     if (hu != INVALID_HANDLE_VALUE) {
         CloseHandle(hu);
@@ -6920,8 +6922,12 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     }
 
     /* ARM: accepted once with identity and a fresh arm id; a second ARM while ARMED is STATUS_DEVICE_BUSY and changes nothing */
-    st = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &armed, &info);
-    holdctl_print("ARM 400 ms / 5000 ms", st, info, &armed);
+    st = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &armed, &info);
+    {
+        char lbl[64];
+        sprintf_s(lbl, sizeof(lbl), "ARM %u ms / %u ms", (unsigned)HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS);
+        holdctl_print(lbl, st, info, &armed);
+    }
     if (st != 0 || info != sizeof(armed) || armed.state != AVB_DEBUG_PHC_HOLD_ARMED || armed.arm_id == 0 || armed.arm_id == base.arm_id ||
         armed.net_luid != id->net_luid || armed.armed_seq == 0 || armed.hold_ms != HOLD_MS) {
         sprintf_s(why, sizeof(why), "ARM completed 0x%08lX (%lu bytes) state %u arm %llu (before %llu) luid 0x%016llX armed_seq %llu: required "
@@ -6929,7 +6935,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
                   armed.arm_id, base.arm_id, armed.net_luid, armed.armed_seq);
         verdict("FAIL", "ARM", index, id->device_id, why);
     } else {
-        LONG st2 = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &r, &info);
+        LONG st2 = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &r, &info);
         AVB_DEBUG_PHC_HOLD_REQUEST q;
         LONG stq;
         holdctl_print("second ARM while ARMED", st2, info, &r);
@@ -6962,7 +6968,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         holdctl_diag_anchor(&diag, hc, id, "before HOLD step");
         t0 = GetTickCount();
         started = owned_worker_start(&held, holdctl_phc_worker, &start, sizeof(start));
-        while (started && GetTickCount() - t0 < 3000u) {
+        while (started && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
             st = holdctl(hc, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
             polls++;
             if (st == 0 && r.state == AVB_DEBUG_PHC_HOLD_HOLDING) {
@@ -7040,7 +7046,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         verdict("INCONCLUSIVE", "DISARM", index, id->device_id, outstanding_why);
     } else {
         AVB_DEBUG_PHC_HOLD_REQUEST a, d, q;
-        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &a, &info);
+        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &a, &info);
         LONG std = holdctl(hc, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &d, &info);
         BOOL ok;
         LONG std2, stq;
@@ -7105,7 +7111,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         QUERY_READ qr;
         long long phc = 0;
         HANDLE ha = open_bound(GENERIC_READ | GENERIC_WRITE, id->net_luid);
-        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &a, &info);
+        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &a, &info);
         LONG stact = (LONG)AVB_NTSTATUS_UNAVAILABLE, stq;
         DWORD ainfo = 0;
 

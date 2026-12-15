@@ -561,10 +561,10 @@ static int Test_ConcurrentAccessSerialization(TestContext *ctx)
     volatile LONG fail_count = 0;
     int i;
     
-    /* Create 4 threads, each performing 10 timestamp reads */
+    /* Create 4 threads, each performing PTPGS_CONCURRENT_READS timestamp reads */
     for (i = 0; i < 4; i++) {
         thread_ctx[i].adapter = ctx->adapter;
-        thread_ctx[i].iterations = 10;
+        thread_ctx[i].iterations = AVB_PARAM_PTPGS_CONCURRENT_READS;
         thread_ctx[i].success_count = &success_count;
         thread_ctx[i].fail_count = &fail_count;
         
@@ -597,13 +597,13 @@ static int Test_ConcurrentAccessSerialization(TestContext *ctx)
     }
     
     /* Verify all operations succeeded */
-    if (success_count == 40 && fail_count == 0) {
+    if (success_count == 4 * AVB_PARAM_PTPGS_CONCURRENT_READS && fail_count == 0) {
         printf("  [PASS] UT-PTP-GETSET-012: Concurrent Access (%ld succeeded, %ld failed)\n",
                success_count, fail_count);
         return TEST_PASS;
     } else {
-        printf("  [FAIL] UT-PTP-GETSET-012: Concurrent Access: %ld succeeded, %ld failed (expected 40/0)\n",
-               success_count, fail_count);
+        printf("  [FAIL] UT-PTP-GETSET-012: Concurrent Access: %ld succeeded, %ld failed (expected %d/0)\n",
+               success_count, fail_count, 4 * AVB_PARAM_PTPGS_CONCURRENT_READS);
         return TEST_FAIL;
     }
 }

@@ -68,7 +68,7 @@ if ($parseErrors.Count -eq 0) {
         }
     }
     foreach ($s in @($ast.EndBlock.Statements)) {
-        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(DL_[A-Z]+|SENTINEL_PATTERN|DL_INFO_PATTERN|DEBUG_REG_KEY|DEBUG_REG_VALUE|TEST_PARAMETERS|DEPLOY_TIMEOUT_SECONDS|MARKER_WAIT_SECONDS)$') {
+        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -match '^\$(DL_[A-Z]+|SENTINEL_PATTERN|DL_INFO_PATTERN|DEBUG_REG_KEY|DEBUG_REG_VALUE|TEST_PARAMETERS|DEPLOY_TIMEOUT_SECONDS|MARKER_WAIT_SECONDS|CAPTURE_START_MS|SETTLE_SECONDS)$') {
             . ([scriptblock]::Create($s.Extent.Text))
         }
     }
@@ -321,16 +321,16 @@ if ($parseErrors.Count -gt 0) {
     tc_check 'TEST-DBGLVL-LC-017-real-system-members-resolve-their-library-functions' ($realWhy.Count -eq 0) ($realWhy -join '; ')
 
     # 018: the registered time budget covers the longest path's bounded waits, taken from the script's own constants:
-    #      2 cases x (2 deployments x DEPLOY_TIMEOUT_SECONDS + 5 s capture start + 5 s settle + MARKER_WAIT_SECONDS) + 60 s
+    #      2 cases x (2 deployments x DEPLOY_TIMEOUT_SECONDS + CAPTURE_START_MS + SETTLE_SECONDS + MARKER_WAIT_SECONDS) + 60 s
     #      for the unbounded short steps.  Read through the shared reader, as an executor reads it.
     $bWhy = @()
     $regLib = Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1'; . $regLib
     $rr = Read-AvbTestRegistry -Path (Join-Path $RepoRoot 'tests\Registry.json')
     $rk = 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1'
     $fixed = if ($null -ne $rr.Registry) { (Get-AvbTestPolicyTable -Registry $rr.Registry -Table FixedTimeout)[$rk] } else { $null }
-    $need = 2 * (2 * [int]$DEPLOY_TIMEOUT_SECONDS + 5 + 5 + [int]$MARKER_WAIT_SECONDS) + 60
+    $need = 2 * (2 * [int]$DEPLOY_TIMEOUT_SECONDS + [int][Math]::Ceiling($CAPTURE_START_MS / 1000) + [int]$SETTLE_SECONDS + [int]$MARKER_WAIT_SECONDS) + 60
     if ($null -eq $fixed) { $bWhy += "no executionPolicy.fixedTimeoutSeconds registered for $rk" }
-    elseif ([int]$fixed -lt $need) { $bWhy += "registered $fixed s < $need s (DEPLOY_TIMEOUT_SECONDS $DEPLOY_TIMEOUT_SECONDS, MARKER_WAIT_SECONDS $MARKER_WAIT_SECONDS)" }
+    elseif ([int]$fixed -lt $need) { $bWhy += "registered $fixed s < $need s (DEPLOY_TIMEOUT_SECONDS $DEPLOY_TIMEOUT_SECONDS, CAPTURE_START_MS $CAPTURE_START_MS, SETTLE_SECONDS $SETTLE_SECONDS, MARKER_WAIT_SECONDS $MARKER_WAIT_SECONDS)" }
     tc_check 'TEST-DBGLVL-LC-018-registered-budget-covers-the-longest-bounded-path' ($bWhy.Count -eq 0) ($bWhy -join '; ')
 
     # 019: the marker probe's own polling loop and success condition (taken by syntax tree from

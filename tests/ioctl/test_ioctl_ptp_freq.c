@@ -585,7 +585,7 @@ static int Test_ConcurrentAdjustmentRequests(TestContext *ctx)
         thread_ctx[i].adapter = ctx->adapter;
         thread_ctx[i].nominal_ns = ctx->nominal_incr_ns;
         thread_ctx[i].adjustment = adjustments[i];
-        thread_ctx[i].iterations = 10;  /* 10 adjustments per thread */
+        thread_ctx[i].iterations = AVB_PARAM_PTPFREQ_CONCURRENT_ITERATIONS;  /* adjustments per thread */
         thread_ctx[i].success_count = &success_count;
         thread_ctx[i].fail_count = &fail_count;
         

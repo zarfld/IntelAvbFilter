@@ -437,7 +437,7 @@ static void test_ioctl_latency(HANDLE hDevice, HANDLE hDevOv, uint32_t adapter_i
         // Measure retrieval latency
         uint64_t start = get_timestamp_ns();
         uint64_t tx_timestamp_ns = 0;
-        bool got_timestamp = get_tx_timestamp(hDevice, &tx_timestamp_ns, 10, adapter_idx);
+        bool got_timestamp = get_tx_timestamp(hDevice, &tx_timestamp_ns, AVB_PARAM_TXTS_LATENCY_RETRIES, adapter_idx);
         uint64_t end = get_timestamp_ns();
         
         if (!got_timestamp) {
