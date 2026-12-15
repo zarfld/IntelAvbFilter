@@ -38,7 +38,10 @@
 # source-accounting-real-tree (on a copy of the checkout: a new test source with main(), a new row of the
 # test_ioctl_tas case table, a new mode in tas_gate_investigation, a program classified Diagnostic, and a --help
 # alternative added to a registered program, which must stay without finding)
-# prove that what is introduced after the snapshots is named by them while every table comparison stays green.
+# prove that what is introduced after the snapshots is named by them while every table comparison stays green;
+# parameter-registration-real-tree (#486 AC-16/17 class 1a) changes, removes and corrupts the registered value of the
+# first registered parameter on a copy of the registry and follows it through the source accounting and the runner's
+# argument resolution.
 # suite-placement (#486 comment 7349333655) refuses a hardware test - a safety class, or an executable whose own sources
 # open \\.\IntelAvbFilter - without a membership in HardwareUnit, HardwareIntegration or HardwareManualExecution, and in
 # Unit or Integration, where the executor runs a classified member offline: accepted only when the executable's compiled
@@ -418,8 +421,14 @@ function Get-AvbCanonicalRunnerKey([string]$Program, [object[]]$Arguments) {
 #   recognized).  Further argument forms are listed as ARGFORM lines and not judged, because the registry has no record
 #   for them yet (#486 AC-16/17): a numeric conversion of an argv element (positional value), a script parameter that takes
 #   a free value, and an environment variable read with getenv / GetEnvironmentVariable.
-#   Not judged, each listed as a NOT-JUDGED line with its reason (#486 E2-E5, Q 2026-12-14): a parameter - an argument
-#   that takes a free value (duration, interval, adapter, register address or data) is an open AC-16/17 parameter, for
+#   A parameter - an argument that takes a free value (duration, interval, adapter, register address or data) - is
+#   accounted for when a registered invocation of the same program gives it, exactly as the program compares it (case
+#   and prefix rule of its comparison), followed by a value, and every numeric conversion in the parameter's branch (its
+#   condition line through the end of its branch: argv[N] = the invocation's argument N, any other index = the argument
+#   after the parameter) converts that value completely (atoi: decimal; strtoul base 10 / 16 / 0; sscanf not judged);
+#   a registered value that does not convert is a program-modes finding (#486 AC-16/17 class 1a, Q 2026-12-15).
+#   Not judged, each listed as a NOT-JUDGED line with its reason (#486 E2-E5, Q 2026-12-14): a parameter that no
+#   registered invocation gives, with the numeric conversions of its branch, is an open AC-16/17 parameter, for
 #   which no invented value is registered; a help word (--help, -h, /?, ...; with the case sensitivity of its
 #   comparison), which prints the command-line help - only the help word itself: another alternative of the same
 #   comparison and another row of the same case table stay judged, so a help word conceals no test mode;
@@ -518,7 +527,7 @@ function Get-AvbCAnalysis([string]$Path, [string]$Text) {
         if ($sm.Success -and $sm.Groups[1].Value -notin 'argv', 'argc') { [void]$selSet.Add($sm.Groups[1].Value) }
     }
     $a.Selectors = @($selSet)
-    $a.NumArgv = @([regex]::Matches($s, '\b(atoi|atol|_atoi64|strtoul|strtol|strtoull|strtoll|_wtoi|sscanf)\s*\(\s*\w*argv\s*\[([^\]]*)\]') | ForEach-Object { @{ Line = (Get-AvbCLine $st $_.Index); Form = "$($_.Groups[1].Value)(argv[$($_.Groups[2].Value)])" } })
+    $a.NumArgv = @([regex]::Matches($s, '\b(atoi|atol|_atoi64|strtoul|strtol|strtoull|strtoll|_wtoi|sscanf)\s*\(\s*\w*argv\s*\[([^\]]*)\](?:\s*,\s*[^,()]*,\s*(\d+)\s*\))?') | ForEach-Object { @{ Line = (Get-AvbCLine $st $_.Index); Form = "$($_.Groups[1].Value)(argv[$($_.Groups[2].Value)])"; Index = $_.Index; Fn = $_.Groups[1].Value; Arg = $_.Groups[2].Value; Base = $(if ($_.Groups[3].Success) { [int]$_.Groups[3].Value } else { $null }) } })
     $a.Env = @([regex]::Matches($s, '\b(getenv|_wgetenv|GetEnvironmentVariable[AW]?)\s*\(\s*(L?"[^"]*"|\w+)') | ForEach-Object { @{ Line = (Get-AvbCLine $st $_.Index); Name = $_.Groups[2].Value } })
     # comparisons in text order; a comparison joined to the previous one by "== 0 ||" is its alternative
     $calls = New-Object System.Collections.Generic.List[object]
@@ -549,6 +558,7 @@ function Get-AvbCAnalysis([string]$Path, [string]$Text) {
         # registered call without arguments starts it (#486 E4: registering the name again would reinterpret nothing)
         $g.Default = $s.Substring($ls, $first.Index - $ls) -match '\bargc\s*(?:<\s*2|<=\s*1|==\s*1)\s*\|\|\s*\(*\s*$'
         $g.Window = $win; $g.Body = $body
+        $g.SpanStart = $ls; $g.SpanEnd = $(if ($body) { $d + $body.Length } else { $d })   # condition line through the end of its branch
         $g.Next = ($win -match '\b\w+\s*\+\s*1\s*<\s*argc\b|\bargc\s*>\s*\w+\s*\+\s*1\b') -or ($body -match '\bargv\s*\[\s*\+\+\s*\w+\s*\]|\bargv\s*\[\s*\w+\s*\+\s*1\s*\]')
     }
     $a.Groups = $groups.ToArray()
@@ -825,7 +835,7 @@ function Find-AvbTreeFile($Idx, [string[]]$Bases, [string]$Name) {
 # for the same map object and the same texts (reference identity), so only the registry-dependent part is recomputed.
 $script:FileState = $null; $script:EdgeState = $null; $script:ModeCache = @{}
 function Get-AvbSourceAccounting($R, $Files) {
-    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]
+    $inv = New-Object System.Collections.Generic.List[string]; $modes = New-Object System.Collections.Generic.List[string]; $info = New-Object System.Collections.Generic.List[string]; $paramsAcc = New-Object System.Collections.Generic.List[object]
     $cons = New-Object System.Collections.Generic.List[string]; $openTests = New-Object System.Collections.Generic.List[string]
     $fs = $script:FileState
     if (-not ($fs -and [object]::ReferenceEquals($fs.Files, $Files) -and $fs.Count -eq $Files.Count)) {
@@ -974,6 +984,7 @@ function Get-AvbSourceAccounting($R, $Files) {
         for ($i = 0; $valid -and $i -lt $pf.Count; $i++) { $valid = $mc.Paths[$i] -ceq $pf[$i] -and [object]::ReferenceEquals($mc.Texts[$i], $Files[$pf[$i]]) }
         if (-not $valid) {
             $found = [ordered]@{}; $pinfo = New-Object System.Collections.Generic.List[string]; $unrec = New-Object System.Collections.Generic.List[string]
+            $params = New-Object System.Collections.Generic.List[object]   # parameters that take a value, judged against the invocations below
             $allowed = @{}; $delegFlag = $false   # -Name -> the values a delegated selector accepts (cases of the model + default)
             if ($kind -eq 'script') {
                 foreach ($sp in $pf) {
@@ -1027,9 +1038,9 @@ function Get-AvbSourceAccounting($R, $Files) {
                 $cli = $false
                 foreach ($f in $prog.Files) { foreach ($k in $f.A.Defines.Keys) { $prog.Defines[$k] = $f.A.Defines[$k] }; $prog.Selectors += $f.A.Selectors; if ($f.A.MainArgs) { $cli = $true } }   # main() without parameters selects nothing
                 foreach ($f in $prog.Files) {
-                    foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }
+                    $fParams = New-Object System.Collections.Generic.List[object]
                     foreach ($n in $f.A.Env) { $pinfo.Add("${pid_}: environment variable $($n.Name) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }
-                    if (-not $cli) { continue }
+                    if (-not $cli) { foreach ($n in $f.A.NumArgv) { $pinfo.Add("${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter") }; continue }
                     foreach ($g in $f.A.Groups) {
                         $alts = @(); $helpVals = @(); $gk = $null; $gIns = $false; $gPre = $false; $line = $g.Calls[0].Line; $form = 'literal'
                         foreach ($cl in $g.Calls) {
@@ -1056,13 +1067,25 @@ function Get-AvbSourceAccounting($R, $Files) {
                             if (-not $alts.Count) { continue }
                             $altText = (@($alts) | ForEach-Object { "'$_'" }) -join ', '
                         }
-                        if ($gk -eq 'parameter') { $pinfo.Add("${pid_}: parameter $altText ($($f.Path):$line) takes a value: open AC-16/17 parameter (#486 E2; no invented value is registered)"); continue }
+                        if ($gk -eq 'parameter') {
+                            $fParams.Add(@{ Text = "${pid_}: parameter $altText ($($f.Path):$line) takes a value: open AC-16/17 parameter (#486 E2; no invented value is registered)"
+                                            Name = $altText; Where = "$($f.Path):$line"; Alternatives = @($alts); Insensitive = $gIns; Prefix = $gPre; Start = $g.SpanStart; End = $g.SpanEnd
+                                            Values = (New-Object System.Collections.Generic.List[object]) }); continue
+                        }
                         if ($form -like 'case table*') { foreach ($x in $alts) { if (-not $found.Contains($x)) { $found[$x] = @{ Kind = $gk; Alternatives = @($x); Where = "$($f.Path):$line, $form"; Insensitive = $gIns; Prefix = $gPre } } } }
                         elseif (-not $found.Contains($alts[0])) { $found[$alts[0]] = @{ Kind = $gk; Alternatives = $alts; Where = "$($f.Path):$line"; Insensitive = $gIns; Prefix = $gPre; Default = $g.Default } }
                     }
+                    # a numeric conversion inside a parameter's branch (its condition line through the end of its branch) is
+                    # that parameter's value; any other one stays an open AC-16/17 parameter of its own
+                    foreach ($n in $f.A.NumArgv) {
+                        $own = @($fParams | Where-Object { $n.Index -ge $_.Start -and $n.Index -lt $_.End } | Sort-Object { $_.Start } -Descending)
+                        $nt = "${pid_}: positional value $($n.Form) ($($f.Path):$($n.Line)): open AC-16/17 parameter"
+                        if ($own.Count) { $own[0].Values.Add(@{ Text = $nt; Form = $n.Form; Where = "$($f.Path):$($n.Line)"; Fn = $n.Fn; Arg = $n.Arg; Base = $n.Base }) } else { $pinfo.Add($nt) }
+                    }
+                    foreach ($x in $fParams) { $params.Add($x) }
                 }
             }
-            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
+            $mc = @{ Kind = $kind; Paths = $pf.ToArray(); Texts = @(foreach ($x in $pf) { $Files[$x] }); Found = $found; Info = $pinfo.ToArray(); Params = $params.ToArray(); Unrecognized = $unrec.ToArray(); Allowed = $allowed; Delegated = $delegFlag }
             $script:ModeCache[$pid_] = $mc
         }
         foreach ($m in $mc.Info) { $info.Add($m) }
@@ -1089,6 +1112,37 @@ function Get-AvbSourceAccounting($R, $Files) {
                 if ($sel) { break }
             }
             if (-not $sel) { $modes.Add("program '$pid_': diagnostic option '$d' is selected by no comparison in the program's source (a stale record)") }
+        }
+        # A parameter that takes a value (#486 AC-16/17 class 1a, Q 2026-12-15) is accounted for when a registered invocation
+        # of this program gives it - the argument exactly as the program compares it, followed by a value - and every
+        # numeric conversion of its branch converts that registered value completely: argv[N] the invocation's argument
+        # N, any other index (argv[++i], argv[i + 1]) the argument after the parameter.  Otherwise the parameter and its
+        # values stay listed as open AC-16/17 parameters; a registered value that does not convert is a finding.
+        foreach ($pm in @($mc.Params)) {
+            $cmpT = if ($pm.Insensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+            $hits = @()
+            foreach ($v in $invs) {
+                $a = @(@(Get-P $v 'arguments') | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                for ($q = 0; $q -lt $a.Count - 1; $q++) {
+                    $ok = $false; foreach ($alt in $pm.Alternatives) { if (($pm.Prefix -and $a[$q].StartsWith($alt, $cmpT)) -or ((-not $pm.Prefix) -and $a[$q].Equals($alt, $cmpT))) { $ok = $true; break } }
+                    if ($ok) { $hits += ,@{ Key = [string](Get-P $v 'runnerKey'); Args = $a; Pos = $q }; break }
+                }
+            }
+            if (-not $hits.Count) { $info.Add($pm.Text); foreach ($n in $pm.Values) { $info.Add($n.Text) }; continue }
+            $paramsAcc.Add(@{ Program = $pid_; Kind = $kind; Script = [string](Get-P $p 'script'); Name = $pm.Name; Text = $pm.Text; Values = $pm['Values'].ToArray(); Hits = $hits })   # @() of a List value fails in Windows PowerShell 5.1
+            foreach ($n in $pm.Values) {
+                $rx = switch -Regex ($n.Fn) {
+                    '^(atoi|atol|_atoi64|_wtoi)$' { '^[+-]?\d+$' }
+                    '^strto' { if ($n.Base -eq 10) { '^[+-]?\d+$' } elseif ($n.Base -eq 16) { '^[+-]?(0[xX])?[0-9a-fA-F]+$' } elseif ($null -eq $n.Base -or $n.Base -eq 0) { '^[+-]?(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)$' } else { $null } }
+                    default { $null }   # sscanf: the format decides; not judged
+                }
+                if ($null -eq $rx) { $info.Add($n.Text); continue }
+                foreach ($h in $hits) {
+                    $k = if ($n.Arg -match '^\s*(\d+)\s*$') { [int]$Matches[1] - 1 } else { $h.Pos + 1 }
+                    if ($k -lt 0 -or $k -ge $h.Args.Count) { $modes.Add("program '$pid_': invocation '$($h.Key)' gives parameter $($pm.Name) no argument at the position $($n.Form) ($($n.Where)) converts"); continue }
+                    if ($h.Args[$k] -cnotmatch $rx) { $modes.Add("program '$pid_': invocation '$($h.Key)' gives '$($h.Args[$k])' to $($n.Form) ($($n.Where)) of parameter $($pm.Name), which that conversion does not convert completely") }
+                }
+            }
         }
         if ($mc.Found.Count -eq 0) { continue }
         $args_ = @($invArgs + $dOpts)
@@ -1134,7 +1188,7 @@ function Get-AvbSourceAccounting($R, $Files) {
         }
     }
     return @{ Inventory = $inv; Modes = $modes; Info = @($info | Sort-Object -Unique); Consumers = @($cons | Sort-Object); OpenTests = @($openTests | Sort-Object)
-              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray() }
+              Placement = $place.ToArray(); OfflineExceptions = $offEx.ToArray(); ParamsAccounted = $paramsAcc.ToArray() }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1842,6 +1896,21 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         @{ Name = 'new-option'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-new") == 0) { }'; "program 'fx_app': mode '--zz-new'" } },
         # a free value (count, duration, address) is an open AC-16/17 parameter, listed and not judged (#486 E2)
         @{ Name = 'new-option-taking-a-value'; Expect = @(); Info = "parameter '--zz-count'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { i++; }'; '--zz-count' } },
+        # a parameter that takes a value is accounted for when a registered invocation of the same program gives it with a
+        # value (#486 AC-16/17 class 1a, Q 2026-12-15): the argument exactly as the program compares it (case and prefix rule of
+        # its comparison), followed by the value; a numeric conversion of that value in the parameter's branch must convert the
+        # registered value completely.  An unregistered parameter stays a visible open AC-16/17 parameter.
+        @{ Name = 'option-value-registered'; Expect = @(); NoInfo = @("'--zz-count'", 'atoi(argv[++i])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { k = atoi(argv[++i]); }'
+            $r.programs[0].invocations += [pscustomobject]@{ id = 'fx_app.exe --zz-count 5'; runnerKey = 'fx_app.exe --zz-count 5'; arguments = @('--zz-count', '5'); suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }; '--zz-count' } },
+        @{ Name = 'option-value-unregistered'; Expect = @(); Info = @("parameter '--zz-count'", 'positional value atoi(argv[++i])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { k = atoi(argv[++i]); }'; '--zz-count' } },
+        @{ Name = 'option-value-other-case'; Expect = @(); Info = @("parameter '--zz-count'", 'positional value atoi(argv[++i])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { k = atoi(argv[++i]); }'
+            $r.programs[0].invocations += [pscustomobject]@{ id = 'fx_app.exe --ZZ-COUNT 5'; runnerKey = 'fx_app.exe --ZZ-COUNT 5'; arguments = @('--ZZ-COUNT', '5'); suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }; '--zz-count' } },
+        @{ Name = 'option-value-not-convertible'; Expect = @('program-modes'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--zz-count") == 0 && i + 1 < argc) { k = atoi(argv[++i]); }'
+            $r.programs[0].invocations += [pscustomobject]@{ id = 'fx_app.exe --zz-count five'; runnerKey = 'fx_app.exe --zz-count five'; arguments = @('--zz-count', 'five'); suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }; "'five'" } },
+        @{ Name = 'positional-value-registered'; Expect = @(); NoInfo = @("'--zz-period'", 'strtoul(argv[2])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 3 && strcmp(argv[1], `"--zz-period`") == 0) { k = strtoul(argv[2], NULL, 10); }`n    return 0;"
+            $r.programs[0].invocations += [pscustomobject]@{ id = 'fx_app.exe --zz-period 200'; runnerKey = 'fx_app.exe --zz-period 200'; arguments = @('--zz-period', '200'); suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }; '--zz-period' } },
+        @{ Name = 'positional-value-without-value'; Expect = @(); Info = @("parameter '--zz-period'", 'positional value strtoul(argv[2])'); Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' '    return 0;' "    if (argc == 3 && strcmp(argv[1], `"--zz-period`") == 0) { k = strtoul(argv[2], NULL, 10); }`n    return 0;"
+            $r.programs[0].invocations += [pscustomobject]@{ id = 'fx_app.exe --zz-period'; runnerKey = 'fx_app.exe --zz-period'; arguments = @('--zz-period'); suiteMemberships = @(); executionPolicy = [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [pscustomobject]@{ issueRefs = @() } }; '--zz-period' } },
         # the command-line help is no test variant (#486 E5): the negative probe of the mode rule
         @{ Name = 'help-option'; Expect = @(); Info = "'--help', '-h', '/?'"; Mutate = { param($r, $f) Edit-FxText $f 'tests/fx/app.c' 'else if (_stricmp(argv[i], "sub") == 0) { }' 'else if (_stricmp(argv[i], "sub") == 0) { } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "/?") == 0) { return 0; }'; '--help' } },
         # a help word conceals no other alternative of its comparison and no other row of its case table (#486 E5, Q
@@ -1958,7 +2027,8 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         if ((@($failing | Sort-Object) -join ',') -cne (@($fx.Expect | Sort-Object) -join ',')) { $sfBad += "$($fx.Name): failing [$($failing -join ',')], expected [$($fx.Expect -join ',')]: $((@($got['source-inventory']) + @($got['program-modes']) + @($got['suite-placement'])) -join ' | ')"; continue }
         if ($fx['OfflineException'] -and -not @($sa.OfflineExceptions | Where-Object { $_.Contains($fx['OfflineException']) })) { $sfBad += "$($fx.Name): no offline exception names '$($fx['OfflineException'])': $(@($sa.OfflineExceptions) -join ' | ')" }
         foreach ($id in $fx.Expect) { if (-not @($got[$id] | Where-Object { $_.Contains($named) })) { $sfBad += "$($fx.Name): $id does not name '$named': $($got[$id] -join ' | ')" } }
-        if ($fx['Info'] -and -not @($sa.Info | Where-Object { $_.Contains($fx['Info']) })) { $sfBad += "$($fx.Name): no not-judged line names '$($fx['Info'])': $(@($sa.Info) -join ' | ')" }
+        foreach ($want in @($fx['Info'] | Where-Object { $_ })) { if (-not @($sa.Info | Where-Object { $_.Contains($want) })) { $sfBad += "$($fx.Name): no not-judged line names '$want': $(@($sa.Info) -join ' | ')" } }
+        foreach ($not in @($fx['NoInfo'] | Where-Object { $_ })) { if (@($sa.Info | Where-Object { $_.Contains($not) -and $_.Contains('open AC-16/17') })) { $sfBad += "$($fx.Name): '$not' is still listed as an open AC-16/17 parameter: $(@($sa.Info | Where-Object { $_.Contains($not) }) -join ' | ')" } }
         if ($fx['OpenTest'] -and -not @($sa.OpenTests | Where-Object { $_.StartsWith($fx['OpenTest']) })) { $sfBad += "$($fx.Name): no open test names '$($fx['OpenTest'])': $(@($sa.OpenTests) -join ' | ')" }
         Write-Host ("  source fixture {0}: {1}" -f $fx.Name, $(if ($fx.Expect.Count) { @($fx.Expect | ForEach-Object { "$_ ($(@($got[$_])[0]))" }) -join ' | ' } else { 'no finding' }))
     }
@@ -2056,6 +2126,64 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
         if (-not $pr.Count) { Write-Host "  real-tree placement fixture ($pid_): $($inUnit[0])" }
     }
     Write-Check 'suite-placement-real-tree' $pr
+    # Registered parameter values on the real tree (#486 AC-16/17 class 1a, Q 2026-12-15: "Verify propagation through a
+    # synthetic registry mutation and actual runner argument resolution.  Preserve detection of unregistered variants.").
+    # The first parameter of the checkout, in registry order, accounted for by a registered value that a numeric conversion
+    # reads; three changes to a copy of the registry, nothing else:
+    #   (a) that value + 1 in the invocation's arguments (runnerKey and id the canonical key of the new vector): the shared
+    #       reader's validation passes, the source accounting is unchanged, and every suite of the invocation resolves its
+    #       key to exactly the new vector through Get-AvbTestSuiteSelection and the runner's ConvertTo-AvbArgumentText;
+    #       the old key resolves no longer;
+    #   (b) every invocation giving the parameter removed: the parameter and its values are listed again as open AC-16/17
+    #       parameters, and nothing else changes;
+    #   (c) the value replaced by 'zz': program-modes names that value.
+    $pv = @()
+    $pc = @($mainAccounting.ParamsAccounted | Where-Object { @($_.Values | Where-Object { $_.Fn -match '^(ato|_ato|_wto|strto)' }).Count -gt 0 } | Select-Object -First 1)
+    if (@($mainAccounting.Modes).Count) { $pv += 'not run: the checkout has program-modes findings' }
+    elseif (-not $pc.Count) { $pv += 'no parameter of the checkout is accounted for by a registered value that a numeric conversion reads (coverage not established)' }
+    else {
+        $pc = $pc[0]; $h = $pc.Hits[0]; $n = @($pc.Values | Where-Object { $_.Fn -match '^(ato|_ato|_wto|strto)' })[0]
+        $k = if ($n.Arg -match '^\s*(\d+)\s*$') { [int]$Matches[1] - 1 } else { $h.Pos + 1 }
+        $prefix = if ($pc.Kind -eq 'script') { "ps1:$($pc.Script)" } else { $pc.Program }
+        $oldVal = $h.Args[$k]; $num = 0L
+        if ((Get-AvbCanonicalRunnerKey $prefix $h.Args) -cne $h.Key) { $pv += "the key '$($h.Key)' is not the canonical key of its vector (coverage not established)" }
+        elseif (-not [long]::TryParse($oldVal, [ref]$num)) { $pv += "registered value '$oldVal' of $($pc.Name) is no decimal number (coverage not established)" }
+        else {
+            $progArgs = @(foreach ($x in $mainAccounting.ParamsAccounted) { if ($x.Program -ceq $pc.Program) { foreach ($y in $x.Hits) { $y.Args } } })
+            do { $num++ } while ($progArgs -ccontains "$num")
+            $newArgs = [string[]]@($h.Args); $newArgs[$k] = "$num"; $newKey = Get-AvbCanonicalRunnerKey $prefix $newArgs
+            $find = { param($Reg, [string]$Key) foreach ($p in @($Reg.programs)) { if ([string]$p.id -cne $pc.Program) { continue }; foreach ($v in @($p.invocations)) { if ([string]$v.runnerKey -ceq $Key) { return $v } } } }
+            # (a) the value changed
+            $cA = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $vA = & $find $cA $h.Key
+            if ([string]$vA.id -ceq [string]$vA.runnerKey) { $vA.id = $newKey }; $vA.runnerKey = $newKey; $vA.arguments = $newArgs
+            $valA = Test-AvbTestRegistry $cA
+            foreach ($id in @($valA.Keys)) { if (@($valA[$id] | Where-Object { $null -ne $_ }).Count) { $pv += "(a) registry validation $id fails: $(@($valA[$id]) -join ' | ')" } }
+            $saA = Get-AvbSourceAccounting $cA $script:CheckoutFiles
+            if (@($saA.Modes).Count -or (@($saA.Info) -join "`n") -cne (@($mainAccounting.Info) -join "`n")) { $pv += "(a) source accounting changed: modes [$(@($saA.Modes) -join ' | ')], new not-judged [$(@($saA.Info | Where-Object { @($mainAccounting.Info) -cnotcontains $_ }) -join ' | ')]" }
+            foreach ($sid in @(@($vA.suiteMemberships) | ForEach-Object { [string]$_.suiteId } | Select-Object -Unique)) {
+                $sel = Get-AvbTestSuiteSelection -Registry $cA -Suite $sid
+                if (-not $sel.Index.ContainsKey($newKey)) { $pv += "(a) suite ${sid}: '$newKey' does not resolve"; continue }
+                $got = [string[]]@($sel.Index[$newKey].Arguments)
+                if (($got -join "`0") -cne ($newArgs -join "`0")) { $pv += "(a) suite ${sid}: '$newKey' resolves to [$($got -join '|')], expected [$($newArgs -join '|')]" }
+                if ((ConvertTo-AvbArgumentText -Arguments $got) -cne (ConvertTo-AvbArgumentText -Arguments $newArgs)) { $pv += "(a) suite ${sid}: the runner's command line differs" }
+                if ($sel.Index.ContainsKey($h.Key)) { $pv += "(a) suite ${sid}: the old key '$($h.Key)' still resolves" }
+            }
+            # (b) every invocation giving the parameter removed
+            $cB = (Read-AvbTestRegistry -Path $RegistryPath).Registry
+            $gone = @($pc.Hits | ForEach-Object { $_.Key })
+            foreach ($p in @($cB.programs)) { if ([string]$p.id -ceq $pc.Program) { $p.invocations = @(@($p.invocations) | Where-Object { $gone -cnotcontains [string]$_.runnerKey }) } }
+            $saB = Get-AvbSourceAccounting $cB $script:CheckoutFiles
+            $newB = @(@($saB.Info) | Where-Object { @($mainAccounting.Info) -cnotcontains $_ }); $wantB = @(@($pc.Text) + @($pc.Values | ForEach-Object { $_.Text }) | Sort-Object -Unique)
+            if ((@($newB | Sort-Object) -join "`n") -cne ($wantB -join "`n")) { $pv += "(b) open AC-16/17 lines after removing the invocations: [$($newB -join ' | ')], expected [$($wantB -join ' | ')]" }
+            if (@(@($saB.Modes) | Where-Object { @($mainAccounting.Modes) -cnotcontains $_ }).Count) { $pv += "(b) program-modes changed: $(@($saB.Modes) -join ' | ')" }
+            # (c) a value the conversion cannot read
+            $cC = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $vC = & $find $cC $h.Key; $badArgs = [string[]]@($h.Args); $badArgs[$k] = 'zz'; $vC.arguments = $badArgs
+            $saC = Get-AvbSourceAccounting $cC $script:CheckoutFiles
+            if (-not @($saC.Modes | Where-Object { $_.Contains("program '$($pc.Program)'") -and $_.Contains("gives 'zz' to $($n.Form)") }).Count) { $pv += "(c) program-modes does not name the value 'zz': $(@($saC.Modes) -join ' | ')" }
+            if (-not $pv.Count) { Write-Host "  real-tree parameter fixture ($($pc.Program) $($pc.Name)): '$($h.Key)' -> '$newKey' resolves to [$($newArgs -join '|')]; removed -> $($wantB.Count) open line(s); 'zz' -> program-modes" }
+        }
+    }
+    Write-Check 'parameter-registration-real-tree' $pv
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

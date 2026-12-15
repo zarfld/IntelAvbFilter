@@ -670,6 +670,34 @@ try {
     if ($loc47.Out -notmatch 'fx_long\.ps1 registry budget 2s not enforced') { $b47 += "(local) the reported budget of the long script is not the registry's 2 s: $((($loc47.Out -split "`n") | Where-Object { $_ -match 'registry budget' }) -join ' | ')" }
 } catch { $b47 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-047-a-suite-default-timeout-comes-from-the-registry-under-every-policy' ($b47.Count -eq 0) ($b47 -join ' ### ')
+# --- 048 (#486 AC-16/17 class 1a, Q 2026-12-15): a registered argument value reaches the started test unchanged ---
+# The fixture tree of 037; one canonical change only, in its registry: the Unit invocation 'fx_argv --variant b' gives the
+# value 'b48' (arguments, and runnerKey/id as the key of the new vector).  The real executor, as Run-Tests.ps1 loads it:
+#   (a) the Unit run starts fx_argv.exe with [--variant]|[b48] (order.log, written by the started program), records the
+#       new key PASSED, and neither starts nor records the old value;
+#   (b) discriminator: the same change with the key left at 'fx_argv --variant b' - the program still receives
+#       [--variant]|[b48], so the vector comes from the registered arguments, not from the key text.
+$b48 = @()
+try {
+    foreach ($case in 'a', 'b') {
+        $fx48 = New-AvbFxTree "fx48$case"
+        $rp48 = Join-Path $fx48 'tests\Registry.json'
+        $reg48 = Get-Content -LiteralPath $rp48 -Raw | ConvertFrom-Json
+        $v48 = @(@($reg48.programs | ForEach-Object { @($_.invocations) }) | Where-Object { $_.runnerKey -ceq 'fx_argv --variant b' })
+        if ($v48.Count -ne 1) { throw 'the fixture registry has no invocation fx_argv --variant b' }
+        $v48[0].arguments = @('--variant', 'b48')
+        $key48 = if ($case -eq 'a') { 'fx_argv --variant b48' } else { 'fx_argv --variant b' }
+        $v48[0].runnerKey = $key48; $v48[0].id = $key48
+        [System.IO.File]::WriteAllText($rp48, (ConvertTo-Json -InputObject $reg48 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+        $r48 = Invoke-AvbFxExecutor $fx48 'Unit' 'local'
+        $want48 = 'EXE [--variant]|[a] / EXE [--variant]|[b48]'
+        if ($r48.Exit -ne 0 -or ($r48.Order -join ' / ') -cne $want48) { $b48 += "($case) exit $($r48.Exit), started [$($r48.Order -join ' / ')], expected [$want48]" }
+        $rec48 = @($r48.Records | Where-Object { $_.entry -ceq $key48 })
+        if ($rec48.Count -ne 1 -or $rec48[0].verdict -cne 'PASSED') { $b48 += "($case) record of '$key48': $(@($r48.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ', ')" }
+        if ($case -eq 'a' -and @($r48.Records | Where-Object { $_.entry -ceq 'fx_argv --variant b' }).Count) { $b48 += '(a) the old key was recorded' }
+    }
+} catch { $b48 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-048-a-registered-argument-value-reaches-the-started-test-unchanged' ($b48.Count -eq 0) ($b48 -join ' ### ')
 # --- 045 (#486 Increment 4, Q 2026-12-15): a test process that cannot be started is one failed entry, not the end of the run ---
 # The real executor (Invoke-AvbTestRun, as Run-Tests.ps1 loads it) in a fixture tree with its own registry; suite FxStart, in
 # order: an .exe that is no program (CreateProcess refuses it), a PowerShell script, a script with an extension no
