@@ -2854,6 +2854,95 @@ else {
 Write-Check 'test-parameters-real-tree' $tpr
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Registry editor contract (#486 addendum 7447283608, "Registry authoring/editor contract"; regression acceptance:
+# "editor round-trip/idempotence/error behavior").  The shared implementation (ConvertTo-AvbTestRegistryJson,
+# Update-AvbTestRegistry in tools/lib/AvbTestRegistry.ps1) on copies of the registry in a temporary directory; unrelated
+# records are compared with PowerShell's own ConvertTo-Json (independent of the editor's serializer).
+# ---------------------------------------------------------------------------------------------------------------------
+$edBad = @()
+if (-not (Get-Command Update-AvbTestRegistry -ErrorAction SilentlyContinue) -or -not (Get-Command ConvertTo-AvbTestRegistryJson -ErrorAction SilentlyContinue)) {
+    $edBad += 'the shared reader (tools/lib/AvbTestRegistry.ps1) has no Update-AvbTestRegistry / ConvertTo-AvbTestRegistryJson'
+} else {
+    $edDir = Join-Path $env:TEMP ("avb_registry_editor_{0}" -f [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $edDir | Out-Null
+    try {
+        $origText = [System.IO.File]::ReadAllText($RegistryPath, [System.Text.Encoding]::UTF8)
+        $edNl = if ($origText.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $newCopy = { param([string]$Name) $pth = Join-Path $edDir $Name; [System.IO.File]::WriteAllText($pth, $origText, (New-Object System.Text.UTF8Encoding($false))); $pth }
+        $same = { param([string]$Pth) [System.IO.File]::ReadAllText($Pth, [System.Text.Encoding]::UTF8) -ceq $origText }
+        $leftovers = { @(Get-ChildItem -LiteralPath $edDir -Filter '*.tmp-*' -ErrorAction SilentlyContinue).Count }
+        $cjs = { param($o) $o | ConvertTo-Json -Depth 30 -Compress }
+        $throws = { param([scriptblock]$Do, [string]$Want) $m = $null; try { $null = & $Do } catch { $m = $_.Exception.Message }; if ($null -eq $m) { 'no refusal' } elseif (-not $m.Contains($Want)) { "refusal without '$Want': $m" } else { $null } }
+        # E1 deterministic serialization: the checkout's file is its own canonical form
+        if ((ConvertTo-AvbTestRegistryJson -Model $R -NewLine $edNl) -cne $origText) { $edBad += 'E1 round trip: ConvertTo-AvbTestRegistryJson of the checkout registry differs from the file' }
+        # pick the first program-source record (generic) as target
+        $tgt = @($R.programs | Where-Object { $_.kind -eq 'source' -and [string]$_.role -ceq 'program-source' })[0]
+        $tid = [string]$tgt.id
+        # E2 no-op update: nothing written, bytes unchanged
+        $c2 = & $newCopy 'e2.json'; $u2 = Update-AvbTestRegistry -Path $c2 -ProgramId $tid -Update { param($rec) }
+        if ($u2.Changed -or -not (& $same $c2)) { $edBad += "E2 no-op update: changed=$($u2.Changed), bytes unchanged=$(& $same $c2)" }
+        # E3 targeted update: only the target changes; every other program and the suites are unchanged (independent serializer)
+        $c3 = & $newCopy 'e3.json'
+        $u3 = Update-AvbTestRegistry -Path $c3 -ProgramId $tid -Update { param($rec) $rec.reason = "$($rec.reason) (editor fixture)" }
+        $m3 = (Read-AvbTestRegistry -Path $c3).Registry
+        if (-not $u3.Changed) { $edBad += 'E3 targeted update: reported unchanged' }
+        $diffIds = @(for ($i = 0; $i -lt @($R.programs).Count; $i++) { if ((& $cjs @($R.programs)[$i]) -cne (& $cjs @($m3.programs)[$i])) { [string]@($R.programs)[$i].id } })
+        if (($diffIds -join '|') -cne $tid) { $edBad += "E3 targeted update: changed records [$($diffIds -join ', ')], expected only '$tid'" }
+        if ((& $cjs $R.suites) -cne (& $cjs $m3.suites)) { $edBad += 'E3 targeted update: the suites changed' }
+        if ([string](@($m3.programs | Where-Object { [string]$_.id -ceq $tid })[0].reason) -cne "$($tgt.reason) (editor fixture)") { $edBad += 'E3 targeted update: the new value was not written' }
+        # E4 idempotence: the same update again on its result changes nothing (the value is already set)
+        $u4 = Update-AvbTestRegistry -Path $c3 -ProgramId $tid -Update { param($rec) $rec.reason = "$($tgt.reason) (editor fixture)" }
+        if ($u4.Changed) { $edBad += 'E4 idempotence: a repeated update rewrote the file' }
+        # E5 invalid update (an unknown suite): refused, prior file unchanged, no temporary file left
+        $c5 = & $newCopy 'e5.json'
+        $vk = @($R.programs | ForEach-Object { @($_.invocations) } | Where-Object { $null -ne $_ -and @($_.suiteMemberships).Count })[0]
+        $vp = @($R.programs | Where-Object { @($_.invocations | Where-Object { $null -ne $_ -and [string]$_.runnerKey -ceq [string]$vk.runnerKey }).Count })[0]
+        $w5 = & $throws { Update-AvbTestRegistry -Path $c5 -ProgramId ([string]$vp.id) -RunnerKey ([string]$vk.runnerKey) -Update { param($rec) @($rec.suiteMemberships)[0].suiteId = 'ZzNoSuite' } } 'is invalid'
+        if ($w5) { $edBad += "E5 invalid update: $w5" }
+        if (-not (& $same $c5)) { $edBad += 'E5 invalid update: the prior file was replaced' }
+        # E6 the update receives its target only (no other record is reachable); a target that takes another program's id
+        # is a cross-reference violation and refused, the file unchanged
+        $c6 = & $newCopy 'e6.json'; $otherId = [string]@($R.programs | Where-Object { [string]$_.id -cne $tid })[0].id
+        $argc = -1; $null = Update-AvbTestRegistry -Path $c6 -ProgramId $tid -Update { $script:edArgc = $args.Count }
+        if ($script:edArgc -ne 1) { $edBad += "E6 the update received $($script:edArgc) arguments, expected its target only" }
+        $w6 = & $throws { Update-AvbTestRegistry -Path $c6 -ProgramId $tid -Update { param($rec) $rec.id = $otherId } } 'is invalid'
+        if ($w6) { $edBad += "E6 duplicate id: $w6" }
+        if (-not (& $same $c6)) { $edBad += 'E6 duplicate id: the prior file was replaced' }
+        # E8 unknown target and an ambiguous call: refused
+        $c8 = & $newCopy 'e8.json'
+        foreach ($w8 in @((& $throws { Update-AvbTestRegistry -Path $c8 -ProgramId 'zz/no-such-program' -Update { param($rec) } } "no program 'zz/no-such-program'"),
+                          (& $throws { Update-AvbTestRegistry -Path $c8 -Update { param($rec) } } 'give exactly one target'))) { if ($w8) { $edBad += "E8 target: $w8" } }
+        # E9 a new record after a given program, then its duplicate (refused)
+        $c9 = & $newCopy 'e9.json'
+        $np = [ordered]@{ id = 'tests/zz_editor_fixture.md'; kind = 'source'; path = 'tests/zz_editor_fixture.md'; role = 'documentation'; consumer = $null; reason = 'editor fixture'; traceability = [ordered]@{ issueRefs = @('#486') }; invocations = @() }
+        $u9 = $null; try { $u9 = Update-AvbTestRegistry -Path $c9 -NewProgram $np -AfterProgramId $tid } catch { $edBad += "E9 new record: refused: $($_.Exception.Message)" }
+        if ($u9) {
+            $m9 = (Read-AvbTestRegistry -Path $c9).Registry; $ids9 = @($m9.programs | ForEach-Object { [string]$_.id }); $at = [array]::IndexOf($ids9, $tid)
+            if ($at -lt 0 -or $ids9[$at + 1] -cne 'tests/zz_editor_fixture.md' -or $ids9.Count -ne @($R.programs).Count + 1) { $edBad += "E9 new record: not inserted after '$tid'" }
+            $w9 = & $throws { Update-AvbTestRegistry -Path $c9 -NewProgram $np } 'exists already'; if ($w9) { $edBad += "E9 duplicate record: $w9" }
+        }
+        # E10 an invalid current file is never edited
+        $c10 = Join-Path $edDir 'e10.json'; [System.IO.File]::WriteAllText($c10, $origText.Substring(0, $origText.Length - 3), (New-Object System.Text.UTF8Encoding($false)))
+        $b10 = [System.IO.File]::ReadAllBytes($c10)
+        $w10 = & $throws { Update-AvbTestRegistry -Path $c10 -ProgramId $tid -Update { param($rec) $rec.reason = 'x' } } 'is invalid and is not edited'
+        if ($w10) { $edBad += "E10 invalid file: $w10" }
+        if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($c10)) -cne [Convert]::ToBase64String($b10)) { $edBad += 'E10 invalid file: it was changed' }
+        if ((& $leftovers) -ne 0) { $edBad += "temporary files left behind: $(& $leftovers)" }
+        # E11 the update operation carries no registration data of its own: no program id, runnerKey or suite id of the
+        # registry appears as a string literal in the editor functions
+        $edAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools\lib\AvbTestRegistry.ps1'), [ref]$null, [ref]$null)
+        $edLits = @(foreach ($fn in 'Update-AvbTestRegistry', 'ConvertTo-AvbTestRegistryJson', 'Write-AvbTestRegistryJsonValue') {
+            $fa = $edAst.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+            if ($null -eq $fa) { "missing:$fn" } else { foreach ($sa in $fa.FindAll({ param($a) $a -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) { $sa.Value } } })
+        $regNames = @{}; foreach ($x in @($R.suites)) { $regNames[[string]$x.id] = $true }
+        foreach ($x in @($R.programs)) { $regNames[[string]$x.id] = $true; foreach ($v in @($x.invocations)) { if ($null -ne $v) { $regNames[[string]$v.runnerKey] = $true } } }
+        $hits = @($edLits | Where-Object { $_ -and $regNames.ContainsKey($_) } | Sort-Object -Unique)
+        if ($hits.Count -or @($edLits | Where-Object { $_ -like 'missing:*' }).Count) { $edBad += "E11 editor names registry data itself: [$($hits -join ', ')]" }
+        if (-not $edBad.Count) { Write-Host "  registry editor: round trip identical; no-op, targeted update, idempotence, insertion after '$tid' and the refusals behave; no temporary file left" }
+    } finally { Remove-Item -LiteralPath $edDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Write-Check 'registry-editor' $edBad
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Hardcoded test configuration (#486 AC-17: "Validation SHALL detect missing, inconsistent, duplicated or hardcoded
 # competing test configuration"; Q 2026-12-15, Increment 7 step 1).  Synthetic fixtures with independently written
 # expectations: every expected finding is marked in its fixture source by a comment @<marker>, so the expected file and

@@ -760,3 +760,159 @@ function Get-AvbTestPolicyTable {
     }
     return $t
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Registry authoring/editor contract (#486 addendum 7447283608: "Registry maintenance SHALL use the same shared
+# implementation for read, validate, and controlled update operations.  The update operation SHALL contain no test names,
+# suite memberships, parameters, classifications, or issue mappings of its own.  Updates SHALL target a canonical
+# program/invocation record, preserve every unrelated value and ordering, validate all cross-references and required
+# metadata, serialize deterministically, write atomically, and re-read/validate the resulting file before reporting
+# success.  Invalid updates SHALL fail without replacing the prior valid file.")
+# ---------------------------------------------------------------------------------------------------------------------
+
+# Deterministic serialization of a registry model: the canonical form of tests/Registry.json - two-space indentation, one
+# member or element per line, ": " between name and value, empty arrays and objects as [] and {}, other characters as they
+# are (UTF-8) except \" \\ and control characters (\b \f \n \r \t, else \u00xx), integers only, a final line break.  Members keep their order.  -NewLine is the line break of the file (the working copy's CRLF or LF).
+function ConvertTo-AvbTestRegistryJson {
+    param([Parameter(Mandatory)]$Model, [string]$NewLine = "`n")
+    $sb = New-Object System.Text.StringBuilder (524288)
+    Write-AvbTestRegistryJsonValue -Sb $sb -Value $Model -Indent '' -NewLine $NewLine
+    [void]$sb.Append($NewLine)
+    return $sb.ToString()
+}
+
+function Write-AvbTestRegistryJsonValue {
+    # Iterative (an explicit stack, one PowerShell call per document): a call per node would cost seconds on the registry.
+    param([System.Text.StringBuilder]$Sb, $Value, [string]$Indent, [string]$NewLine)
+    $needsEscape = [regex]'[\x00-\x1f"\\]'
+    $stack = New-Object System.Collections.Generic.List[object]
+    $pending = $Value; $pendingIndent = $Indent; $havePending = $true
+    while ($true) {
+        if ($havePending) {
+            $v = $pending; $ind = $pendingIndent; $havePending = $false
+            if ($null -eq $v) { [void]$Sb.Append('null') }
+            elseif ($v -is [bool]) { [void]$Sb.Append($(if ($v) { 'true' } else { 'false' })) }
+            elseif ($v -is [int] -or $v -is [long] -or $v -is [int16] -or $v -is [byte] -or $v -is [uint32] -or $v -is [uint64]) { [void]$Sb.Append(([long]$v).ToString([System.Globalization.CultureInfo]::InvariantCulture)) }
+            elseif ($v -is [double] -or $v -is [decimal] -or $v -is [single]) { throw "ConvertTo-AvbTestRegistryJson: '$v' is no integer; the registry format holds integers only" }
+            elseif ($v -is [string] -or $v -is [char]) {
+                $str = [string]$v
+                if (-not $needsEscape.IsMatch($str)) { [void]$Sb.Append('"').Append($str).Append('"') }
+                else {
+                    [void]$Sb.Append('"')
+                    foreach ($c in $str.ToCharArray()) {
+                        $n = [int]$c
+                        switch ($n) {
+                            34 { [void]$Sb.Append('\"') } 92 { [void]$Sb.Append('\\') } 8 { [void]$Sb.Append('\b') } 12 { [void]$Sb.Append('\f') }
+                            10 { [void]$Sb.Append('\n') } 13 { [void]$Sb.Append('\r') } 9 { [void]$Sb.Append('\t') }
+                            default { if ($n -lt 32) { [void]$Sb.Append('\u' + $n.ToString('x4')) } else { [void]$Sb.Append($c) } }
+                        }
+                    }
+                    [void]$Sb.Append('"')
+                }
+            }
+            elseif ($v -is [System.Collections.IDictionary] -or $v -is [System.Management.Automation.PSCustomObject]) {
+                $names = New-Object System.Collections.Generic.List[string]; $vals = New-Object System.Collections.Generic.List[object]   # never @(): one member would unroll
+                if ($v -is [System.Collections.IDictionary]) { foreach ($k in $v.Keys) { $names.Add([string]$k); $vals.Add($v[$k]) } }
+                else { foreach ($p in $v.PSObject.Properties) { $names.Add($p.Name); $vals.Add($p.Value) } }
+                if (-not $names.Count) { [void]$Sb.Append('{}') } else { [void]$Sb.Append('{'); $stack.Add(@{ Obj = $true; Names = $names; Vals = $vals; I = 0; Ind = $ind }) }
+            }
+            elseif ($v -is [System.Collections.IEnumerable]) {
+                $items = New-Object System.Collections.Generic.List[object]; foreach ($x in $v) { $items.Add($x) }
+                if (-not $items.Count) { [void]$Sb.Append('[]') } else { [void]$Sb.Append('['); $stack.Add(@{ Obj = $false; Vals = $items; I = 0; Ind = $ind }) }
+            }
+            else { throw "ConvertTo-AvbTestRegistryJson: a value of type $($v.GetType().FullName) has no registry form" }
+        }
+        if ($stack.Count -eq 0) { break }
+        $f = $stack[$stack.Count - 1]
+        if ($f.I -lt $f.Vals.Count) {
+            if ($f.I -gt 0) { [void]$Sb.Append(',') }
+            $inner = $f.Ind + '  '
+            [void]$Sb.Append($NewLine).Append($inner)
+            if ($f.Obj) {
+                $key = $f.Names[$f.I]
+                if ($needsEscape.IsMatch($key)) { $ksb = New-Object System.Text.StringBuilder; Write-AvbTestRegistryJsonValue -Sb $ksb -Value $key -Indent '' -NewLine $NewLine; [void]$Sb.Append($ksb.ToString()) }
+                else { [void]$Sb.Append('"').Append($key).Append('"') }
+                [void]$Sb.Append(': ')
+            }
+            $pending = $f.Vals[$f.I]; $pendingIndent = $inner; $havePending = $true; $f.I++
+        } else {
+            [void]$Sb.Append($NewLine).Append($f.Ind).Append($(if ($f.Obj) { '}' } else { ']' }))
+            $stack.RemoveAt($stack.Count - 1)
+        }
+    }
+}
+
+# One controlled update of the registry file.  The target is one canonical record: -ProgramId (a program record, by its
+# id, ordinal) and optionally -RunnerKey (one invocation of that program).  -Update receives that record only and changes
+# it in place: no other record is reachable from it, so every unrelated value and the order of all records are preserved
+# by construction (and checked: the same record objects, in the same order).  -NewProgram adds one program record instead
+# (the target), after the program -AfterProgramId or at the end.  The update carries no registration data of its own:
+# every value comes from the caller.  Sequence: read and validate the current file (an invalid file is never edited);
+# apply; validate the whole model with the reader's validator (cross-references, required metadata); serialize
+# deterministically (ConvertTo-AvbTestRegistryJson, the file's own line break); write a temporary file beside it, re-read
+# and validate it and compare its bytes; replace the file atomically ([System.IO.File]::Replace); re-read and validate the
+# result.  Any failure throws with the findings and leaves the prior file unchanged.  An update that changes nothing
+# writes nothing.  Returns Path, Target, Changed.
+function Update-AvbTestRegistry {
+    param([string]$Path = (Get-AvbTestRegistryPath), [string]$ProgramId, [string]$RunnerKey, [scriptblock]$Update, $NewProgram, [string]$AfterProgramId)
+    $fail = { param([string]$Why) throw "Update-AvbTestRegistry: $Why (the registry file $Path is unchanged)" }
+    $flat = { param($Problems) @(foreach ($k in @($Problems.Keys)) { foreach ($m in @($Problems[$k])) { "${k}: $m" } }) }
+    if (($null -ne $NewProgram) -eq [bool]$ProgramId) { & $fail 'give exactly one target: -ProgramId (with -Update) or -NewProgram' }
+    if ($ProgramId -and $null -eq $Update) { & $fail '-ProgramId needs -Update' }
+    $before = Read-AvbTestRegistry -Path $Path
+    $bp = @(& $flat $before.Problems)
+    if ($bp.Count) { & $fail "the current file is invalid and is not edited: $($bp -join ' | ')" }
+    $oldText = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    $nl = if ($oldText.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $model = $before.Registry
+    $programs = @($model.programs); $suitesRef = $model.suites
+    if ($null -ne $NewProgram) {
+        $np = if ($NewProgram -is [System.Collections.IDictionary]) { [pscustomobject]$NewProgram } else { $NewProgram }
+        $tid = [string]$np.id; $target = "program '$tid' (new)"
+        if (@($programs | Where-Object { [string]$_.id -ceq $tid }).Count) { & $fail "program '$tid' exists already" }
+        $pos = $programs.Count
+        if ($AfterProgramId) { $ai = -1; for ($i = 0; $i -lt $programs.Count; $i++) { if ([string]$programs[$i].id -ceq $AfterProgramId) { $ai = $i } }; if ($ai -lt 0) { & $fail "no program '$AfterProgramId' to insert after" }; $pos = $ai + 1 }
+        $list = New-Object System.Collections.Generic.List[object]; foreach ($p in $programs) { $list.Add($p) }; $list.Insert($pos, $np)
+        $model.programs = $list.ToArray(); $expect = $list.ToArray()
+    } else {
+        $tIdx = -1; for ($i = 0; $i -lt $programs.Count; $i++) { if ([string]$programs[$i].id -ceq $ProgramId) { if ($tIdx -ge 0) { & $fail "program id '$ProgramId' is not unique" }; $tIdx = $i } }
+        if ($tIdx -lt 0) { & $fail "no program '$ProgramId'" }
+        $rec = $programs[$tIdx]; $target = "program '$ProgramId'"
+        if ($RunnerKey) {
+            $iv = @(@($rec.invocations) | Where-Object { $null -ne $_ -and [string]$_.runnerKey -ceq $RunnerKey })
+            if ($iv.Count -ne 1) { & $fail "program '$ProgramId' has no single invocation '$RunnerKey'" }
+            $invBefore = @($rec.invocations); $rec = $iv[0]; $target = "invocation '$RunnerKey' of program '$ProgramId'"
+        }
+        & $Update $rec
+        $expect = $programs
+        if ($RunnerKey) {
+            $invAfter = @($programs[$tIdx].invocations)
+            if ($invAfter.Count -ne $invBefore.Count) { & $fail "the update changed the invocation list of program '$ProgramId'" }
+            for ($i = 0; $i -lt $invAfter.Count; $i++) { if (-not [object]::ReferenceEquals($invAfter[$i], $invBefore[$i])) { & $fail "the update replaced an invocation of program '$ProgramId'" } }
+        }
+    }
+    # the same record objects in the same order, the same suites: nothing outside the target was replaced or moved
+    $after = @($model.programs)
+    if ($after.Count -ne $expect.Count) { & $fail "the update changed the number of program records" }
+    for ($i = 0; $i -lt $after.Count; $i++) { if (-not [object]::ReferenceEquals($after[$i], $expect[$i])) { & $fail "the update replaced or moved a record outside its target ($target)" } }
+    if (-not [object]::ReferenceEquals($model.suites, $suitesRef)) { & $fail "the update replaced the suites ($target)" }
+    # validation of the whole model with the reader's own validator, on exactly what the file will hold (the serialized
+    # text parsed again, as every reader sees it)
+    $newText = ConvertTo-AvbTestRegistryJson -Model $model -NewLine $nl
+    $val = Test-AvbTestRegistry ($newText | ConvertFrom-Json)
+    $vp = @(foreach ($k in @($val.Keys)) { foreach ($m in @($val[$k])) { "${k}: $m" } })
+    if ($vp.Count) { & $fail "the updated registry is invalid: $($vp -join ' | ')" }
+    if ($newText -ceq $oldText) { return [pscustomobject]@{ Path = $Path; Target = $target; Changed = $false } }
+    $tmp = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $newText, $utf8)
+        $chk = Read-AvbTestRegistry -Path $tmp; $cp = @(& $flat $chk.Problems)
+        if ($cp.Count) { & $fail "the written file does not validate: $($cp -join ' | ')" }
+        if ([System.IO.File]::ReadAllText($tmp, [System.Text.Encoding]::UTF8) -cne $newText) { & $fail 'the written file does not read back to what was written' }
+        [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)   # no backup file; $null would be passed as '' (invalid path)
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
+    $final = Read-AvbTestRegistry -Path $Path; $fp = @(& $flat $final.Problems)
+    if ($fp.Count -or [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) -cne $newText) { throw "Update-AvbTestRegistry: $Path does not re-read and validate after the replacement: $($fp -join ' | ')" }
+    return [pscustomobject]@{ Path = $Path; Target = $target; Changed = $true }
+}
