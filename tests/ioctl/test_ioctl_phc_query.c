@@ -486,7 +486,7 @@ static int Test_IT_UserModeAppPHCQuery(TestContext *ctx)
  * Concurrent query thread worker
  */
 #define CONCURRENT_THREADS AVB_PARAM_PHCQ_CONCURRENT_THREADS
-#define QUERIES_PER_THREAD 25
+#define QUERIES_PER_THREAD AVB_PARAM_PHCQ_QUERIES_PER_THREAD
 
 typedef struct {
     int thread_id;

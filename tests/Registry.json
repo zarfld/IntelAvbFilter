@@ -14793,6 +14793,17 @@
               486
             ]
           }
+        },
+        {
+          "name": "PHCQ_QUERIES_PER_THREAD",
+          "value": 25,
+          "unit": "count",
+          "reason": "IT-PHC-QUERY-002 PHC queries per concurrent thread (formerly #define QUERIES_PER_THREAD 25)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
         }
       ]
     },
@@ -14886,6 +14897,17 @@
           "value": 10,
           "unit": "count",
           "reason": "UT-PTP-GETSET-012 timestamp reads per concurrent thread; all 4 x reads must succeed (formerly literal 10 and the expected 40)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "PTPGS_CONCURRENT_THREADS",
+          "value": 4,
+          "unit": "count",
+          "reason": "UT-PTP-GETSET-012 identical concurrent reader threads; all threads x PTPGS_CONCURRENT_READS reads must succeed (formerly literal 4 and the expected 4 x reads)",
           "traceability": {
             "issueRefs": [
               486

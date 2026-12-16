@@ -555,14 +555,14 @@ static DWORD WINAPI TimestampReadWorker(LPVOID param)
  */
 static int Test_ConcurrentAccessSerialization(TestContext *ctx)
 {
-    HANDLE threads[4];
-    TimestampThreadContext thread_ctx[4];
+    HANDLE threads[AVB_PARAM_PTPGS_CONCURRENT_THREADS];
+    TimestampThreadContext thread_ctx[AVB_PARAM_PTPGS_CONCURRENT_THREADS];
     volatile LONG success_count = 0;
     volatile LONG fail_count = 0;
     int i;
     
-    /* Create 4 threads, each performing PTPGS_CONCURRENT_READS timestamp reads */
-    for (i = 0; i < 4; i++) {
+    /* Create PTPGS_CONCURRENT_THREADS threads, each performing PTPGS_CONCURRENT_READS timestamp reads */
+    for (i = 0; i < AVB_PARAM_PTPGS_CONCURRENT_THREADS; i++) {
         thread_ctx[i].adapter = ctx->adapter;
         thread_ctx[i].iterations = AVB_PARAM_PTPGS_CONCURRENT_READS;
         thread_ctx[i].success_count = &success_count;
@@ -589,21 +589,21 @@ static int Test_ConcurrentAccessSerialization(TestContext *ctx)
     }
     
     /* Wait for all threads to complete (max 5 seconds) */
-    WaitForMultipleObjects(4, threads, TRUE, AVB_PARAM_PTPGS_CONCURRENT_JOIN_MS);
+    WaitForMultipleObjects(AVB_PARAM_PTPGS_CONCURRENT_THREADS, threads, TRUE, AVB_PARAM_PTPGS_CONCURRENT_JOIN_MS);
     
     /* Clean up threads */
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < AVB_PARAM_PTPGS_CONCURRENT_THREADS; i++) {
         CloseHandle(threads[i]);
     }
     
     /* Verify all operations succeeded */
-    if (success_count == 4 * AVB_PARAM_PTPGS_CONCURRENT_READS && fail_count == 0) {
+    if (success_count == AVB_PARAM_PTPGS_CONCURRENT_THREADS * AVB_PARAM_PTPGS_CONCURRENT_READS && fail_count == 0) {
         printf("  [PASS] UT-PTP-GETSET-012: Concurrent Access (%ld succeeded, %ld failed)\n",
                success_count, fail_count);
         return TEST_PASS;
     } else {
         printf("  [FAIL] UT-PTP-GETSET-012: Concurrent Access: %ld succeeded, %ld failed (expected %d/0)\n",
-               success_count, fail_count, 4 * AVB_PARAM_PTPGS_CONCURRENT_READS);
+               success_count, fail_count, AVB_PARAM_PTPGS_CONCURRENT_THREADS * AVB_PARAM_PTPGS_CONCURRENT_READS);
         return TEST_FAIL;
     }
 }
