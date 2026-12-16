@@ -604,7 +604,24 @@ foreach ($Test in $TestsToBuild) {
             Write-Host "  Makefile: $MakeFile" -ForegroundColor Gray
             Write-Host ""
         }
-        
+
+        # Test parameters (#486 AC-16): the sources this makefile compiles and what they #include (Get-AvbTestMakefileInputs,
+        # Get-AvbTestSourceClosure, shared reader) get their generated headers as a cl target does; the makefile is not
+        # changed: cl.exe takes the include directory from the CL environment variable of this one nmake call.
+        $NmakeParamInclude = $null
+        $mkIn = Get-AvbTestMakefileInputs -Makefile ([string]$Test.Makefile) -RepoRoot $RepoRoot
+        $ParamSources = Get-AvbTestSourceClosure -Sources $mkIn.Sources -Includes $mkIn.Includes -RepoRoot $RepoRoot
+        $ParamHeaders = @(@(foreach ($src in $ParamSources) { Get-AvbTestParameterHeader -Registry $RegistryRead.Registry -Source $src }) | Where-Object { $null -ne $_ })
+        if ($ParamHeaders.Count) {
+            $ParamDir = Join-Path $RepoRoot 'build\generated\test-params'
+            New-Item -ItemType Directory -Force -Path $ParamDir | Out-Null
+            foreach ($ph in $ParamHeaders) {
+                [System.IO.File]::WriteAllText((Join-Path $ParamDir $ph.FileName), $ph.Text, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "  Test parameters: $(Join-Path $ParamDir $ph.FileName) (from $($RegistryRead.Path))" -ForegroundColor Gray
+            }
+            $NmakeParamInclude = "/I`"$ParamDir`""
+        }
+
         # Execute nmake with Visual Studio Developer environment
         Push-Location $MakeDir
         try {
@@ -643,11 +660,14 @@ foreach ($Test in $TestsToBuild) {
             $prevErrorPref = $ErrorActionPreference
             $ErrorActionPreference = 'SilentlyContinue'
             $output = @()
+            $prevCl = $env:CL
             try {
+                if ($NmakeParamInclude) { $env:CL = "$NmakeParamInclude $prevCl".Trim() }
                 Reset-AvbExitCode
                 $output = @(nmake /A /f $MakeFile "CFG=$Configuration" "PLATFORM=$Platform" 2>&1)
                 $buildExitCode = Get-AvbExitCode
             } finally {
+                $env:CL = $prevCl
                 $ErrorActionPreference = $prevErrorPref
             }
 

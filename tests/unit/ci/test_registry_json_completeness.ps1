@@ -2881,6 +2881,27 @@ if (Get-Command Get-AvbTestSourceClosure -ErrorAction SilentlyContinue) {
     $clNo = [string[]](Get-AvbTestSourceClosure -Sources @('tests/zz/a.c') -Files $clF)   # without -I inc: c.h is not reached
     if ($clNo -contains 'tests/zz/inc/c.h') { $tpBad += "closure: c.h reached without its -I directory: [$($clNo -join ', ')]" }
 } else { $tpBad += 'closure: Get-AvbTestSourceClosure missing in the shared reader' }
+# The compiled closure of an nmake target (#486 AC-16: its test parameters reach the makefile build too): the sources its
+# makefile compiles - every .c/.cpp token after the makefile's own NAME=value macros, from the makefile's folder - and
+# what they #include, also through the makefile's /I directories.  Expectation written by hand: CRLF lines (as the
+# repository's makefiles), CFLAGS appended by a second definition that names itself; SRC names main.cpp and helper.c;
+# main.cpp includes "loc.h" (its folder) and "inc/r.h" (found through /I$(ROOT), ROOT = the repository root three
+# folders up); the .obj is no source; other.c is named nowhere.
+if (Get-Command Get-AvbTestProgramClosure -ErrorAction SilentlyContinue) {
+    $mkF = [ordered]@{
+        'tests/zz/mk/Makefile.mak' = "ROOT=..\..\..`r`nOUTDIR=`$(ROOT)\build\x`r`nCFLAGS=/nologo /I`$(ROOT)`r`nCFLAGS=`$(CFLAGS) /I.`r`nSRC=main.cpp helper.c`r`nOBJS=`$(OUTDIR)\main.obj`r`n`$(OUTDIR)\main.obj: `$(SRC)`r`n`t`$(CC) `$(CFLAGS) /c `$(SRC)`r`n"
+        'tests/zz/mk/main.cpp' = "#include `"loc.h`"`n#include `"inc/r.h`"`n"; 'tests/zz/mk/loc.h' = ''; 'tests/zz/mk/helper.c' = ''; 'tests/zz/mk/other.c' = ''; 'inc/r.h' = '' }
+    $mkProg = [pscustomobject]@{ id = 'zz_mk'; build = [pscustomobject]@{ targets = @([pscustomobject]@{ id = 'zz_mk'; properties = [pscustomobject]@{ Name = 'zz_mk'; Type = 'nmake'; Makefile = 'tests/zz/mk/Makefile.mak' } }) } }
+    try {
+        $mkGot = [string[]](Get-AvbTestProgramClosure -Program $mkProg -Files $mkF)
+        $mkWant = @('tests/zz/mk/main.cpp', 'tests/zz/mk/helper.c', 'tests/zz/mk/loc.h', 'inc/r.h')
+        if (($mkGot -join '|') -cne ($mkWant -join '|')) { $tpBad += "nmake closure: [$($mkGot -join ', ')], expected [$($mkWant -join ', ')]" }
+    } catch { $tpBad += "nmake closure: threw $($_.Exception.Message)" }
+    # a makefile that is no file of the checkout: the closure cannot be known, the call throws (no silent empty closure)
+    $mkGone = [pscustomobject]@{ id = 'zz_gone'; build = [pscustomobject]@{ targets = @([pscustomobject]@{ id = 'zz_gone'; properties = [pscustomobject]@{ Name = 'zz_gone'; Type = 'nmake'; Makefile = 'tests/zz/none/Makefile.mak' } }) } }
+    $mkThrew = $false; try { $null = Get-AvbTestProgramClosure -Program $mkGone -Files $mkF } catch { $mkThrew = $_.Exception.Message -match 'tests/zz/none/Makefile\.mak' }
+    if (-not $mkThrew) { $tpBad += 'nmake closure: a missing makefile did not throw with its path' }
+} else { $tpBad += 'nmake closure: Get-AvbTestProgramClosure missing in the shared reader' }
 # One generated header per file: two program-source records with test parameters and one stem are refused (registry-schema).
 $dupR = (Read-AvbTestRegistry -Path $RegistryPath).Registry
 $dupSrc = @($dupR.programs | Where-Object { $_.kind -eq 'source' -and [string]$_.role -ceq 'program-source' -and $_.PSObject.Properties['testParameters'] })

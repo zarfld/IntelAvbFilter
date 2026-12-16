@@ -26,6 +26,7 @@ VOID AvbTaefTests_KmBuildPlaceHolder(void) { /* not built in KM */ }
 #include <stdint.h>
 #include <stdio.h>
 #include "include/avb_ioctl.h"
+#include "AvbTaefTests_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 static HANDLE OpenAvb()
 {
@@ -111,9 +112,9 @@ void AvbBasicTests::Gptp_SetThenGet()
     VERIFY_IS_TRUE(diff <= 1000ULL, L"Expected <= 1us diff or exact match");
 }
 
-void AvbBasicTests::Timestamp_Monotonicity_10k()
+void AvbBasicTests::Timestamp_Monotonicity_10k()   /* the TAEF method name is the test identity; N is TAEF_MONO_SAMPLES */
 {
-    const size_t N = 10000;
+    const size_t N = AVB_PARAM_TAEF_MONO_SAMPLES;
     std::vector<uint64_t> v;
     v.reserve(N);
 
@@ -177,7 +178,7 @@ void AvbBasicTests::ErrorPath_DisableEnable_Interface()
            WEX::TestExecution::SetVerifyOutput verifySettings(WEX::TestExecution::VerifyOutputSettings::LogOnlyFailures);
         return;
     }
-    ::Sleep(2000);
+    ::Sleep(AVB_PARAM_TAEF_DISABLE_WAIT_MS);
 
     AVB_TIMESTAMP_REQUEST req = {};
     DWORD bytes = 0;
@@ -185,10 +186,10 @@ void AvbBasicTests::ErrorPath_DisableEnable_Interface()
 
     wsprintfW(cmd, L"netsh interface set interface \"%ls\" admin=enabled", name);
     _wsystem(cmd);
-    ::Sleep(3000);
+    ::Sleep(AVB_PARAM_TAEF_ENABLE_WAIT_MS);
 
     bool ok = false;
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < AVB_PARAM_TAEF_RECOVERY_RETRIES; ++i) {
         if (IoctlInOut(IOCTL_AVB_GET_TIMESTAMP, &req, sizeof(req), &req, sizeof(req), bytes)) {
             ok = true;
             break;

@@ -12770,7 +12770,53 @@
         {
           "input": "env:AVB_ADAPTER_NAME",
           "class": "OperatorInput",
-          "reason": "friendly interface name of the adapter whose disable/enable error path runs; unset, the case reports SKIP (AvbIntegrationTests.cpp:138-142)",
+          "reason": "friendly interface name of the adapter whose disable/enable error path runs; unset, the case reports SKIP (AvbIntegrationTests.cpp:139-143)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ],
+      "testParameters": [
+        {
+          "name": "INTSUITE_MONO_SAMPLES",
+          "value": 10000,
+          "unit": "count",
+          "reason": "TestTimestampMonotonicity: GET_TIMESTAMP samples checked for non-decreasing values (formerly const size_t N = 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "INTSUITE_DISABLE_WAIT_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "TestCableUnplugScenario: wait after netsh admin=disabled before the GET_TIMESTAMP (formerly sleep_ms(2000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "INTSUITE_ENABLE_WAIT_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "TestCableUnplugScenario: wait after netsh admin=enabled before the recovery attempts (formerly sleep_ms(3000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "INTSUITE_RECOVERY_RETRIES",
+          "value": 10,
+          "unit": "count",
+          "reason": "TestCableUnplugScenario: GET_TIMESTAMP recovery attempts, 500 ms apart (formerly literal 10)",
           "traceability": {
             "issueRefs": [
               486
@@ -12796,7 +12842,53 @@
         {
           "input": "env:AVB_ADAPTER_NAME",
           "class": "OperatorInput",
-          "reason": "friendly interface name of the adapter whose disable/enable error path runs; unset, the case logs the request and does not run (AvbTaefTests.cpp:164-168)",
+          "reason": "friendly interface name of the adapter whose disable/enable error path runs; unset, the case logs the request and does not run (AvbTaefTests.cpp:165-169)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        }
+      ],
+      "testParameters": [
+        {
+          "name": "TAEF_MONO_SAMPLES",
+          "value": 10000,
+          "unit": "count",
+          "reason": "Timestamp_Monotonicity_10k: GET_TIMESTAMP samples checked for non-decreasing values; the TAEF method name is the test identity (formerly const size_t N = 10000)",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAEF_DISABLE_WAIT_MS",
+          "value": 2000,
+          "unit": "ms",
+          "reason": "ErrorPath_DisableEnable_Interface: wait after netsh admin=disabled (formerly ::Sleep(2000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAEF_ENABLE_WAIT_MS",
+          "value": 3000,
+          "unit": "ms",
+          "reason": "ErrorPath_DisableEnable_Interface: wait after netsh admin=enabled before the recovery attempts (formerly ::Sleep(3000))",
+          "traceability": {
+            "issueRefs": [
+              486
+            ]
+          }
+        },
+        {
+          "name": "TAEF_RECOVERY_RETRIES",
+          "value": 10,
+          "unit": "count",
+          "reason": "ErrorPath_DisableEnable_Interface: GET_TIMESTAMP recovery attempts, 500 ms apart (formerly literal 10)",
           "traceability": {
             "issueRefs": [
               486

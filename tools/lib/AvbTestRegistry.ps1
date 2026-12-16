@@ -600,8 +600,42 @@ function Get-AvbTestScriptParameters {
     return $out
 }
 
+# The compile inputs of an nmake target's makefile (#486 AC-16: the test parameters of the sources it compiles reach the
+# makefile build too).  The makefile stays the authority of its build; this reads it: its own NAME=value macro definitions
+# (a later one replaces an earlier one), $(NAME) expanded (an undefined macro stays unexpanded), then every .c/.cpp token
+# is a source and every /I or -I directory an include directory, both relative to the makefile's folder (an absolute path
+# or one with an unexpanded macro is outside the repository and is skipped).  Text from -Files (repository-relative path ->
+# text) or from disk under -RepoRoot.  Throws when the makefile is no file: its build inputs cannot be known.
+# Returns @{ Sources = repository-relative paths (forward slashes, in order, unique); Includes = '-I <dir> ...' for
+# Get-AvbTestSourceClosure }.
+function Get-AvbTestMakefileInputs {
+    param([Parameter(Mandatory)][string]$Makefile, [string]$RepoRoot, [System.Collections.IDictionary]$Files)
+    if (-not $RepoRoot -and $null -eq $Files) { throw 'Get-AvbTestMakefileInputs: give -RepoRoot or -Files' }
+    $mk = $Makefile.Replace('\', '/'); $text = $null
+    if ($null -ne $Files) { foreach ($k in $Files.Keys) { if (([string]$k).Replace('\', '/') -ieq $mk) { $text = [string]$Files[$k]; break } } }
+    elseif ([System.IO.File]::Exists((Join-Path $RepoRoot $mk))) { $text = [System.IO.File]::ReadAllText((Join-Path $RepoRoot $mk)) }
+    if ($null -eq $text) { throw "Get-AvbTestMakefileInputs: the makefile '$mk' is no file; the build inputs of its nmake target cannot be known" }
+    $dir = if ($mk.Contains('/')) { $mk.Substring(0, $mk.LastIndexOf('/')) } else { '' }
+    $rel = { param([string]$P)   # makefile-relative -> repository-relative; $null outside the repository
+        if ($P -match '\$\(' -or $P -match '^[A-Za-z]:' -or $P.StartsWith('/') -or $P.StartsWith('\')) { return $null }
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($x in (("$dir/$P").Replace('\', '/') -split '/')) { if (-not $x -or $x -eq '.') { continue }; if ($x -eq '..') { if (-not $parts.Count) { return $null }; $parts.RemoveAt($parts.Count - 1); continue }; $parts.Add($x) }
+        $parts -join '/' }
+    # definitions in file order, each value expanded when it is defined (so CFLAGS=$(CFLAGS) /MDd appends, as in nmake);
+    # CRLF files: the value ends before the line break
+    $macros = @{}
+    $sub = { param([string]$S) [regex]::Replace($S, '\$\(([A-Za-z_][A-Za-z0-9_]*)\)', { param($x) $n = $x.Groups[1].Value; if ($macros.ContainsKey($n)) { $macros[$n] } else { $x.Value } }) }
+    foreach ($m in [regex]::Matches($text, '(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([^\r\n]*?)[ \t]*\r?$')) { $macros[$m.Groups[1].Value] = & $sub $m.Groups[2].Value }
+    $expanded = & $sub $text
+    $src = New-Object System.Collections.Generic.List[string]; $inc = New-Object System.Collections.Generic.List[string]
+    foreach ($m in [regex]::Matches($expanded, '(?<![\w.$/\\-])([\w./\\-]+\.(?:c|cpp))(?![\w.])')) { $r = & $rel $m.Groups[1].Value; if ($null -ne $r -and -not $src.Contains($r)) { $src.Add($r) } }
+    foreach ($m in [regex]::Matches($expanded, '(?:^|\s)[-/]I[ \t]*"?([^"\s]+)"?')) { $r = & $rel $m.Groups[1].Value; if ($null -ne $r) { $d = if ($r) { $r } else { '.' }; if (-not $inc.Contains($d)) { $inc.Add($d) } } }
+    return @{ Sources = [string[]]$src.ToArray(); Includes = (@($inc | ForEach-Object { "-I $_" }) -join ' ') }
+}
+
 # The compiled closure of every build target of one program record (Get-AvbTestSourceClosure over each target's Source,
-# ExtraSources and Includes), without duplicates.
+# ExtraSources and Includes; for an nmake target over the sources and include directories its makefile names,
+# Get-AvbTestMakefileInputs), without duplicates.
 function Get-AvbTestProgramClosure {
     param([Parameter(Mandatory)]$Program, [string]$RepoRoot, [System.Collections.IDictionary]$Files)
     $all = New-Object System.Collections.Generic.List[string]
@@ -611,6 +645,10 @@ function Get-AvbTestProgramClosure {
         $pr = $t.properties
         $src = @(foreach ($n in 'Source', 'ExtraSources') { if ($null -ne $pr.PSObject.Properties[$n]) { ([string]$pr.$n) -split '\s+' | Where-Object { $_ } } })
         $inc = if ($null -ne $pr.PSObject.Properties['Includes']) { [string]$pr.Includes } else { '' }
+        if ($null -ne $pr.PSObject.Properties['Makefile'] -and [string]$pr.Makefile) {
+            $mi = Get-AvbTestMakefileInputs -Makefile ([string]$pr.Makefile) -RepoRoot $RepoRoot -Files $Files
+            $src = @($src) + @($mi.Sources); $inc = "$inc $($mi.Includes)".Trim()
+        }
         foreach ($x in (Get-AvbTestSourceClosure -Sources $src -Includes $inc -RepoRoot $RepoRoot -Files $Files)) { if (-not $all.Contains($x)) { $all.Add($x) } }
     }
     return , $all.ToArray()
