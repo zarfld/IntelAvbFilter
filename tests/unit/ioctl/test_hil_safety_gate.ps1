@@ -804,11 +804,13 @@ else {
     $paWant = [ordered]@{
         'test_tas_activate --hold' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'; 'test_tas_activate --pass' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'
         'test_tas_activate --fault' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'; 'test_tas_activate --fault-versioned' = '@{ Seconds = 1960; PerOtherAdapterSeconds = 10 }'
-        'test_tas_activate --phc-hold-control' = '@{ Seconds = 1610 }'   # #505, PR #546 review r4791256362 (TEST-HILGATE-098)
-        'test_tas_activate --metadata-events' = '@{ Seconds = 1430; PerOtherAdapterSeconds = 35 }'   # Q 2026-12-09, HIL run 48060678136
+        'test_tas_activate --phc-hold-control' = '@{ Seconds = 1840 }'   # #505, PR #546 review r4791256362; Q 2026-12-16 #486 AC-17 (TEST-HILGATE-098)
+        'test_tas_activate --metadata-events' = '@{ Seconds = 5940; PerOtherAdapterSeconds = 66 }'   # Q 2026-12-09, HIL run 48060678136; Q 2026-12-16 #486 AC-17
+        'test_tas_activate --failure-retrieval' = '@{ Seconds = 1570; PerOtherAdapterSeconds = 19 }'   # Q 2026-12-16 #486 AC-17
+        'test_tas_activate --success-retrieval' = '@{ Seconds = 930; PerOtherAdapterSeconds = 10 }'   # Q 2026-12-16 #486 AC-17
         'test_tas_query_clean' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --hw-verified' = '@{ Seconds = 560; MaxAdapters = 8 }'
         'test_tas_query_clean --tiers-unbound' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --invalid' = '@{ Seconds = 935; PerOtherAdapterSeconds = 335 }'
-        'test_tas_query_clean --restore' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --link-speed' = '@{ Seconds = 560 }'
+        'test_tas_query_clean --restore' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --link-speed' = '@{ Seconds = 730 }'
         'test_tas_isolated_arm' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --armed-period-ms 200' = '@{ Seconds = 480; MaxAdapters = 8 }'
         'test_tas_isolated_arm --stall-probe 64' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --stall-probe 512' = '@{ Seconds = 480; MaxAdapters = 8 }'
         'test_tas_isolated_arm --stall-probe 1400' = '@{ Seconds = 480; MaxAdapters = 8 }'
@@ -857,7 +859,8 @@ tc_check 'TEST-HILGATE-095-safety-gate-test-specific-timeout-only' ($toBad.Count
 #      other enumerated adapter inside each adapter run, n x 935 + n x (n - 1) x 335 s). It has no
 #      inventory limit: the executable runs every TAS adapter, and its budget scales with the enumerated count, uncapped.
 #      #377: test_tas_query_clean --restore the eighth (about 440 s, same budget and inventory).
-#      #472: test_tas_query_clean --link-speed (about 330 s per adapter, budget 560 s). It has no inventory limit (#472 review
+#      #472: test_tas_query_clean --link-speed (about 330 s per adapter, budget 560 s; Q 2026-12-16, #486 AC-17: with the EVENT
+#      phase and its recovery 716 s of its own bounds, budget 730 s). It has no inventory limit (#472 review
 #      r4619159471): the executable runs every TAS adapter, and its budget scales with the enumerated count, uncapped.
 #      #412: test_dev_lifecycle --init-retry-fault the ninth (per adapter: 960 s of its own bounds, budget 1220 s). It has no
 #      inventory limit (PR #462 review): it runs every validated identity, and its budget scales with the enumerated count, uncapped.
@@ -960,7 +963,7 @@ $o
     $pa = & $paCheck
     # The set of per-adapter entries (#486: the runner's table is executionPolicy in registry order; the runner only looks
     # entries up, so the former source order of its literal table carried no meaning).
-    if (((@($pa.Keys -split '\|') | Sort-Object) -join '|') -cne ((@('test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_activate --metadata-events|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling' -split '\|') | Sort-Object) -join '|')) { $paBad += "per-adapter entries are '$($pa.Keys)', expected the six test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505; --metadata-events: Q 2026-12-09), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
+    if (((@($pa.Keys -split '\|') | Sort-Object) -join '|') -cne ((@('test_tas_activate --hold|test_tas_activate --pass|test_tas_activate --fault|test_tas_activate --fault-versioned|test_tas_activate --phc-hold-control|test_tas_activate --metadata-events|test_tas_activate --failure-retrieval|test_tas_activate --success-retrieval|test_tas_query_clean|test_tas_query_clean --hw-verified|test_tas_query_clean --tiers-unbound|test_tas_query_clean --invalid|test_tas_query_clean --restore|test_tas_query_clean --link-speed|test_tas_isolated_arm|test_tas_isolated_arm --armed-period-ms 200|test_tas_isolated_arm --stall-probe 64|test_tas_isolated_arm --stall-probe 512|test_tas_isolated_arm --stall-probe 1400|test_dev_lifecycle --init-retry-fault|test_dev_lifecycle --init-concurrent|test_ts_event_sub|test_atdecc_aen_protocol|test_ptp_event_latency|test_event_nf_zero_polling' -split '\|') | Sort-Object) -join '|')) { $paBad += "per-adapter entries are '$($pa.Keys)', expected the eight test_tas_activate entries (--fault-versioned: TEST-HILGATE-119; --phc-hold-control: #505; --metadata-events: Q 2026-12-09; --failure-retrieval, --success-retrieval: Q 2026-12-16), the six test_tas_query_clean entries, the five test_tas_isolated_arm entries, test_dev_lifecycle --init-retry-fault, test_dev_lifecycle --init-concurrent and the four HardwareUnit programs of Q 2026-12-09 only" }
     # #458 / PR #542 review r4775645368: test_tas_isolated_arm, 480 s per enumerated adapter, at most its own limit ids[N]; that
     # limit when nothing was observed; never a fixed one-adapter value, and never capped at the 600 s suite timeout for two adapters
     $alim = [int]$iaMax.Groups[1].Value
@@ -1001,12 +1004,13 @@ $o
     if ([int]$pa['inv@suite600'] -ne 935) { $paBad += "test_tas_query_clean --invalid with one adapter under a 600 s suite: $($pa['inv@suite600']) s, expected Max(600, 935) = 935 s" }
     if ([int]$pa['inv@suite1000'] -ne 1000) { $paBad += "test_tas_query_clean --invalid with one adapter under a 1000 s suite: $($pa['inv@suite1000']) s, expected Max(1000, 935) = 1000 s (the suite timeout is never lowered)" }
     if ([int]$pa['inv@suite2000'] -ne 2000) { $paBad += "test_tas_query_clean --invalid with one adapter under a 2000 s suite: $($pa['inv@suite2000']) s, expected Max(2000, 935) = 2000 s" }
-    # #472: --link-speed runs every TAS adapter (no TAS_QUERY_CLEAN_MAX_ADAPTERS cap in its dispatch), so its budget is 560 s times
-    # the enumerated count, uncapped, above eight included; unknown (-1) and 0 are one adapter, the runner's rule for uncapped entries
+    # #472: --link-speed runs every TAS adapter (no TAS_QUERY_CLEAN_MAX_ADAPTERS cap in its dispatch), so its budget is 730 s times
+    # the enumerated count (Q 2026-12-16, #486 AC-17), uncapped, above eight included; unknown (-1) and 0 are one adapter, the
+    # runner's rule for uncapped entries
     if ($pa['ls@hasLimit']) { $paBad += 'test_tas_query_clean --link-speed declares MaxAdapters; it has no inventory limit' }
-    $lwant = [ordered]@{ '1' = 560; '2' = 1120; '3' = 1680; '8' = 4480; '9' = 5040; '20' = 11200; '0' = 560; '-1' = 560 }
+    $lwant = [ordered]@{ '1' = 730; '2' = 1460; '3' = 2190; '8' = 5840; '9' = 6570; '20' = 14600; '0' = 730; '-1' = 730 }
     foreach ($n in $lwant.Keys) { if ([int]$pa["ls@$n"] -ne [int]$lwant[$n]) { $paBad += "test_tas_query_clean --link-speed with $n enumerated adapter(s): $($pa["ls@$n"]) s, expected $($lwant[$n]) s" } }
-    if ([int]$pa['ls@suite600'] -ne 600) { $paBad += "test_tas_query_clean --link-speed lowers the 600 s suite timeout to $($pa['ls@suite600']) s" }
+    if ([int]$pa['ls@suite600'] -ne 730) { $paBad += "test_tas_query_clean --link-speed with one adapter under a 600 s suite: $($pa['ls@suite600']) s, expected Max(600, 730) = 730 s" }
     if ($pa.Plain -ne 0) { $paBad += 'test_tas_activate still has a fixed one-adapter timeout' }
     foreach ($e in 'test_tas_activate --hold', 'test_tas_activate --pass', 'test_tas_activate --fault') {
         # #369 amendment: uncapped, n x 980 + n x (n - 1) x 5 s (an observer trial per other enumerated adapter)
@@ -1020,11 +1024,12 @@ $o
         if ([int]$pa["$e@suite1000"] -ne 1000) { $paBad += "$e with one adapter under a 1000 s suite: $($pa["$e@suite1000"]) s, expected Max(1000, 980) = 1000 s (the suite timeout is never lowered)" }
     }
     # #505 (PR #546 review r4791256362): --phc-hold-control runs every PHC adapter one after another, each with two teardown NIC cycles and
-    # up to two comparison recovery cycles; under the 600 s HardwareIntegration suite: n x 1610 s, uncapped, no work on the other adapters
+    # up to two comparison recovery cycles (Q 2026-12-16, #486 AC-17: with the PAUSE cases 1759 s of its own bounds + 80 s other
+    # bounded waits); under the 600 s HardwareIntegration suite: n x 1840 s, uncapped, no work on the other adapters
     if (-not $pa['hc@registered']) { $paBad += 'test_tas_activate --phc-hold-control has no per-adapter budget (the 600 s suite timeout covers the whole multi-adapter process)' }
     if ($pa['hc@hasLimit']) { $paBad += 'test_tas_activate --phc-hold-control declares MaxAdapters; it has no inventory limit' }
     if ($pa['hc@perOther']) { $paBad += 'test_tas_activate --phc-hold-control declares PerOtherAdapterSeconds; its adapter runs do not work on the other adapters' }
-    $hwant = [ordered]@{ '1' = 1610; '2' = 3220; '3' = 4830; '8' = 12880; '0' = 1610; '-1' = 1610 }
+    $hwant = [ordered]@{ '1' = 1840; '2' = 3680; '3' = 5520; '8' = 14720; '0' = 1840; '-1' = 1840 }
     foreach ($n in $hwant.Keys) { if ([int]$pa["hc@$n"] -ne [int]$hwant[$n]) { $paBad += "test_tas_activate --phc-hold-control with $n enumerated adapter(s) under a 600 s suite: $($pa["hc@$n"]) s, expected $($hwant[$n]) s" } }
     # Q 2026-12-09 (HIL run 48060678136, Debug job 147457775670, six I226-V: each ended by its timeout during adapter processing):
     # four HardwareUnit programs run every enumerated adapter one after another, up to their own MAX_ADAPTERS (static source
@@ -1048,12 +1053,13 @@ $o
         if ($pa["$e@perOther"]) { $paBad += "$e declares PerOtherAdapterSeconds; its adapter runs do not work on the other adapters" }
         foreach ($n in $huWant[$e].Want.Keys) { if ([int]$pa["$e@$n"] -ne [int]$huWant[$e].Want[$n]) { $paBad += "$e with $n enumerated adapter(s) under the 300 s suite: $($pa["$e@$n"]) s, expected $($huWant[$e].Want[$n]) s" } }
     }
-    # Q 2026-12-09: --metadata-events, per TAS adapter the observed regular run + the reachable disable failure path, every TAS
-    # adapter (no inventory limit, like --hold): n x 1430 + n x (n - 1) x 35 s; unknown (-1) and 0 are one adapter; no fixed entry;
+    # Q 2026-12-09: --metadata-events, every TAS adapter (no inventory limit, like --hold); Q 2026-12-16 (#486 AC-17): per TAS
+    # adapter its seven adapter runs with every bounded wait (5849 s of its own bounds + 84 s other bounded waits), 66 s per
+    # other enumerated adapter (seven observer trials): n x 5940 + n x (n - 1) x 66 s; unknown (-1) and 0 are one adapter; no fixed entry;
     # a larger suite timeout is never lowered.  Other TAS modes keep their budgets (--hold at six adapters: 6 x 980 + 30 x 5 = 6030 s).
     if ($pa['me@hasLimit']) { $paBad += 'test_tas_activate --metadata-events declares MaxAdapters; the test runs every TAS adapter the driver enumerates' }
     if ($pa['me@fixed']) { $paBad += 'test_tas_activate --metadata-events has a fixed timeout entry besides its per-adapter budget' }
-    $mwant = [ordered]@{ '-1' = 1430; '0' = 1430; '1' = 1430; '2' = 2930; '6' = 9630; '8' = 13400; '16' = 31280 }
+    $mwant = [ordered]@{ '-1' = 5940; '0' = 5940; '1' = 5940; '2' = 12012; '6' = 37620; '8' = 51216; '16' = 110880 }
     foreach ($n in $mwant.Keys) { if ([int]$pa["me@$n"] -ne [int]$mwant[$n]) { $paBad += "test_tas_activate --metadata-events with $n enumerated adapter(s) under the 600 s suite: $($pa["me@$n"]) s, expected $($mwant[$n]) s" } }
     if ([int]$pa['me@suite9000'] -ne 9000) { $paBad += "test_tas_activate --metadata-events lowers a 9000 s suite timeout to $($pa['me@suite9000']) s" }
     if ([int]$pa['hold@6'] -ne 6030) { $paBad += "test_tas_activate --hold with six adapters: $($pa['hold@6']) s, expected 6030 s (unchanged by --metadata-events)" }

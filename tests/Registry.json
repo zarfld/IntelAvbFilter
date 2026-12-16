@@ -9682,7 +9682,7 @@
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": {
-              "Seconds": 1610
+              "Seconds": 1840
             }
           },
           "informationalMemberships": [],
@@ -9709,8 +9709,8 @@
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": {
-              "Seconds": 1430,
-              "PerOtherAdapterSeconds": 35
+              "Seconds": 5940,
+              "PerOtherAdapterSeconds": 66
             }
           },
           "informationalMemberships": [],
@@ -9739,7 +9739,10 @@
           "executionPolicy": {
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 1570,
+              "PerOtherAdapterSeconds": 19
+            }
           },
           "informationalMemberships": [],
           "traceability": {
@@ -9764,7 +9767,10 @@
           "executionPolicy": {
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": {
+              "Seconds": 930,
+              "PerOtherAdapterSeconds": 10
+            }
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10022,7 +10028,7 @@
             "safetyClass": "Unsafe",
             "fixedTimeoutSeconds": null,
             "perAdapterTimeout": {
-              "Seconds": 560
+              "Seconds": 730
             }
           },
           "informationalMemberships": [],
@@ -15820,7 +15826,12 @@
               "test_tas_isolated_arm --armed-period-ms 200": 1,
               "test_tas_isolated_arm --stall-probe 64": 1,
               "test_tas_isolated_arm --stall-probe 512": 1,
-              "test_tas_isolated_arm --stall-probe 1400": 1
+              "test_tas_isolated_arm --stall-probe 1400": 1,
+              "test_tas_activate --phc-hold-control": 4,
+              "test_tas_activate --success-retrieval": 2,
+              "test_tas_activate --failure-retrieval": 4,
+              "test_tas_activate --metadata-events": 14,
+              "test_tas_query_clean --link-speed": 2
             }
           },
           "reason": "recovery bound: the adapter disable of a device cycle completes (formerly #define DISABLE_BOUND_MS 120000 in each of the three TAS tests)",
@@ -15850,7 +15861,12 @@
               "test_tas_isolated_arm --armed-period-ms 200": 1,
               "test_tas_isolated_arm --stall-probe 64": 1,
               "test_tas_isolated_arm --stall-probe 512": 1,
-              "test_tas_isolated_arm --stall-probe 1400": 1
+              "test_tas_isolated_arm --stall-probe 1400": 1,
+              "test_tas_activate --phc-hold-control": 4,
+              "test_tas_activate --success-retrieval": 2,
+              "test_tas_activate --failure-retrieval": 4,
+              "test_tas_activate --metadata-events": 14,
+              "test_tas_query_clean --link-speed": 2
             }
           },
           "reason": "recovery bound: the adapter enable of a device cycle completes (formerly #define ENABLE_BOUND_MS 60000, three copies)",
@@ -15880,7 +15896,12 @@
               "test_tas_isolated_arm --armed-period-ms 200": 2,
               "test_tas_isolated_arm --stall-probe 64": 2,
               "test_tas_isolated_arm --stall-probe 512": 2,
-              "test_tas_isolated_arm --stall-probe 1400": 2
+              "test_tas_isolated_arm --stall-probe 1400": 2,
+              "test_tas_activate --phc-hold-control": 8,
+              "test_tas_activate --success-retrieval": 6,
+              "test_tas_activate --failure-retrieval": 12,
+              "test_tas_activate --metadata-events": 42,
+              "test_tas_query_clean --link-speed": 2
             }
           },
           "reason": "recovery bound: the adapter, its handle, link or local address is back after the cycle (formerly #define RETURN_BOUND_MS 60000, three copies)",
@@ -15910,7 +15931,12 @@
               "test_tas_isolated_arm --armed-period-ms 200": 1,
               "test_tas_isolated_arm --stall-probe 64": 1,
               "test_tas_isolated_arm --stall-probe 512": 1,
-              "test_tas_isolated_arm --stall-probe 1400": 1
+              "test_tas_isolated_arm --stall-probe 1400": 1,
+              "test_tas_activate --phc-hold-control": 0,
+              "test_tas_activate --success-retrieval": 2,
+              "test_tas_activate --failure-retrieval": 4,
+              "test_tas_activate --metadata-events": 14,
+              "test_tas_query_clean --link-speed": 0
             }
           },
           "reason": "settle time after the adapter returned (formerly #define SETTLE_MS 5000, three copies)",
@@ -15940,7 +15966,12 @@
               "test_tas_isolated_arm --armed-period-ms 200": 1,
               "test_tas_isolated_arm --stall-probe 64": 1,
               "test_tas_isolated_arm --stall-probe 512": 1,
-              "test_tas_isolated_arm --stall-probe 1400": 1
+              "test_tas_isolated_arm --stall-probe 1400": 1,
+              "test_tas_activate --phc-hold-control": 4,
+              "test_tas_activate --success-retrieval": 2,
+              "test_tas_activate --failure-retrieval": 4,
+              "test_tas_activate --metadata-events": 14,
+              "test_tas_query_clean --link-speed": 2
             }
           },
           "reason": "pause between the disable and the enable of a device cycle (formerly literal Sleep(3000), 9 places)",
@@ -16025,7 +16056,11 @@
               "test_tas_activate --hold": 2,
               "test_tas_activate --pass": 0,
               "test_tas_activate --fault": 0,
-              "test_tas_activate --fault-versioned": 0
+              "test_tas_activate --fault-versioned": 0,
+              "test_tas_activate --phc-hold-control": 0,
+              "test_tas_activate --success-retrieval": 0,
+              "test_tas_activate --failure-retrieval": 0,
+              "test_tas_activate --metadata-events": 0
             }
           },
           "reason": "the send phase ends here even if the PHC cannot be read; covers the largest admitted lead (the C_ASSERT on LEAD_MAX_NS keeps the coupling) (formerly #define SEND_BOUND_MS 66000)",
@@ -16045,7 +16080,11 @@
               "test_tas_activate --hold": 3,
               "test_tas_activate --pass": 2,
               "test_tas_activate --fault": 2,
-              "test_tas_activate --fault-versioned": 4
+              "test_tas_activate --fault-versioned": 4,
+              "test_tas_activate --phc-hold-control": 0,
+              "test_tas_activate --success-retrieval": 2,
+              "test_tas_activate --failure-retrieval": 4,
+              "test_tas_activate --metadata-events": 14
             }
           },
           "reason": "drain after the send phase, longer than a closed interval so held frames leave before the end (formerly #define DRAIN_MS 1500)",
@@ -16065,7 +16104,11 @@
               "test_tas_activate --hold": 2,
               "test_tas_activate --pass": 2,
               "test_tas_activate --fault": 2,
-              "test_tas_activate --fault-versioned": 4
+              "test_tas_activate --fault-versioned": 4,
+              "test_tas_activate --phc-hold-control": 0,
+              "test_tas_activate --success-retrieval": 2,
+              "test_tas_activate --failure-retrieval": 4,
+              "test_tas_activate --metadata-events": 14
             }
           },
           "reason": "baseline window of the wire observation (formerly #define BASELINE_MS 2000; the C_ASSERT on WIRE_MAX_FRAMES keeps the coupling)",
@@ -16085,7 +16128,11 @@
               "test_tas_activate --hold": 1,
               "test_tas_activate --pass": 1,
               "test_tas_activate --fault": 1,
-              "test_tas_activate --fault-versioned": 2
+              "test_tas_activate --fault-versioned": 2,
+              "test_tas_activate --phc-hold-control": 0,
+              "test_tas_activate --success-retrieval": 4,
+              "test_tas_activate --failure-retrieval": 2,
+              "test_tas_activate --metadata-events": 10
             }
           },
           "reason": "cleanup: further bounded wait per operation this process issued and has not seen end (formerly OPS_SETTLE_MS 30000u)",
@@ -16099,6 +16146,12 @@
           "name": "TASACT_M5_ABORT_MS",
           "value": 3000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 3
+            }
+          },
           "reason": "META-005: an abort waits this long for the end of an issued write (formerly M5_ABORT_MS 3000u)",
           "traceability": {
             "issueRefs": [
@@ -16121,6 +16174,12 @@
           "name": "TASACT_HOLDCTL_WORKER_MS",
           "value": 10000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --phc-hold-control": 5
+            }
+          },
           "reason": "worker-wait bound of the held reseed; the driver holds at most 2000 ms (formerly HOLDCTL_WORKER_MS 10000u)",
           "traceability": {
             "issueRefs": [
@@ -16132,6 +16191,12 @@
           "name": "TASACT_HOLDCTL_SETTLE_MS",
           "value": 30000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --phc-hold-control": 4
+            }
+          },
           "reason": "further bounded wait for a reseed not completed by then (formerly HOLDCTL_SETTLE_MS 30000u)",
           "traceability": {
             "issueRefs": [
@@ -16154,6 +16219,13 @@
           "name": "TASACT_META_RACE_HOLDING_MS",
           "value": 3000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --success-retrieval": 4,
+              "test_tas_activate --metadata-events": 2
+            }
+          },
           "reason": "META-002/-003 bound for observing HOLDING after the reseed was started (formerly META_RACE_HOLDING_MS 3000u)",
           "traceability": {
             "issueRefs": [
@@ -16165,6 +16237,13 @@
           "name": "TASACT_META_RACE_WORKER_MS",
           "value": 10000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --success-retrieval": 4,
+              "test_tas_activate --metadata-events": 4
+            }
+          },
           "reason": "META-002/-003 worker-wait bound per operation; the driver holds at most 2000 ms (formerly META_RACE_WORKER_MS 10000u)",
           "traceability": {
             "issueRefs": [
@@ -16176,6 +16255,12 @@
           "name": "TASACT_META_RESTART_QUIET_MS",
           "value": 10000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-004 search for a moment in the open window with no outstanding send; then it is sent anyway (formerly META_RESTART_QUIET_MS 10000u)",
           "traceability": {
             "issueRefs": [
@@ -16187,6 +16272,13 @@
           "name": "TASACT_META_RESTART_BOUND_MS",
           "value": 60000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --phc-hold-control": 6,
+              "test_tas_activate --metadata-events": 2
+            }
+          },
           "reason": "META-004 stop condition, no criterion: Pause and Restart entered, then hw_read READ again (formerly META_RESTART_BOUND_MS 60000u)",
           "traceability": {
             "issueRefs": [
@@ -16198,6 +16290,13 @@
           "name": "TASACT_META_RESTART_IOCTL_MS",
           "value": 5000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --phc-hold-control": 1,
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-004 worker-wait bound of the restart trigger, which only schedules (#364) (formerly META_RESTART_IOCTL_MS 5000u)",
           "traceability": {
             "issueRefs": [
@@ -16231,6 +16330,12 @@
           "name": "TASACT_M6_WORKER_MS",
           "value": 10000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-006 worker-wait bound of the thread that calls the abort path (formerly M6_WORKER_MS 10000u)",
           "traceability": {
             "issueRefs": [
@@ -16242,6 +16347,12 @@
           "name": "TASACT_M7_DOWN_BOUND_MS",
           "value": 15000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-007 observation bound from the write until the OS reports the link down (formerly #define M7_DOWN_BOUND_MS 15000)",
           "traceability": {
             "issueRefs": [
@@ -16253,6 +16364,12 @@
           "name": "TASACT_M7_UP_BOUND_MS",
           "value": 60000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-007 observation bound from the link-down until the OS reports it up (formerly #define M7_UP_BOUND_MS 60000)",
           "traceability": {
             "issueRefs": [
@@ -16264,6 +16381,12 @@
           "name": "TASACT_M7_STABLE_MS",
           "value": 3000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-007 unchanged OS state after the link is back (formerly #define M7_STABLE_MS 3000)",
           "traceability": {
             "issueRefs": [
@@ -16275,6 +16398,12 @@
           "name": "TASACT_M7_PAST_BOUND_MS",
           "value": 70000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --metadata-events": 1
+            }
+          },
           "reason": "META-007 wait for the PHC one cycle past BaseT (formerly #define M7_PAST_BOUND_MS 70000)",
           "traceability": {
             "issueRefs": [
@@ -16297,6 +16426,12 @@
           "name": "TASACT_HOLDCTL_HOLDING_MS",
           "value": 3000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --phc-hold-control": 4
+            }
+          },
           "reason": "bound for observing HOLDING after a hold-control case started its held reseed (TEARDOWN_HOLDING, PAUSE_HOLDING, comparison, HOLD; formerly literal 3000u in 4 loops)",
           "traceability": {
             "issueRefs": [
@@ -16445,6 +16580,12 @@
           "name": "TASQC_LINK_BOUND_MS",
           "value": 60000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean --link-speed": 2
+            }
+          },
           "reason": "--link-speed: after the cycle, wait for the OS to report a pre-test connected link again; also EV_UP_BOUND_MS (formerly #define LINK_BOUND_MS 60000)",
           "traceability": {
             "issueRefs": [
@@ -16456,6 +16597,12 @@
           "name": "TASQC_LINK_STEADY_INTERVAL_MS",
           "value": 10000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean --link-speed": 1
+            }
+          },
           "reason": "--link-speed: interval between the two STEADY observations (formerly #define LINK_STEADY_INTERVAL_MS 10000)",
           "traceability": {
             "issueRefs": [
@@ -16489,6 +16636,12 @@
           "name": "TASQC_EV_TOTAL_BOUND_MS",
           "value": 100000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean --link-speed": 1
+            }
+          },
           "reason": "--link-speed EVENT: bound of the whole observation; a link that keeps changing ends it (formerly #define EV_TOTAL_BOUND_MS 100000)",
           "traceability": {
             "issueRefs": [

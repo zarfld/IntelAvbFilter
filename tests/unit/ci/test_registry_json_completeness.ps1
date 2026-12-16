@@ -371,6 +371,14 @@ $AuthorizedPolicyChanges = @(
        Authority = 'Q 2026-12-10, #486: standalone runtimes 1086 s, 1200 s, 1305 s' }
     @{ Key = 'ps1:tests/unit/ci/test_runner_registry_selection.ps1'; Field = 'fixedTimeoutSeconds'; From = '120'; To = '180'
        Authority = 'Q 2026-12-15, #486 Increment 3: CI-only watchdog, local sequential runtimes 55 s to 70.7 s' }
+    # Q 2026-12-16 (#486 AC-17, items 3/4): per adapter the counted need + the non-parameter bounded waits, rounded up to 10 s
+    # (logs/i486-final/mode-counts.md, group C); per other adapter one observer trial per adapter run (9.35 s)
+    @{ Key = 'test_tas_activate --metadata-events'; Field = 'perAdapterTimeout'; From = 'PerOtherAdapterSeconds=35;Seconds=1430'; To = 'PerOtherAdapterSeconds=66;Seconds=5940'
+       Authority = 'Q 2026-12-16, #486 AC-17: 7 adapter runs, need 5849 s + 84 s bounded waits; 7 observer trials per other adapter' }
+    @{ Key = 'test_tas_activate --phc-hold-control'; Field = 'perAdapterTimeout'; From = 'Seconds=1610'; To = 'Seconds=1840'
+       Authority = 'Q 2026-12-16, #486 AC-17: need 1759 s (PAUSE cases included) + 80 s bounded waits' }
+    @{ Key = 'test_tas_query_clean --link-speed'; Field = 'perAdapterTimeout'; From = 'Seconds=560'; To = 'Seconds=730'
+       Authority = 'Q 2026-12-16, #486 AC-17: need 716 s (EVENT phase and its recovery included) + 13.5 s bounded waits' }
 )
 function Get-AvbAuthorizedPolicyChange([string]$Key, [string]$Field) {
     return @($AuthorizedPolicyChanges | Where-Object { $_.Key -ceq $Key -and $_.Field -ceq $Field })
@@ -1501,8 +1509,14 @@ function Invoke-RegistryChecks($R, $Validation) {
         }
         $ep = if ($B.PerAdapter.ContainsKey($k)) { $B.PerAdapter[$k] } else { $null }; $ap = Get-P $pol 'perAdapterTimeout'
         $apText = if ($ap -is [System.Management.Automation.PSCustomObject]) { @($ap.PSObject.Properties | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';' } else { $null }
+        $authP = @(if (-not $B.PolicyExact) { Get-AvbAuthorizedPolicyChange $k 'perAdapterTimeout' })
+        $authPOk = @($authP | Where-Object { $null -ne $ep -and $null -ne $apText -and $_.From -ceq [string]$ep -and $_.To -ceq [string]$apText })
         if (-not $B.PolicyExact -and $null -eq $ep -and $null -ne $ap) { $script:PolicyDeltas += "${k}: per-adapter timeout '$apText' added" }
-        elseif ([string]$apText -cne [string]$ep -or ($null -eq $ep) -ne ($null -eq $ap)) { $res['execution-policy-parity'].Add("${k}: per-adapter timeout '$apText' differs from '$ep' in $($B.PolicySource)") }
+        elseif ($authPOk.Count) { $script:PolicyAuthorized += "${k}: per-adapter timeout '$ep' -> '$apText' ($($authPOk[0].Authority))" }
+        elseif ([string]$apText -cne [string]$ep -or ($null -eq $ep) -ne ($null -eq $ap)) {
+            $res['execution-policy-parity'].Add(("${k}: per-adapter timeout '$apText' differs from '$ep' in $($B.PolicySource)" +
+                $(if ($authP.Count) { "; authorized is only $(@($authP | ForEach-Object { "'$($_.From)' -> '$($_.To)' ($($_.Authority))" }) -join ', ')" } else { '' })))
+        }
         $actI = @(foreach ($m in @(Get-P $v 'informationalMemberships')) { if ($m) { "$(Get-P $m 'setId')|$(Get-P $m 'order')" } }); $expI = @(if ($B.Info.ContainsKey($k)) { $B.Info[$k] })
         if (-not $B.PolicyExact) {
             $lostI = @($expI | Where-Object { $actI -cnotcontains $_ }); foreach ($m in @($actI | Where-Object { $expI -cnotcontains $_ })) { $script:PolicyDeltas += "${k}: informational membership $m added" }
@@ -2074,7 +2088,17 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'authorized-timeout-removed'; Expect = @('execution-policy-parity'); Mutate = {
             param($r)   # the safety gate test without its fixed timeout
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { [string]$_.runnerKey -ceq 'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' })[0]
-            $v.executionPolicy.fixedTimeoutSeconds = $null; return [string]$v.runnerKey } }
+            $v.executionPolicy.fixedTimeoutSeconds = $null; return [string]$v.runnerKey } },
+        # Authorized per-adapter budget (Q 2026-12-16, #486 AC-17): only the listed transition passes, reported as AUTHORIZED;
+        # another value of the same entry stays a finding naming the entry.
+        @{ Name = 'authorized-per-adapter-change'; Expect = @(); Authorized = "test_tas_activate --metadata-events: per-adapter timeout 'PerOtherAdapterSeconds=35;Seconds=1430' -> 'PerOtherAdapterSeconds=66;Seconds=5940'"; Mutate = {
+            param($r)   # the approved budget against the fixture's 1430 s + 35 s
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { [string]$_.runnerKey -ceq 'test_tas_activate --metadata-events' })[0]
+            $v.executionPolicy.perAdapterTimeout = [pscustomobject][ordered]@{ Seconds = 5940; PerOtherAdapterSeconds = 66 }; return [string]$v.runnerKey } },
+        @{ Name = 'authorized-per-adapter-other-value'; Expect = @('execution-policy-parity'); Mutate = {
+            param($r)   # a per-adapter budget that was not approved
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { [string]$_.runnerKey -ceq 'test_tas_activate --metadata-events' })[0]
+            $v.executionPolicy.perAdapterTimeout = [pscustomobject][ordered]@{ Seconds = 6000; PerOtherAdapterSeconds = 66 }; return [string]$v.runnerKey } }
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
