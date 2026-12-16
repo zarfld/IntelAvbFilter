@@ -790,6 +790,9 @@ else {
         'ps1:tests/unit/ci/test_registry_json_completeness.ps1' = 300
         # Q 2026-12-15 (#486 Increment 3): CI watchdog, local sequential runtimes 59.0 s to 67.7 s.
         'ps1:tests/unit/ci/test_local_suites.ps1' = 300
+        # Q 2026-12-16 (#486): CI watchdog; GitHub Actions run 49728145421 (23742ec): TIMEOUT after 60 s in all four Windows
+        # Unit jobs; local sequential runtime 124 s (2026-12-15).  Actual runtime to be judged from the CI results.
+        'ps1:tests/unit/ci/test_hil_dispatch_paths.ps1' = 300
     }
     # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
     # the shared reader; the runner keeps no literal table).

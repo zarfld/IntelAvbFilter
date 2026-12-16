@@ -11008,7 +11008,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 300,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
