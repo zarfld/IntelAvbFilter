@@ -15804,6 +15804,25 @@
           "name": "TAS_CYCLE_DISABLE_BOUND_MS",
           "value": 120000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 2,
+              "test_tas_activate --pass": 2,
+              "test_tas_activate --fault": 2,
+              "test_tas_activate --fault-versioned": 4,
+              "test_tas_query_clean": 1,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 2,
+              "test_tas_query_clean --restore": 1,
+              "test_tas_query_clean --hw-verified": 1,
+              "test_tas_isolated_arm": 1,
+              "test_tas_isolated_arm --armed-period-ms 200": 1,
+              "test_tas_isolated_arm --stall-probe 64": 1,
+              "test_tas_isolated_arm --stall-probe 512": 1,
+              "test_tas_isolated_arm --stall-probe 1400": 1
+            }
+          },
           "reason": "recovery bound: the adapter disable of a device cycle completes (formerly #define DISABLE_BOUND_MS 120000 in each of the three TAS tests)",
           "traceability": {
             "issueRefs": [
@@ -15815,6 +15834,25 @@
           "name": "TAS_CYCLE_ENABLE_BOUND_MS",
           "value": 60000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 2,
+              "test_tas_activate --pass": 2,
+              "test_tas_activate --fault": 2,
+              "test_tas_activate --fault-versioned": 4,
+              "test_tas_query_clean": 1,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 2,
+              "test_tas_query_clean --restore": 1,
+              "test_tas_query_clean --hw-verified": 1,
+              "test_tas_isolated_arm": 1,
+              "test_tas_isolated_arm --armed-period-ms 200": 1,
+              "test_tas_isolated_arm --stall-probe 64": 1,
+              "test_tas_isolated_arm --stall-probe 512": 1,
+              "test_tas_isolated_arm --stall-probe 1400": 1
+            }
+          },
           "reason": "recovery bound: the adapter enable of a device cycle completes (formerly #define ENABLE_BOUND_MS 60000, three copies)",
           "traceability": {
             "issueRefs": [
@@ -15826,6 +15864,25 @@
           "name": "TAS_CYCLE_RETURN_BOUND_MS",
           "value": 60000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 6,
+              "test_tas_activate --pass": 6,
+              "test_tas_activate --fault": 6,
+              "test_tas_activate --fault-versioned": 12,
+              "test_tas_query_clean": 2,
+              "test_tas_query_clean --tiers-unbound": 2,
+              "test_tas_query_clean --invalid": 3,
+              "test_tas_query_clean --restore": 2,
+              "test_tas_query_clean --hw-verified": 2,
+              "test_tas_isolated_arm": 2,
+              "test_tas_isolated_arm --armed-period-ms 200": 2,
+              "test_tas_isolated_arm --stall-probe 64": 2,
+              "test_tas_isolated_arm --stall-probe 512": 2,
+              "test_tas_isolated_arm --stall-probe 1400": 2
+            }
+          },
           "reason": "recovery bound: the adapter, its handle, link or local address is back after the cycle (formerly #define RETURN_BOUND_MS 60000, three copies)",
           "traceability": {
             "issueRefs": [
@@ -15837,6 +15894,25 @@
           "name": "TAS_CYCLE_SETTLE_MS",
           "value": 5000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 2,
+              "test_tas_activate --pass": 2,
+              "test_tas_activate --fault": 2,
+              "test_tas_activate --fault-versioned": 4,
+              "test_tas_query_clean": 1,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 2,
+              "test_tas_query_clean --restore": 1,
+              "test_tas_query_clean --hw-verified": 1,
+              "test_tas_isolated_arm": 1,
+              "test_tas_isolated_arm --armed-period-ms 200": 1,
+              "test_tas_isolated_arm --stall-probe 64": 1,
+              "test_tas_isolated_arm --stall-probe 512": 1,
+              "test_tas_isolated_arm --stall-probe 1400": 1
+            }
+          },
           "reason": "settle time after the adapter returned (formerly #define SETTLE_MS 5000, three copies)",
           "traceability": {
             "issueRefs": [
@@ -15848,6 +15924,25 @@
           "name": "TAS_CYCLE_PAUSE_MS",
           "value": 3000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 2,
+              "test_tas_activate --pass": 2,
+              "test_tas_activate --fault": 2,
+              "test_tas_activate --fault-versioned": 4,
+              "test_tas_query_clean": 1,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 2,
+              "test_tas_query_clean --restore": 1,
+              "test_tas_query_clean --hw-verified": 1,
+              "test_tas_isolated_arm": 1,
+              "test_tas_isolated_arm --armed-period-ms 200": 1,
+              "test_tas_isolated_arm --stall-probe 64": 1,
+              "test_tas_isolated_arm --stall-probe 512": 1,
+              "test_tas_isolated_arm --stall-probe 1400": 1
+            }
+          },
           "reason": "pause between the disable and the enable of a device cycle (formerly literal Sleep(3000), 9 places)",
           "traceability": {
             "issueRefs": [
@@ -15924,6 +16019,15 @@
           "name": "TASACT_SEND_BOUND_MS",
           "value": 66000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 2,
+              "test_tas_activate --pass": 0,
+              "test_tas_activate --fault": 0,
+              "test_tas_activate --fault-versioned": 0
+            }
+          },
           "reason": "the send phase ends here even if the PHC cannot be read; covers the largest admitted lead (the C_ASSERT on LEAD_MAX_NS keeps the coupling) (formerly #define SEND_BOUND_MS 66000)",
           "traceability": {
             "issueRefs": [
@@ -15935,6 +16039,15 @@
           "name": "TASACT_DRAIN_MS",
           "value": 1500,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 3,
+              "test_tas_activate --pass": 2,
+              "test_tas_activate --fault": 2,
+              "test_tas_activate --fault-versioned": 4
+            }
+          },
           "reason": "drain after the send phase, longer than a closed interval so held frames leave before the end (formerly #define DRAIN_MS 1500)",
           "traceability": {
             "issueRefs": [
@@ -15946,6 +16059,15 @@
           "name": "TASACT_BASELINE_MS",
           "value": 2000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 2,
+              "test_tas_activate --pass": 2,
+              "test_tas_activate --fault": 2,
+              "test_tas_activate --fault-versioned": 4
+            }
+          },
           "reason": "baseline window of the wire observation (formerly #define BASELINE_MS 2000; the C_ASSERT on WIRE_MAX_FRAMES keeps the coupling)",
           "traceability": {
             "issueRefs": [
@@ -15957,6 +16079,15 @@
           "name": "TASACT_OPS_SETTLE_MS",
           "value": 30000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_activate --hold": 1,
+              "test_tas_activate --pass": 1,
+              "test_tas_activate --fault": 1,
+              "test_tas_activate --fault-versioned": 2
+            }
+          },
           "reason": "cleanup: further bounded wait per operation this process issued and has not seen end (formerly OPS_SETTLE_MS 30000u)",
           "traceability": {
             "issueRefs": [
@@ -16193,6 +16324,16 @@
           "name": "ISOARM_TX_DRAIN_MS",
           "value": 5000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_isolated_arm": 3,
+              "test_tas_isolated_arm --armed-period-ms 200": 3,
+              "test_tas_isolated_arm --stall-probe 64": 3,
+              "test_tas_isolated_arm --stall-probe 512": 3,
+              "test_tas_isolated_arm --stall-probe 1400": 3
+            }
+          },
           "reason": "drain after the transmit phase (formerly #define TX_DRAIN_MS 5000)",
           "traceability": {
             "issueRefs": [
@@ -16220,6 +16361,16 @@
           "name": "TASQC_PAST_BASE_BOUND_MS",
           "value": 15000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean": 0,
+              "test_tas_query_clean --tiers-unbound": 0,
+              "test_tas_query_clean --invalid": 0,
+              "test_tas_query_clean --restore": 0,
+              "test_tas_query_clean --hw-verified": 1
+            }
+          },
           "reason": "wait bound, from the activation, until the query bracket can start PAST_BASE_CYCLES past BaseT (formerly #define PAST_BASE_BOUND_MS 15000)",
           "traceability": {
             "issueRefs": [
@@ -16231,6 +16382,16 @@
           "name": "TASQC_WINDOW_MS",
           "value": 2000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean": 3,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 4,
+              "test_tas_query_clean --restore": 2,
+              "test_tas_query_clean --hw-verified": 1
+            }
+          },
           "reason": "traffic window of the interleaved queries (formerly #define WINDOW_MS 2000)",
           "traceability": {
             "issueRefs": [
@@ -16242,6 +16403,16 @@
           "name": "TASQC_DRAIN_MS",
           "value": 1500,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean": 3,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 4,
+              "test_tas_query_clean --restore": 2,
+              "test_tas_query_clean --hw-verified": 1
+            }
+          },
           "reason": "drain after the traffic window (formerly #define DRAIN_MS 1500)",
           "traceability": {
             "issueRefs": [
@@ -16253,6 +16424,16 @@
           "name": "TASQC_BIND_BOUND_MS",
           "value": 60000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_tas_query_clean": 2,
+              "test_tas_query_clean --tiers-unbound": 1,
+              "test_tas_query_clean --invalid": 2,
+              "test_tas_query_clean --restore": 2,
+              "test_tas_query_clean --hw-verified": 1
+            }
+          },
           "reason": "wait bound for binding the local address (formerly #define BIND_BOUND_MS 60000)",
           "traceability": {
             "issueRefs": [

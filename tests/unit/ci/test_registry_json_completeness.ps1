@@ -2516,6 +2516,12 @@ $data = Get-Content (Join-Path $PSScriptRoot 'data\fx.json') -Raw
             # (a) the value changed
             $cA = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $vA = & $find $cA $h.Key
             if ([string]$vA.id -ceq [string]$vA.runnerKey) { $vA.id = $newKey }; $vA.runnerKey = $newKey; $vA.arguments = $newArgs
+            # a consistent rename also moves the mode-specific budget counts that name the key (#486 AC-17 Increment 9: the
+            # reader refuses a budget.invocations key that names no registered invocation)
+            foreach ($p in @($cA.programs)) { foreach ($tp in @(Get-P $p 'testParameters' | Where-Object { $null -ne $_ })) {
+                $bi = Get-P (Get-P $tp 'budget') 'invocations'; if ($bi -isnot [System.Management.Automation.PSCustomObject]) { continue }
+                $old = @($bi.PSObject.Properties | Where-Object { [string]$_.Name -ceq $h.Key }); if (-not $old.Count) { continue }
+                $cnt0 = $old[0].Value; $bi.PSObject.Properties.Remove($old[0].Name); $bi | Add-Member -NotePropertyName $newKey -NotePropertyValue $cnt0 } }
             $valA = Test-AvbTestRegistry $cA
             foreach ($id in @($valA.Keys)) { if (@($valA[$id] | Where-Object { $null -ne $_ }).Count) { $pv += "(a) registry validation $id fails: $(@($valA[$id]) -join ' | ')" } }
             $saA = Get-AvbSourceAccounting $cA $script:CheckoutFiles
