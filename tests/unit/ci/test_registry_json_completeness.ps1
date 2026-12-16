@@ -1985,6 +1985,22 @@ if ($selfCheck -and $script:failed -eq 0) {
             if ($null -eq $p) { throw 'no program-source record with operator inputs and without test parameters (fixture coverage not established)' }
             $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; override = [string]@($p.operatorInputs)[0].input; budget = [pscustomobject]@{ scope = 'run' }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
             return "test parameter 'ZZ_W': an overridden duration is an alternative of a budget group, but its budget has no group" } },
+        # mode-specific counts (#486 AC-17, Increment 9: budget checks cover the selected testcase modes): budget.invocations
+        # names registered runnerKeys, each with a non-negative count (0: that mode does not run the wait), and replaces times
+        @{ Name = 'test-parameter-budget-invocation-unknown'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'zz_none.exe --zz' = 1 } }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_W': budget invocations name 'zz_none.exe --zz', which is no invocation of the test registry" } },
+        @{ Name = 'test-parameter-budget-invocations-with-times'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $rk = [string]@($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $null -ne $_ })[0].runnerKey
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; budget = [pscustomobject]@{ scope = 'run'; times = 2; invocations = [pscustomobject]@{ $rk = 1 } }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_W': budget invocations replace times" } },
+        @{ Name = 'test-parameter-budget-invocation-count-negative'; Expect = @('registry-schema'); Mutate = {
+            param($r) $p = @($r.programs | Where-Object { $_.kind -eq 'source' -and $_.role -eq 'program-source' })[0]
+            $rk = [string]@($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $null -ne $_ })[0].runnerKey
+            $p | Add-Member -NotePropertyName testParameters -NotePropertyValue @([pscustomobject]@{ name = 'ZZ_W'; value = 1; unit = 's'; budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ $rk = -1 } }; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } })
+            return "test parameter 'ZZ_W': budget invocations count of '$rk' must be a non-negative integer" } },
         @{ Name = 'build-definition-changed'; Expect = @('build-targets-parity'); Mutate = {
             param($r)   # an effective build parameter of the first build target with include paths changes
             $t = @($r.programs | Where-Object { $_.kind -eq 'executable' } | ForEach-Object { @($_.build.targets) } | Where-Object { $_.properties.PSObject.Properties['Includes'] })[0]
@@ -2649,6 +2665,7 @@ function ConvertTo-AvbParamSeconds([long]$Value, [string]$Unit) { if ($Unit -ceq
 $script:TpClosureCache = @{}
 function Get-AvbTestParameterFindings($R, $Files) {
     $script:TpReserveShortfalls = New-Object 'System.Collections.Generic.List[string]'   # this call's separate report (see below)
+    $script:TpBudgetUncovered = New-Object 'System.Collections.Generic.List[string]'     # this call's second separate report (#486 Increment 9)
     $out = New-Object System.Collections.Generic.List[string]
     if (-not (Get-Command Get-AvbTestParameterHeader -ErrorAction SilentlyContinue)) { $out.Add('the shared reader (tools/lib/AvbTestRegistry.ps1) has no Get-AvbTestParameterHeader'); return $out.ToArray() }
     foreach ($fn in 'Get-AvbTestProgramClosure', 'Get-AvbTestSourceClosure', 'Get-AvbTestDerivedBudget') { if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) { $out.Add("the shared reader (tools/lib/AvbTestRegistry.ps1) has no $fn") } }
@@ -2689,22 +2706,51 @@ function Get-AvbTestParameterFindings($R, $Files) {
     # at the supported worst case, for every scheduled invocation of every program whose build compiles a file with test
     # parameters and every adapter count up to its MaxAdapters, against the executor's own authored budget.
     $tpPaths = @(foreach ($rec in $programs) { if ([string](Get-P $rec 'kind') -eq 'source' -and [string](Get-P $rec 'role') -ceq 'program-source' -and @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ }).Count) { ([string](Get-P $rec 'path')).Replace('\', '/') } })
+    # the compiled closure of a program, once per program and file set (the checkout is read for the real tree and both of
+    # its mutations); keyed by the build definition, so a fixture's changed target never reuses another closure
+    $closureOf = { param($p)
+        $ck = "$([System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($Files))|$([string](Get-P $p 'id'))|$((Get-P $p 'build') | ConvertTo-Json -Depth 6 -Compress)"
+        if (-not $script:TpClosureCache.ContainsKey($ck)) { $script:TpClosureCache[$ck] = [string[]](Get-AvbTestProgramClosure -Program $p -Files $Files) }
+        , $script:TpClosureCache[$ck] }
+    # mode-specific counts (#486 AC-17, Increment 9): budget.invocations of a duration names invocations (the reader checks
+    # that they are registered) of the program that compiles the record's file - for a script's own record, of that script
+    $rkOwner = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+    foreach ($p in $programs) { foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) { $rkOwner[[string](Get-P $v 'runnerKey')] = $p } }
+    $modeRecs = New-Object System.Collections.Generic.List[object]   # Path, Id, RunnerKeys of every record with mode-specific counts
+    foreach ($rec in $programs) {
+        $isSrc = [string](Get-P $rec 'kind') -eq 'source' -and [string](Get-P $rec 'role') -ceq 'program-source'
+        if (-not $isSrc -and [string](Get-P $rec 'kind') -ne 'script') { continue }
+        $path = ([string]$(if ($isSrc) { Get-P $rec 'path' } else { Get-P $rec 'script' })).Replace('\', '/'); $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($tp in @(Get-P $rec 'testParameters' | Where-Object { $null -ne $_ })) {
+            $bi = Get-P (Get-P $tp 'budget') 'invocations'; if ($null -eq $bi -or $bi -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            foreach ($bp in $bi.PSObject.Properties) {
+                [void]$keys.Add([string]$bp.Name)
+                if (-not $rkOwner.ContainsKey([string]$bp.Name)) { continue }
+                $op = $rkOwner[[string]$bp.Name]; $compiles = $false
+                if ([string](Get-P $op 'kind') -eq 'script') { $compiles = -not $isSrc -and [string](Get-P $op 'id') -ceq [string](Get-P $rec 'id') }
+                elseif ([string](Get-P $op 'kind') -eq 'executable') { foreach ($sx in (& $closureOf $op)) { if ($sx -ieq $path) { $compiles = $true } } }
+                if (-not $compiles) { $out.Add("record '$([string](Get-P $rec 'id'))': test parameter $($tp.name): budget invocations name '$($bp.Name)', an invocation of program '$([string](Get-P $op 'id'))', which does not compile $path") }
+            }
+        }
+        if ($keys.Count) { $modeRecs.Add([pscustomobject]@{ Path = $path; Id = [string](Get-P $rec 'id'); RunnerKeys = $keys }) }
+    }
     foreach ($p in $programs) {
         $isScript = [string](Get-P $p 'kind') -eq 'script' -and @(Get-P $p 'testParameters' | Where-Object { $null -ne $_ }).Count -gt 0
         if ([string](Get-P $p 'kind') -ne 'executable' -and -not $isScript) { continue }
         $builds = $false   # only programs whose compiled closure holds a file with test parameters have a derived budget
-        # once per program and file set (the checkout is read for the real tree and both of its mutations), given to every
-        # calculation below; keyed by the build definition, so a fixture's changed target never reuses another closure
-        $ck = "$([System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($Files))|$([string](Get-P $p 'id'))|$((Get-P $p 'build') | ConvertTo-Json -Depth 6 -Compress)"
-        if (-not $script:TpClosureCache.ContainsKey($ck)) { $script:TpClosureCache[$ck] = [string[]](Get-AvbTestProgramClosure -Program $p -Files $Files) }
-        $pClosure = $script:TpClosureCache[$ck]
+        $pClosure = & $closureOf $p   # once per program and file set, given to every calculation below
         foreach ($sx in $pClosure) { foreach ($tpx0 in $tpPaths) { if ($sx -ieq $tpx0) { $builds = $true } } }
         if ($isScript) { $builds = $true }   # a script's own record holds its test parameters (#486 Increment 8, G0b)
         if (-not $builds) { continue }
+        # the records of this program with mode-specific counts: a scheduled invocation none of them names runs waits that no
+        # budget counts - reported separately, no verdict (#486 AC-17 Increment 9: modes whose budget is a decision of Q)
+        $pModes = @(foreach ($mr in $modeRecs) { if ($isScript) { if ($mr.Id -ceq [string](Get-P $p 'id')) { $mr } } else { foreach ($sx in $pClosure) { if ($sx -ieq $mr.Path) { $mr; break } } } })
         foreach ($v in @(Get-P $p 'invocations' | Where-Object { $null -ne $_ })) {
             $rk = [string](Get-P $v 'runnerKey')
+            $unnamed = @($pModes | Where-Object { -not $_.RunnerKeys.Contains($rk) })
             foreach ($m in @(Get-P $v 'suiteMemberships' | Where-Object { $null -ne $_ -and [string]$_.disposition -ceq 'scheduled' })) {
                 $sid = [string]$m.suiteId; $suiteS = Get-AvbTestSuiteDefaultTimeoutSeconds -Registry $R -Suite $sid
+                if ($unnamed.Count) { $script:TpBudgetUncovered.Add("invocation '$rk' (suite $sid): no mode-specific budget of $(@($unnamed | ForEach-Object { $_.Path }) -join ', ') names it; the waits of those test parameters are not counted for it") }
                 $maxN = if ($HilTestTimeoutPerAdapter.Contains($rk) -and $HilTestTimeoutPerAdapter[$rk].Contains('MaxAdapters')) { [int]$HilTestTimeoutPerAdapter[$rk].MaxAdapters } else { 1 }
                 for ($n = 1; $n -le $maxN; $n++) {
                     try { $d = Get-AvbTestDerivedBudget -Registry $R -RunnerKey $rk -Suite $sid -AdapterCount $n -WorstCase -Closure $pClosure }
@@ -2729,16 +2775,23 @@ Write-Check 'test-parameters' $tpMain
 $tpShortMain = @($script:TpReserveShortfalls)
 Write-Host "  RESERVE-SHORTFALL count $($tpShortMain.Count) (derived budget with the suite reserve above the authorized budget, need within it)"
 foreach ($x in $tpShortMain) { Write-Host "  RESERVE-SHORTFALL $x" }
+# scheduled invocations no mode-specific budget names: reported, no verdict (#486 AC-17 Increment 9)
+$tpUncMain = @($script:TpBudgetUncovered)
+Write-Host "  BUDGET-UNCOVERED count $($tpUncMain.Count) (scheduled invocation of a program with mode-specific budgets that none of them names)"
+foreach ($x in $tpUncMain) { Write-Host "  BUDGET-UNCOVERED $x" }
 # Synthetic: fx_app (tests/fx/app.c) scheduled in suite FxSuite (60 s, budgetReservePercent 0 unless given), a
 # program-source record of app.c with the operator input env:ZZ_N and the given test parameters; app.c #includes
 # app_params.h and uses the given macros.
 $tpBad = @()
-$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter, [int]$Reserve = 0, [switch]$NoReserve, [object[]]$HeaderParams, [string]$HeaderUse)
+$tpFx = { param([object[]]$Params, [string]$Use, [switch]$NoInclude, $PerAdapter, [int]$Reserve = 0, [switch]$NoReserve, [object[]]$HeaderParams, [string]$HeaderUse, [string[]]$Schedule)
     $fxb = New-FxSourceBase; $r = $fxb.R; $f = $fxb.F
     $r.suites = @([pscustomobject]@{ id = 'FxSuite'; defaultTimeoutSeconds = 60 })
     if (-not $NoReserve) { $r.suites[0] | Add-Member -NotePropertyName budgetReservePercent -NotePropertyValue $Reserve }
     $v0 = $r.programs[0].invocations[0]; $v0.suiteMemberships = @([pscustomobject]@{ suiteId = 'FxSuite'; disposition = 'scheduled'; order = 1 })
     if ($PerAdapter) { $v0.executionPolicy.perAdapterTimeout = $PerAdapter }
+    foreach ($sk in @($Schedule)) { if (-not $sk) { continue }   # further fx_app invocations scheduled in FxSuite (#486 Increment 9)
+        $vs = @($r.programs[0].invocations | Where-Object { [string]$_.runnerKey -ceq $sk }); if ($vs.Count -ne 1) { throw "fixture: no invocation '$sk' of fx_app" }
+        $vs[0].suiteMemberships = @([pscustomobject]@{ suiteId = 'FxSuite'; disposition = 'scheduled'; order = 2 }) }
     $r.programs += [pscustomobject]@{ id = 'tests/fx/app.c'; kind = 'source'; path = 'tests/fx/app.c'; role = 'program-source'; consumer = $null; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() }; invocations = @()
         operatorInputs = @([pscustomobject]@{ input = 'env:ZZ_N'; class = 'OperatorInput'; reason = 'fixture'; traceability = [pscustomobject]@{ issueRefs = @() } }); testParameters = @($Params) }
     $inc = if ($NoInclude) { '' } else { "#include `"app_params.h`"`n" }
@@ -2772,7 +2825,22 @@ $tpx = @(
     @{ Name = 'header-parameters-count'; Named = 'tests/fx/fx_cases.h need 70 s for 1 adapter(s)'; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 70000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) -HeaderUse 'AVB_PARAM_HW') },
     @{ Name = 'header-parameters-fit'; Named = $null; Fx = (& $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 50000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) -HeaderUse 'AVB_PARAM_HW') },
     @{ Name = 'header-parameter-header-not-included'; Named = 'tests/fx/fx_cases.h does not #include "fx_cases_params.h"'; Fx = (& { $x = & $tpFx @((& $cnt 5)) 'AVB_PARAM_N + AVB_PARAM_N_MIN + AVB_PARAM_N_MAX' -HeaderParams @((& $tpP 'HW' 1000 'ms' @{})) -HeaderUse 'AVB_PARAM_HW'; $x.F['tests/fx/fx_cases.h'] = $x.F['tests/fx/fx_cases.h'].Replace('#include "fx_cases_params.h"', ''); $x }) },
-    @{ Name = 'budget-reserve-missing'; Named = "suite 'FxSuite' declares no budgetReservePercent"; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -NoReserve) }
+    @{ Name = 'budget-reserve-missing'; Named = "suite 'FxSuite' declares no budgetReservePercent"; Fx = (& $tpFx @((& $cnt 5), (& $tpP 'W' 2000 'ms' @{ budget = [pscustomobject]@{ scope = 'run' } })) $useAll -NoReserve) },
+    # mode-specific counts (#486 AC-17, Increment 9: the budget check covers each selected testcase mode): a duration with
+    # budget.invocations counts only for the invocations it names, times their count.  W 20 s x {fx_app.exe 2, --flag 1},
+    # V 30 s x {fx_app.exe 1}: fx_app.exe needs 70 s > 60 s (one finding), fx_app.exe --flag 20 s fits.
+    @{ Name = 'budget-mode-counts-only-its-invocations'; Named = "invocation 'fx_app.exe' (suite FxSuite): the test parameters of tests/fx/app.c need 70 s for 1 adapter(s)"; Fx = (& $tpFx @((& $cnt 5),
+        (& $tpP 'W' 20 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'fx_app.exe' = 2; 'fx_app.exe --flag' = 1 } } }),
+        (& $tpP 'V' 30 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'fx_app.exe' = 1 } } })) "$useAll + AVB_PARAM_V" -Schedule 'fx_app.exe --flag') },
+    # a scheduled invocation that no mode-specific budget names: its waits are not counted - reported, no verdict
+    @{ Name = 'budget-mode-uncovered-reported'; Named = $null; Uncovered = "invocation 'fx_app.exe' (suite FxSuite): no mode-specific budget of tests/fx/app.c names it"; Fx = (& $tpFx @((& $cnt 5),
+        (& $tpP 'W' 20 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'fx_app.exe --flag' = 1 } } })) $useAll) },
+    # count 0: the invocation is accounted for and does not run the wait - neither counted nor uncovered
+    @{ Name = 'budget-mode-zero-accounts-for-it'; Named = $null; Fx = (& $tpFx @((& $cnt 5),
+        (& $tpP 'W' 90 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'fx_app.exe' = 0; 'fx_app.exe --flag' = 1 } } })) $useAll) },
+    # a mode-specific count of an invocation whose program does not compile the record's file
+    @{ Name = 'budget-mode-of-a-foreign-program'; Named = "test parameter W: budget invocations name 'ps1:tests/fx/Test-Fx.ps1', an invocation of program 'tests/fx/Test-Fx.ps1', which does not compile tests/fx/app.c"; Uncovered = "invocation 'fx_app.exe' (suite FxSuite): no mode-specific budget of tests/fx/app.c names it"; Fx = (& $tpFx @((& $cnt 5),
+        (& $tpP 'W' 20 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'ps1:tests/fx/Test-Fx.ps1' = 1 } } })) $useAll) }
 )
 foreach ($x in $tpx) {
     $got = @(Get-AvbTestParameterFindings $x.Fx.R $x.Fx.F)
@@ -2782,6 +2850,10 @@ foreach ($x in $tpx) {
     if ($null -eq $sfVar) { $tpBad += "$($x.Name): the checker keeps no reserve-shortfall report"; $sfGot = @() } else { $sfGot = @($sfVar.Value) }
     if (-not $x.Contains('Shortfall')) { if ($sfGot.Count) { $tpBad += "$($x.Name): expected no reserve shortfall, got: $($sfGot -join ' | ')" } }
     elseif (@($sfGot | Where-Object { $_.Contains($x.Shortfall) }).Count -ne 1 -or $sfGot.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one reserve shortfall naming '$($x.Shortfall)', got: [$($sfGot -join ' | ')]" }
+    $unVar = Get-Variable -Scope Script -Name TpBudgetUncovered -ErrorAction SilentlyContinue   # the second separate report (#486 Increment 9)
+    if ($null -eq $unVar) { $tpBad += "$($x.Name): the checker keeps no budget-uncovered report"; $unGot = @() } else { $unGot = @($unVar.Value) }
+    if (-not $x.Contains('Uncovered')) { if ($unGot.Count) { $tpBad += "$($x.Name): expected no uncovered invocation, got: $($unGot -join ' | ')" } }
+    elseif (@($unGot | Where-Object { $_.Contains($x.Uncovered) }).Count -ne 1 -or $unGot.Count -ne 1) { $tpBad += "$($x.Name): expected exactly one uncovered invocation naming '$($x.Uncovered)', got: [$($unGot -join ' | ')]" }
     Write-Host ("  test-parameter fixture {0}: {1}" -f $x.Name, $(if ($got.Count) { $got[0] } else { 'no finding' }))
 }
 # The shared calculation itself (#486 AC-17: "Independent algorithm verification SHALL use controlled synthetic inputs and
@@ -2823,6 +2895,23 @@ if (Get-Command Get-AvbTestDerivedBudget -ErrorAction SilentlyContinue) {
         $dnFx = & $tpFx @((& $cnt 5)) $useAll -NoReserve; $dn = Get-AvbTestDerivedBudget -Registry $dnFx.R -RunnerKey $dbK -Suite FxSuite -WorstCase -Files $dnFx.F
         if ($null -ne $dn.DerivedSeconds -or $dn.NeedSeconds -ne 0) { $tpBad += "derived budget without durations: need $($dn.NeedSeconds), derived '$($dn.DerivedSeconds)', expected 0 and none" }
     } catch { $tpBad += "derived budget without durations: threw $($_.Exception.Message)" }
+    # mode-specific counts (#486 AC-17 Increment 9), expectations by hand: W 20 s run {fx_app.exe 2, fx_app.exe --flag 1, sub 0},
+    # S 5 s per adapter {fx_app.exe 1}, X 9 s run {'FX_APP.EXE sub' 1} (another spelling: no runnerKey, counts for nothing),
+    # P 4 s per adapter without invocations (every mode); 3 adapters, reserve 30 %.
+    try {
+        $mFx = & $tpFx @((& $cnt 5), (& $tpP 'W' 20 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'fx_app.exe' = 2; 'fx_app.exe --flag' = 1; 'fx_app.exe sub' = 0 } } }),
+            (& $tpP 'S' 5 's' @{ budget = [pscustomobject]@{ scope = 'adapter'; invocations = [pscustomobject]@{ 'fx_app.exe' = 1 } } }),
+            (& $tpP 'X' 9 's' @{ budget = [pscustomobject]@{ scope = 'run'; invocations = [pscustomobject]@{ 'FX_APP.EXE sub' = 1 } } }),
+            (& $tpP 'P' 4 's' @{ budget = [pscustomobject]@{ scope = 'adapter' } })) $useAll ([pscustomobject]@{ Seconds = 30; MaxAdapters = 4 }) -Reserve 30
+        foreach ($mc in @(@{ K = 'fx_app.exe'; Want = 'need 67 derived 88 W True S True X False P True' }, @{ K = 'fx_app.exe --flag'; Want = 'need 32 derived 42 W True S False X False P True' },
+                          @{ K = 'fx_app.exe sub'; Want = 'need 12 derived 16 W False S False X False P True' })) {
+            $d = Get-AvbTestDerivedBudget -Registry $mFx.R -RunnerKey $mc.K -Suite FxSuite -AdapterCount 3 -WorstCase -Files $mFx.F
+            $row = @{}; foreach ($x in @($d.Parameters)) { $row[$x.Name] = $x }
+            $got = "need $($d.NeedSeconds) derived $($d.DerivedSeconds) W $($row['W'].Counted) S $($row['S'].Counted) X $($row['X'].Counted) P $($row['P'].Counted)"
+            if ($got -cne $mc.Want) { $tpBad += "derived budget mode '$($mc.K)': got <$got>, expected <$($mc.Want)>" }
+            Write-Host "  derived-budget mode fixture $($mc.K): $got"
+        }
+    } catch { $tpBad += "derived budget modes: threw $($_.Exception.Message)" }
 } else { $tpBad += 'derived budget: Get-AvbTestDerivedBudget missing in the shared reader' }
 # A PowerShell test script's own test parameters (#486 Increment 8, G0b): the script reads them through the shared reader
 # (Get-AvbTestScriptParameters) and uses every declared name; controlled files, expectations written by hand.

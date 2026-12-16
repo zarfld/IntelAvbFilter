@@ -101,7 +101,7 @@ function Test-AvbTestRegistry($Registry) {
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
         source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs', 'testParameters'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
         operator = @('input', 'class', 'reason', 'traceability')
-        parameter = @('name', 'value', 'minimum', 'maximum', 'unit', 'override', 'budget', 'reason', 'traceability'); budget = @('scope', 'group', 'times', 'repeat')
+        parameter = @('name', 'value', 'minimum', 'maximum', 'unit', 'override', 'budget', 'reason', 'traceability'); budget = @('scope', 'group', 'times', 'repeat', 'invocations')
         artifact = @('id', 'fileName', 'buildTargetId', 'classification'); build = @('targets'); target = @('id', 'properties')
         invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
         membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
@@ -112,8 +112,10 @@ function Test-AvbTestRegistry($Registry) {
     # Canonical defaults of configurable iteration counts and test stimuli (#486 AC-16/17): testParameters of a
     # program-source record, each { name, value, unit, reason, traceability } and optionally minimum/maximum (the range an
     # operator override may take), override (one of the record's operator inputs) and budget { scope adapter|run, group,
-    # times, repeat } (how a duration adds to the run time: per adapter or per run, the longer of one group, times a fixed
-    # count, times a count parameter).  Build-Tests.ps1 compiles them through Get-AvbTestParameterHeader.
+    # times, repeat, invocations } (how a duration adds to the run time: per adapter or per run, the longer of one group,
+    # times a fixed count, times a count parameter; invocations: runnerKey -> count, the mode-specific count that replaces
+    # times - 0 states that the invocation does not run the wait, an invocation it does not name is not accounted for;
+    # #486 AC-17 Increment 9).  Build-Tests.ps1 compiles them through Get-AvbTestParameterHeader.
     $checkTestParameters = {
         param($Value, [string]$Owner, [string[]]$Inputs)
         if ($Value -isnot [System.Array] -or $Value.Count -eq 0) { $queue.Add("${Owner}: testParameters must be a non-empty array"); return }
@@ -145,6 +147,17 @@ function Test-AvbTestRegistry($Registry) {
                     $br = $bv.PSObject.Properties
                     if ($null -ne $br['scope'] -and @('adapter', 'run') -cnotcontains [string]$br['scope'].Value) { $queue.Add("${w}: budget scope '$($br['scope'].Value)' is none of adapter, run") }
                     if ($null -ne $br['times'] -and (-not (& $num $br['times'].Value) -or [long]$br['times'].Value -lt 1)) { $queue.Add("${w}: budget times must be a positive integer") }
+                    if ($null -ne $br['invocations']) {
+                        $bi = $br['invocations'].Value
+                        if ($bi -isnot $pso -or @($bi.PSObject.Properties).Count -eq 0) { $queue.Add("${w}: budget invocations must be a non-empty object of runnerKey -> count") }
+                        else {
+                            if ($null -ne $br['times']) { $queue.Add("${w}: budget invocations replace times") }
+                            foreach ($bp in $bi.PSObject.Properties) {
+                                if (-not $allRunnerKeys.Contains([string]$bp.Name)) { $queue.Add("${w}: budget invocations name '$($bp.Name)', which is no invocation of the test registry") }
+                                if (-not (& $num $bp.Value) -or [long]$bp.Value -lt 0) { $queue.Add("${w}: budget invocations count of '$($bp.Name)' must be a non-negative integer") }
+                            }
+                        }
+                    }
                     if ($null -ne $br['group'] -and ($br['group'].Value -isnot [string] -or -not $br['group'].Value)) { $queue.Add("${w}: budget group must be a non-empty string") }
                     if ($null -ne $br['repeat']) { $rp = [string]$br['repeat'].Value; if (-not $tpNames.ContainsKey($rp) -or [string]$tpNames[$rp].unit -cne 'count') { $queue.Add("${w}: repeat '$rp' names no count parameter of the record") } }
                     # an overridden duration is an alternative its override selects: one of a budget group (#486 Increment 7)
@@ -183,6 +196,9 @@ function Test-AvbTestRegistry($Registry) {
     $suites = @(Get-P $Registry 'suites' | Where-Object { $null -ne $_ }); $programs = @(Get-P $Registry 'programs' | Where-Object { $null -ne $_ })
     foreach ($s in $suites) { $queue.Add([object[]]@($s, 'suite', "suite '$(Get-P $s 'id')'", [string[]]@('id', 'defaultTimeoutSeconds'))) }
     $suiteIds = @($suites | ForEach-Object { [string](Get-P $_ 'id') })
+    # every registered runnerKey (ordinal): the keys budget.invocations of a test parameter may name
+    $allRunnerKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($rkP in $programs) { foreach ($rkV in @(Get-P $rkP 'invocations')) { $rkK = Get-P $rkV 'runnerKey'; if ($rkK -is [string] -and $rkK) { [void]$allRunnerKeys.Add($rkK) } } }
     # suites[].fullRunOrder (#486 Increment 3): a positive integer, never on a derived suite (schema); each value once (identities).
     $fullRunFindings = [System.Collections.Generic.List[string]]::new(); $fullRun = @{}
     foreach ($s in $suites) {
@@ -689,7 +705,9 @@ function Get-AvbTestParameterHeader {
 #   Inputs: the testParameters of the program-source records of the sources the invocation's build targets compile
 #   (Source, ExtraSources).  A duration parameter with a budget adds to the run time per adapter (scope adapter) or once
 #   (scope run), times its fixed count (times), times the value of its count parameter (repeat); of one group only the
-#   selected alternative counts (the longest one at the worst case).
+#   selected alternative counts (the longest one at the worst case).  A budget with invocations counts only for the
+#   invocations it names (ordinal runnerKey) with a count above 0, times that count; for any other invocation the
+#   duration does not count (#486 AC-17 Increment 9).
 #   -Environment (the environment the test inherits; the test source applies the same rules): an env: override of a
 #   count applies when the variable exists and its integer prefix (C atoi) lies inside the count's range, otherwise the
 #   canonical value stays; an env: override of a duration selects that alternative of its group when the variable is set
@@ -758,6 +776,11 @@ function Get-AvbTestDerivedBudget {
             if ($null -eq $tp.PSObject.Properties['budget'] -or $null -eq $tp.budget -or [string]$tp.unit -ceq 'count') { continue }
             $b = $tp.budget; $ms = [decimal]$val[$nm]; if ([string]$tp.unit -ceq 's') { $ms *= 1000 }
             if ($null -ne $b.PSObject.Properties['times']) { $ms *= [long]$b.times }
+            if ($null -ne $b.PSObject.Properties['invocations']) {   # never .Properties[$RunnerKey]: that lookup ignores case
+                $ic = $null; foreach ($ip in $b.invocations.PSObject.Properties) { if ([string]$ip.Name -ceq $RunnerKey) { $ic = [long]$ip.Value } }
+                if ($null -eq $ic -or $ic -eq 0) { continue }   # 0: the invocation does not run this wait
+                $ms *= $ic
+            }
             if ($null -ne $b.PSObject.Properties['repeat']) { $ms *= [long]$val[[string]$b.repeat] }
             $scope = [string]$b.scope; $g = if ($null -ne $b.PSObject.Properties['group']) { [string]$b.group } else { '' }
             if (-not $g) { $cnt[$nm] = $true; if ($scope -ceq 'adapter') { $perAdapterMs += $ms } else { $perRunMs += $ms }; continue }
