@@ -1,0 +1,110 @@
+# Get-HilNetworkSnapshot.ps1 - local network diagnostic snapshot of the HIL host (#561, ADR #563).
+#
+# One snapshot = one folder <OutDir>\incidents\<UTC> with:
+#   incident.json  reason, UTC, host, context given by the caller, raw HIL lock content (if a lock file exists), current sample
+#   history.json   recent samples (observer only; empty for a manual snapshot)
+#   *.txt          adapters + counters + bindings, ipconfig /all, routes, processes (PID, parent, start time, command line),
+#                  driver service, recent System events, newest runner and test logs
+#   probes.json    status of every probe: OK | FAILED: <why> | TIMEOUT (partial output kept) | NOT_STARTED: <why>
+# The summary files are written first; the probes then run in parallel jobs bounded together by -ProbeTimeoutSeconds, so a
+# hung or failing probe never prevents the others or the summary from being saved.
+#
+# Purely local and read-only: no network traffic, no IntelAvbFilter device access, no change to adapters, addresses,
+# routes, services or the lock.  Works without a HIL lock, without a CI run and without network connectivity.
+#
+# Manual snapshot (elevated PowerShell shows the command lines of all processes):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\Get-HilNetworkSnapshot.ps1 -Reason 'manual: <why>'
+# The observer (tools/ci/Watch-HilNetwork.ps1) dot-sources this file and calls Save-HilNetSnapshot.
+
+param(
+    [string]$OutDir = (Join-Path $env:ProgramData 'IntelAvbFilter-hil-netmon'),
+    [string]$Reason = 'manual',
+    [string]$LockPath = (Join-Path $env:ProgramData 'IntelAvbFilter-hil.lock'),
+    [string]$RunnerRoot = 'C:\actions-runner',
+    [int]$ProbeTimeoutSeconds = 45
+)
+
+function Get-HilUtc { return (Get-Date).ToUniversalTime().ToString('o') }
+
+# One cheap sample of the local network state (no traffic is sent).
+function Get-HilNetSample {
+    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+                ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; nextHop = $_.NextHop; metric = $_.RouteMetric } })
+    $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' } |
+             ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; ip = $_.IPAddress; origin = [string]$_.PrefixOrigin } })
+    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+                  ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; name = $_.Name; status = [string]$_.Status; admin = [string]$_.AdminStatus; speed = $_.LinkSpeed } })
+    $svc = Get-Service -Name IntelAvbFilter -ErrorAction SilentlyContinue
+    return [ordered]@{ utc = (Get-HilUtc); defaultRoutes = $routes; ipv4 = $ips; adapters = $adapters
+                       filterService = $(if ($svc) { [string]$svc.Status } else { 'absent' }) }
+}
+
+# Diagnostic probes: file name -> scriptblock(runnerRoot) returning text.  Each runs as a separate job.
+$script:HilNetProbes = [ordered]@{
+    'adapters.txt'  = { Get-NetAdapter | Format-Table -AutoSize Name, InterfaceDescription, ifIndex, Status, AdminStatus, MediaConnectionState, LinkSpeed | Out-String -Width 300
+                        Get-NetAdapterStatistics -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, ReceivedBytes, SentBytes, ReceivedUnicastPackets, SentUnicastPackets, ReceivedDiscardedPackets, ReceivedPacketErrors, OutboundDiscardedPackets, OutboundPacketErrors | Out-String -Width 300
+                        Get-NetAdapterBinding -ErrorAction SilentlyContinue | Where-Object { $_.ComponentID -match 'avb' -or $_.DisplayName -match 'avb' } | Format-Table -AutoSize Name, DisplayName, ComponentID, Enabled | Out-String -Width 300 }
+    'ipconfig.txt'  = { ipconfig /all | Out-String
+                        Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue | Format-Table -AutoSize InterfaceAlias, ifIndex, Dhcp, ConnectionState, InterfaceMetric | Out-String -Width 300 }
+    'routes.txt'    = { route print | Out-String
+                        Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String -Width 300 }
+    'processes.txt' = { Get-CimInstance Win32_Process | Sort-Object CreationDate |
+                        Format-Table -AutoSize -Wrap ProcessId, ParentProcessId, CreationDate, Name, CommandLine | Out-String -Width 400 }
+    'service.txt'   = { sc.exe query IntelAvbFilter | Out-String; sc.exe qc IntelAvbFilter | Out-String
+                        Get-Service IntelAvbFilter, Dhcp, Dnscache, NlaSvc, netprofm -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Status, StartType | Out-String }
+    'events.txt'    = { Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 2000 -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Level -le 3 -or $_.ProviderName -match 'Dhcp|Tcpip|NDIS|NetAdapter|IntelAvb|e2f|Kernel-PnP|NetworkProfile' } |
+                        Select-Object -First 400 | Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message | Out-String -Width 300 }
+    'runner-and-test-logs.txt' = { param($RunnerRoot)
+                        foreach ($pat in 'Worker_*.log', 'Runner_*.log') {
+                            $f = Get-ChildItem (Join-Path $RunnerRoot '_diag') -Filter $pat -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+                            if ($f) { "===== $($f.FullName) (last 200 lines)"; Get-Content -LiteralPath $f.FullName -Tail 200 -ErrorAction SilentlyContinue } }
+                        $ev = Join-Path $RunnerRoot '_work\_temp\hil-evidence'
+                        $recent = @(Get-ChildItem $ev -Recurse -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 10)
+                        "===== newest files under $ev"; $recent | Format-Table -AutoSize LastWriteTime, Length, FullName | Out-String -Width 400
+                        $log = $recent | Where-Object { $_.Extension -eq '.log' } | Select-Object -Last 1
+                        if ($log) { "===== $($log.FullName) (last 80 lines)"; Get-Content -LiteralPath $log.FullName -Tail 80 -ErrorAction SilentlyContinue } }
+}
+
+# Saves one snapshot folder and returns its path.  -Context: anything the caller wants in incident.json (the observer
+# passes its lock state, baseline and anomalies).  The raw lock file is copied as text when it exists (read only).
+function Save-HilNetSnapshot {
+    param([string]$IncidentsDir, [string]$Reason, $Context = $null, [object[]]$History = @(), $Current = $null,
+          [string]$LockPath = '', [System.Collections.IDictionary]$Probes = $script:HilNetProbes, [int]$TimeoutSeconds = 45,
+          [string]$RunnerRoot = 'C:\actions-runner')
+    $dir = Join-Path $IncidentsDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $lockText = $null
+    # A plain string: Get-Content output carries PSPath/PSDrive/PSProvider properties that ConvertTo-Json would walk for minutes.
+    if ($LockPath -and (Test-Path -LiteralPath $LockPath)) { try { $lockText = [System.IO.File]::ReadAllText($LockPath) } catch { $lockText = "unreadable: $($_.Exception.Message)" } }
+    if ($null -eq $Current) { try { $Current = Get-HilNetSample } catch { $Current = "sample failed: $($_.Exception.Message)" } }
+    [ordered]@{ schema = 'avb-hil-netmon-incident/1'; host = $env:COMPUTERNAME; detectedUtc = (Get-HilUtc); reason = $Reason
+                lockFile = $lockText; context = $Context; current = $Current } |
+        ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dir 'incident.json') -Encoding UTF8
+    ConvertTo-Json -InputObject @($History) -Depth 6 | Set-Content -LiteralPath (Join-Path $dir 'history.json') -Encoding UTF8
+    $jobs = [ordered]@{}
+    foreach ($name in $Probes.Keys) {
+        try { $jobs[$name] = Start-Job -ScriptBlock $Probes[$name] -ArgumentList $RunnerRoot }
+        catch { $jobs[$name] = $_.Exception.Message }
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $status = [ordered]@{}
+    foreach ($name in $jobs.Keys) {
+        $j = $jobs[$name]
+        if ($j -is [string]) { $status[$name] = "NOT_STARTED: $j"; continue }
+        $left = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalSeconds)
+        $done = Wait-Job -Job $j -Timeout $left
+        $text = try { (Receive-Job -Job $j -ErrorAction SilentlyContinue | Out-String) } catch { "receive failed: $($_.Exception.Message)" }
+        $status[$name] = if (-not $done) { "TIMEOUT after ${TimeoutSeconds}s (partial output kept)" } elseif ($j.State -eq 'Failed') { "FAILED: $($j.ChildJobs[0].JobStateInfo.Reason.Message)" } else { 'OK' }
+        try { Set-Content -LiteralPath (Join-Path $dir $name) -Value $text -Encoding UTF8 } catch { $status[$name] += "; write failed: $($_.Exception.Message)" }
+        Stop-Job -Job $j -ErrorAction SilentlyContinue; Remove-Job -Job $j -Force -ErrorAction SilentlyContinue
+    }
+    $status | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'probes.json') -Encoding UTF8
+    return $dir
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $d = Save-HilNetSnapshot -IncidentsDir (Join-Path $OutDir 'incidents') -Reason $Reason -LockPath $LockPath -TimeoutSeconds $ProbeTimeoutSeconds -RunnerRoot $RunnerRoot
+    Write-Host "snapshot saved: $d"
+    Get-Content -LiteralPath (Join-Path $d 'probes.json')
+}
