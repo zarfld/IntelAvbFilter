@@ -11324,6 +11324,13 @@
           "name": "DBGVERB_DEPLOY_TIMEOUT_S",
           "value": 600,
           "unit": "s",
+          "budget": {
+            "scope": "run",
+            "invocations": {
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1": 4,
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1 -SkipReload": 0
+            }
+          },
           "reason": "wait bound for one reinstall (the whole installer process; Install-Driver.ps1 bounds every native step itself at 180 s); a process still running then is left running and reported NEEDS_OPERATOR (formerly $DEPLOY_TIMEOUT_SECONDS = 600)",
           "traceability": {
             "issueRefs": [
@@ -11337,6 +11344,13 @@
           "name": "DBGVERB_MARKER_WAIT_S",
           "value": 10,
           "unit": "s",
+          "budget": {
+            "scope": "run",
+            "invocations": {
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1": 2,
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1 -SkipReload": 0
+            }
+          },
           "reason": "after the END marker: how long the run log is polled for it, DebugView writes its log asynchronously (formerly $MARKER_WAIT_SECONDS = 10)",
           "traceability": {
             "issueRefs": [
@@ -11350,6 +11364,13 @@
           "name": "DBGVERB_CAPTURE_START_MS",
           "value": 5000,
           "unit": "ms",
+          "budget": {
+            "scope": "run",
+            "invocations": {
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1": 2,
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1 -SkipReload": 0
+            }
+          },
           "reason": "own DebugView capture: how long its log file may take to appear, polled every 500 ms (formerly 10 polls x 500 ms, \"within 5 s\")",
           "traceability": {
             "issueRefs": [
@@ -11363,6 +11384,13 @@
           "name": "DBGVERB_SETTLE_S",
           "value": 5,
           "unit": "s",
+          "budget": {
+            "scope": "run",
+            "invocations": {
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1": 2,
+              "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1 -SkipReload": 0
+            }
+          },
           "reason": "after the reload with the test package: FilterAttach / FilterReadDebugSettings before the END marker (formerly & $Sys.Sleep 5)",
           "traceability": {
             "issueRefs": [
@@ -14677,6 +14705,16 @@
           "name": "DEVLC_CONCURRENT_JOIN_MS",
           "value": 5000,
           "unit": "ms",
+          "budget": {
+            "scope": "run",
+            "repeat": "DEVLC_CONCURRENT_OPENS",
+            "invocations": {
+              "test_dev_lifecycle": 1,
+              "test_dev_lifecycle --init-contract": 0,
+              "test_dev_lifecycle --init-retry-fault": 0,
+              "test_dev_lifecycle --init-concurrent": 0
+            }
+          },
           "reason": "worker-wait bound per open thread (formerly literal 5000)",
           "traceability": {
             "issueRefs": [
@@ -14688,7 +14726,16 @@
           "name": "IRF_DISABLE_BOUND_MS",
           "value": 120000,
           "unit": "ms",
-          "reason": "--init-contract recovery bound: device disable completes (formerly #define IRF_DISABLE_BOUND_MS 120000)",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_dev_lifecycle": 0,
+              "test_dev_lifecycle --init-contract": 0,
+              "test_dev_lifecycle --init-retry-fault": 3,
+              "test_dev_lifecycle --init-concurrent": 2
+            }
+          },
+          "reason": "--init-retry-fault and --init-concurrent recovery bound: device disable completes (formerly #define IRF_DISABLE_BOUND_MS 120000)",
           "traceability": {
             "issueRefs": [
               486
@@ -14699,7 +14746,16 @@
           "name": "IRF_ENABLE_BOUND_MS",
           "value": 60000,
           "unit": "ms",
-          "reason": "--init-contract recovery bound: device enable completes (formerly #define IRF_ENABLE_BOUND_MS 60000)",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_dev_lifecycle": 0,
+              "test_dev_lifecycle --init-contract": 0,
+              "test_dev_lifecycle --init-retry-fault": 3,
+              "test_dev_lifecycle --init-concurrent": 2
+            }
+          },
+          "reason": "--init-retry-fault and --init-concurrent recovery bound: device enable completes (formerly #define IRF_ENABLE_BOUND_MS 60000)",
           "traceability": {
             "issueRefs": [
               486
@@ -14710,7 +14766,16 @@
           "name": "IRF_RETURN_BOUND_MS",
           "value": 60000,
           "unit": "ms",
-          "reason": "--init-contract recovery bound: identity back, the expected attempts recorded, READY where expected (formerly #define IRF_RETURN_BOUND_MS 60000)",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_dev_lifecycle": 0,
+              "test_dev_lifecycle --init-contract": 0,
+              "test_dev_lifecycle --init-retry-fault": 7,
+              "test_dev_lifecycle --init-concurrent": 7
+            }
+          },
+          "reason": "--init-retry-fault and --init-concurrent recovery bound: identity back, the expected attempts recorded, READY where expected; --init-concurrent also bounds each worker by it (formerly #define IRF_RETURN_BOUND_MS 60000)",
           "traceability": {
             "issueRefs": [
               486
@@ -14721,7 +14786,7 @@
           "name": "IRF_ARM_LIFETIME_S",
           "value": 300,
           "unit": "s",
-          "reason": "--init-contract stimulus: the fault arm lifetime the driver enforces, one bounded cycle (240 s) plus the INIT_DEVICE requests (formerly #define IRF_ARM_LIFETIME_S 300)",
+          "reason": "--init-retry-fault and --init-concurrent stimulus: the fault arm lifetime the driver enforces, one bounded cycle (240 s) plus the INIT_DEVICE requests (formerly #define IRF_ARM_LIFETIME_S 300)",
           "traceability": {
             "issueRefs": [
               486
@@ -14743,6 +14808,15 @@
           "name": "ICC_CANCEL_BOUND_MS",
           "value": 5000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_dev_lifecycle": 0,
+              "test_dev_lifecycle --init-contract": 0,
+              "test_dev_lifecycle --init-retry-fault": 0,
+              "test_dev_lifecycle --init-concurrent": 4
+            }
+          },
           "reason": "--init-concurrent teardown bound after CancelIoEx on a worker that exceeded its bound (formerly 5000u)",
           "traceability": {
             "issueRefs": [
@@ -15080,6 +15154,14 @@
           "name": "TT15_BASELINE_MS",
           "value": 1000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_ioctl_target_time": 0,
+              "test_ioctl_target_time --case TC-TARGET-015": 1,
+              "test_ioctl_target_time --case TC-TARGET-V2-001": 0
+            }
+          },
           "reason": "TC-TARGET-015 baseline window before the request (formerly 1000u)",
           "traceability": {
             "issueRefs": [
@@ -15091,6 +15173,14 @@
           "name": "TT15_HOST_DEADLINE_MS",
           "value": 8000,
           "unit": "ms",
+          "budget": {
+            "scope": "adapter",
+            "invocations": {
+              "test_ioctl_target_time": 0,
+              "test_ioctl_target_time --case TC-TARGET-015": 1,
+              "test_ioctl_target_time --case TC-TARGET-V2-001": 0
+            }
+          },
           "reason": "TC-TARGET-015 hard host bound of the wait loop (formerly 8000u)",
           "traceability": {
             "issueRefs": [
