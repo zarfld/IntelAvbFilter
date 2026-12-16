@@ -29,6 +29,7 @@
 
 /* Multi-adapter enumeration and capability gating */
 #include "../common/avb_test_common.h"
+#include "test_ioctl_ptp_getset_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result codes */
 #define TEST_PASS 0
@@ -391,7 +392,7 @@ static int Test_MaximumTimestampValue(TestContext *ctx)
  */
 static int Test_RapidConsecutiveReads(TestContext *ctx)
 {
-    const int iterations = 100;
+    const int iterations = AVB_PARAM_PTPGS_RAPID_READS;
     
     for (int i = 0; i < iterations; i++) {
         UINT64 timestamp_ns = 0;
@@ -427,7 +428,7 @@ static int Test_ClockResolutionMeasurement(TestContext *ctx)
     
     /* Busy-wait for timestamp change */
     int iterations = 0;
-    const int max_iterations = 10000;
+    const int max_iterations = AVB_PARAM_PTPGS_RESOLUTION_MAX_READS;
     do {
         if (!GetPTPTimestamp(ctx->adapter, &ts2_ns)) {
             printf("  [FAIL] UT-PTP-GETSET-009: Clock Resolution: Subsequent read failed\n");
@@ -554,16 +555,16 @@ static DWORD WINAPI TimestampReadWorker(LPVOID param)
  */
 static int Test_ConcurrentAccessSerialization(TestContext *ctx)
 {
-    HANDLE threads[4];
-    TimestampThreadContext thread_ctx[4];
+    HANDLE threads[AVB_PARAM_PTPGS_CONCURRENT_THREADS];
+    TimestampThreadContext thread_ctx[AVB_PARAM_PTPGS_CONCURRENT_THREADS];
     volatile LONG success_count = 0;
     volatile LONG fail_count = 0;
     int i;
     
-    /* Create 4 threads, each performing 10 timestamp reads */
-    for (i = 0; i < 4; i++) {
+    /* Create PTPGS_CONCURRENT_THREADS threads, each performing PTPGS_CONCURRENT_READS timestamp reads */
+    for (i = 0; i < AVB_PARAM_PTPGS_CONCURRENT_THREADS; i++) {
         thread_ctx[i].adapter = ctx->adapter;
-        thread_ctx[i].iterations = 10;
+        thread_ctx[i].iterations = AVB_PARAM_PTPGS_CONCURRENT_READS;
         thread_ctx[i].success_count = &success_count;
         thread_ctx[i].fail_count = &fail_count;
         
@@ -588,21 +589,21 @@ static int Test_ConcurrentAccessSerialization(TestContext *ctx)
     }
     
     /* Wait for all threads to complete (max 5 seconds) */
-    WaitForMultipleObjects(4, threads, TRUE, 5000);
+    WaitForMultipleObjects(AVB_PARAM_PTPGS_CONCURRENT_THREADS, threads, TRUE, AVB_PARAM_PTPGS_CONCURRENT_JOIN_MS);
     
     /* Clean up threads */
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < AVB_PARAM_PTPGS_CONCURRENT_THREADS; i++) {
         CloseHandle(threads[i]);
     }
     
     /* Verify all operations succeeded */
-    if (success_count == 40 && fail_count == 0) {
+    if (success_count == AVB_PARAM_PTPGS_CONCURRENT_THREADS * AVB_PARAM_PTPGS_CONCURRENT_READS && fail_count == 0) {
         printf("  [PASS] UT-PTP-GETSET-012: Concurrent Access (%ld succeeded, %ld failed)\n",
                success_count, fail_count);
         return TEST_PASS;
     } else {
-        printf("  [FAIL] UT-PTP-GETSET-012: Concurrent Access: %ld succeeded, %ld failed (expected 40/0)\n",
-               success_count, fail_count);
+        printf("  [FAIL] UT-PTP-GETSET-012: Concurrent Access: %ld succeeded, %ld failed (expected %d/0)\n",
+               success_count, fail_count, AVB_PARAM_PTPGS_CONCURRENT_THREADS * AVB_PARAM_PTPGS_CONCURRENT_READS);
         return TEST_FAIL;
     }
 }

@@ -47,6 +47,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_event_nf_latency_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -337,7 +338,7 @@ static int TC_NF_LAT_002_SubscribeUnsubscribeLatency(HANDLE h, const AdapterInfo
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
 
-#define ROUNDS 10
+#define ROUNDS AVB_PARAM_NFLAT002_ROUNDS
     LONGLONG sub_ns[ROUNDS], unsub_ns[ROUNDS];
 
     for (int i = 0; i < ROUNDS; i++) {
@@ -370,21 +371,21 @@ static int TC_NF_LAT_002_SubscribeUnsubscribeLatency(HANDLE h, const AdapterInfo
 
     LONGLONG sub_max = 0, unsub_max = 0;
     LONGLONG sub_sum = 0, unsub_sum = 0;
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < AVB_PARAM_NFLAT002_ROUNDS; i++) {
         if (sub_ns[i]   > sub_max)   sub_max   = sub_ns[i];
         if (unsub_ns[i] > unsub_max) unsub_max = unsub_ns[i];
         sub_sum   += sub_ns[i];
         unsub_sum += unsub_ns[i];
     }
-    LONGLONG sub_mean   = sub_sum   / 10;
-    LONGLONG unsub_mean = unsub_sum / 10;
+    LONGLONG sub_mean   = sub_sum   / AVB_PARAM_NFLAT002_ROUNDS;
+    LONGLONG unsub_mean = unsub_sum / AVB_PARAM_NFLAT002_ROUNDS;
 
-    printf("    Subscribe   — Mean %lld µs  Max %lld µs  (10 rounds)\n",
+    printf("    Subscribe   — Mean %lld µs  Max %lld µs  (%d rounds)\n",
            (long long)(sub_mean   / 1000),
-           (long long)(sub_max    / 1000));
-    printf("    Unsubscribe — Mean %lld µs  Max %lld µs  (10 rounds)\n",
+           (long long)(sub_max    / 1000), AVB_PARAM_NFLAT002_ROUNDS);
+    printf("    Unsubscribe — Mean %lld µs  Max %lld µs  (%d rounds)\n",
            (long long)(unsub_mean / 1000),
-           (long long)(unsub_max  / 1000));
+           (long long)(unsub_max  / 1000), AVB_PARAM_NFLAT002_ROUNDS);
 
     /*
      * Subscribe allocates a ring buffer; Unsubscribe releases it.
@@ -478,7 +479,7 @@ static int TC_NF_LAT_003_LatencyUnderCpuLoad(HANDLE h, const AdapterInfo *a) {
             /* Partial spawn: kill what we created and skip */
             InterlockedExchange(&ctx.running, 0);
             for (int j = 0; j < i; j++) {
-                WaitForSingleObject(stress_threads[j], 2000);
+                WaitForSingleObject(stress_threads[j], AVB_PARAM_NFLAT003_PARTIAL_JOIN_MS);
                 CloseHandle(stress_threads[j]);
             }
             free(stress_threads);
@@ -499,7 +500,7 @@ static int TC_NF_LAT_003_LatencyUnderCpuLoad(HANDLE h, const AdapterInfo *a) {
     /* Stop stress threads */
     InterlockedExchange(&ctx.running, 0);
     for (int i = 0; i < n_stress; i++) {
-        WaitForSingleObject(stress_threads[i], 3000);
+        WaitForSingleObject(stress_threads[i], AVB_PARAM_NFLAT003_STRESS_JOIN_MS);
         CloseHandle(stress_threads[i]);
     }
     free(stress_threads);
@@ -568,8 +569,8 @@ static int TC_NF_LAT_004_HighFrequencyNoLatencyGrowth(HANDLE h, const AdapterInf
      * in the sequence would show increased latency (queuing growth).
      * Split into 10 windows of 100 and compare first vs. last window P99.
      */
-#define TOTAL_SAMPLES 1000
-#define WINDOW_SIZE   100
+#define TOTAL_SAMPLES AVB_PARAM_NFLAT004_TOTAL_SAMPLES
+#define WINDOW_SIZE   AVB_PARAM_NFLAT004_WINDOW_SAMPLES
 #define NUM_WINDOWS   (TOTAL_SAMPLES / WINDOW_SIZE)
 
     LONGLONG all_samples[TOTAL_SAMPLES];

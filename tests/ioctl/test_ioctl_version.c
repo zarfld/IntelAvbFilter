@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include "../../include/avb_ioctl.h"
+#include "test_ioctl_version_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Expected driver version (from #64 spec)
 #define EXPECTED_MAJOR_VERSION 1
@@ -140,7 +141,7 @@ static BOOL TestMultipleVersionQueries(HANDLE hDevice)
     IOCTL_VERSION firstVersion = {0};
     BOOL firstQueryDone = FALSE;
     
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < AVB_PARAM_VERSION_REPEATED_QUERIES; i++) {
         IOCTL_VERSION version = {0};
         DWORD bytesReturned = 0;
         

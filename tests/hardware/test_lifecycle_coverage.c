@@ -74,6 +74,7 @@
 #include <string.h>
 
 #include "avb_ioctl.h"
+#include "test_lifecycle_coverage_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ── Test result framework ───────────────────────────────────────────────── */
 
@@ -593,7 +594,7 @@ static void RunTC_LCY_006(HANDLE hDev, const char *adapterTag, UINT16 device_id)
     }
 
     /* Allow NDIS FilterPause + FilterDetach to complete (~3 seconds) */
-    Sleep(3000);
+    Sleep(AVB_PARAM_LCY006_DETACH_SETTLE_MS);
 
     /* Re-enable NIC — triggers FilterAttach → FilterRestart */
     cr = CM_Enable_DevNode(devInst, 0);
@@ -609,7 +610,7 @@ static void RunTC_LCY_006(HANDLE hDev, const char *adapterTag, UINT16 device_id)
     }
 
     /* Allow NDIS FilterAttach + FilterRestart to complete (~4 seconds) */
-    Sleep(4000);
+    Sleep(AVB_PARAM_LCY006_ATTACH_SETTLE_MS);
 
     /* The FsContext on hDev may be stale after FilterDetach destroyed the
      * adapter context and FilterAttach created a new one.  Open a fresh

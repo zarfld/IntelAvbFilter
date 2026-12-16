@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../../include/avb_ioctl.h"
+#include "test_hw_state_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* -------------------------------------------------------------------------- */
 /* Test harness macros                                                         */
@@ -45,7 +46,7 @@ static int g_skipped = 0;
 /* -------------------------------------------------------------------------- */
 /* Latency measurement constants                                               */
 /* -------------------------------------------------------------------------- */
-#define LAT_SAMPLE_COUNT       1000
+#define LAT_SAMPLE_COUNT       AVB_PARAM_HWSTATE_LAT_SAMPLES
 #define LAT_P50_THRESHOLD_NS   50000ULL   /* 50 µs */
 #define LAT_P99_THRESHOLD_NS   250000ULL  /* 250 µs — 2x margin over worst observed P99 (129µs) */
 #define LAT_OUTLIER_MAX_NS     15000000ULL /* 15 ms  — one Windows scheduler quantum; real hangs >100ms */
@@ -245,7 +246,7 @@ static void test_pci_latency_all_adapters(HANDLE h)
     printf("=== TEST: TC-PCI-LAT-003: Per-adapter latency sweep ===\n");
 
     int capable_count = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < AVB_PARAM_HWSTATE_MAX_ADAPTERS; i++) {
         AVB_ENUM_REQUEST req;
         ZeroMemory(&req, sizeof(req));
         req.index = (avb_u32)i;

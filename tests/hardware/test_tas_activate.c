@@ -570,6 +570,7 @@
 #include "../ioctl/tas_link_event_eval.h"   /* META-007: OS readings around a link change (#472, unchanged) */
 #include "../ioctl/tas_link_status_eval.h"  /* META-007: the query after a link change, checked offline by TC-MOCK-078 */
 #include "../ioctl/tas_lookup_eval.h"       /* --failure-retrieval: one #352 record lookup (#379), checked offline by TC-MOCK-081 */
+#include "test_tas_activate_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 typedef int NDIS_PARAMETER_TYPE;           /* a kernel type in structures of filteruser.h that this test does not use (as in #364) */
 #include "../../src/filteruser.h"          /* IOCTL_FILTER_RESTART_ONE_INSTANCE, IOCTL_FILTER_ENUERATE_ALL_INSTANCES */
 #include "../../include/avb_init_fault_dbg.h"   /* #505 PAUSE_*: the restart's initialization record of #412, used record-only */
@@ -587,20 +588,17 @@ typedef int NDIS_PARAMETER_TYPE;           /* a kernel type in structures of fil
 #define BASE_LEAD_NS         (1500LL * NS_PER_MS)    /* BaseT is the first cycle boundary at least this far ahead */
 #define SEND_CYCLES_AFTER    3                       /* frames keep going until BaseT plus this many cycles and a half */
 #define SEND_PERIOD_MS       50
-#define SEND_BOUND_MS        66000                   /* the send phase ends here even if the PHC cannot be read; covers the
+#define SEND_BOUND_MS        AVB_PARAM_TASACT_SEND_BOUND_MS                   /* the send phase ends here even if the PHC cannot be read; covers the
                                                         largest admitted lead (LEAD_MAX_NS, C_ASSERT below the lead bounds) */
-#define DRAIN_MS             1500                    /* longer than a closed interval, so held frames leave before the end */
+#define DRAIN_MS             AVB_PARAM_TASACT_DRAIN_MS                    /* longer than a closed interval, so held frames leave before the end */
 #define PAYLOAD_BYTES        256
 #define FRAME_OVERHEAD_BYTES 38u                     /* MTU plus header, FCS, preamble and gap: the frame on the wire */
-#define BASELINE_MS          2000
+#define BASELINE_MS          AVB_PARAM_TASACT_BASELINE_MS
 #define ANCHOR_READS         5
 #define FAULT_WRITE          13u                     /* HOLD's commit write, so everything before it reached the adapter */
 #define UNGATED_DELAY_US     500000LL                /* after the cycle: a gate of this schedule holds most frames longer */
 #define PHC_TOLERANCE_NS     (2 * NS_PER_SEC)
-#define DISABLE_BOUND_MS     120000
-#define ENABLE_BOUND_MS      60000
-#define RETURN_BOUND_MS      60000
-#define SETTLE_MS            5000
+#include "tas_device_cycle.h"   /* DISABLE/ENABLE/RETURN_BOUND_MS, SETTLE_MS, TAS_CYCLE_PAUSE_MS, TAS_CYCLE_RETRY_MS: registry test parameters (#486 AC-16) */
 #define FILETIME_TO_UNIX_US  11644473600000000LL
 #define NET_CLASS_KEY        "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\"
 
@@ -627,7 +625,7 @@ static const AVB_ADAPTER_IDENTITY_REQUEST *g_all;   /* every validated identity:
 static UINT32 g_nall;
 static BOOL g_cleanup_link_was_up = TRUE;            /* cleanup: the link before the test (an adapter down before is not a failure) */
 static OWNED_OP *g_ops;                              /* operations this process issued in workers and has not seen end (key: NET_LUID) */
-#define OPS_SETTLE_MS        30000u                  /* further bounded wait per such operation when the cleanup starts */
+#define OPS_SETTLE_MS        ((unsigned)AVB_PARAM_TASACT_OPS_SETTLE_MS)                  /* further bounded wait per such operation when the cleanup starts */
 static avb_u64 g_op_id;                              /* client_op_id of the next versioned request: non-zero, distinct */
 
 #define LEAD_HEADROOM_NS     (500LL * NS_PER_MS)    /* test scheduling headroom above an established limits.min_margin_ns */
@@ -699,7 +697,7 @@ static void report_abort(void)
 #define M5_MARGIN_NS      (1500LL * NS_PER_MS)    /* PHC before BaseT immediately before the write: measured, never assumed from a duration */
 #define M5_END_NS         450000000u              /* the deviated END_TIME of queue 3 (committed: WINDOW_END_NS, 400 ms) */
 #define M5_REGS           9u
-#define M5_ABORT_MS       3000u                   /* an abort waits this long for the end of an issued write (a console close ends the process after 5 s) */
+#define M5_ABORT_MS       ((unsigned)AVB_PARAM_TASACT_M5_ABORT_MS)                   /* an abort waits this long for the end of an issued write (a console close ends the process after 5 s) */
 
 /* One run of META-005 or -006: its change, what it writes, what the restoration measured, and in which order. Never freed: an abort may hold it */
 typedef struct M5_RUN {
@@ -1032,7 +1030,7 @@ static SOCKET open_tx_socket(IN_ADDR ipv4)
             closesocket(sock);
             return INVALID_SOCKET;
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     return sock;
 }
@@ -1227,7 +1225,7 @@ static HANDLE wait_for_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *want)
             }
             CloseHandle(h);
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     return INVALID_HANDLE_VALUE;
 }
@@ -1497,7 +1495,7 @@ static TAS_ACT_RESTORE_CLASS cleanup_and_verify(HANDLE h, UINT32 index, const AV
         h = INVALID_HANDLE_VALUE;
         e.cycle_completed = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
         if (e.cycle_completed) {
-            Sleep(3000);
+            Sleep(TAS_CYCLE_PAUSE_MS);
             e.cycle_completed = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
         } else {
             printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");
@@ -1536,7 +1534,7 @@ static TAS_ACT_RESTORE_CLASS cleanup_and_verify(HANDLE h, UINT32 index, const AV
                 link_up = TRUE;
                 break;
             }
-            Sleep(1000);
+            Sleep(TAS_CYCLE_RETRY_MS);
         }
         Sleep(SETTLE_MS);
         if (read_stats(fresh, &stats_after)) {   /* the statistics live in the adapter context: lower means a new one */
@@ -1847,7 +1845,7 @@ static HANDLE recover_prestate(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTIT
     CloseHandle(h);   /* an open bound handle must not hold the adapter context across the detach */
     cycled = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
     if (cycled) {
-        Sleep(3000);
+        Sleep(TAS_CYCLE_PAUSE_MS);
         cycled = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
     } else {
         printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");
@@ -1868,7 +1866,7 @@ static HANDLE recover_prestate(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTIT
         if (read_if(id->net_luid, &row) && row.OperStatus == IfOperStatusUp) {
             break;
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     Sleep(SETTLE_MS);
     if (!prove_prestate(h, "after the setup recovery", q, &armed)) {
@@ -3577,7 +3575,7 @@ static void holdctl_restore_trgttim(HANDLE h, const HOLDCTL_STATE *pre)
  * read bracketed by QPC. A failed read, a wrong length or a non-success status is never the anchor's measurement. Neither
  * reply reports a software fallback (stated in the output); each anchor also takes one V2 cross-timestamp that reports the source
  * of its own sample (#505 r3, HOLDCTL_HWREAD). The extra reads change the test's timing. */
-#define HOLDCTL_DIAG_READS   3
+#define HOLDCTL_DIAG_READS   AVB_PARAM_TASACT_HOLDCTL_DIAG_READS
 #define HOLDCTL_DIAG_ANCHORS 16
 
 typedef struct {
@@ -3889,8 +3887,10 @@ static BOOL holdctl_step(avb_u64 luid, INT64 ns, HOLDCTL_PHC_JOB *job)
     return job->opened && job->st == 0;
 }
 
-#define HOLDCTL_WORKER_MS   10000u   /* the held reseed: the driver holds at most 2000 ms */
-#define HOLDCTL_SETTLE_MS   30000u   /* further bounded wait for a reseed that has not completed by then */
+#define HOLDCTL_WORKER_MS   ((unsigned)AVB_PARAM_TASACT_HOLDCTL_WORKER_MS)   /* the held reseed: the driver holds at most 2000 ms */
+#define HOLDCTL_SETTLE_MS   ((unsigned)AVB_PARAM_TASACT_HOLDCTL_SETTLE_MS)   /* further bounded wait for a reseed that has not completed by then */
+#define HOLDCTL_ARM_TIMEOUT_MS ((unsigned)AVB_PARAM_TASACT_HOLDCTL_ARM_TIMEOUT_MS)   /* a hold-control case's own ARM: its arm_timeout_ms, longer than the case's steps */
+#define HOLDCTL_HOLDING_MS  ((unsigned)AVB_PARAM_TASACT_HOLDCTL_HOLDING_MS)   /* bound for observing HOLDING after a case's held reseed was started */
 
 /* TRUE while a PHC_OFFSET_ADJUST this test sent has not been observed to complete. A completion established here is collected: its
  * real result is printed and a completed step is added to *net_ns, so the cleanup compensates it */
@@ -3916,9 +3916,9 @@ static BOOL holdctl_outstanding(OWNED_WORKER *w, DWORD wait_ms, INT64 *net_ns)
 
 /* ---- --metadata-events, TC-TASACT-META-002 and -003: ACTIVATE commits while a PHC reseed is held (#357 F1, #505 control) ---- */
 #ifndef NDEBUG
-#define META_RACE_ARM_MS      5000u
-#define META_RACE_HOLDING_MS  3000u    /* bound for observing HOLDING after the reseed was started */
-#define META_RACE_WORKER_MS   10000u   /* each operation: the driver holds at most 2000 ms */
+#define META_RACE_ARM_MS      ((unsigned)AVB_PARAM_TASACT_META_RACE_ARM_MS)
+#define META_RACE_HOLDING_MS  ((unsigned)AVB_PARAM_TASACT_META_RACE_HOLDING_MS)    /* bound for observing HOLDING after the reseed was started */
+#define META_RACE_WORKER_MS   ((unsigned)AVB_PARAM_TASACT_META_RACE_WORKER_MS)   /* each operation: the driver holds at most 2000 ms */
 
 typedef struct {
     HANDLE h;
@@ -4128,10 +4128,10 @@ static void run_meta_race(HANDLE h, HANDLE ha, UINT32 index, const AVB_ADAPTER_I
 /* ---- --metadata-events, TC-TASACT-META-004: a FilterRestart with a retained schedule (#357, #352 R1 L10; trigger and lookup of #364) ---- */
 #define META_RESTART_LIST_BYTES  16384
 #define META_RESTART_NAME_CHARS  160
-#define META_RESTART_QUIET_MS    10000u   /* looking for a moment in the open window with no outstanding send; then it is sent anyway */
-#define META_RESTART_BOUND_MS    60000u   /* Pause and Restart entered; then hw_read READ again: a stop condition, no criterion */
-#define META_RESTART_IOCTL_MS    5000u    /* the trigger only schedules, so it returns at once (#364) */
-#define META_STALE_ARM_MS        5000u
+#define META_RESTART_QUIET_MS    ((unsigned)AVB_PARAM_TASACT_META_RESTART_QUIET_MS)   /* looking for a moment in the open window with no outstanding send; then it is sent anyway */
+#define META_RESTART_BOUND_MS    ((unsigned)AVB_PARAM_TASACT_META_RESTART_BOUND_MS)   /* Pause and Restart entered; then hw_read READ again: a stop condition, no criterion */
+#define META_RESTART_IOCTL_MS    ((unsigned)AVB_PARAM_TASACT_META_RESTART_IOCTL_MS)    /* the trigger only schedules, so it returns at once (#364) */
+#define META_STALE_ARM_MS        ((unsigned)AVB_PARAM_TASACT_META_STALE_ARM_MS)
 
 typedef struct {
     avb_u64 luid;
@@ -4610,7 +4610,7 @@ static void holdctl_access(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id)
         CloseHandle(hw);
         return;
     }
-    sta = holdctl(hr, AVB_DEBUG_PHC_HOLD_ARM, 400u, 5000u, &x, &ia);
+    sta = holdctl(hr, AVB_DEBUG_PHC_HOLD_ARM, 400u, HOLDCTL_ARM_TIMEOUT_MS, &x, &ia);
     printf("    [EVIDENCE] ARM on the read-only handle: ntstatus=0x%08lX information=%lu\n", (unsigned long)sta, (unsigned long)ia);
     stq = holdctl(hr, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &y, &iq);
     printf("    [EVIDENCE] QUERY on the read-only handle: ntstatus=0x%08lX information=%lu\n", (unsigned long)stq, (unsigned long)iq);
@@ -4651,7 +4651,7 @@ static void holdctl_cycle(DEVINST inst, const AVB_ADAPTER_IDENTITY_REQUEST *id, 
            "time, evidence only)\n", c->w0.wHour, c->w0.wMinute, c->w0.wSecond, c->w0.wMilliseconds, c->w1.wHour, c->w1.wMinute, c->w1.wSecond,
            c->w1.wMilliseconds);
     if (c->disabled) {
-        Sleep(3000);
+        Sleep(TAS_CYCLE_PAUSE_MS);
         c->enabled = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
     } else {
         printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");
@@ -4691,7 +4691,7 @@ static void holdctl_teardown_final(const char *line, UINT32 index, const AVB_ADA
             link = TRUE;
             break;
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     printf("    [EVIDENCE] %s: link %s after %lu ms (printed, not judged)\n", line, link ? "up" : "NOT up", (unsigned long)(GetTickCount() - start));
     holdctl_hwread(c->h, &v0);
@@ -4987,7 +4987,7 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     ZeroMemory(&r, sizeof(r));
     ZeroMemory(&res, sizeof(res));
     c.h = INVALID_HANDLE_VALUE;
-    if (!holdctl_teardown_setup("TEARDOWN_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, 5000u, &inst, &h, &a, &qa0)) {
+    if (!holdctl_teardown_setup("TEARDOWN_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &inst, &h, &a, &qa0)) {
         holdctl_lines(rest, 5, "INCONCLUSIVE", index, id, "the case's own arm is not established (see TEARDOWN_HOLDING_OBSERVED): not exercised (never PASS)");
         holdctl_teardown_final("TEARDOWN_HOLDING_CLEANUP", index, id, &c, FALSE);
         return;
@@ -4997,7 +4997,7 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
     start.offset_ns = 1000;
     started = owned_worker_start(&w, holdctl_phc_worker, &start, sizeof(start));
     t0 = GetTickCount();
-    while (started && GetTickCount() - t0 < 3000u) {
+    while (started && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
         qq0 = holdctl_qpc();
         st = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
         qq1 = holdctl_qpc();
@@ -5072,7 +5072,7 @@ static void holdctl_teardown_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_RE
  * its record shows the end of the restart's hardware initialization - not FilterRestart's return. A reduced copy of the client of
  * tests/ioctl/test_ioctl_dev_lifecycle.c (irf_*): the test never writes or deletes a fault value; arm and disarm go through
  * IOCTL_AVB_DBG_INITFAULT_CONTROL, the rest is read */
-#define HOLDCTL_IRF_LIFETIME_S  300u                                   /* the arm's driver-enforced expiry, above the cases' bounds */
+#define HOLDCTL_IRF_LIFETIME_S  ((unsigned)AVB_PARAM_TASACT_HOLDCTL_IRF_LIFETIME_S)                                   /* the arm's driver-enforced expiry, above the cases' bounds */
 #define HOLDCTL_IRF_DRAIN_MS    (2u * AVB_INITFAULT_MAX_HOLD_MS + 5000u)   /* an attempt in flight, the bound of the #412 client */
 
 static HKEY holdctl_irf_key(void)
@@ -5644,7 +5644,7 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     ZeroMemory(&qf, sizeof(qf));
     ZeroMemory(&res, sizeof(res));
     ZeroMemory(&le, sizeof(le));
-    if (!holdctl_teardown_setup("PAUSE_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, 5000u, &inst, &h, &a, &qa0)) {
+    if (!holdctl_teardown_setup("PAUSE_HOLDING_OBSERVED", index, id, AVB_DEBUG_PHC_HOLD_MAX_HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &inst, &h, &a, &qa0)) {
         holdctl_lines(rest, 5, "INCONCLUSIVE", index, id, "the case's own arm is not established (see PAUSE_HOLDING_OBSERVED): not exercised (never PASS)");
         verdict("INCONCLUSIVE", "PAUSE_HOLDING_CLEANUP", index, id->device_id, "no arm, request or trigger of this case: nothing of it to verify (never "
                 "PASS)");
@@ -5676,7 +5676,7 @@ static void holdctl_pause_holding(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUE
     start.offset_ns = HOLDCTL_PAUSE_STEP_NS;
     started = owned_worker_start(&held, holdctl_phc_worker, &start, sizeof(start));
     t0 = GetTickCount();
-    while (started && GetTickCount() - t0 < 3000u) {
+    while (started && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
         st1 = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &q1, &i1);
         if (st1 == 0 && i1 == sizeof(q1) && q1.state == AVB_DEBUG_PHC_HOLD_HOLDING) {
             seen = q1.context_epoch == a.context_epoch && q1.arm_id == a.arm_id && q1.hold_begin_seq != 0 && q1.hold_end_seq == 0;
@@ -6453,7 +6453,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
         stafter = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &after, &info);
         holdctl_print("QUERY after the unheld request", stafter, info, &after);
     } else {
-        sta = holdctl(h, AVB_DEBUG_PHC_HOLD_ARM, HOLDCTL_CMP_HOLD_MS, 5000u, &a, &info);
+        sta = holdctl(h, AVB_DEBUG_PHC_HOLD_ARM, HOLDCTL_CMP_HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &a, &info);
         holdctl_print("the case's own ARM", sta, info, &a);
         armed_own = sta == 0 && info == sizeof(a) && a.state == AVB_DEBUG_PHC_HOLD_ARMED && a.arm_id != 0 && a.arm_id != q.arm_id &&
                     a.context_epoch == q.context_epoch && a.net_luid == id->net_luid;
@@ -6461,7 +6461,7 @@ static BOOL holdctl_compare(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id
             m0 = holdctl_m_take(&m, &d, "M0 before the request");
             sent = owned_worker_start(&w, holdctl_phc_worker, &start, sizeof(start));
             t0 = GetTickCount();
-            while (sent && GetTickCount() - t0 < 3000u) {
+            while (sent && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
                 st = holdctl(h, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
                 if (st == 0 && r.state == AVB_DEBUG_PHC_HOLD_HOLDING) {
                     seen = TRUE;
@@ -6859,7 +6859,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
 
     /* UNBOUND: an unbound handle is refused STATUS_INVALID_DEVICE_STATE with no control-state change */
     hu = open_device(GENERIC_READ | GENERIC_WRITE);
-    st = (hu != INVALID_HANDLE_VALUE) ? holdctl(hu, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &r, &info) : (LONG)AVB_NTSTATUS_UNAVAILABLE;
+    st = (hu != INVALID_HANDLE_VALUE) ? holdctl(hu, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &r, &info) : (LONG)AVB_NTSTATUS_UNAVAILABLE;
     holdctl_print("ARM on an unbound handle", st, info, &r);
     if (hu != INVALID_HANDLE_VALUE) {
         CloseHandle(hu);
@@ -6922,8 +6922,12 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
     }
 
     /* ARM: accepted once with identity and a fresh arm id; a second ARM while ARMED is STATUS_DEVICE_BUSY and changes nothing */
-    st = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &armed, &info);
-    holdctl_print("ARM 400 ms / 5000 ms", st, info, &armed);
+    st = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &armed, &info);
+    {
+        char lbl[64];
+        sprintf_s(lbl, sizeof(lbl), "ARM %u ms / %u ms", (unsigned)HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS);
+        holdctl_print(lbl, st, info, &armed);
+    }
     if (st != 0 || info != sizeof(armed) || armed.state != AVB_DEBUG_PHC_HOLD_ARMED || armed.arm_id == 0 || armed.arm_id == base.arm_id ||
         armed.net_luid != id->net_luid || armed.armed_seq == 0 || armed.hold_ms != HOLD_MS) {
         sprintf_s(why, sizeof(why), "ARM completed 0x%08lX (%lu bytes) state %u arm %llu (before %llu) luid 0x%016llX armed_seq %llu: required "
@@ -6931,7 +6935,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
                   armed.arm_id, base.arm_id, armed.net_luid, armed.armed_seq);
         verdict("FAIL", "ARM", index, id->device_id, why);
     } else {
-        LONG st2 = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &r, &info);
+        LONG st2 = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &r, &info);
         AVB_DEBUG_PHC_HOLD_REQUEST q;
         LONG stq;
         holdctl_print("second ARM while ARMED", st2, info, &r);
@@ -6964,7 +6968,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         holdctl_diag_anchor(&diag, hc, id, "before HOLD step");
         t0 = GetTickCount();
         started = owned_worker_start(&held, holdctl_phc_worker, &start, sizeof(start));
-        while (started && GetTickCount() - t0 < 3000u) {
+        while (started && GetTickCount() - t0 < HOLDCTL_HOLDING_MS) {
             st = holdctl(hc, AVB_DEBUG_PHC_HOLD_QUERY, 0, 0, &r, &info);
             polls++;
             if (st == 0 && r.state == AVB_DEBUG_PHC_HOLD_HOLDING) {
@@ -7042,7 +7046,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         verdict("INCONCLUSIVE", "DISARM", index, id->device_id, outstanding_why);
     } else {
         AVB_DEBUG_PHC_HOLD_REQUEST a, d, q;
-        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &a, &info);
+        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &a, &info);
         LONG std = holdctl(hc, AVB_DEBUG_PHC_HOLD_DISARM, 0, 0, &d, &info);
         BOOL ok;
         LONG std2, stq;
@@ -7107,7 +7111,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
         QUERY_READ qr;
         long long phc = 0;
         HANDLE ha = open_bound(GENERIC_READ | GENERIC_WRITE, id->net_luid);
-        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, 5000u, &a, &info);
+        LONG sta = holdctl(hc, AVB_DEBUG_PHC_HOLD_ARM, HOLD_MS, HOLDCTL_ARM_TIMEOUT_MS, &a, &info);
         LONG stact = (LONG)AVB_NTSTATUS_UNAVAILABLE, stq;
         DWORD ainfo = 0;
 
@@ -7289,7 +7293,7 @@ static void run_holdctl_adapter(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST
 
 /* ---- --metadata-events, TC-TASACT-META-005 (#369): see the exception at m5_restore ---- */
 #ifndef NDEBUG
-#define M6_WORKER_MS      10000u                  /* META-006: the end of the thread that calls the abort path */
+#define M6_WORKER_MS      ((unsigned)AVB_PARAM_TASACT_M6_WORKER_MS)                  /* META-006: the end of the thread that calls the abort path */
 
 static QUERY_READ g_m5_qr, g_m5_qj;   /* under the deviation: the oracle's reference, the judged query */
 
@@ -7457,10 +7461,10 @@ static void m6_judge(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST 
 #define M7_MARGIN_NS      (35LL * NS_PER_SEC)     /* PHC before BaseT immediately before the MDIO write, measured */
 #define M7_PERIOD_MS      20
 #define M7_BASELINE_MS    500
-#define M7_DOWN_BOUND_MS  15000                   /* from the write: the OS must report the link down */
-#define M7_UP_BOUND_MS    60000                   /* from the link-down: the OS must report it up */
-#define M7_STABLE_MS      3000                    /* unchanged OS state after the link is back */
-#define M7_PAST_BOUND_MS  70000                   /* wait for the PHC one cycle past BaseT */
+#define M7_DOWN_BOUND_MS  AVB_PARAM_TASACT_M7_DOWN_BOUND_MS                   /* from the write: the OS must report the link down */
+#define M7_UP_BOUND_MS    AVB_PARAM_TASACT_M7_UP_BOUND_MS                   /* from the link-down: the OS must report it up */
+#define M7_STABLE_MS      AVB_PARAM_TASACT_M7_STABLE_MS                    /* unchanged OS state after the link is back */
+#define M7_PAST_BOUND_MS  AVB_PARAM_TASACT_M7_PAST_BOUND_MS                   /* wait for the PHC one cycle past BaseT */
 #define M7_MAX_SAMPLES    6000
 C_ASSERT(EV_IF_CONNECTED == MediaConnectStateConnected && EV_IF_DISCONNECTED == MediaConnectStateDisconnected);
 

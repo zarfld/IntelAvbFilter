@@ -15,6 +15,7 @@
 
 #include <icmpapi.h>
 #include "../ioctl/tas_wire_match.h"
+#include "tas_wire_observer_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 #define WIRE_NPCAP_DLL        "C:\\Windows\\System32\\Npcap\\wpcap.dll"
 #define WIRE_NPCAP_PREFIX     "\\Device\\NPF_"
@@ -22,9 +23,9 @@
 #define WIRE_MAX_FRAMES       8192u
 #define WIRE_CAPTURE_BYTES    128
 #define WIRE_READ_TIMEOUT_MS  100
-#define WIRE_STOP_WAIT_MS     2000
+#define WIRE_STOP_WAIT_MS     AVB_PARAM_WIRE_STOP_WAIT_MS
 #define WIRE_ERRBUF_BYTES     256
-#define ICMP_PERIOD_MS        1000
+#define ICMP_PERIOD_MS        AVB_PARAM_WIRE_ICMP_PERIOD_MS
 #define ICMP_TIMEOUT_MS       800
 #define ICMP_REPLY_BYTES      256
 

@@ -28,6 +28,7 @@
 
 /* Multi-adapter enumeration and capability gating */
 #include "../common/avb_test_common.h"
+#include "test_ioctl_rx_timestamp_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /*
  * NOTE: SSOT defines different IOCTLs than expected:
@@ -311,7 +312,7 @@ static void Test_RapidQueueToggle(void) {
     bool success = true;
     
     // Rapidly toggle queue 0
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < AVB_PARAM_RXTS_RAPID_TOGGLES; i++) {
         if (!SetQueueTimestampEnable(0, i % 2, "rapid toggle")) {
             success = false;
             break;

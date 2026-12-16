@@ -29,6 +29,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_event_latency_4ch_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -227,8 +228,8 @@ static int TC_LAT4_002_ObserverOrdering(HANDLE h, const AdapterInfo *a) {
         return TEST_SKIP;
     }
 
-    printf("    %d channels open; collecting 5 s of live events...\n", opened);
-    Sleep(5000);
+    printf("    %d channels open; collecting %d ms of live events...\n", opened, AVB_PARAM_LAT4_002_COLLECT_MS);
+    Sleep(AVB_PARAM_LAT4_002_COLLECT_MS);
 
     /*
      * Check that events distributed across observers are consistent:
@@ -323,8 +324,8 @@ static int TC_LAT4_005_NoPriorityInversion(HANDLE h, const AdapterInfo *a) {
         return TEST_SKIP;
     }
 
-    printf("    %d channels open in subscription order; collecting 5 s...\n", opened);
-    Sleep(5000);
+    printf("    %d channels open in subscription order; collecting %d ms...\n", opened, AVB_PARAM_LAT4_005_COLLECT_MS);
+    Sleep(AVB_PARAM_LAT4_005_COLLECT_MS);
 
     /* Sample ring fill via shm_token */
     UINT64 fill[NUM_CHANNELS] = {0};

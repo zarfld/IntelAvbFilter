@@ -288,6 +288,7 @@
 #include "../ioctl/tas_query_tx_eval.h"   /* send-window accounting and TX verdict, checked offline by TC-MOCK-057 */
 #include "../ioctl/tas_link_event_eval.h"   /* --link-speed EVENT: judgement of the samples, checked offline by TC-MOCK-076 */
 #include "../../intel-ethernet-regs/gen/i226_regs.h"   /* --invalid: the QBVCYCLET.QBV_CYCLE_TIME field width (SSOT) */
+#include "test_tas_query_clean_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 #define CASE_ID            g_case                   /* TC-TASAPI-001 (#366), -016 (--hw-verified, #381), -002 (--tiers-unbound, #367), -003 (--invalid, #368), -012 (--restore, #377), -021 (--link-speed, #472) */
 #define DEVICE_NAME        "\\\\.\\IntelAvbFilter"
@@ -300,27 +301,24 @@
 #define BASE_LEAD_NS       (1500LL * NS_PER_MS)   /* BaseT is the first cycle boundary at least this far ahead */
 #define FRAME_OVERHEAD_BYTES 38u                   /* MTU plus header, FCS, preamble and gap: the frame on the wire */
 #define PAST_BASE_CYCLES   2                       /* the query bracket must start this many cycles past BaseT */
-#define PAST_BASE_BOUND_MS 15000                   /* bound on waiting for that, from the activation */
+#define PAST_BASE_BOUND_MS AVB_PARAM_TASQC_PAST_BASE_BOUND_MS                   /* bound on waiting for that, from the activation */
 #define PAST_BASE_POLL_MS  200
 #define DRIVER_IMAGE       "intelavbfilter.sys"
 #define NS_PER_SEC         1000000000LL
 #define SEND_PERIOD_MS     50
-#define WINDOW_MS          2000
-#define DRAIN_MS           1500
+#define WINDOW_MS          AVB_PARAM_TASQC_WINDOW_MS
+#define DRAIN_MS           AVB_PARAM_TASQC_DRAIN_MS
 #define QUERY_EVERY_FRAMES 4                    /* one interleaved query per 200 ms of traffic */
 #define PAYLOAD_BYTES      256
-#define BIND_BOUND_MS      60000
+#define BIND_BOUND_MS      AVB_PARAM_TASQC_BIND_BOUND_MS
 #define PHC_TOLERANCE_NS   (2 * NS_PER_SEC)
-#define DISABLE_BOUND_MS   120000
-#define ENABLE_BOUND_MS    60000
-#define RETURN_BOUND_MS    60000
-#define SETTLE_MS          5000
+#include "tas_device_cycle.h"   /* DISABLE/ENABLE/RETURN_BOUND_MS, SETTLE_MS, TAS_CYCLE_PAUSE_MS, TAS_CYCLE_RETRY_MS: registry test parameters (#486 AC-16) */
 #define DRIVER_LIST_TRIES  3
 /* --link-speed (#472): the test's own choices, documented bounds, never tolerances on the compared values */
 #define LINK_BRACKET_TRIES        5        /* a bracket whose OS readings differ is retried at most this often */
 #define LINK_BRACKET_RETRY_MS     500
-#define LINK_BOUND_MS             60000    /* after the cycle: wait for the OS to report a pre-test connected link again */
-#define LINK_STEADY_INTERVAL_MS   10000    /* between the two STEADY observations */
+#define LINK_BOUND_MS             AVB_PARAM_TASQC_LINK_BOUND_MS    /* after the cycle: wait for the OS to report a pre-test connected link again */
+#define LINK_STEADY_INTERVAL_MS   AVB_PARAM_TASQC_LINK_STEADY_INTERVAL_MS    /* between the two STEADY observations */
 #define BITS_PER_MBIT             1000000ULL
 #define LINK_RF_TQAVCTRL          0x00000001u  /* regs.read_failed bit 0 = TQAVCTRL invalid (avb_ioctl.h AVB_TAS_REGS, #365 12.2/12.3) */
 /* FINAL verdict summaries (PR #477 r4619159432): fixed text plus counts; the items themselves are separate lines */
@@ -659,7 +657,7 @@ static SOCKET open_tx_socket(IN_ADDR ipv4)
             closesocket(sock);
             return INVALID_SOCKET;
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     return sock;
 }
@@ -870,7 +868,7 @@ static HANDLE wait_for_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *want)
             }
             CloseHandle(h);
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     return INVALID_HANDLE_VALUE;
 }
@@ -939,7 +937,7 @@ static void cleanup_and_verify(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTIT
     InterlockedExchange(&g_pending_adapter, (LONG)index);
     e.cycle_completed = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
     if (e.cycle_completed) {
-        Sleep(3000);
+        Sleep(TAS_CYCLE_PAUSE_MS);
         e.cycle_completed = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
     } else {
         printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");
@@ -959,7 +957,7 @@ static void cleanup_and_verify(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTIT
                 link_up = TRUE;
                 break;
             }
-            Sleep(1000);
+            Sleep(TAS_CYCLE_RETRY_MS);
         }
         Sleep(SETTLE_MS);
         read_state(fresh, &s);
@@ -1659,7 +1657,7 @@ static BOOL inv_recover_other(const AVB_ADAPTER_IDENTITY_REQUEST *o)
     InterlockedExchange(&g_pending_adapter, (LONG)o->index);
     ok = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
     if (ok) {
-        Sleep(3000);
+        Sleep(TAS_CYCLE_PAUSE_MS);
         ok = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
     }
     h = ok ? wait_for_adapter(o) : INVALID_HANDLE_VALUE;
@@ -2216,7 +2214,7 @@ static HANDLE inv_legacy_phase(HANDLE h, HANDLE *hw, UINT32 index, const AVB_ADA
         InterlockedExchange(&g_pending_adapter, (LONG)index);
         cycled = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
         if (cycled) {
-            Sleep(3000);
+            Sleep(TAS_CYCLE_PAUSE_MS);
             cycled = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
         }
         h = cycled ? wait_for_adapter(id) : INVALID_HANDLE_VALUE;
@@ -3187,10 +3185,10 @@ static void link_final_query(const QUERY_READ *r, avb_u64 luid, FINAL_FINDINGS *
 /* The test's own bounds; none of them is a tolerance on a compared value */
 #define EV_PERIOD_MS           20
 #define EV_BASELINE_MS         500      /* samples before the write */
-#define EV_DOWN_BOUND_MS       15000    /* from the write: the OS must report the link down */
+#define EV_DOWN_BOUND_MS       AVB_PARAM_TASQC_EV_DOWN_BOUND_MS    /* from the write: the OS must report the link down */
 #define EV_UP_BOUND_MS         LINK_BOUND_MS
-#define EV_STABLE_MS           10000    /* unchanged OS state after the link is back */
-#define EV_TOTAL_BOUND_MS      100000   /* whole observation: a link that keeps changing ends it */
+#define EV_STABLE_MS           AVB_PARAM_TASQC_EV_STABLE_MS    /* unchanged OS state after the link is back */
+#define EV_TOTAL_BOUND_MS      AVB_PARAM_TASQC_EV_TOTAL_BOUND_MS   /* whole observation: a link that keeps changing ends it */
 #define EV_MAX_SAMPLES         6000
 
 C_ASSERT(EV_IF_CONNECTED == MediaConnectStateConnected && EV_IF_DISCONNECTED == MediaConnectStateDisconnected);
@@ -3480,7 +3478,7 @@ static HANDLE ev_recover(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id, D
     InterlockedExchange(&g_pending_adapter, (LONG)index);
     ok = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
     if (ok) {
-        Sleep(3000);
+        Sleep(TAS_CYCLE_PAUSE_MS);
         ok = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
     } else {
         printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");
@@ -3799,7 +3797,7 @@ static void run_link_speed(UINT32 index, const AVB_ADAPTER_IDENTITY_REQUEST *id,
     InterlockedExchange(&g_pending_adapter, (LONG)index);
     cycled = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
     if (cycled) {
-        Sleep(3000);
+        Sleep(TAS_CYCLE_PAUSE_MS);
         cycled = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
     } else {
         printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");

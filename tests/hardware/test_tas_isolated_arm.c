@@ -47,6 +47,7 @@
 #include "../../intel-ethernet-regs/gen/i226_regs.h"
 #include "../ioctl/tas_restoration_eval.h"
 #include "tas_wire_observer.h"
+#include "test_tas_isolated_arm_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 #define DEVICE_NAME          "\\\\.\\IntelAvbFilter"
 #define TX_QUEUES            4
@@ -58,14 +59,11 @@
 #define TX_DESCRIPTOR_BYTES  16
 #define WIRE_BASELINE_MIN_PERCENT 90
 #define TX_DISCARD_PORT      9
-#define TX_DRAIN_MS          5000
+#define TX_DRAIN_MS          AVB_PARAM_ISOARM_TX_DRAIN_MS
 #define GAUGE_SLACK          2u
 #define NS_PER_SEC           1000000000LL
 #define PHC_TOLERANCE_NS     (2 * NS_PER_SEC)
-#define DISABLE_BOUND_MS     120000
-#define ENABLE_BOUND_MS      60000
-#define RETURN_BOUND_MS      60000
-#define SETTLE_MS            5000
+#include "tas_device_cycle.h"   /* DISABLE/ENABLE/RETURN_BOUND_MS, SETTLE_MS, TAS_CYCLE_PAUSE_MS, TAS_CYCLE_RETRY_MS: registry test parameters (#486 AC-16) */
 #define ALL_ONES             0xFFFFFFFFu
 #define NET_CLASS_KEY        "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\"
 
@@ -521,7 +519,7 @@ static HANDLE wait_for_adapter(const AVB_ADAPTER_IDENTITY_REQUEST *want)
             }
             CloseHandle(h);
         }
-        Sleep(1000);
+        Sleep(TAS_CYCLE_RETRY_MS);
     }
     return INVALID_HANDLE_VALUE;
 }
@@ -547,7 +545,7 @@ static void restore_and_verify(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTIT
         h = INVALID_HANDLE_VALUE;
         e.cycle_completed = cm_bounded(inst, FALSE, DISABLE_BOUND_MS);
         if (e.cycle_completed) {
-            Sleep(3000);
+            Sleep(TAS_CYCLE_PAUSE_MS);
             e.cycle_completed = cm_bounded(inst, TRUE, ENABLE_BOUND_MS);
         } else {
             printf("    enable not attempted: the disable did not complete and may still be pending in Windows\n");
@@ -569,7 +567,7 @@ static void restore_and_verify(HANDLE h, UINT32 index, const AVB_ADAPTER_IDENTIT
                 e.link_up = TRUE;
                 break;
             }
-            Sleep(1000);
+            Sleep(TAS_CYCLE_RETRY_MS);
         }
         Sleep(SETTLE_MS);
 

@@ -53,6 +53,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_multi_adapter_phc_sync_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ───────────────────────────────────── */
 #define DEVICE_NAME         "\\\\.\\IntelAvbFilter"
@@ -312,7 +313,7 @@ static int TC_MADAPT_003_ParallelReadsMonotonic(WORD vid0, WORD did0,
     }
 
     HANDLE threads[2] = {t0, t1};
-    WaitForMultipleObjects(2, threads, TRUE, 30000);  /* 30 s timeout */
+    WaitForMultipleObjects(2, threads, TRUE, AVB_PARAM_MADAPT003_JOIN_MS);
 
     CloseHandle(t0); CloseHandle(t1);
     CloseHandle(h0); CloseHandle(h1);

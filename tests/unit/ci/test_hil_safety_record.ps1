@@ -254,6 +254,36 @@ else {
     $badLock = Join-Path $Tmp 'bad.lock'; '{ garbage' | Set-Content -LiteralPath $badLock
     $bad = Resolve-AvbHilLockContext -Path $badLock -ProcessId $PID -Ancestors @() -GitHub $null
     tc_check 'TEST-SAFETYREC-015-unverifiable-lock-is-not-owned' (-not $bad.Owned -and $bad.Why -match 'unreadable|cannot be verified') ("owned={0} why={1}" -f $bad.Owned, $bad.Why)
+
+    # 022 (#486 Increment 4, Q 2026-12-15): a nested runner inherits lock ownership through the REAL process tree.  A registered
+    # script started by an owning run (here: this test process, which holds $lockPath) starts a runner of its own
+    # (Test-ISSUE328-TAS-CaseSelection.ps1 -> Run-Tests-Elevated.ps1 -> Run-Tests.ps1); that grandchild resolves the lock with
+    # the production ancestry (Get-AvbProcessAncestors, no injected list) and owns it as an 'ancestor'.  A lock whose PID is a
+    # live process outside the grandchild's ancestry stays foreign.  Two plain powershell.exe levels; the elevation hop of
+    # Run-Tests-Elevated (Start-Process -Verb RunAs) is not reproduced here and is verified on the HIL machine only.
+    $probe = Join-Path $Tmp 'nested_probe.ps1'
+    $nestOut = Join-Path $Tmp 'nested_owner.json'; $nestAlienOut = Join-Path $Tmp 'nested_alien.json'
+    $alienProc = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60') -PassThru -WindowStyle Hidden
+    $alienLock = Join-Path $Tmp 'alien.lock'
+    ([ordered]@{ kind = 'local'; label = 'outside the tree'; host = $env:COMPUTERNAME; pid = $alienProc.Id; acquiredUtc = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json) | Set-Content -LiteralPath $alienLock
+    @(
+        'param([string]$Lib, [string]$Lock, [string]$Out)'
+        '. $Lib'
+        '$r = Resolve-AvbHilLockContext -Path $Lock -GitHub $null'
+        '[ordered]@{ owned = [bool]$r.Owned; how = [string]$r.How; why = [string]$r.Why; pid = $PID; ancestors = [int[]](Get-AvbProcessAncestors) } | ConvertTo-Json | Set-Content -LiteralPath $Out'
+    ) | Set-Content -LiteralPath $probe
+    $lib = Join-Path $RepoRoot 'tools\lib\HilLock.ps1'
+    foreach ($pair in @(@($lockPath, $nestOut), @($alienLock, $nestAlienOut))) {
+        $inner = "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$probe' -Lib '$lib' -Lock '$($pair[0])' -Out '$($pair[1])'; exit `$LASTEXITCODE"
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $inner | Out-Null
+    }
+    Stop-Process -Id $alienProc.Id -Force -ErrorAction SilentlyContinue
+    $nest = if (Test-Path -LiteralPath $nestOut) { Get-Content -LiteralPath $nestOut -Raw | ConvertFrom-Json } else { $null }
+    $nestA = if (Test-Path -LiteralPath $nestAlienOut) { Get-Content -LiteralPath $nestAlienOut -Raw | ConvertFrom-Json } else { $null }
+    $depth = if ($nest) { [array]::IndexOf(@($nest.ancestors | ForEach-Object { [int]$_ }), [int]$PID) } else { -1 }
+    tc_check 'TEST-SAFETYREC-022-nested-runner-owns-the-lock-through-the-real-process-tree-a-foreign-pid-does-not' `
+        ($null -ne $nest -and $nest.owned -and $nest.how -eq 'ancestor' -and $depth -ge 1 -and $null -ne $nestA -and -not $nestA.owned -and $nestA.why -match 'not this process or one of its ancestors') `
+        ("grandchild={0} owned={1}/{2} owner(this test, pid {3}) at ancestor index {4} [{5}]; foreign pid {6}: owned={7} why={8}" -f $(if ($nest) { $nest.pid }), $(if ($nest) { $nest.owned }), $(if ($nest) { $nest.how }), $PID, $depth, $(if ($nest) { @($nest.ancestors) -join ',' }), $alienProc.Id, $(if ($nestA) { $nestA.owned }), $(if ($nestA) { $nestA.why }))
 }
 
 $null = Exit-AvbHilLock -Owner $lock.Owner -Path $lockPath

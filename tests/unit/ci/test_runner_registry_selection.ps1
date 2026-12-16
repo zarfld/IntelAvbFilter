@@ -13,7 +13,8 @@
 # before the first test starts, with a diagnostic.  Cases 008-016 select registered invocations with a safety class
 # through free, explicit (-Tests) and derived selections in the runner's sandbox mode (AVB_TEST_SANDBOX=1: adapter state
 # from a JSON file, harmless fake scripts outside the checkout); they prove the runner's dispatch decisions, and nothing
-# here is hardware evidence.
+# here is hardware evidence.  Cases 018-019 prove that the runner's per-test policy (safety class, fixed and per-adapter
+# timeouts) is the registry's executionPolicy through the shared reader and no table of its own (#486; #132).
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -34,7 +35,7 @@ $Tree = Join-Path $Tmp 'checkout'
 try {
     foreach ($d in 'tools\test', 'tools\lib', 'tests\probe', 'src', 'include') { New-Item -ItemType Directory -Path (Join-Path $Tree $d) -Force | Out-Null }
     foreach ($f in 'Run-Tests-CI.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $Tree "tools\test\$f") }
-    foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestRegistry.ps1') {
+    foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestRegistry.ps1', 'AvbTestExecution.ps1') {
         Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f")
     }
     # The lifecycle snapshot queries the installed driver; the isolated checkout has none to observe.
@@ -145,6 +146,109 @@ try {
     tc_check 'TEST-RUNNER-REGISTRY-017-registry-only-suite-runs-its-probe-with-the-declared-default-timeout' `
         (($r17.Exit -eq 0) -and ((Format-Calls $r17.Calls) -ceq "['--label', 'plain']") -and $to17 -eq '45') `
         ("exit {0}; calls {1}; effective timeout '{2}' s (expected 45); {3}" -f $r17.Exit, (Format-Calls $r17.Calls), $to17, (Tail $r17.Out))
+
+    # 018: the per-test timeouts of a registered invocation come from its executionPolicy in the registry, through the
+    # shared reader (#486, ADR #552; #132: no per-test table in an executor).  Two argument variants of one script, declared
+    # only in this checkout's registry: 'two words' with fixedTimeoutSeconds 97, 'plain' with perAdapterTimeout Seconds 83
+    # (an offline suite enumerates no adapter: one unit).  Observed through the real -Suite entry point: both variants run in
+    # registry order with their argument vectors, and the runner logs each effective per-test timeout against the suite's 45 s.
+    $polA = [ordered]@{}; foreach ($k in $varA.Keys) { $polA[$k] = $varA[$k] }
+    $polA.suiteMemberships = @([ordered]@{ suiteId = 'PolProbe'; disposition = 'scheduled'; order = 2 })
+    $polA.executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = 97; perAdapterTimeout = $null }
+    $polB = [ordered]@{}; foreach ($k in $varB.Keys) { $polB[$k] = $varB[$k] }
+    $polB.suiteMemberships = @([ordered]@{ suiteId = 'PolProbe'; disposition = 'scheduled'; order = 1 })
+    $polB.executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = [ordered]@{ Seconds = 83 } }
+    Write-IsoRegistry @($polA, $polB) @([ordered]@{ id = 'PolProbe'; defaultTimeoutSeconds = 45 })
+    $r18 = Invoke-IsoRunner 'PolProbe' 'polprobe'
+    $exp18 = "['--label', 'plain'] ['--label', 'two words']"
+    # The runner names the script, not the variant, in its timeout notes; each note is bound to its item through the item
+    # banner '=> <program> <argument text>' that opens every item (Run-Tests-CI.ps1) - the notes of an item follow it before
+    # the next banner.  Expected per started variant, in run order: its own effective timeout, the per-adapter note only for
+    # 'plain'.
+    $blk18 = [ordered]@{}; $cur18 = $null
+    foreach ($ln in ($r18.Out -split "`r?`n")) {
+        if ($ln -match '^\s*=> probe_logger\.ps1 (.+?)\s*$') { $cur18 = $Matches[1]; $blk18[$cur18] = @(); continue }
+        if ($null -ne $cur18 -and $ln -match 'probe_logger\.ps1 (per-test timeout \d+s \(suite 45s\)|timeout budget per adapter)') { $blk18[$cur18] += $Matches[1] }
+    }
+    $got18 = (@($blk18.Keys | ForEach-Object { "[$_] $($blk18[$_] -join ' + ')" }) -join ' | ')
+    $want18 = '[--label plain] per-test timeout 83s (suite 45s) + timeout budget per adapter | [--label "two words"] per-test timeout 97s (suite 45s)'
+    $fix18 = $got18 -ceq $want18
+    tc_check 'TEST-RUNNER-REGISTRY-018-per-test-timeouts-of-argument-variants-come-from-the-registry' `
+        (($r18.Exit -eq 0) -and ((Format-Calls $r18.Calls) -ceq $exp18) -and $fix18) `
+        ("exit {0}; calls {1} (expected {2}); notes per item {3} (expected {4}); timeout lines: {5}" -f $r18.Exit, (Format-Calls $r18.Calls), $exp18, $got18, $want18,
+         ((@($r18.Out -split "`n" | Where-Object { $_ -match '(?i)timeout' }) | ForEach-Object { $_.Trim() }) -join ' | '))
+
+    # 019: the runner's policy tables are the registry's executionPolicy and nothing else (#486; #132: no mirrored table).
+    # The runner's own top-level statements for $RegistryRead, $HilTestSafety, $HilTestTimeoutSeconds and
+    # $HilTestTimeoutPerAdapter are taken from its syntax tree and evaluated in a separate process with this checkout's reader
+    # and registry, in which the safety class (Unsafe), the fixed timeout (97 s) and the per-adapter timeout (83 s, at most
+    # 2 adapters) exist only here.  Each table must hold exactly the registered entry with its value: a table kept in the
+    # runner shows as a missing value or as an entry the registry does not have.
+    $polA.executionPolicy = [ordered]@{ safetyClass = 'Unsafe'; fixedTimeoutSeconds = 97; perAdapterTimeout = $null }
+    $polB.executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = [ordered]@{ Seconds = 83; MaxAdapters = 2 } }
+    Write-IsoRegistry @($polA, $polB) @([ordered]@{ id = 'PolProbe'; defaultTimeoutSeconds = 45 })
+    # The statements are direct statements of the run start (Start-AvbTestRun) of the shared executor both runners load
+    # (#486); there they set the run's module script scope, in the probe below its script scope.
+    $ciAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Tree 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)
+    $startFn = $ciAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Start-AvbTestRun' }, $true)
+    $stm = @(if ($startFn) { foreach ($n in 'RegistryRead', 'HilTestSafety', 'HilTestTimeoutSeconds', 'HilTestTimeoutPerAdapter') {
+        @($startFn.Body.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq "`$script:$n" }) | ForEach-Object { $_.Extent.Text } } })
+    $probe19 = Join-Path $Tmp 'policy19.ps1'
+    $out19 = Join-Path $Tmp 'policy19.json'
+    @('$ErrorActionPreference = ''Stop''', ('. ''{0}''' -f (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1').Replace("'", "''"))) + $stm + @(
+      '$pa = [ordered]@{}; foreach ($k in @($HilTestTimeoutPerAdapter.Keys)) { $v = $HilTestTimeoutPerAdapter[$k]; $pa[[string]$k] = (@(@($v.Keys) | Sort-Object | ForEach-Object { "$_=$($v[$_])" }) -join '';'') }',
+      '$o = [ordered]@{ Safety = [ordered]@{}; Fixed = [ordered]@{}; PerAdapter = $pa }',
+      'foreach ($k in @($HilTestSafety.Keys | Sort-Object)) { $o.Safety[[string]$k] = [string]$HilTestSafety[$k] }',
+      'foreach ($k in @($HilTestTimeoutSeconds.Keys)) { $o.Fixed[[string]$k] = [int]$HilTestTimeoutSeconds[$k] }',
+      ('[System.IO.File]::WriteAllText(''{0}'', (ConvertTo-Json -InputObject $o -Depth 5 -Compress))' -f $out19.Replace("'", "''"))) |
+        Set-Content -LiteralPath $probe19 -Encoding UTF8
+    $e19 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File $probe19 2>&1 | Out-String
+    $got19 = if (Test-Path -LiteralPath $out19) { [System.IO.File]::ReadAllText($out19) } else { "(no result: $($e19.Trim()))" }
+    $keyA = "ps1:$script two-words"; $keyB = "ps1:$script plain"
+    $exp19 = ConvertTo-Json -Compress -Depth 5 -InputObject ([ordered]@{ Safety = [ordered]@{ $keyA = 'Unsafe' }; Fixed = [ordered]@{ $keyA = 97 }; PerAdapter = [ordered]@{ $keyB = 'MaxAdapters=2;Seconds=83' } })
+    tc_check 'TEST-RUNNER-REGISTRY-019-runner-policy-tables-are-the-registry-execution-policy' `
+        (($stm.Count -eq 4) -and ($got19 -ceq $exp19)) `
+        ("{0} of 4 runner statements found; tables {1} (expected {2})" -f $stm.Count, $(if ($got19.Length -gt 400) { $got19.Substring(0, 400) + '...' } else { $got19 }), $exp19)
+
+    # 020: the shared reader selects the members of an informational set (informationalMemberships.setId) in set order,
+    #      independent of suite membership (#486: Run-Tests.ps1 -Quick; registration is not suite membership).  The model
+    #      exists only here and is valid: set Quick holds, in registry order, 'two words' (order 2, also in a suite),
+    #      'plain' (order 1, NO suite), 'unsafe' (order 3, Unsafe, no suite) and 'tie' (order 3, after 'unsafe' in the
+    #      registry).  Expected: plain, two-words, unsafe, tie - equal orders keep registry order, every argument boundary
+    #      kept, the safety class reported and never a filter; the set id is matched exactly ('quick' selects nothing), an
+    #      absent set selects nothing, set Other selects only its member.
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    $mk20 = { param([string]$Key, [string[]]$A, [object[]]$Suites, [object[]]$Sets, $Class)
+        [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
+                    executionPolicy = [ordered]@{ safetyClass = $Class; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @($Sets); traceability = [ordered]@{ issueRefs = @(486) } } }
+    $k20 = @{ two = "ps1:$script two-words"; plain = "ps1:$script plain"; unsafe = "ps1:$script unsafe"; tie = "ps1:$script tie"; other = "ps1:$script other" }
+    $m20 = [ordered]@{ schemaVersion = 1; suites = @([ordered]@{ id = 'ProbeOrdered'; defaultTimeoutSeconds = 60 })
+        programs = @([ordered]@{ id = $script; kind = 'script'; script = $script; invocations = @(
+            (& $mk20 $k20.two @('--label', 'two words') @([ordered]@{ suiteId = 'ProbeOrdered'; disposition = 'scheduled'; order = 1 }) @([ordered]@{ setId = 'Quick'; order = 2 }) $null),
+            (& $mk20 $k20.plain @('--label', 'plain') @() @([ordered]@{ setId = 'Quick'; order = 1 }) $null),
+            (& $mk20 $k20.unsafe @('--label', 'unsafe') @() @([ordered]@{ setId = 'Quick'; order = 3 }) 'Unsafe'),
+            (& $mk20 $k20.tie @('--label', 'tie') @() @([ordered]@{ setId = 'Quick'; order = 3 }) $null),
+            (& $mk20 $k20.other @('--label', 'other') @() @([ordered]@{ setId = 'Other'; order = 1 }) $null)) }) }
+    $model20 = ConvertTo-Json -InputObject $m20 -Depth 20 | ConvertFrom-Json
+    $w20 = @()
+    $v20 = Test-AvbTestRegistry $model20
+    foreach ($k in @($v20.Keys)) { foreach ($f in @($v20[$k])) { $w20 += "fixture model invalid: ${k}: $f" } }
+    if (-not (Get-Command Get-AvbTestSetSelection -ErrorAction SilentlyContinue)) { $w20 += 'Get-AvbTestSetSelection is not defined by the shared reader' }
+    else {
+        $q = Get-AvbTestSetSelection -Registry $model20 -Set 'Quick'
+        $got = (@($q.Members) | ForEach-Object { $_.RunnerKey }) -join ','
+        $want = ($k20.plain, $k20.two, $k20.unsafe, $k20.tie) -join ','
+        if ($got -cne $want) { $w20 += "Quick members [$got], expected [$want]" }
+        $two = @($q.Members | Where-Object { $_.RunnerKey -ceq $k20.two })
+        if ($two.Count -ne 1 -or (@($two[0].Arguments) -join '|') -cne '--label|two words' -or @($two[0].Suites) -join ',' -cne 'ProbeOrdered') { $w20 += "two-words row: $(if ($two.Count) { "args [$(@($two[0].Arguments) -join '|')] suites [$(@($two[0].Suites) -join ',')]" } else { 'missing' })" }
+        $uns = @($q.Members | Where-Object { $_.RunnerKey -ceq $k20.unsafe })
+        if ($uns.Count -ne 1 -or $uns[0].SafetyClass -cne 'Unsafe' -or @($uns[0].Suites).Count -ne 0 -or $uns[0].Kind -cne 'script' -or $uns[0].Script -cne $script) { $w20 += 'unsafe row: class/suites/kind/script not as registered' }
+        if (@((Get-AvbTestSetSelection -Registry $model20 -Set 'quick').Members).Count -ne 0) { $w20 += "set 'quick' selected members (the set id is matched exactly)" }
+        if (@((Get-AvbTestSetSelection -Registry $model20 -Set 'Absent').Members).Count -ne 0) { $w20 += 'an absent set selected members' }
+        $oth = (@((Get-AvbTestSetSelection -Registry $model20 -Set 'Other').Members) | ForEach-Object { $_.RunnerKey }) -join ','
+        if ($oth -cne $k20.other) { $w20 += "Other members [$oth]" }
+    }
+    tc_check 'TEST-RUNNER-REGISTRY-020-informational-set-members-in-set-order-independent-of-suite-membership' ($w20.Count -eq 0) ($w20 -join '; ')
 
     # --- 008-016: hardware execution path from validated metadata (PR #551 review r4854548116, r4854548502) ----------
     # A registered invocation with a safety class needs hardware wherever it is selected: a free suite name, an explicit

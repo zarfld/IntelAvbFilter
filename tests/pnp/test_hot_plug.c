@@ -49,14 +49,15 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_hot_plug_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ─────────────────────────────────────── */
 #define DEVICE_NAME           "\\\\.\\IntelAvbFilter"
 #define DRIVER_SERVICE_NAME   "IntelAvbFilter"
 
 /* Wait for device to appear/disappear after devcon enable/disable */
-#define DEVCON_SETTLE_MS      3000u
-#define REOPEN_RETRY_MAX      10u
+#define DEVCON_SETTLE_MS      ((unsigned)AVB_PARAM_HOTPLUG_DEVCON_SETTLE_MS)
+#define REOPEN_RETRY_MAX      ((unsigned)AVB_PARAM_HOTPLUG_REOPEN_RETRIES)
 #define REOPEN_RETRY_DELAY_MS 500u
 
 /* ────────────────────────── test infra ─────────────────────────────────── */
@@ -139,7 +140,7 @@ static BOOL IsDevconAvailable(void)
                                   CREATE_NO_WINDOW,
                                   NULL, NULL, &si, &pi);
     if (!created) return FALSE;
-    WaitForSingleObject(pi.hProcess, 5000);
+    WaitForSingleObject(pi.hProcess, AVB_PARAM_HOTPLUG_DEVCON_PROBE_WAIT_MS);
     DWORD ec = 1;
     GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess);
@@ -166,7 +167,7 @@ static DWORD RunDevcon(const char *verb, const char *id_pattern)
                         CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
         return MAXDWORD;
 
-    WaitForSingleObject(pi.hProcess, 15000);
+    WaitForSingleObject(pi.hProcess, AVB_PARAM_HOTPLUG_DEVCON_RUN_WAIT_MS);
     DWORD ec = MAXDWORD;
     GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess);

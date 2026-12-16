@@ -30,6 +30,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_atdecc_aen_protocol_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -191,8 +192,8 @@ static int TC_AEN_001_IdentifyNotification(HANDLE h, const AdapterInfo *a) {
     /* 80 s covers IEEE 1722.1 valid_time=6 (64 s announce interval) + margin.
      * Adapters without link / no ATDECC entity on the segment will timeout and
      * return TEST_SKIP — that is not a driver defect. */
-    printf("    Polling for IDENTIFY_NOTIFICATION for up to 80 s...\n");
-    DWORD deadline = GetTickCount() + 80000u;
+    printf("    Polling for IDENTIFY_NOTIFICATION for up to %u ms...\n", (unsigned)AVB_PARAM_AEN001_POLL_MS);
+    DWORD deadline = GetTickCount() + (unsigned)AVB_PARAM_AEN001_POLL_MS;
     int   found    = 0;
     AVB_ATDECC_POLL_REQUEST ev = {0};
 
@@ -222,8 +223,8 @@ static int TC_AEN_001_IdentifyNotification(HANDLE h, const AdapterInfo *a) {
     if (!found) {
         /* No ATDECC entity on this adapter's network segment (or link down).
          * This is a test-environment condition, not a driver defect. */
-        printf("    [SKIP] No ENTITY_AVAILABLE received in 80 s — "
-               "no ATDECC entity reachable on this adapter's segment\n");
+        printf("    [SKIP] No ENTITY_AVAILABLE received in %u ms — "
+               "no ATDECC entity reachable on this adapter's segment\n", (unsigned)AVB_PARAM_AEN001_POLL_MS);
         return TEST_SKIP;
     }
     printf("    IDENTIFY_NOTIFICATION format verified: entity_guid non-zero\n");
@@ -246,10 +247,10 @@ static int TC_AEN_002_LiveEntityAvailable(HANDLE h, const AdapterInfo *a) {
         printf("    [FAIL] Subscribe IOCTL returned failure\n");
         return TEST_FAIL;
     }
-    printf("    Subscribed (id=%u); polling for up to 30 s for live ENTITY_AVAILABLE...\n",
-           (unsigned)sub_id);
+    printf("    Subscribed (id=%u); polling for up to %u ms for live ENTITY_AVAILABLE...\n",
+           (unsigned)sub_id, (unsigned)AVB_PARAM_AEN002_POLL_MS);
 
-    DWORD deadline      = GetTickCount() + 30000u;
+    DWORD deadline      = GetTickCount() + (unsigned)AVB_PARAM_AEN002_POLL_MS;
     int   found         = 0;
     int   poll_calls    = 0;
     AVB_ATDECC_POLL_REQUEST ev = {0};
@@ -279,8 +280,8 @@ static int TC_AEN_002_LiveEntityAvailable(HANDLE h, const AdapterInfo *a) {
     AtdeccUnsubscribe(h, sub_id);
 
     if (!found) {
-        printf("    [INFO] No ATDECC Announce in 30 s; API contract still verified "
-               "(subscribe/poll/unsubscribe lifecycle OK)\n");
+        printf("    [INFO] No ATDECC Announce in %u ms; API contract still verified "
+               "(subscribe/poll/unsubscribe lifecycle OK)\n", (unsigned)AVB_PARAM_AEN002_POLL_MS);
         return TEST_PASS;
     }
 
@@ -339,7 +340,7 @@ static int TC_AEN_005_SequenceMonotonicity(HANDLE h, const AdapterInfo *a) {
         return TEST_FAIL;
     }
 
-    printf("    Polling for up to 60 s to collect up to 100 events...\n");
+    printf("    Polling for up to %u ms to collect up to %d events...\n", (unsigned)AVB_PARAM_AEN005_POLL_MS, AVB_PARAM_AEN005_EVENTS);
 
     /*
      * We use entity_guid as a proxy for sequence; across all ENTITY_AVAILABLE
@@ -351,12 +352,12 @@ static int TC_AEN_005_SequenceMonotonicity(HANDLE h, const AdapterInfo *a) {
      *   If we see N consecutive polls all returning event_available==1,
      *   the status field must stay 0 throughout (no internal queue corruption).
      */
-    DWORD deadline     = GetTickCount() + 60000u;
+    DWORD deadline     = GetTickCount() + (unsigned)AVB_PARAM_AEN005_POLL_MS;
     int   total_events = 0;
     BOOL  corrupted    = FALSE;
     AVB_ATDECC_POLL_REQUEST prev = {0};
 
-    while (GetTickCount() < deadline && total_events < 100) {
+    while (GetTickCount() < deadline && total_events < AVB_PARAM_AEN005_EVENTS) {
         AVB_ATDECC_POLL_REQUEST ev = {0};
         int r = AtdeccPollOnce(h, sub_id, &ev);
         if (r < 0) {
@@ -411,7 +412,7 @@ static int TC_AEN_005_SequenceMonotonicity(HANDLE h, const AdapterInfo *a) {
     }
 
     if (total_events == 0) {
-        printf("    [INFO] No ATDECC traffic in 60 s; sequence invariant trivially holds\n");
+        printf("    [INFO] No ATDECC traffic in %u ms; sequence invariant trivially holds\n", (unsigned)AVB_PARAM_AEN005_POLL_MS);
         return TEST_PASS;
     }
 
@@ -435,12 +436,12 @@ static int TC_AEN_006_SubscriptionAutoExpiry(HANDLE h, const AdapterInfo *a) {
         printf("    [FAIL] Subscribe failed\n");
         return TEST_FAIL;
     }
-    printf("    Subscribed (id=%u); sleeping 31 s without polling...\n",
-           (unsigned)sub_id);
+    printf("    Subscribed (id=%u); sleeping %u ms without polling...\n",
+           (unsigned)sub_id, (unsigned)AVB_PARAM_AEN006_IDLE_MS);
 
-    Sleep(31000);
+    Sleep(AVB_PARAM_AEN006_IDLE_MS);
 
-    printf("    Polling after 31 s idle; checking for auto-expiry...\n");
+    printf("    Polling after %u ms idle; checking for auto-expiry...\n", (unsigned)AVB_PARAM_AEN006_IDLE_MS);
     AVB_ATDECC_POLL_REQUEST ev = {0};
     int r = AtdeccPollOnce(h, sub_id, &ev);
 
@@ -474,7 +475,7 @@ static int TC_AEN_006_SubscriptionAutoExpiry(HANDLE h, const AdapterInfo *a) {
             printf("    Driver returned non-zero status → subscription expired (ideal)\n");
             result = TEST_PASS;
         } else if (ev.event_available == 0) {
-            printf("    Driver returned empty queue after 31 s → acceptable\n");
+            printf("    Driver returned empty queue after %u ms → acceptable\n", (unsigned)AVB_PARAM_AEN006_IDLE_MS);
             result = TEST_PASS;
         } else {
             /*

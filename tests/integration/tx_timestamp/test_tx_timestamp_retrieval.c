@@ -39,6 +39,7 @@ typedef ULONG NDIS_STATUS;
 /* Verdict contract (docs/testing/test-verdict-contract.md): raw NTSTATUS + per-sample verdict */
 #include "../../common/avb_ntstatus.h"
 #include "tx_corr_verdict.h"
+#include "test_tx_timestamp_retrieval_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test configuration */
 #define DEVICE_PATH_W L"\\\\.\\IntelAvbFilter"
@@ -343,8 +344,8 @@ static void test_timestamp_accuracy(HANDLE hDevice, uint32_t adapter_idx) {
     
     printf("\nTest 3: Timestamp Accuracy (vs System Clock) (adapter %u)\n", adapter_idx);
     
-    // Take 10 samples with 100ms spacing
-    for (int i = 0; i < 10; i++) {
+    // Take the samples with 100ms spacing
+    for (int i = 0; i < AVB_PARAM_TXTS_ACCURACY_SAMPLES; i++) {
         uint64_t sys_before = get_timestamp_ns();
         
         req.clock_id = adapter_idx;
@@ -436,7 +437,7 @@ static void test_ioctl_latency(HANDLE hDevice, HANDLE hDevOv, uint32_t adapter_i
         // Measure retrieval latency
         uint64_t start = get_timestamp_ns();
         uint64_t tx_timestamp_ns = 0;
-        bool got_timestamp = get_tx_timestamp(hDevice, &tx_timestamp_ns, 10, adapter_idx);
+        bool got_timestamp = get_tx_timestamp(hDevice, &tx_timestamp_ns, AVB_PARAM_TXTS_LATENCY_RETRIES, adapter_idx);
         uint64_t end = get_timestamp_ns();
         
         if (!got_timestamp) {
@@ -500,7 +501,7 @@ static void test_throughput_single_thread(HANDLE hDevice, HANDLE hDevOv, uint32_
     // Kernel injection always available (no Npcap dependency)
     
     uint64_t start_time = get_timestamp_ns();
-    uint64_t end_time = start_time + 1000000000ULL;  // 1 second
+    uint64_t end_time = start_time + (uint64_t)AVB_PARAM_TXTS_THROUGHPUT_WINDOW_MS * 1000000ULL;
     uint64_t tx_timestamp_ns = 0;
     
     while (get_timestamp_ns() < end_time) {
@@ -649,8 +650,8 @@ static void report_corr_verdict(uint32_t adapter_idx, AVB_VERDICT v, LONG st,
 
 static void test_tx_rx_phc_correlation(HANDLE hDevice, uint32_t adapter_idx)
 {
-#define CORR_SAMPLES        10
-#define CORR_POLL_RETRIES   200       /* poll up to 200 × 1 ms = 200 ms */
+#define CORR_SAMPLES        AVB_PARAM_TXTS_CORR_SAMPLES
+#define CORR_POLL_RETRIES   AVB_PARAM_TXTS_CORR_POLL_RETRIES   /* polls 1 ms apart */
 
     printf("\nTC-CORR-TX-RX-001: TX/RX PHC correlation (adapter %u)\n", adapter_idx);
 

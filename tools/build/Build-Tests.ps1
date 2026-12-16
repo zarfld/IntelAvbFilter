@@ -505,16 +505,35 @@ foreach ($Test in $TestsToBuild) {
             continue
         }
         
+        # Test parameters (#486 AC-16/17): the canonical defaults of a source's configurable iteration counts and stimuli
+        # are authored only in tests/Registry.json; the header generated from them (Get-AvbTestParameterHeader) is written
+        # under build\generated\test-params and put on the include path.  A target without test parameters is unchanged.
+        $ParamInclude = ''
+        # (Get-AvbTestParameterHeader returns $null for a file without test parameters: never a header to write)
+        # every program-source record of the target's compiled closure: its sources and the files they #include (a shared
+        # header may hold test parameters too; Get-AvbTestSourceClosure, shared reader)
+        $ParamSources = Get-AvbTestSourceClosure -Sources @(@($Test.Source) + @(([string]$Test.ExtraSources) -split '\s+') | Where-Object { $_ }) -Includes ([string]$Test.Includes) -RepoRoot $RepoRoot
+        $ParamHeaders = @(@(foreach ($src in $ParamSources) { Get-AvbTestParameterHeader -Registry $RegistryRead.Registry -Source $src }) | Where-Object { $null -ne $_ })
+        if ($ParamHeaders.Count) {
+            $ParamDir = Join-Path $RepoRoot 'build\generated\test-params'
+            New-Item -ItemType Directory -Force -Path $ParamDir | Out-Null
+            foreach ($ph in $ParamHeaders) {
+                [System.IO.File]::WriteAllText((Join-Path $ParamDir $ph.FileName), $ph.Text, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "  Test parameters: $(Join-Path $ParamDir $ph.FileName) (from $($RegistryRead.Path))" -ForegroundColor Gray
+            }
+            $ParamInclude = " -I `"$ParamDir`""
+        }
+
         # Build command with full output path
         # Check if compile-only (produces .obj) or executable (produces .exe)
         $ExtraSrc = if ($Test.ExtraSources) { " $($Test.ExtraSources)" } else { "" }
         if ($Test.CompileOnly) {
             # Compile-only: use /Fo for object file output
             $CompilerFlags = if ($Test.CompilerFlags) { $Test.CompilerFlags } else { "/c" }
-            $BuildCmd = "cl /nologo /W4 /Zi $CompilerFlags $($Test.Includes) $($Test.Source)$ExtraSrc /Fo:`"$OutputPath`""
+            $BuildCmd = "cl /nologo /W4 /Zi $CompilerFlags $($Test.Includes)$ParamInclude $($Test.Source)$ExtraSrc /Fo:`"$OutputPath`""
         } else {
             # Executable: use /Fe for executable output
-            $BuildCmd = "cl /nologo /W4 /Zi $($Test.Includes) $($Test.Source)$ExtraSrc /Fe:`"$OutputPath`""
+            $BuildCmd = "cl /nologo /W4 /Zi $($Test.Includes)$ParamInclude $($Test.Source)$ExtraSrc /Fe:`"$OutputPath`""
             if ($Test.Libs) {
                 $BuildCmd += " /link $($Test.Libs)"
             }
@@ -585,7 +604,24 @@ foreach ($Test in $TestsToBuild) {
             Write-Host "  Makefile: $MakeFile" -ForegroundColor Gray
             Write-Host ""
         }
-        
+
+        # Test parameters (#486 AC-16): the sources this makefile compiles and what they #include (Get-AvbTestMakefileInputs,
+        # Get-AvbTestSourceClosure, shared reader) get their generated headers as a cl target does; the makefile is not
+        # changed: cl.exe takes the include directory from the CL environment variable of this one nmake call.
+        $NmakeParamInclude = $null
+        $mkIn = Get-AvbTestMakefileInputs -Makefile ([string]$Test.Makefile) -RepoRoot $RepoRoot
+        $ParamSources = Get-AvbTestSourceClosure -Sources $mkIn.Sources -Includes $mkIn.Includes -RepoRoot $RepoRoot
+        $ParamHeaders = @(@(foreach ($src in $ParamSources) { Get-AvbTestParameterHeader -Registry $RegistryRead.Registry -Source $src }) | Where-Object { $null -ne $_ })
+        if ($ParamHeaders.Count) {
+            $ParamDir = Join-Path $RepoRoot 'build\generated\test-params'
+            New-Item -ItemType Directory -Force -Path $ParamDir | Out-Null
+            foreach ($ph in $ParamHeaders) {
+                [System.IO.File]::WriteAllText((Join-Path $ParamDir $ph.FileName), $ph.Text, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "  Test parameters: $(Join-Path $ParamDir $ph.FileName) (from $($RegistryRead.Path))" -ForegroundColor Gray
+            }
+            $NmakeParamInclude = "/I`"$ParamDir`""
+        }
+
         # Execute nmake with Visual Studio Developer environment
         Push-Location $MakeDir
         try {
@@ -624,11 +660,14 @@ foreach ($Test in $TestsToBuild) {
             $prevErrorPref = $ErrorActionPreference
             $ErrorActionPreference = 'SilentlyContinue'
             $output = @()
+            $prevCl = $env:CL
             try {
+                if ($NmakeParamInclude) { $env:CL = "$NmakeParamInclude $prevCl".Trim() }
                 Reset-AvbExitCode
                 $output = @(nmake /A /f $MakeFile "CFG=$Configuration" "PLATFORM=$Platform" 2>&1)
                 $buildExitCode = Get-AvbExitCode
             } finally {
+                $env:CL = $prevCl
                 $ErrorActionPreference = $prevErrorPref
             }
 

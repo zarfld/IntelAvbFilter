@@ -1,5 +1,7 @@
 # Canonical Script Architecture - TEST CATEGORY
 
+> **Historical, non-normative (record of 2025-12-28).** Current runner usage, parameters and test registration are defined by [`.github/skills/run-tests/SKILL.md`](../../.github/skills/run-tests/SKILL.md) and [`.github/skills/intelavbfilter-testing/SKILL.md`](../../.github/skills/intelavbfilter-testing/SKILL.md). Tests are registered only in `tests/Registry.json` (#486).
+
 **Date**: 2025-12-28  
 **Status**: Run-Tests.ps1 -Quick parameter FIXED (line 356)
 

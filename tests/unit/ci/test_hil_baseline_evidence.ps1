@@ -13,7 +13,7 @@ function tc_check { param([string]$n, [bool]$ok, [string]$why)
 Write-Host ""; Write-Host "TEST-HILBASE: baseline evidence producer (offline, synthetic observations only)" -ForegroundColor Cyan
 
 $Producer = Join-Path $RepoRoot 'tools\test\New-AvbHilBaselineEvidence.ps1'
-$Runner   = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$Runner   = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # the runner's state functions (shared executor, #486)
 $missing = @()
 function Import-Functions([string]$Path, [string[]]$Names) {
     $a = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)

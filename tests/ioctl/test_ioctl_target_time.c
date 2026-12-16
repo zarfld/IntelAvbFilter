@@ -34,6 +34,7 @@
 /* SSOT structures from avb_ioctl.h */
 #include "../../include/avb_ioctl.h"
 #include "../common/avb_ntstatus.h"   /* exact NTSTATUS for the TC-TARGET-015 verdicts (#299) */
+#include "test_ioctl_target_time_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* Test result tracking */
 static int tests_passed = 0;
@@ -1047,10 +1048,10 @@ static void test_aux_011_invalid_timer(HANDLE hDevice) {
 #define TT15_ID                 "TC-TARGET-015"
 #define TT15_LEAD_NS            2000000000ULL  /* requested target: 2 s after the PHC sample */
 #define TT15_OBSERVE_AFTER_NS   1000000000ULL  /* diagnostic observation bound after the target; not an accuracy requirement */
-#define TT15_BASELINE_MS        1000u          /* baseline window before the request: events here are not caused by it */
+#define TT15_BASELINE_MS        ((unsigned)AVB_PARAM_TT15_BASELINE_MS)          /* baseline window before the request: events here are not caused by it */
 #define TT15_RUNNING_GAP_MS     50u            /* two PHC samples this far apart must differ (PHC advancing) */
 #define TT15_POLL_MS            5u
-#define TT15_HOST_DEADLINE_MS   8000u          /* hard host bound of the wait loop */
+#define TT15_HOST_DEADLINE_MS   ((unsigned)AVB_PARAM_TT15_HOST_DEADLINE_MS)          /* hard host bound of the wait loop */
 #define TT15_RING_EVENTS        1024u          /* the driver's subscription ring_count */
 
 static int tt15_nonpass = 0;   /* FAIL, INCONCLUSIVE, BLOCKED, CLEANUP_FAILED, INCONCLUSIVE_RESTORATION lines */

@@ -1,5 +1,7 @@
 # HIL coverage inventory
 
+> **Historical, non-normative snapshot (generated 2026-10-21).** Its sources (the Run-Tests-CI.ps1 tables, the Build-Tests.ps1 source map) and the suites `HardwareMandatory` / `HardwareMutation` no longer exist. The current registration is `tests/Registry.json`, read through `tools/lib/AvbTestRegistry.ps1`. See [`.github/skills/intelavbfilter-testing/SKILL.md`](../../.github/skills/intelavbfilter-testing/SKILL.md) C.
+
 Generated 2026-10-21 17:35 from the sources (Run-Tests-CI.ps1 registry, suite lists and gap tables; Build-Tests.ps1 source map; C sources). Source-derived facts only: state effects are inferred from the IOCTLs a source references and are **UNVERIFIED on hardware** until characterized. Columns marked NOT REVIEWED need per-test reading; nothing here is evidence of execution.
 
 ## Summary

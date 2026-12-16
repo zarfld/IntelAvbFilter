@@ -34,11 +34,12 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../include/avb_ioctl.h"
+#include "test_ioctl_phc_monotonicity_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ───────────────────────────────────── */
 #define SEQUENTIAL_READS        10000u
 #define CONCURRENT_READS        2000u
-#define OFFSET_THREAD_ITERS     500u
+#define OFFSET_THREAD_ITERS     ((unsigned)AVB_PARAM_PHCMONO_OFFSET_STEPS)
 #define OFFSET_STEP_NS          100LL       /* +100 ns per step (forward only) */
 #define RATE_SAMPLE_SLEEP_MS    200u
 #define RATE_TOLERANCE_PPM      100000u  /* 10% — coarse sanity; PHC may be uncalibrated (no gPTP sync) */
@@ -255,7 +256,7 @@ static int TC_PHC_Monotonicity_002_ConcurrentAdjust(void)
 
     if (!ReadPHC(h_read, &prev)) {
         InterlockedExchange(&args.stop_flag, 1);
-        WaitForSingleObject(thread, 5000);
+        WaitForSingleObject(thread, AVB_PARAM_PHCMONO_ADJUST_JOIN_MS);
         CloseHandle(thread);
         CloseHandle(h_read);
         CloseHandle(h_write);
@@ -272,7 +273,7 @@ static int TC_PHC_Monotonicity_002_ConcurrentAdjust(void)
     }
 
     InterlockedExchange(&args.stop_flag, 1);
-    WaitForSingleObject(thread, 5000);
+    WaitForSingleObject(thread, AVB_PARAM_PHCMONO_ADJUST_JOIN_MS);
     CloseHandle(thread);
     CloseHandle(h_read);
     CloseHandle(h_write);

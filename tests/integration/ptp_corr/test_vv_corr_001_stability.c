@@ -47,12 +47,13 @@
 typedef ULONG NDIS_STATUS;
 
 #include "../../../include/avb_ioctl.h"
+#include "test_vv_corr_001_stability_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* -------------------------------------------------------------------------
  * Defaults (overridden by CLI args)
  * -------------------------------------------------------------------------*/
 #define DEFAULT_HOURS        24
-#define DEFAULT_INTERVAL_SEC 10
+#define DEFAULT_INTERVAL_SEC AVB_PARAM_VVCORR_INTERVAL_S
 #define DEFAULT_ADAPTER      -1   /* default: all adapters; override with --adapter N for a single adapter */
 
 /* -------------------------------------------------------------------------

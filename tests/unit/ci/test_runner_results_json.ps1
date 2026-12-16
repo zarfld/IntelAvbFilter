@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
-$RunCIPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$RunCIPath = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # statuses, verdict map, results document: the shared executor (#486)
 
 $total = 0; $passed = 0; $failed = 0
 function tc_pass { param([string]$n) $script:total++; $script:passed++; Write-Host ("  [PASS] {0}" -f $n) -ForegroundColor Green }
@@ -38,7 +38,7 @@ $Tmp = Join-Path $env:TEMP ("resjson_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 
 # ---------------------------------------------------------------------------------------------------------
-# Unit: real functions (AST-extracted; never executes Run-Tests-CI.ps1 here)
+# Unit: real functions (AST-extracted from the shared executor tools/lib/AvbTestExecution.ps1; never executed here)
 # ---------------------------------------------------------------------------------------------------------
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
 $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'ConvertTo-AvbRunnerVerdict' }, $true)
@@ -86,7 +86,7 @@ foreach ($d in (Join-Path $Tree 'tools\test'), (Join-Path $Tree 'tools\lib'), (J
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 foreach ($f in 'Run-Tests-CI.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $Tree "tools\test\$f") }
-foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'HilLock.ps1', 'PhcRestoration.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f") }
+foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestExecution.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f") }
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
 # valid registry, #486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1')
@@ -301,8 +301,72 @@ if ($fnId) {
     if (-not ($rA.Doc -and $rA.Doc.PSObject.Properties['installedDriver'] -and $rA.Doc.installedDriver.PSObject.Properties['identifiedAs'])) { $idBad += 'results document has no installedDriver.identifiedAs' }
     tc_check 'TEST-RESULTSJSON-027-installed-driver-configuration-is-identified-by-hash-without-installing' ($idBad.Count -eq 0) ($idBad -join ' ### ')
 } else {
-    tc_fail 'TEST-RESULTSJSON-027-installed-driver-configuration-is-identified-by-hash-without-installing' 'Get-AvbInstalledDriverIdentity missing in tools/test/Run-Tests-CI.ps1'
+    tc_fail 'TEST-RESULTSJSON-027-installed-driver-configuration-is-identified-by-hash-without-installing' 'Get-AvbInstalledDriverIdentity missing in tools/lib/AvbTestExecution.ps1'
 }
+
+# --- Budget record (#486 AC-16, Increment 7, Q 2026-12-15: effective parameters, budgets and their origin in results.json
+# and the transcript; the derived budget is reported, never applied) ----------------------------------------------------
+# 028 (unit, the real registry, no production test name): the first invocation (registry order) whose build compiles a
+# program-source record with an environment-overridable count that repeats declared durations, in a scheduled suite with a
+# reserve.  Canonical environment -> the count's registry value with origin 'registry'; the count's variable set to another
+# value inside its range -> that value with origin env:<variable>, and the need changes by exactly (value difference) x
+# (the durations that repeat with it, x adapters for an adapter scope) - calculated here from the registry rows, not by the
+# executor.  An entry without a registered invocation gets no derived budget and says so.
+$fnBR = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbItemBudgetRecord' }, $true)
+if ($null -ne $fnBR) {
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    . ([scriptblock]::Create($fnBR.Extent.Text))
+    $brBad = @()
+    $regBR = (Read-AvbTestRegistry -Path (Join-Path $RepoRoot 'tests\Registry.json')).Registry
+    $script:IsSandbox = $false
+    $HilTestTimeoutPerAdapter = Get-AvbTestPolicyTable -Registry $regBR -Table PerAdapterTimeout
+    $HilTestTimeoutSeconds = Get-AvbTestPolicyTable -Registry $regBR -Table FixedTimeout
+    $pick = $null
+    foreach ($src in @($regBR.programs | Where-Object { $_.kind -eq 'source' -and [string]$_.role -ceq 'program-source' -and $_.PSObject.Properties['testParameters'] })) {
+        foreach ($c in @($src.testParameters | Where-Object { [string]$_.unit -ceq 'count' -and $_.PSObject.Properties['override'] -and ([string]$_.override).StartsWith('env:') })) {
+            $rep = @($src.testParameters | Where-Object { $_.PSObject.Properties['budget'] -and [string]$_.budget.PSObject.Properties['repeat'].Value -ceq [string]$c.name })
+            if (-not $rep.Count) { continue }
+            foreach ($prog in @($regBR.programs | Where-Object { $_.kind -eq 'executable' })) {
+                $builds = @(foreach ($t in @($prog.build.targets)) { foreach ($n in 'Source', 'ExtraSources') { if ($t.properties.PSObject.Properties[$n]) { ([string]$t.properties.$n) -split '\s+' } } }) | Where-Object { $_ -and $_.Replace('\', '/') -ieq ([string]$src.path).Replace('\', '/') }
+                if (-not @($builds).Count) { continue }
+                foreach ($v in @($prog.invocations)) { foreach ($m in @($v.suiteMemberships | Where-Object { $_.disposition -eq 'scheduled' })) {
+                    $su = @($regBR.suites | Where-Object { $_.id -eq $m.suiteId -and $_.PSObject.Properties['budgetReservePercent'] })
+                    if ($su.Count -and $null -eq $pick) { $pick = @{ Key = [string]$v.runnerKey; Suite = [string]$m.suiteId; Cnt = $c; Rep = $rep } } } }
+            }
+        }
+    }
+    if ($null -eq $pick) { $brBad += 'no registered invocation builds an environment-overridable count that repeats durations (coverage not established)' }
+    else {
+        $var = ([string]$pick.Cnt.override).Substring(4); $v0 = [long]$pick.Cnt.value
+        $v1 = if ($null -ne $pick.Cnt.PSObject.Properties['maximum'] -and $v0 + 1 -le [long]$pick.Cnt.maximum) { $v0 + 1 } else { $v0 - 1 }
+        $common = @{ RepoRoot = $RepoRoot; Registry = $regBR; Entry = $pick.Key; Suite = $pick.Suite; SuiteSeconds = 300; SuiteSecondsOrigin = 'fixture'; AdapterCount = 1; AuthorizedSeconds = 300; Enforced = $true }
+        $b0 = Get-AvbItemBudgetRecord @common -Environment @{}
+        $b1 = Get-AvbItemBudgetRecord @common -Environment @{ $var = [string]$v1 }
+        $row = { param($b) if ($null -eq $b.derived) { $null } else { @($b.derived.parameters | Where-Object { $_.name -ceq [string]$pick.Cnt.name })[0] } }
+        $r0 = & $row $b0; $r1 = & $row $b1
+        if ($null -eq $r0 -or $r0.value -ne $v0 -or $r0.origin -cne 'registry') { $brBad += "canonical: $($pick.Cnt.name) row $($r0 | ConvertTo-Json -Compress), expected value $v0 origin registry ($($b0.derivedNote))" }
+        if ($null -eq $r1 -or $r1.value -ne $v1 -or $r1.origin -cne "env:$var") { $brBad += "override: $($pick.Cnt.name) row $($r1 | ConvertTo-Json -Compress), expected value $v1 origin env:$var ($($b1.derivedNote))" }
+        $perUnit = [decimal]0; foreach ($d in $pick.Rep) { $u = [decimal][long]$d.value; if ([string]$d.unit -ceq 'ms') { $u = $u / 1000 }; if ($d.budget.PSObject.Properties['times']) { $u *= [long]$d.budget.times }; $perUnit += $u }
+        if ($null -ne $b0.derived -and $null -ne $b1.derived -and ([decimal]$b1.derived.needSeconds - [decimal]$b0.derived.needSeconds) -ne (($v1 - $v0) * $perUnit)) { $brBad += "need $($b0.derived.needSeconds) -> $($b1.derived.needSeconds), expected a change of $(($v1 - $v0) * $perUnit) s" }
+        if ($b0.authorizedSeconds -ne 300 -or -not $b0.enforced -or $b0.adapterCount -ne 1 -or $b0.authorizedInputs[0] -cne 'fixture 300s') { $brBad += "authorized part: $($b0 | ConvertTo-Json -Compress -Depth 2)" }
+        $want = @(@('fixture 300s') + @(if ($HilTestTimeoutPerAdapter.Contains($pick.Key)) { 'executionPolicy.perAdapterTimeout' }) + @(if ($HilTestTimeoutSeconds.Contains($pick.Key)) { 'executionPolicy.fixedTimeoutSeconds' }))
+        if (($b0.authorizedInputs -join '|') -cne ($want -join '|')) { $brBad += "authorized inputs [$($b0.authorizedInputs -join ', ')], expected [$($want -join ', ')]" }
+        Write-Host ("  budget record {0} ({1}): {2} {3} [{4}] -> {5} [{6}]; need {7} -> {8} s" -f $pick.Key, $pick.Suite, $pick.Cnt.name, $r0.value, $r0.origin, $r1.value, $r1.origin, $b0.derived.needSeconds, $b1.derived.needSeconds)
+    }
+    $bU = Get-AvbItemBudgetRecord -RepoRoot $RepoRoot -Registry $regBR -Entry 'ps1:tests/zz/not_registered.ps1' -Suite HardwareUnit -SuiteSeconds 300 -SuiteSecondsOrigin 'fixture' -AuthorizedSeconds 300 -Enforced $false -Environment @{}
+    if ($null -ne $bU.derived -or $bU.derivedNote -cne 'no registered invocation: no derived budget' -or $bU.adapterOrigin -cne 'not observed' -or $bU.enforced) { $brBad += "unregistered: $($bU | ConvertTo-Json -Compress -Depth 2)" }
+    tc_check 'TEST-RESULTSJSON-028-budget-record-keeps-canonical-and-override-values-with-their-origin' ($brBad.Count -eq 0) ($brBad -join ' ### ')
+} else {
+    tc_fail 'TEST-RESULTSJSON-028-budget-record-keeps-canonical-and-override-values-with-their-origin' 'Get-AvbItemBudgetRecord missing in tools/lib/AvbTestExecution.ps1'
+}
+# 029 (behavioral, Run A): every executed record carries its budget - the authorized budget the sandbox applied (-TestTimeoutSeconds
+# 8), enforced, the adapter count with its origin - and the transcript names it; the unregistered fake has no derived budget.
+$recBP = Get-Rec $rA 'rj_pass'
+$bpOk = ($null -ne $recBP) -and $recBP.PSObject.Properties['budget'] -and ($null -ne $recBP.budget) -and ($recBP.budget.authorizedSeconds -eq 8) -and
+        ((@($recBP.budget.authorizedInputs) -join '|') -ceq '-TestTimeoutSeconds 8s|AVB_TEST_SANDBOX_TIMEOUTS') -and ($recBP.budget.enforced -eq $true) -and ($null -ne $recBP.budget.adapterOrigin) -and
+        ($null -eq $recBP.budget.derived) -and ($recBP.budget.derivedNote -ceq 'no registered invocation: no derived budget') -and ($rA.Out -match 'rj_pass\S* budget: authorized 8s \(-TestTimeoutSeconds 8s, AVB_TEST_SANDBOX_TIMEOUTS\)')
+tc_check 'TEST-RESULTSJSON-029-results-record-and-transcript-carry-the-budget-and-its-origin' $bpOk `
+    ("budget={0}" -f $(if ($recBP -and $recBP.PSObject.Properties['budget']) { $recBP.budget | ConvertTo-Json -Compress -Depth 3 } else { '<none>' }))
 
 # --- Run D: -CaptureDbgView is rejected, nothing executes ---------------------------------------------------
 $rD = Invoke-Sandbox 'runD' @((Get-Entry $pPass)) -Extra @('-CaptureDbgView')

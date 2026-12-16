@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <math.h>
+#include "test_hal_performance_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Test result tracking
 typedef struct {
@@ -127,7 +128,7 @@ void Test_HAL_CallOverhead(void) {
     LARGE_INTEGER frequency, start, end;
     QueryPerformanceFrequency(&frequency);
     
-    const int iterations = 1000000;
+    const int iterations = AVB_PARAM_HAL_CALL_ITERATIONS;
     LARGE_INTEGER timestamp;
     HW_CONTEXT ctx = {0};
     
@@ -316,7 +317,7 @@ void Test_ConstantTimeInitialization(void) {
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     
-#define MAX_ITERATIONS 100
+#define MAX_ITERATIONS AVB_PARAM_HAL_INIT_ITERATIONS
     double initTimes[MAX_ITERATIONS];
     int i;
     double mean, variance, stddev, variance_pct;
@@ -338,7 +339,7 @@ void Test_ConstantTimeInitialization(void) {
      * mean), which dominates the stddev calculation and produces artificially
      * high variance percentages (observed 231.5%).  Steady-state variance
      * (iterations 10-99) is typically <50% on a loaded CI machine. */
-#define WARMUP_ITERATIONS 10
+#define WARMUP_ITERATIONS AVB_PARAM_HAL_INIT_WARMUP_ITERATIONS
     int valid_count = MAX_ITERATIONS - WARMUP_ITERATIONS;
 
     // Calculate mean over steady-state iterations only

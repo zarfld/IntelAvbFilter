@@ -21,6 +21,7 @@ typedef ULONG NDIS_STATUS;
 
 #include "../../../include/avb_ioctl.h"
 #include "../../common/avb_test_common.h"   /* I210 TIMINCA oracle (datasheet 8.15.11), verified restore (#343) */
+#include "ptp_phc_common_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* -------------------------------------------------------------------------
  * Configuration
@@ -28,8 +29,8 @@ typedef ULONG NDIS_STATUS;
 #define DEVICE_PATH_W       L"\\\\.\\IntelAvbFilter"
 #define DELTA_1US_NS        1000ULL     /* 1 microsecond in nanoseconds */
 #define DELTA_JITTER_NS     100ULL      /* stddev threshold per issue #199 (100 ns) */
-#define JITTER_SAMPLES      1000        /* sample count for UT-CORR-007 */
-#define BURST_COUNT         100         /* burst packet count for UT-CORR-008 */
+#define JITTER_SAMPLES      AVB_PARAM_CORR_JITTER_SAMPLES   /* sample count for UT-CORR-007 */
+#define BURST_COUNT         AVB_PARAM_CORR_BURST_COUNT      /* burst packet count for UT-CORR-008 */
 #define TX_RETRY_COUNT      10          /* retries to poll TX timestamp FIFO */
 #define TX_RETRY_SLEEP_MS   2           /* ms between TX FIFO read retries */
 #define SERVICE_NAME        "IntelAvbFilter"

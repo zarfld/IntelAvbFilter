@@ -29,6 +29,7 @@
 #include <time.h>
 #include <stdbool.h>
 #include "../../include/avb_ioctl.h"  // SSOT for IOCTL definitions
+#include "test_security_validation_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // ANSI color codes
 #define COLOR_RESET   "\x1b[0m"
@@ -670,7 +671,7 @@ BOOL TC_Security_011_FuzzingTestSuite(HANDLE hDevice, TestResult* result) {
     int crashCount = 0;
     int rejectedCount = 0;
 
-    const int FUZZ_ITERATIONS = 1000;  // 10,000 in production
+    const int FUZZ_ITERATIONS = AVB_PARAM_SEC011_FUZZ_ITERATIONS;
 
     printf("%s[INFO] Running %d fuzzing iterations...%s\n",
            COLOR_CYAN, FUZZ_ITERATIONS, COLOR_RESET);
@@ -810,7 +811,7 @@ BOOL TC_Security_013_DosResistance(HANDLE hDevice, TestResult* result) {
     PrintTestHeader("TC-13: DoS Resistance Test - Request Flooding");
 
     BOOL passed = TRUE;
-    const int FLOOD_COUNT = 500;
+    const int FLOOD_COUNT = AVB_PARAM_SEC013_FLOOD_COUNT;
 
     printf("%s[INFO] Flooding driver with %d requests...%s\n",
            COLOR_CYAN, FLOOD_COUNT, COLOR_RESET);

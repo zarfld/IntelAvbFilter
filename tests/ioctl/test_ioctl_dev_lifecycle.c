@@ -172,6 +172,7 @@
 #include "../../include/avb_ioctl.h"
 #include "../common/avb_ntstatus.h"   /* --init-contract: exact NTSTATUS (Win32 errors are lossy) */
 #include "../../include/avb_init_fault_dbg.h"   /* --init-retry-fault: the Debug-only fault arm and records (#412) */
+#include "test_ioctl_dev_lifecycle_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 #include "tas_lookup_eval.h"                     /* --init-retry-fault TC-TASAPI-014-NOT-READY: the #352 lookup oracle (#379) */
 
 /* Test result codes */
@@ -739,7 +740,7 @@ static DWORD WINAPI ConcurrentOpenWorker(LPVOID param) {
  * simultaneously.  All must succeed — the driver must be re-entrant.
  */
 void Test_ConcurrentOpenRequests(TestContext *ctx) {
-#define CONCURRENT_THREADS 4
+#define CONCURRENT_THREADS AVB_PARAM_DEVLC_CONCURRENT_OPENS
     HANDLE       threads[CONCURRENT_THREADS];
     ConcurrentOpenArg args[CONCURRENT_THREADS];
     DWORD        i, all_ok = TRUE;
@@ -757,7 +758,7 @@ void Test_ConcurrentOpenRequests(TestContext *ctx) {
     /* Wait for all threads (with 5-second safety timeout each) */
     for (i = 0; i < CONCURRENT_THREADS; i++) {
         if (threads[i] != NULL) {
-            WaitForSingleObject(threads[i], 5000);
+            WaitForSingleObject(threads[i], AVB_PARAM_DEVLC_CONCURRENT_JOIN_MS);
             if (!args[i].success) all_ok = FALSE;
             CloseHandle(threads[i]);
         }
@@ -1362,11 +1363,11 @@ static int run_init_contract(void)
  * --init-retry-fault (#412: UT-DEV-LIFECYCLE-002 with the Debug-only initialization fault mechanism)
  *============================================================================*/
 static int g_irf_established, g_irf_completed;   /* adapters whose PRESTATE passed; adapters whose run reached its end */
-#define IRF_DISABLE_BOUND_MS   120000
-#define IRF_ENABLE_BOUND_MS    60000
-#define IRF_RETURN_BOUND_MS    60000         /* identity back, the expected attempts recorded, READY where expected */
+#define IRF_DISABLE_BOUND_MS   AVB_PARAM_IRF_DISABLE_BOUND_MS
+#define IRF_ENABLE_BOUND_MS    AVB_PARAM_IRF_ENABLE_BOUND_MS
+#define IRF_RETURN_BOUND_MS    AVB_PARAM_IRF_RETURN_BOUND_MS         /* identity back, the expected attempts recorded, READY where expected */
 #define IRF_DRAIN_BOUND_MS     (2 * AVB_INITFAULT_MAX_HOLD_MS + 5000)   /* an attempt in flight: at most one HOLD plus intel_init */
-#define IRF_ARM_LIFETIME_S     300           /* arm expiry from arming: one bounded cycle (240 s) plus the INIT_DEVICE requests */
+#define IRF_ARM_LIFETIME_S     AVB_PARAM_IRF_ARM_LIFETIME_S           /* arm expiry from arming: one bounded cycle (240 s) plus the INIT_DEVICE requests */
 #define IRF_CLEARED            AVB_INITFAULT_CLEARED   /* consumed_by of an action cleared before the retry */
 #define IRF_NET_CLASS_KEY      "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\"
 
@@ -2435,11 +2436,11 @@ static int run_init_retry_fault(void)
  * STATUS_DEVICE_BUSY, hardware effect none). The overlap is created with the #412 HOLD action, never inferred from timing
  *============================================================================*/
 static int g_icc_established, g_icc_completed;   /* adapters whose PRESTATE passed; adapters whose run reached its end */
-#define ICC_HOLD_MS            4000u   /* instance A's HOLD at its first fault point, below AVB_INITFAULT_MAX_HOLD_MS */
+#define ICC_HOLD_MS            ((unsigned)AVB_PARAM_ICC_HOLD_MS)   /* instance A's HOLD at its first fault point, below AVB_INITFAULT_MAX_HOLD_MS */
 #define ICC_ENTRY_BOUND_MS     (ICC_HOLD_MS / 2)   /* A's HOLD consumption must be visible within half the HOLD, B needs the rest */
 #define ICC_WORKER_BOUND_MS    (AVB_INITFAULT_MAX_HOLD_MS + IRF_RETURN_BOUND_MS)   /* per request: at most one HOLD plus one bring-up,
                                                                                      measured from that worker's own start */
-#define ICC_CANCEL_BOUND_MS    5000u   /* after CancelIoEx on a worker that exceeded its bound */
+#define ICC_CANCEL_BOUND_MS    ((unsigned)AVB_PARAM_ICC_CANCEL_BOUND_MS)   /* after CancelIoEx on a worker that exceeded its bound */
 /* The HOLD is armed for both INIT_DEVICE origins: which one A's initialization reaches is the driver's internal structure
  * (#404 part 2 removes the pre-dispatch bring-up), so the test judges the HOLD that A's thread consumed, whichever it is */
 #define ICC_HOLD_PRE           2u      /* index of the INIT_PRE HOLD action */

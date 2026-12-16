@@ -68,6 +68,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "avb_ioctl.h"
+#include "test_device_idle_regression_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 #include "idle_verdict.h"  /* TC_PASS/FAIL/SKIP/TC_INCONCLUSIVE, AdapterSnapshot,
                               IdleVerdictInput, ComputeIdleVerdict() */
 
@@ -334,7 +335,7 @@ static void EmitPhaseEvidence(const char *label, BOOL ok, DWORD win32Err,
 /* ── Main ────────────────────────────────────────────────────────────────── */
 int main(int argc, char *argv[])
 {
-    int timeout_s = 120;
+    int timeout_s = AVB_PARAM_IDLE_TIMEOUT_S;
     if (argc > 1) timeout_s = atoi(argv[1]);
     {
         const char *envT = getenv("TC_IDLE_TIMEOUT_S");
