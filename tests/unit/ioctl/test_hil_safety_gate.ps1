@@ -1,4 +1,4 @@
-﻿# test_hil_safety_gate.ps1
+# test_hil_safety_gate.ps1
 # TEST-HILGATE-001..: HIL safety gate and adapter/PHC state integrity enforced by Run-Tests-CI.ps1 (#343).
 #
 # The HIL tests are the Hardware* suites run by Run-Tests-CI.ps1 on the self-hosted runner.  This test
@@ -727,106 +727,89 @@ $tsnNotRun = @(foreach ($k in @($registry.Keys)) {
     }
 })
 tc_check 'TEST-HILGATE-093-every-tsn-configuration-capable-entry-is-dispatched-without-hold' ($tsnNotRun.Count -eq 0) ("SETUP_TAS/FP/PTM in source but not dispatched: {0}" -f ($tsnNotRun -join ', '))
-# 095: this test's own per-test timeout (Q 2026-10-29: test-specific, measured budget, no issue-level requirement; 750 s
-#      since #458 round 2: 484 s standalone + 48 %; 1200 s since Q 2026-12-09, #486: per-runner registry validation;
-#      1800 s since Q 2026-12-10, #486: standalone 1086 s, 1200 s and 1305 s, the last one above 1200 s)
-#      is selected for this entry only - every other Unit entry keeps the suite timeout and the global Unit default
-#      stays 60 s.  Offline: the runner's table statements (registry executionPolicy through the shared reader, #486) and
-#      its Get-AvbTestTimeoutSeconds, from its syntax tree.
-#      Q 2026-11-20 (#493 / PR #494): test_ci_driver_deploy.ps1 receives 180 s; a larger suite timeout is never lowered;
-#      every other table entry keeps its budget (explicit snapshot).
-#      Q 2026-12-10 (#486): test_runner_results_json.ps1 receives 120 s and test_artifact_completeness.ps1 90 s (local
-#      regular runtimes up to 83.7 s and 64 s; no CI timeout observed); the Unit entry that keeps the 60 s default is
-#      test_native_exit_codes.ps1 (no own budget).
-#      Q 2026-12-14 (#486 Increment 2): test_registry_json_completeness.ps1 receives a 300 s CI watchdog (local
-#      sequential runtimes 46.8 s to 65.3 s against the 60 s Unit default; local runs keep no enforced timeout).
-#      Q 2026-12-15 (#486 Increment 3): CI-only watchdogs test_local_suites.ps1 300 s (no own budget before; local
-#      sequential runtimes 59.0 s to 67.7 s), test_artifact_completeness.ps1 180 s (was 90 s; 50 s to 64 s) and
-#      test_runner_registry_selection.ps1 180 s (was 120 s; 55 s to 70.7 s); local runs keep no enforced timeout.
+# 095: per-test timeout selection.  Production budgets are registry data only (tests/Registry.json executionPolicy
+#      fixedTimeoutSeconds / perAdapterTimeout through the shared reader, #486, ADR #552 decision 2): this check keeps no
+#      catalogue of production entries or values.  Q 2026-12-17 (PR #567): the former snapshot of both tables failed on the
+#      authorized 300 -> 600 s budget of test_registry_json_completeness.ps1, a registry-only change.
+#      Behaviour: the runner's own table statements and Get-AvbTestTimeoutSeconds (from its syntax tree) evaluated against a
+#      synthetic registry with independently computed expectations - suite fallback, own budget above the suite timeout, a
+#      larger suite timeout never lowered, per-adapter budget (observed / not observed / capped / at least one adapter, work
+#      per other adapter), a fixed budget as the lower bound of a per-adapter budget, and isolation of a sibling invocation
+#      and of an unregistered entry.  Production: generic invariants of every registered budget; and a budget changed or
+#      added in a copy of the real registry takes effect with no other change (negative control: an invalid budget is found).
 $toBad = @()
 $toAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilTestTimeoutSeconds', '$script:HilTestTimeoutSeconds') }, $true) | Select-Object -First 1
 $toFn  = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbTestTimeoutSeconds' }, $true)
 $paAsg = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @('$HilTestTimeoutPerAdapter', '$script:HilTestTimeoutPerAdapter') }, $true) | Select-Object -First 1
 if (-not $toAsg -or -not $toFn -or -not $paAsg) { $toBad += 'timeout table, per-adapter table or Get-AvbTestTimeoutSeconds missing' }
 else {
-    $toCheck = [scriptblock]::Create(('$script:IsSandbox = $false; $HilTestTimeoutSeconds = ' + $toAsg.Right.Extent.Text + "`n" +
-        '$HilTestTimeoutPerAdapter = ' + $paAsg.Right.Extent.Text + "`n" + $toFn.Extent.Text + "`n" +
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 60' + "`n" +
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/build/test_native_exit_codes.ps1" -SuiteSeconds 60' + "`n" +
-        # #493 / PR #494: the deployment-orchestration test's own measured budget, and a larger suite timeout never lowered.
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_ci_driver_deploy.ps1" -SuiteSeconds 60' + "`n" +
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_ci_driver_deploy.ps1" -SuiteSeconds 300' + "`n" +
-        # A caller (suite) value above the gate's own budget: 2400 s > 1800 s (was 1500 s > 1200 s).
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ioctl/test_hil_safety_gate.ps1" -SuiteSeconds 2400' + "`n" +
-        # Q 2026-12-10 (#486): own budgets above the 60 s Unit default.
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_runner_results_json.ps1" -SuiteSeconds 60' + "`n" +
-        'Get-AvbTestTimeoutSeconds -Entry "ps1:tests/unit/ci/test_artifact_completeness.ps1" -SuiteSeconds 60'))
-    $toVals = @(& $toCheck)
-    if ($toVals.Count -ne 7 -or [int]$toVals[0] -ne 1800) { $toBad += "test_hil_safety_gate.ps1 selects $($toVals[0]) s, expected 1800 s" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[1] -ne 60) { $toBad += "another Unit entry (test_native_exit_codes.ps1) selects $($toVals[1]) s, expected the 60 s suite timeout" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[2] -ne 180) { $toBad += "test_ci_driver_deploy.ps1 selects $($toVals[2]) s with the 60 s Unit default, expected 180 s" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[3] -ne 300) { $toBad += "a 300 s suite timeout was lowered to $($toVals[3]) s for test_ci_driver_deploy.ps1" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[4] -ne 2400) { $toBad += "a 2400 s suite timeout (above its 1800 s) was lowered to $($toVals[4]) s for test_hil_safety_gate.ps1" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[5] -ne 120) { $toBad += "test_runner_results_json.ps1 selects $($toVals[5]) s with the 60 s Unit default, expected 120 s" }
-    if ($toVals.Count -ne 7 -or [int]$toVals[6] -ne 180) { $toBad += "test_artifact_completeness.ps1 selects $($toVals[6]) s with the 60 s Unit default, expected 180 s" }
-    # Every other budget is unchanged and nothing is added or removed silently: snapshots of BOTH tables
-    # (integration inventory of feat/357-tas-activate-master b56d943 plus the #494 entry).  #458 / PR #542 review
-    # r4775645368: the five test_tas_isolated_arm entries moved from the fixed table to the per-adapter table (TEST-HILGATE-098).
-    # Q 2026-12-09: test_atdecc_aen_protocol keeps its 420 s as the lower bound of its per-adapter budget (TEST-HILGATE-073/098).
-    $toWant = [ordered]@{
-        'test_atdecc_aen_protocol' = 420
-        'ps1:tests/unit/ioctl/test_hil_safety_gate.ps1' = 1800; 'ps1:tests/unit/ci/test_ci_driver_deploy.ps1' = 180
-        'ps1:tests/unit/ci/test_hil_binary_provenance.ps1' = 240   # Q 2026-12-09, PR #551 CI timeout
-        # PR #551 review cases 008-016, measured 2026-12-09: 120 s; Q 2026-12-15 (#486 Increment 3): 180 s.
-        'ps1:tests/unit/ci/test_runner_registry_selection.ps1' = 180
-        # Q 2026-12-10 (#486): entries without a suite need their own budget; both derived from the script's bounded waits
-        # (DebugLevel: 2 x (2 x 600 s deployments + 20 s) + 60 s, TEST-DBGLVL-LC-018; probe: 15 s polling, 17.6 s offline).
-        'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1' = 2500
-        'ps1:tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1' = 60
-        # Q 2026-12-10 (#486): local regular runtimes up to 83.7 s and 64 s against the 60 s Unit default.
-        'ps1:tests/unit/ci/test_runner_results_json.ps1' = 120
-        'ps1:tests/unit/ci/test_artifact_completeness.ps1' = 180   # Q 2026-12-15 (#486 Increment 3), was 90 s
-        # Q 2026-12-14 (#486 Increment 2): CI watchdog, local sequential runtimes 46.8 s to 65.3 s.
-        'ps1:tests/unit/ci/test_registry_json_completeness.ps1' = 300
-        # Q 2026-12-15 (#486 Increment 3): CI watchdog, local sequential runtimes 59.0 s to 67.7 s.
-        'ps1:tests/unit/ci/test_local_suites.ps1' = 300
-        # Q 2026-12-16 (#486): CI watchdog; GitHub Actions run 49728145421 (23742ec): TIMEOUT after 60 s in all four Windows
-        # Unit jobs; local sequential runtime 124 s (2026-12-15).  Actual runtime to be judged from the CI results.
-        'ps1:tests/unit/ci/test_hil_dispatch_paths.ps1' = 300
+    # The runner's statements against the registry model $Model; one selected timeout per call @(entry, suiteSeconds, adapters).
+    $toRunText = 'param($Calls) $script:IsSandbox = $false; $HilTestTimeoutSeconds = ' + $toAsg.Right.Extent.Text + "`n" +
+                 '$HilTestTimeoutPerAdapter = ' + $paAsg.Right.Extent.Text + "`n" + $toFn.Extent.Text + "`n" +
+                 'foreach ($c in $Calls) { Get-AvbTestTimeoutSeconds -Entry $c[0] -SuiteSeconds $c[1] -AdapterCount $c[2] }'
+    $toRun = { param($Model, [object[]]$Calls) $RegistryRead = [pscustomobject]@{ Registry = $Model }; @(& ([scriptblock]::Create($toRunText)) $Calls) }
+    $toPol = { param($Fixed, $PerAdapter) [pscustomobject]@{ safetyClass = $null; fixedTimeoutSeconds = $Fixed; perAdapterTimeout = $PerAdapter } }
+    $toInv = { param([string]$Key, $Policy) [pscustomobject]@{ runnerKey = $Key; executionPolicy = $Policy } }
+    $toSyn = [pscustomobject]@{ programs = @(
+        [pscustomobject]@{ invocations = @((& $toInv 'zz_fixed' (& $toPol 180 $null)), (& $toInv 'zz_fixed --sibling' (& $toPol $null $null))) }
+        [pscustomobject]@{ invocations = @((& $toInv 'zz_none' $null)) }
+        [pscustomobject]@{ invocations = @(
+            (& $toInv 'zz_pa_max'   (& $toPol $null ([pscustomobject][ordered]@{ Seconds = 100; MaxAdapters = 4 })))
+            (& $toInv 'zz_pa_other' (& $toPol $null ([pscustomobject][ordered]@{ Seconds = 50; PerOtherAdapterSeconds = 5 })))
+            (& $toInv 'zz_pa_floor' (& $toPol 420 ([pscustomobject][ordered]@{ Seconds = 10; MaxAdapters = 2 })))) }) }
+    # entry, suite seconds, adapters (-1 = not observed), expected seconds (computed here, by hand), meaning
+    $toCases = @(
+        ,@('zz_none', 60, -1, 60, 'no own budget: the suite timeout')
+        ,@('zz_unregistered', 60, 3, 60, 'an unregistered entry: the suite timeout')
+        ,@('zz_fixed --sibling', 60, -1, 60, 'a sibling invocation of a budgeted program keeps the suite timeout')
+        ,@('zz_fixed', 60, -1, 180, 'an own budget above the suite timeout applies')
+        ,@('zz_fixed', 300, -1, 300, 'a larger suite timeout is never lowered')
+        ,@('zz_pa_max', 60, 3, 300, '100 s x 3 observed adapters')
+        ,@('zz_pa_max', 60, -1, 400, 'no observation: 100 s x MaxAdapters 4')
+        ,@('zz_pa_max', 60, 9, 400, 'observed adapters capped at MaxAdapters 4')
+        ,@('zz_pa_max', 60, 0, 100, 'at least one adapter')
+        ,@('zz_pa_max', 1000, 3, 1000, 'a larger suite timeout is never lowered by a per-adapter budget')
+        ,@('zz_pa_other', 60, 3, 180, '50 s x 3 + 5 s x 3 x 2 other adapters')
+        ,@('zz_pa_other', 10, -1, 50, 'no limit and no observation: one adapter, no other adapter')
+        ,@('zz_pa_floor', 60, 2, 420, 'the fixed budget is the lower bound of a per-adapter budget (10 s x 2)'))
+    try { $toGot = & $toRun $toSyn @($toCases | ForEach-Object { , @($_[0], $_[1], $_[2]) }) } catch { $toGot = @(); $toBad += "synthetic registry: runner statements failed: $($_.Exception.Message)" }
+    if ($toGot.Count -eq $toCases.Count) {
+        for ($i = 0; $i -lt $toCases.Count; $i++) { $c = $toCases[$i]; if ([int]$toGot[$i] -ne [int]$c[3]) { $toBad += "synthetic: $($c[4]): $($c[0]) suite $($c[1]) s adapters $($c[2]) selects $($toGot[$i]) s, expected $($c[3]) s" } }
+    } elseif ($toGot.Count) { $toBad += "synthetic registry: $($toGot.Count) selections for $($toCases.Count) calls" }
+
+    # Generic invariants of every registered budget of a registry model (production data, no entry named here).
+    $toInvariants = { param($Model)
+        $fx = Get-AvbTestPolicyTable -Registry $Model -Table FixedTimeout; $pa = Get-AvbTestPolicyTable -Registry $Model -Table PerAdapterTimeout
+        foreach ($k in @($fx.Keys)) { if ([int]$fx[$k] -le 0) { "fixed timeout of '$k' is $($fx[$k]) s (not a positive number of seconds)" } }
+        foreach ($k in @($pa.Keys)) {
+            $m = $pa[$k]
+            foreach ($n in @($m.Keys)) { if ($n -cnotin @('Seconds', 'MaxAdapters', 'PerOtherAdapterSeconds')) { "per-adapter budget of '$k' has the unknown field '$n'" } }
+            if (-not $m.Contains('Seconds') -or [int]$m['Seconds'] -le 0) { "per-adapter budget of '$k' has no positive Seconds" }
+            if ($m.Contains('MaxAdapters') -and [int]$m['MaxAdapters'] -lt 1) { "per-adapter budget of '$k' has MaxAdapters $($m['MaxAdapters'])" }
+            if ($m.Contains('PerOtherAdapterSeconds') -and [int]$m['PerOtherAdapterSeconds'] -lt 0) { "per-adapter budget of '$k' has negative PerOtherAdapterSeconds" }
+        } }
+    $toBad += @(& $toInvariants $SuiteRegistryRead.Registry | ForEach-Object { "registry: $_" })
+
+    # A production budget is changed or added in tests/Registry.json only: on a fresh copy of the real registry an existing
+    # fixed budget + 37 s and a new 4321 s budget take effect (suite 0: the entry's own budget), the invariants still hold,
+    # and nothing else here has to change.  Negative control: a budget of 0 s is reported.
+    $toCopy = (Read-AvbTestRegistry -Path $SuiteRegistryRead.Path).Registry
+    $toAll = @($toCopy.programs | ForEach-Object { @($_.invocations) } | Where-Object { $null -ne $_ -and $null -ne $_.executionPolicy })
+    $toChg = @($toAll | Where-Object { $null -ne $_.executionPolicy.fixedTimeoutSeconds -and $null -eq $_.executionPolicy.perAdapterTimeout }) | Select-Object -First 1
+    $toAdd = @($toAll | Where-Object { $null -eq $_.executionPolicy.fixedTimeoutSeconds -and $null -eq $_.executionPolicy.perAdapterTimeout }) | Select-Object -First 1
+    if (-not $toChg -or -not $toAdd) { $toBad += 'registry copy: no invocation with only a fixed budget, or none without a budget, to change' }
+    else {
+        $toChgWant = [int]$toChg.executionPolicy.fixedTimeoutSeconds + 37
+        $toChg.executionPolicy.fixedTimeoutSeconds = $toChgWant; $toAdd.executionPolicy.fixedTimeoutSeconds = 4321
+        $toCalls = @(@([string]$toChg.runnerKey, 0, -1), @([string]$toAdd.runnerKey, 0, -1))
+        $toSel = @(& $toRun $toCopy $toCalls)
+        if ($toSel.Count -ne 2 -or [int]$toSel[0] -ne $toChgWant) { $toBad += "registry copy: changed budget of '$($toChg.runnerKey)' selects $(if ($toSel.Count) { $toSel[0] }) s, expected $toChgWant s" }
+        if ($toSel.Count -ne 2 -or [int]$toSel[1] -ne 4321) { $toBad += "registry copy: added budget of '$($toAdd.runnerKey)' selects $(if ($toSel.Count -gt 1) { $toSel[1] }) s, expected 4321 s" }
+        $toCopyBad = @(& $toInvariants $toCopy)
+        if ($toCopyBad.Count) { $toBad += "registry copy: a legitimate budget change is rejected: $($toCopyBad -join '; ')" }
+        $toAdd.executionPolicy.fixedTimeoutSeconds = 0
+        if (-not @(& $toInvariants $toCopy | Where-Object { $_ -like "*'$($toAdd.runnerKey)'*" }).Count) { $toBad += "negative control: a 0 s budget of '$($toAdd.runnerKey)' is not reported" }
     }
-    # The runner's tables as it evaluates them: its own statements against the registry model (#486: executionPolicy through
-    # the shared reader; the runner keeps no literal table).
-    $toHave = [ordered]@{}
-    $toEval = & ([scriptblock]::Create($toAsg.Right.Extent.Text))
-    foreach ($k in @($toEval.Keys)) { $toHave[[string]$k] = [string]$toEval[$k] }
-    foreach ($k in $toWant.Keys) { if (-not $toHave.Contains($k)) { $toBad += "table entry '$k' missing" } elseif ([string]$toHave[$k] -ne [string]$toWant[$k]) { $toBad += "table entry '$k' = $($toHave[$k]) s, expected $($toWant[$k]) s" } }
-    foreach ($k in $toHave.Keys) { if (-not $toWant.Contains($k)) { $toBad += "unexpected table entry '$k' = $($toHave[$k]) s" } }
-    $paWant = [ordered]@{
-        'test_tas_activate --hold' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'; 'test_tas_activate --pass' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'
-        'test_tas_activate --fault' = '@{ Seconds = 980; PerOtherAdapterSeconds = 5 }'; 'test_tas_activate --fault-versioned' = '@{ Seconds = 1960; PerOtherAdapterSeconds = 10 }'
-        'test_tas_activate --phc-hold-control' = '@{ Seconds = 1840 }'   # #505, PR #546 review r4791256362; Q 2026-12-16 #486 AC-17 (TEST-HILGATE-098)
-        'test_tas_activate --metadata-events' = '@{ Seconds = 5940; PerOtherAdapterSeconds = 66 }'   # Q 2026-12-09, HIL run 48060678136; Q 2026-12-16 #486 AC-17
-        'test_tas_activate --failure-retrieval' = '@{ Seconds = 1570; PerOtherAdapterSeconds = 19 }'   # Q 2026-12-16 #486 AC-17
-        'test_tas_activate --success-retrieval' = '@{ Seconds = 930; PerOtherAdapterSeconds = 10 }'   # Q 2026-12-16 #486 AC-17
-        'test_tas_query_clean' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --hw-verified' = '@{ Seconds = 560; MaxAdapters = 8 }'
-        'test_tas_query_clean --tiers-unbound' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --invalid' = '@{ Seconds = 935; PerOtherAdapterSeconds = 335 }'
-        'test_tas_query_clean --restore' = '@{ Seconds = 560; MaxAdapters = 8 }'; 'test_tas_query_clean --link-speed' = '@{ Seconds = 730 }'
-        'test_tas_isolated_arm' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --armed-period-ms 200' = '@{ Seconds = 480; MaxAdapters = 8 }'
-        'test_tas_isolated_arm --stall-probe 64' = '@{ Seconds = 480; MaxAdapters = 8 }'; 'test_tas_isolated_arm --stall-probe 512' = '@{ Seconds = 480; MaxAdapters = 8 }'
-        'test_tas_isolated_arm --stall-probe 1400' = '@{ Seconds = 480; MaxAdapters = 8 }'
-        'test_dev_lifecycle --init-retry-fault' = '@{ Seconds = 1220 }'; 'test_dev_lifecycle --init-concurrent' = '@{ Seconds = 1130 }'
-        # Q 2026-12-09 (HIL run 48060678136): four HardwareUnit programs per adapter, at most their MAX_ADAPTERS (TEST-HILGATE-098)
-        'test_ts_event_sub' = '@{ Seconds = 90; MaxAdapters = 16 }'; 'test_atdecc_aen_protocol' = '@{ Seconds = 160; MaxAdapters = 8 }'
-        'test_ptp_event_latency' = '@{ Seconds = 95; MaxAdapters = 8 }'; 'test_event_nf_zero_polling' = '@{ Seconds = 100; MaxAdapters = 8 }'
-    }
-    # Compared as the sorted Key=Value set of each budget (the expected texts above evaluated the same way).
-    $paNorm = { param($m) (@(@($m.Keys) | Sort-Object | ForEach-Object { "$_=$([int]$m[$_])" }) -join '; ') }
-    foreach ($k in @($paWant.Keys)) { $paWant[$k] = & $paNorm (& ([scriptblock]::Create($paWant[$k]))) }
-    $paHave = [ordered]@{}
-    $paEval = & ([scriptblock]::Create($paAsg.Right.Extent.Text))
-    foreach ($k in @($paEval.Keys)) { $paHave[[string]$k] = & $paNorm $paEval[$k] }
-    foreach ($k in $paWant.Keys) { if (-not $paHave.Contains($k)) { $toBad += "per-adapter entry '$k' missing" } elseif ([string]$paHave[$k] -ne [string]$paWant[$k]) { $toBad += "per-adapter entry '$k' = $($paHave[$k]), expected $($paWant[$k])" } }
-    foreach ($k in $paHave.Keys) { if (-not $paWant.Contains($k)) { $toBad += "unexpected per-adapter entry '$k' = $($paHave[$k])" } }
 }
 # The suite default reaches the executor only through the shared reader (#486 AC-16, Increment 6): the executor's own
 # if-block is evaluated here, once with a synthetic registry (Unit 4242: the block must return 4242, so it consumes the
