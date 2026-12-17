@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Evidence: HIL runner, Windows 10.0.26300 (26H2), 2026-12-17 ~13:30Z, unelevated, read-only.
+     Command: pnputil /enum-drivers /class NetService /format xml (exit 0), output verbatim except the local user name in
+     the WDKTestCert signer (redacted).  State left by HIL run 50022807289 (#442 RED): oem63 = Debug 7015C19D (service
+     ImagePath), oem64 = Release 1BF87A5A (imported, not selected), oem53/55/57 earlier CI packages, oem5 a local build.
+     Fixture for TEST-CIDEPLOY-090..: parser and ownership classification only; selection is never derived from it. -->
+<PnpUtil Version="10.0.26300" Command="/enum-drivers /class NetService /format xml">
+    <Driver DriverName="oem8.inf">
+        <OriginalName>indv2.inf</OriginalName>
+        <ProviderName>Intel</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>01/29/2024 2.7.100.0</DriverVersion>
+        <SignerName>Microsoft Windows Hardware Compatibility Publisher</SignerName>
+        <CatalogAttributes>
+            <Attribute>Universal</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem63.inf">
+        <OriginalName>intelavbfilter.inf</OriginalName>
+        <ProviderName>Intel Corporation</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>12/17/2026 9.39.18.466</DriverVersion>
+        <SignerName>IntelAvbFilter HIL Test Signing</SignerName>
+        <CatalogAttributes>
+            <Attribute>Legacy</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem55.inf">
+        <OriginalName>intelavbfilter.inf</OriginalName>
+        <ProviderName>Intel Corporation</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>12/16/2026 11.27.30.87</DriverVersion>
+        <SignerName>IntelAvbFilter HIL Test Signing</SignerName>
+        <CatalogAttributes>
+            <Attribute>Legacy</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem53.inf">
+        <OriginalName>intelavbfilter.inf</OriginalName>
+        <ProviderName>Intel Corporation</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>12/14/2026 22.30.54.777</DriverVersion>
+        <SignerName>IntelAvbFilter HIL Test Signing</SignerName>
+        <CatalogAttributes>
+            <Attribute>Legacy</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem57.inf">
+        <OriginalName>intelavbfilter.inf</OriginalName>
+        <ProviderName>Intel Corporation</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>12/16/2026 11.25.44.85</DriverVersion>
+        <SignerName>IntelAvbFilter HIL Test Signing</SignerName>
+        <CatalogAttributes>
+            <Attribute>Legacy</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem64.inf">
+        <OriginalName>intelavbfilter.inf</OriginalName>
+        <ProviderName>Intel Corporation</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>12/17/2026 9.38.45.481</DriverVersion>
+        <SignerName>IntelAvbFilter HIL Test Signing</SignerName>
+        <CatalogAttributes>
+            <Attribute>Legacy</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem5.inf">
+        <OriginalName>intelavbfilter.inf</OriginalName>
+        <ProviderName>Intel Corporation</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>12/12/2026 17.31.47.558</DriverVersion>
+        <SignerName>WDKTestCert REDACTED-LOCAL-USER,0</SignerName>
+        <CatalogAttributes>
+            <Attribute>Legacy</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+    <Driver DriverName="oem26.inf">
+        <OriginalName>npcap.inf</OriginalName>
+        <ProviderName>Nmap Project</ProviderName>
+        <ClassName>NetService</ClassName>
+        <ClassGuid>{4d36e974-e325-11ce-bfc1-08002be10318}</ClassGuid>
+        <DriverVersion>02/03/2026 14.32.23.216</DriverVersion>
+        <SignerName>Microsoft Windows Hardware Compatibility Publisher</SignerName>
+        <CatalogAttributes>
+            <Attribute>Universal</Attribute>
+            <Attribute>Attested</Attribute>
+        </CatalogAttributes>
+        <WhcpVersion>Unknown</WhcpVersion>
+    </Driver>
+</PnpUtil>

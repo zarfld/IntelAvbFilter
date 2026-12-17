@@ -10993,7 +10993,9 @@
           },
           "informationalMemberships": [],
           "traceability": {
-            "issueRefs": []
+            "issueRefs": [
+              442
+            ]
           }
         }
       ]
