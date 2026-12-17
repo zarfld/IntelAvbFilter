@@ -673,8 +673,11 @@ function Test-AvbPackageIdentitySame {
 #    driverVersion; storeDir; identity; owned; problems } ); notEligible = @(publishedName) }
 function Get-AvbDriverPackageInventory {
     param([scriptblock]$Invoke, [int]$TimeoutSeconds, [string]$SystemRoot = $env:SystemRoot)
-    $inv = [ordered]@{ status = 'UNAVAILABLE'; error = $null; observedUtc = [datetime]::UtcNow.ToString('o'); packages = @(); notEligible = @() }
+    $inv = [ordered]@{ status = 'UNAVAILABLE'; error = $null; observedUtc = [datetime]::UtcNow.ToString('o'); packages = @(); notEligible = @(); native = $null }
     $r = & $Invoke 'pnputil.exe' @('/enum-drivers', '/class', 'NetService', '/format', 'xml') $TimeoutSeconds ''
+    # The native completion status is kept (PR #567 review CR-05): a pnputil that did not finish is left running, which
+    # makes the deployment an operator case, not a settled failure.  Output only when the call failed.
+    $inv.native = [ordered]@{ completed = [bool]$r.Completed; exitCode = $r.ExitCode; output = $(if ($r.Completed -and $r.ExitCode -eq 0) { $null } else { [string]$r.Output }) }
     if (-not $r.Completed) { $inv.error = "pnputil /enum-drivers did not finish in ${TimeoutSeconds}s ($($r.Output))"; return $inv }
     if ($r.ExitCode -ne 0) { $inv.error = "pnputil /enum-drivers returned rc $($r.ExitCode): $($r.Output)"; return $inv }
     $p = ConvertFrom-AvbPnpUtilDriverXml -Text $r.Output
@@ -716,7 +719,10 @@ function Get-AvbDriverPackageInventory {
 # @{ ok (every eligible package classified); invariant (ok, no competitor, target at most once); target; competitors; blocking }
 function Get-AvbPackageCandidates {
     param($Inventory, $Target)
-    $c = [ordered]@{ ok = $false; invariant = $false; target = @(); competitors = @(); blocking = @() }
+    $c = [ordered]@{ ok = $false; invariant = $false; target = @(); competitors = @(); blocking = @(); inventoryLeftRunning = $false }
+    # CR-05: whether the inventory's native call did not finish (it is left running).
+    $nat = if ($Inventory -is [System.Collections.IDictionary]) { $Inventory['native'] } elseif ($null -ne $Inventory -and $Inventory.PSObject.Properties['native']) { $Inventory.native } else { $null }
+    $c.inventoryLeftRunning = ($null -ne $nat -and $nat.completed -eq $false)
     if (-not (Test-AvbPackageIdentityComplete $Target)) { $c.blocking += "authorized package identity incomplete: $(if ($Target) { (@($Target.problems) + 'SHA256 values required') -join '; ' } else { 'no identity' })" }
     if ($null -eq $Inventory -or $Inventory.status -ne 'MEASURED') { $c.blocking += "package inventory unavailable: $(if ($Inventory) { $Inventory.error } else { 'no inventory' })"; return $c }
     foreach ($p in @($Inventory.packages)) {
@@ -785,6 +791,10 @@ function Invoke-AvbCiDriverDeployment {
         $p = & $probe
         $res.packages[$Phase] = $p
         return $p.candidates }
+    # PR #567 review CR-05: a package gate whose inventory was left running (pnputil did not finish) is an operator case
+    # like any native call left running here; otherwise it is FAILED as before.
+    $gate = { param($c) if ($c.inventoryLeftRunning) { 'NEEDS_OPERATOR' } else { 'FAILED' } }
+    $leftNote = { param($c) if ($c.inventoryLeftRunning) { '; the package inventory (pnputil /enum-drivers) did not finish and was left running: operator case' } else { '' } }
     $describe = { param($c) "target=[{0}] competitors=[{1}]{2}" -f (@($c.target) -join ', '), (@($c.competitors) -join ', '), $(if (@($c.blocking).Count) { " blocking: $(@($c.blocking) -join ' | ')" }) }
 
     # 2. Pre-state; refuse what only a reboot or the operator can resolve.
@@ -799,7 +809,7 @@ function Invoke-AvbCiDriverDeployment {
     # 2b. #442: every eligible package identified and owned before the first change (A0).
     $c0 = & $take 'beforeChange'
     & $step 'package-inventory' $c0.ok (& $describe $c0)
-    if (-not $c0.ok) { return (& $finish 'FAILED' "package inventory before deployment: eligible IntelAvbFilter packages not all identified as own packages; none is removed ($(@($c0.blocking) -join ' | ')); installed driver untouched") }
+    if (-not $c0.ok) { return (& $finish (& $gate $c0) "package inventory before deployment: eligible IntelAvbFilter packages not all identified as own packages; none is removed ($(@($c0.blocking) -join ' | ')); installed driver untouched$(& $leftNote $c0)") }
 
     # 3. Remove the current filter component (absent driver = nothing to remove, not a failure).
     if (& $Sys.TestPath $installedMan) {
@@ -841,7 +851,7 @@ function Invoke-AvbCiDriverDeployment {
         if (-not $intact) { return (& $finish 'FAILED' "authorized package in $PackageDir changed or became unreadable since verification ($(@($again.problems) -join '; ')): no package removed, nothing installed") }
         $c1 = & $take 'beforeRemoval'
         & $step 'package-inventory' $c1.ok (& $describe $c1)
-        if (-not $c1.ok) { return (& $finish 'FAILED' "package inventory before removal: $(@($c1.blocking) -join ' | '); no package removed, nothing installed") }
+        if (-not $c1.ok) { return (& $finish (& $gate $c1) "package inventory before removal: $(@($c1.blocking) -join ' | '); no package removed, nothing installed$(& $leftNote $c1)") }
         foreach ($n in @($c1.competitors)) {
             $e = @($res.packages.beforeRemoval.inventory.packages | Where-Object { $_.publishedName -eq $n }) | Select-Object -First 1
             # PR #567 review CR-04: revalidated against a fresh inventory immediately before its deletion - still published,
@@ -858,7 +868,7 @@ function Invoke-AvbCiDriverDeployment {
                              revalidation = [ordered]@{ status = $rv.inventory.status; error = $rv.inventory.error; candidates = $rv.candidates; identity = $(if ($now) { $now.identity } else { $null }) }; completed = $null; exitCode = $null; output = $null }
             $res.packages.removals += ,$rec
             & $step 'package-revalidate' (-not $why) "$n $(if ($why) { $why } else { 'unchanged competitor' })"
-            if ($why) { return (& $finish 'FAILED' "competing package $n not removed: $why; nothing installed") }
+            if ($why) { return (& $finish (& $gate $rv.candidates) "competing package $n not removed: $why; nothing installed$(& $leftNote $rv.candidates)") }
             $d = Remove-AvbCompetingDriverPackage -Sys $Sys -PublishedName $n -TimeoutSeconds $StepTimeoutSeconds
             $rec.completed = $d.Completed; $rec.exitCode = $d.ExitCode; $rec.output = $d.Output
             & $step 'package-remove' ($d.Completed -and $d.ExitCode -eq 0) "$n ($($e.storeDir)) completed=$($d.Completed) rc=$($d.ExitCode) $($d.Output)"
@@ -869,7 +879,7 @@ function Invoke-AvbCiDriverDeployment {
         }
         $c2 = & $take 'beforeInstall'
         & $step 'single-candidate' $c2.invariant (& $describe $c2)
-        if (-not $c2.invariant) { return (& $finish 'FAILED' "the authorized package would not be the only eligible package: $(& $describe $c2); nothing installed") }
+        if (-not $c2.invariant) { return (& $finish (& $gate $c2) "the authorized package would not be the only eligible package: $(& $describe $c2); nothing installed$(& $leftNote $c2)") }
 
         # 4. Driver image: bounded retry; a locked image is a reboot case, never a scheduled replacement.
         $copied = $false
@@ -955,7 +965,7 @@ function Invoke-AvbCiDriverDeployment {
             $single = ($c3.invariant -and @($c3.target).Count -eq 1)
             & $step 'installed-package' $single (& $describe $c3)
         }
-        if ($null -eq $verdict -and -not $single) { $verdict = @('FAILED', "after installation the authorized package is not the only eligible package (package inventory: $(& $describe $c3))") }
+        if ($null -eq $verdict -and -not $single) { $verdict = @((& $gate $c3), "after installation the authorized package is not the only eligible package (package inventory: $(& $describe $c3))$(& $leftNote $c3)") }
         elseif ($null -eq $verdict) {
             $gp = & $Sys.Invoke 'wevtutil.exe' @('gp', 'IntelAvbFilter') $StepTimeoutSeconds ''
             & $step 'etw-provider' ($gp.Completed -and $gp.ExitCode -eq 0) "rc=$($gp.ExitCode)"

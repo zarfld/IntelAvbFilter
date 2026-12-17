@@ -117,7 +117,8 @@ function New-FakeSys([hashtable]$S) {
     #     DeleteFails / DeleteHangs / DeleteNoEffect (published names whose pnputil /delete-driver returns rc 5 / does not
     #     finish / returns 0 but leaves the package), AppearAfterInstall (an entry published concurrently with netcfg -l),
     #     RepublishAfterInventory (@{ At; Name; Identity }: after inventory call At, published name Name holds other content -
-    #     Windows re-uses published names), TamperPackageOnDelete (a file appended to at the first package removal).
+    #     Windows re-uses published names), TamperPackageOnDelete (a file appended to at the first package removal),
+    #     InventoryHangsAt (1-based inventory calls whose pnputil did not finish: UNAVAILABLE, native.completed = $false).
     $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha
              Store = @($S['Store'] | Where-Object { $null -ne $_ }); Inventories = 0 }
     $S['State'] = $st
@@ -156,6 +157,8 @@ function New-FakeSys([hashtable]$S) {
         # #442 inventory (Get-AvbDriverPackageInventory shape): the scripted store, or UNAVAILABLE on the scripted calls.
         DriverPackages = { param($Invoke, $TimeoutSeconds) $st.Inventories++; $log.Add('inventory')
             if (@($S['InventoryFailsAt']) -contains $st.Inventories) { return [ordered]@{ status = 'UNAVAILABLE'; error = 'pnputil /enum-drivers rc 1 (scripted)'; packages = @(); notEligible = @() } }
+            if (@($S['InventoryHangsAt']) -contains $st.Inventories) { return [ordered]@{ status = 'UNAVAILABLE'; error = 'pnputil /enum-drivers did not finish in 4s (scripted)'; packages = @(); notEligible = @()
+                                                                                   native = [ordered]@{ completed = $false; exitCode = $null; output = 'still running after 4s (PID 4242, left running) (scripted)' } } }
             $snap = [ordered]@{ status = 'MEASURED'; error = $null; packages = @($st.Store); notEligible = @() }
             $rp = $S['RepublishAfterInventory']
             if ($rp -and $rp.At -eq $st.Inventories) { $st.Store = @($st.Store | ForEach-Object { if ($_.publishedName -eq $rp.Name) { New-StoreEntry $rp.Name $rp.Identity } else { $_ } }) }
@@ -1674,6 +1677,24 @@ tc_preds 'TEST-CIDEPLOY-103-removal-candidates-and-the-authorized-package-are-re
     'name now holds the authorized package: not removed'   = @((($dReuse.R.outcome -eq 'FAILED') -and ((Get-Deletes $dReuse) -notmatch 'oem53') -and (& $noInstall $dReuse) -and ($dReuse.R.reason -match 'oem53')), "deletes=$(Get-Deletes $dReuse) | $(Show-D $dReuse)")
     'content changed since the inventory: not removed'     = @((($dChanged.R.outcome -eq 'FAILED') -and ((Get-Deletes $dChanged) -notmatch 'oem5\.inf') -and (& $noInstall $dChanged) -and ($dChanged.R.reason -match 'oem5\.inf')), "deletes=$(Get-Deletes $dChanged) | $(Show-D $dChanged)")
     'authorized package changed before netcfg -l: not installed' = @((($dLate.R.outcome -eq 'FAILED') -and (@($dLate.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0) -and ($dLate.R.reason -match '(?i)authorized package')), (Show-D $dLate)) })
+
+# PR #567 review CR-05: an inventory whose pnputil did not finish keeps that native status (the process is left running,
+# as every bounded native call here) and the deployment is an operator case (NEEDS_OPERATOR, exit 3), like a netcfg or
+# wevtutil left running - never FAILED with a "settled" machine that the next configuration may use.  A pnputil that
+# finished with an error stays FAILED and machine-usable (TEST-CIDEPLOY-097).
+$hangInvoke = { param($F, $A, $T, $W) @{ Completed = $false; ExitCode = $null; Output = "still running after ${T}s (PID 4242, left running)" } }
+$iHang = Get-AvbDriverPackageInventory -Invoke $hangInvoke -TimeoutSeconds 7 -SystemRoot (New-FakeRoot 'hang104')
+$nat = if ($iHang.Contains('native')) { $iHang.native } else { $null }
+$dHang0 = Invoke-Deploy @{ Store = $redStore; InventoryHangsAt = @(1) }
+$dHangR = Invoke-Deploy @{ Store = $redStore; InventoryHangsAt = @(3) }                  # the first revalidation
+$dHangA = Invoke-Deploy @{ Store = $redStore; InventoryHangsAt = @($invAfterInstall) }
+$opCase = { param($d) ($d.R.outcome -eq 'NEEDS_OPERATOR') -and ($d.R.exitCode -eq 3) -and ($d.R.reason -match 'left running') -and
+                      -not (Get-AvbMachineOk ([pscustomobject]@{ verdict = 'NEEDS_OPERATOR'; install = $d.R })).Ok }
+tc_preds 'TEST-CIDEPLOY-104-an-inventory-left-running-keeps-its-native-status-and-makes-the-machine-an-operator-case' ([ordered]@{
+    'native status preserved'                 = @((($iHang.status -eq 'UNAVAILABLE') -and $nat -and $nat.completed -eq $false -and ([string]$nat.output -match 'PID 4242')), $(if ($nat) { $nat | ConvertTo-Json -Compress } else { "no native status (keys: $(@($iHang.Keys) -join ','))" }))
+    'before any change: operator case, untouched' = @(((& $opCase $dHang0) -and (& $noMutation $dHang0)), (Show-D $dHang0))
+    'at revalidation: operator case, not installed' = @(((& $opCase $dHangR) -and (& $noInstall $dHangR) -and (Get-Deletes $dHangR) -eq ''), "deletes=$(Get-Deletes $dHangR) | $(Show-D $dHangR)")
+    'after installation: operator case'       = @((& $opCase $dHangA), (Show-D $dHangA)) })
 
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;
