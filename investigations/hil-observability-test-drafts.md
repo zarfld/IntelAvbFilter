@@ -110,6 +110,10 @@ snapshots offline with bounded retention, and that only matching sanitized incid
   sensitive fields (redaction rules to be confirmed by Q: IP/MAC addresses?).
 - TC-HILNETMON-012 (physical) Observer on vs off during a normal HIL run: no verdict change, timing impact measured; idle
   outside lock; connected upload contains the matching NetworkIncidents (or an explicit "none"); local copies retained.
+- TC-HILNETMON-013 Responsiveness: while a snapshot is collected, sampling continues at the configured interval, so a
+  recovery (or a further change) is recorded within a few intervals rather than after the snapshot. Added after a real
+  snapshot was measured at 24–36 s on the HIL host (2026-12-17); on 2026-12-16 a link was back within ~53 s, entirely inside
+  such a blind interval.
 
 **Expected Results**: as stated per TC; zero cross-job imports; detection latency and sampling gaps reported.
 
@@ -118,3 +122,32 @@ the existing upload. NOTE: hil.yml runs from master (workflow_run) — TC-HILNET
 verified after merge. Tests: `tests/unit/ci/test_hil_network_observer.ps1` (Unit suite, existing registry fields).
 
 **Postconditions**: temporary directories removed; observer stopped; no scheduled task installed by the test.
+
+---
+
+## Coverage on branch feat/560-561-hil-observability (first increment; 2026-12-17)
+
+All checks below are **offline** (this host, no HIL run of this branch). They are not HIL evidence. "Open" means the
+increment does not implement or test it. The repository check IDs (TEST-HILNETMON-0nn) are numbered separately from
+the draft TC-IDs; this table is the mapping.
+
+| Draft TC | State | Repository check |
+|---|---|---|
+| TC-HILPROG-001 | partial: `[UTC] START <exe> [args]` right before the process starts; no ordinal n/N; not before pre-start work | TEST-RESULTSJSON-030 |
+| TC-HILPROG-002 | partial: an item that never starts gets no START/END (its existing NOT STARTED line stays); no PID | TEST-RESULTSJSON-030 (`rj_noprov`) |
+| TC-HILPROG-003 | partial: `[UTC] END <exe> [args] <runner status>` with the status recorded for that row; no exit code or duration | TEST-RESULTSJSON-030 |
+| TC-HILPROG-004..009 | open (no journal in this increment) | none |
+| TC-HILPROG-010 | open (no HIL run of this branch; hil.yml runs master) | none |
+| TC-HILNETMON-001 | partial: lock bytes and timestamp unchanged (ACL not checked) | TEST-HILNETMON-002 |
+| TC-HILNETMON-002 | partial: none / local live / stale / other host / unreadable; the CI-worker liveness path is not exercised offline | TEST-HILNETMON-001 |
+| TC-HILNETMON-003 | open (baseline per lock identity is implemented, not tested) | none |
+| TC-HILNETMON-004 | covered offline | TEST-HILNETMON-003 |
+| TC-HILNETMON-005 | partial: IPv4 lost, adapter down, filter service; DHCP state, RX/TX stall and netcfg/installer process are open | TEST-HILNETMON-003, -004 |
+| TC-HILNETMON-006 | covered offline (probe throws and hangs; failing summary) | TEST-HILNETMON-005, -010 |
+| TC-HILNETMON-007 | open (history length and incident retention are implemented, not tested) | none |
+| TC-HILNETMON-008 | covered offline: recovery record in the same snapshot folder, one folder per onset | TEST-HILNETMON-011 |
+| TC-HILNETMON-009 | covered (static source check); HIL layer open | TEST-HILNETMON-006 |
+| TC-HILNETMON-010, -011 | open (no hil.yml collection or sanitization in this increment) | none |
+| TC-HILNETMON-012 | partial: one physical observation on 2026-12-16 (run 49785904614) with the **pre-fix** observer, which detected the change and lost part of the evidence; not repeated with the final code | none |
+| TC-HILNETMON-013 | covered offline: anomaly → recovered 1.4 s with a real snapshot running (24.5 s before the fix) | TEST-HILNETMON-011 |
+| (manual snapshot) | separate process, no lock, all probe files written | TEST-HILNETMON-008, -007, -009 |

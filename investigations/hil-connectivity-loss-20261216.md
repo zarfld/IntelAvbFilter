@@ -92,3 +92,82 @@ configuration applied on every enumerated adapter. It does not establish that th
 - #561 observer: default route / IPv4 / DHCP / RX-TX counters sampled every few seconds while the lock is held gives an
   onset time with seconds resolution, independent of the 60 s renew cadence.
 - Retained runner blocks/logs should be preserved durably before the runner removes them.
+
+## Addendum 2: observer incident 2026-12-16T20:43:15Z correlated (run 49785904614, Debug, master a57fca1)
+
+All times UTC. Sources, preserved with SHA256 in `C:\ProgramData\IntelAvbFilter-hil-evidence\run-49785904614\MANIFEST.json`:
+- the runner `Worker_20261216-195826-utc.log` and `Runner_20261216-195310-utc.log`;
+- the job console block `…_49379516-….1`, which holds the whole job including HardwareUnit, and the HardwareIntegration step block `…_5d3e25d3-….1`;
+- System, NCSI and Firewall event excerpts.
+
+Also used: the observer `history.json` in incident folder `20261216T204315545Z`, the Application log (VNC Server entries; contains account names, so not exported), and `tests/hardware/test_lifecycle_coverage.c`, which was only read.
+
+Interfaces are named by ifIndex, LUID and PCI instance. Addresses and account names are deliberately left out.
+
+### FACTS
+- **E1 (Worker log):**
+  - `Run HardwareUnit` ran 20:05:29 → 21:19:17 and Failed.
+  - `Run HardwareIntegration` started at **21:19:17** and was canceled at 21:34:58.
+  - The lock was released at 21:35:00, and the evidence upload failed at 21:35:01.
+- **E2 (observer `history.json`):** the last sample with ifIndex 9 Up and its default route present was at 20:43:10.144. The first sample without them was at **20:43:15.476**: ifIndex 9 "Ethernet" had status `Disconnected` and admin `Up`, and its default route and its DHCP address were gone. ifIndex 14, 16, 17 and 19 kept their status Up, their default routes and their addresses. ifIndex 7 was already Disconnected at baseline.
+- **E3 (job console):** `test_zero_polling_overhead.exe` PASSED at 20:42:42.30. `test_lifecycle_coverage.exe [Unsafe]` was dispatched at 20:43:03.21. Its budget and parameter lines, printed right before the process starts, came at 20:43:10.49–.49 (`LCY006_DETACH_SETTLE_MS = 3000`, `LCY006_ATTACH_SETTLE_MS = 4000`). It reported PASSED at **20:43:56.85**: 25 PASS, 6 SKIP. Each adapter's TC-LCY-006 was SKIP with "NIC disable/re-enable completed (7.4–7.8 s) but no NDIS filter callbacks fired — toggled NIC not bound to IntelAvbFilter". Its post-test check at 20:44:18.79 reported `CLEANUP:FAILED` for LUID 0x0006008004000000 (`PCI\VEN_8086&DEV_125C&…\4&158bd4a7&0&00E6`), with TSAUXC and TRGTTIM changed. The next test, `test_hw_state.exe`, was dispatched at 20:44:18.80.
+- **E4 (System log, `e2fnexpress`):**
+  - Six "link is disconnected" events: 20:43:14.116, 21.628, 29.197, 36.999, 44.482 and 51.985, about 7.5 s apart. That spacing matches the six TC-LCY-006 durations.
+  - Three "link established 1 Gbps" events: 31.879, 47.165 and 54.661.
+  - The events carry no port identity.
+- **E5 (Firewall 2010):** profile changes occurred only for {8f4a6274…}, which is ifIndex 9 / `ethernet_32772` (NetLuidIndex 0x8004):
+  - Private→None at **20:43:11.149**;
+  - None and Public alternating at 32.278, 33.901, 47.437, 48.781 and 54.908;
+  - →Private at 20:44:01.311.
+
+  No other interface changed profile.
+- **E6 (NCSI, ifIndex 9):** capability reset at **20:43:11.136**, Local at 20:44:00.219, and Internet again at **20:44:04.577** (active HTTP probe succeeded). There was one other NCSI event in the window: ifIndex 19 `SuspectArpProbeFailed` at 20:43:51.202.
+- **E7 (VNC Server, Application log):**
+  - a session from a LAN client dropped at **20:43:12.124** (send WSAEINVAL);
+  - a new attempt timed out at 20:43:23.985;
+  - the client connected and authenticated again at 20:44:03.660.
+- **E8 (Runner log):**
+  - renewjob succeeded at 20:43:05 and 20:44:05;
+  - an OAuth token request failed its first attempt at 20:44:02 with `HostNotFound` and succeeded after 23.8 s (20:44:14);
+  - DNS client event 1014 at 20:43:18 (wpad: no configured DNS server responded).
+
+  The job continued; renewals succeeded until 21:29:13.
+- **E9 (`FindIntelNicDevInst`, read only):**
+  - It accepts every `DEV_125C` device. It decides link state by substring-matching `SPDRP_DEVICEDESC` against the `GetAdaptersAddresses` descriptions.
+  - The plain description "Intel(R) Ethernet Controller I226-V" is a substring of every "… #n" description. So every candidate gets the link state of the first matching entry, and the preference for a disconnected NIC never selects a different device.
+  - The result: the first SetupDi-enumerated `DEV_125C` device is returned on every call, whichever adapter is under test.
+  - A read-only SetupDi enumeration on 2026-12-17 puts index 0 among `DEV_125C` at `…\4&158BD4A7&0&00E6`, which is ifIndex 9.
+  - That the enumeration order was the same on 2026-12-16 is **UNVERIFIED**; no device change is known.
+- **E10 (observer coverage):** the observer was blocked by the snapshot summary from 20:43:15.5 to about 22:34 (fixed in 88295df and 416e9a8). No observer sample covers the recovery, so recovery facts come only from E4–E8.
+- **E11 (second loss in the same run, not observed by the observer):**
+  - The last renewjob that succeeded was at 21:29:13.
+  - The first failures were a VNC write that the remote host forcibly closed (WSAECONNRESET) at **21:30:06.729**, and a broker GET at 21:30:09. `HostNotFound` errors followed from 21:30:43.
+  - NCSI `SuspectArpProbeFailed` was logged on ifIndex 14, 16 and 9 at 21:30:42.7, and on ifIndex 17 at 21:31:32.
+  - The System log has **no** `e2fnexpress` link events between 21:28 and 21:36, and there were no firewall profile changes.
+  - Tests in the window [21:29:13, 21:30:06.7]:
+    - the post-test check of `avb_test_i219.exe` (verdict 21:29:12.97);
+    - **`avb_test_portability.exe [Mutating:Target]`** (dispatched 21:29:32.58, verdict 21:29:40.36, post-test check until 21:29:59.85);
+    - the start of `avb_test_i217.exe` (dispatched 21:29:59.85, verdict 21:30:07.27).
+  - The failure came 10 min 49 s into HardwareIntegration.
+  - The runner logged "Runner reconnected" only at 2026-12-17 05:52:50. These logs do not show what restored connectivity.
+
+### Answers
+| Question | Answer (evidence) |
+|---|---|
+| HardwareIntegration start | 21:19:17 (E1). The 20:43 incident is in **HardwareUnit**, 37.8 min after it started at 20:05:29. |
+| Last completed test before the anomaly | `test_zero_polling_overhead.exe`, PASSED 20:42:42.30 (E3). |
+| Test executing during the anomaly | **`test_lifecycle_coverage.exe` [Unsafe]**: process from ~20:43:10.5 to ≤20:43:56.85. Onset is (20:43:10.144, 20:43:15.476] from the observer, and 20:43:11.136–.149 from NCSI and the firewall (E2, E3, E5, E6). |
+| First test completed after the anomaly | The same test, PASSED 20:43:56.85. The next one, `test_hw_state.exe`, PASSED at 20:44:19.35 (E3). |
+| `avb_test_portability.exe` overlap | **No** for 20:43: it ran at 21:29:32–21:29:40 (E11). **Yes** for the second loss at 21:30 (E11). |
+| Consistent with the six previous incidents | **20:43: no.** It was in a different suite, had link-level events, recovered in about 53 s, and the job survived. **21:30: yes.** It came about 10.8 min into HardwareIntegration with `avb_test_portability` in the onset window (7th of 7), lost reachability on several ports without link events, and the runner was canceled 4.9 min later. |
+| ifIndex 9 carrying GitHub or VNC traffic | **VNC: supported.** The session dropped 1 s after ifIndex 9 was reset, and nothing else changed at that moment (E5–E7). **GitHub: not established.** A token request failed with a DNS error inside the window, and renewals succeeded on both sides of it (E8). No connection table exists for 20:43. Today, runner and VNC traffic uses ifIndex 19, which describes current routing only. |
+| Other adapters operational | **At link, route and address level: yes** (E2, E5). One NCSI ARP-probe failure occurred on ifIndex 19 (E6). Whether traffic over them reached the internet is not established; the DNS timeout at 20:43:18 is only a hint. |
+| Physical disconnect vs administrative disable | **Neither a cable removal nor a NetAdapter admin-disable**: AdminStatus stayed Up (E2). The evidence supports a PnP disable/enable cycle (`CM_Disable_DevNode`/`CM_Enable_DevNode` in TC-LCY-006) repeated six times on ifIndex 9, each time followed by link renegotiation (E3–E6, E9). The observer's one sample caught the phase after the enable, before the link was up. Which devnode the test toggled is **not logged directly**. |
+
+### THEORIES (unverified; nothing changed)
+- **T-LCY:** TC-LCY-006 toggles the first enumerated I226-V port six times, whichever adapter is under test, and that port carried live traffic (E9, E5, E7). This would be a test target-selection defect, in the family of #499 (test-owned state and target ownership). It is a candidate explanation of the transient 20:43 loss. The test, its order and the registry are not changed here.
+- **T-TWO:** the run contains two distinct mechanisms:
+  - 20:43: a PnP and link cycle on one port, which recovered;
+  - 21:30: loss of reachability on several ports with links up, which did not recover within the job.
+
+  Only the second matches the earlier pattern. Causation is not inferred from test order alone.
