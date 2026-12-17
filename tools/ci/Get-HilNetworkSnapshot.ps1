@@ -6,8 +6,8 @@
 #   *.txt          adapters + counters + bindings, ipconfig /all, routes, processes (PID, parent, start time, command line),
 #                  driver service, recent System events, newest runner and test logs
 #   probes.json    status of every probe: OK | FAILED: <why> | TIMEOUT (partial output kept) | NOT_STARTED: <why>
-# The summary files are written first; the probes then run in parallel jobs bounded together by -ProbeTimeoutSeconds, so a
-# hung or failing probe never prevents the others or the summary from being saved.
+# The probes start first, in parallel jobs bounded together by -ProbeTimeoutSeconds; the summary files are written while they
+# run.  A hung or failing probe or summary never prevents the others from being saved.
 #
 # Purely local and read-only: no network traffic, no IntelAvbFilter device access, no change to adapters, addresses,
 # routes, services or the lock.  Works without a HIL lock, without a CI run and without network connectivity.
@@ -58,12 +58,14 @@ $script:HilNetProbes = [ordered]@{
     'runner-and-test-logs.txt' = { param($RunnerRoot)
                         foreach ($pat in 'Worker_*.log', 'Runner_*.log') {
                             $f = Get-ChildItem (Join-Path $RunnerRoot '_diag') -Filter $pat -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-                            if ($f) { "===== $($f.FullName) (last 200 lines)"; Get-Content -LiteralPath $f.FullName -Tail 200 -ErrorAction SilentlyContinue } }
+                            # | Out-String: one plain string; raw Get-Content lines carry PSPath/PSDrive/PSProvider, which the job
+                            # boundary serializes per line (measured 19 s instead of 0.2 s for this probe, 2026-12-17).
+                            if ($f) { "===== $($f.FullName) (last 200 lines)"; Get-Content -LiteralPath $f.FullName -Tail 200 -ErrorAction SilentlyContinue | Out-String } }
                         $ev = Join-Path $RunnerRoot '_work\_temp\hil-evidence'
                         $recent = @(Get-ChildItem $ev -Recurse -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 10)
                         "===== newest files under $ev"; $recent | Format-Table -AutoSize LastWriteTime, Length, FullName | Out-String -Width 400
                         $log = $recent | Where-Object { $_.Extension -eq '.log' } | Select-Object -Last 1
-                        if ($log) { "===== $($log.FullName) (last 80 lines)"; Get-Content -LiteralPath $log.FullName -Tail 80 -ErrorAction SilentlyContinue } }
+                        if ($log) { "===== $($log.FullName) (last 80 lines)"; Get-Content -LiteralPath $log.FullName -Tail 80 -ErrorAction SilentlyContinue | Out-String } }
 }
 
 # Saves one snapshot folder and returns its path.  -Context: anything the caller wants in incident.json (the observer
@@ -71,9 +73,10 @@ $script:HilNetProbes = [ordered]@{
 function Save-HilNetSnapshot {
     param([string]$IncidentsDir, [string]$Reason, $Context = $null, [object[]]$History = @(), $Current = $null,
           [string]$LockPath = '', [System.Collections.IDictionary]$Probes = $script:HilNetProbes, [int]$TimeoutSeconds = 45,
-          [string]$RunnerRoot = 'C:\actions-runner')
+          [string]$RunnerRoot = 'C:\actions-runner', [string]$Dir = '')
     $detected = Get-HilUtc
-    $dir = Join-Path $IncidentsDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'))
+    # -Dir: a folder name chosen by the caller (the observer creates it before the snapshot job starts).
+    $dir = if ($Dir) { $Dir } else { Join-Path $IncidentsDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ')) }
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     # Probes first: they capture the state at detection time.  The summary is written while they run and can never delay them
     # (2026-12-16 20:43Z: a summary serialization that ran ~2 h delayed every probe and was then lost).

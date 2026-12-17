@@ -106,6 +106,33 @@ tc_check 'TEST-HILNETMON-007-real-sample-reads-adapters-routes-and-addresses' `
 $manOut = Join-Path $Tmp 'manual'
 $mp = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Snapshot`"", '-OutDir', "`"$manOut`"",
                     '-Reason', 'manual-test', '-LockPath', "`"$(Join-Path $Tmp 'no-such.lock')`"", '-ProbeTimeoutSeconds', '20' -PassThru -WindowStyle Hidden
+
+# --- The observer keeps sampling while a snapshot is collected (runs while the manual snapshot above is running) ----
+# Observed 2026-12-16 20:43Z (HIL run 49785904614): ifIndex 9 flapped every ~7.5 s and was back ~50 s later; a real snapshot
+# took 24-36 s on the HIL host (measured 2026-12-17).  Scripted lock and samples, real snapshot: sample 2 loses the route,
+# sample 3 has it again.  The recovery must be seen within a few intervals, not after the snapshot.
+$loopOut = Join-Path $Tmp 'loop'
+$script:seq = 0
+function Get-HilLockState { param([string]$Path) return @{ State = 'active'; Id = 'loop-test'; Owner = $null; Why = '' } }
+function Get-HilNetSample {
+    $script:seq++
+    $r = if ($script:seq -eq 2) { @() } else { @(@{ ifIndex = 9; ifAlias = 'Ethernet'; nextHop = '10.0.0.1'; metric = 0 }) }
+    return @{ utc = (Get-HilUtc); defaultRoutes = $r; ipv4 = @(); adapters = @(); filterService = 'Running' } }
+$OutDir = $loopOut; $IntervalSeconds = 1; $ProbeTimeoutSeconds = 20; $MaxCycles = 6
+$swL = [System.Diagnostics.Stopwatch]::StartNew(); Invoke-HilNetObserver *> $null; $swL.Stop()
+$lLog = @(Get-Content -LiteralPath (Join-Path $loopOut 'observer.log'))
+function Get-LogUtc([string]$Pattern) { $l = @($lLog | Where-Object { $_ -match $Pattern }) | Select-Object -First 1
+    if ($l -and $l -match '^\[(\S+)\]') { return [datetime]::Parse($Matches[1], $null, [System.Globalization.DateTimeStyles]::RoundtripKind) } return $null }
+$tA = Get-LogUtc 'ANOMALY route-lost\|9\|'; $tR = Get-LogUtc 'RECOVERED route-lost\|9\|'
+$gap = if ($tA -and $tR) { ($tR - $tA).TotalSeconds } else { -1 }
+$lDirs = @(Get-ChildItem (Join-Path $loopOut 'incidents') -Directory -ErrorAction SilentlyContinue)
+$lSt = if ($lDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'probes.json'))) { Get-Content -LiteralPath (Join-Path $lDirs[0].FullName 'probes.json') -Raw | ConvertFrom-Json } else { $null }
+$lNotOk = @(if ($lSt) { $lSt.PSObject.Properties | Where-Object { $_.Value -ne 'OK' } | ForEach-Object { "$($_.Name)=$($_.Value)" } } else { 'no probes.json' })
+tc_check 'TEST-HILNETMON-011-observer-keeps-sampling-and-sees-recovery-while-a-snapshot-is-collected' `
+    (($gap -ge 0) -and ($gap -lt 10) -and ($lDirs.Count -eq 1) -and (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'recovery.jsonl')) -and
+     (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'incident.json')) -and ($lNotOk.Count -eq 0) -and (@($lLog | Where-Object { $_ -match 'snapshot saved: .*\(Completed\)' }).Count -eq 1)) `
+    ("anomaly->recovered {0:N1}s (limit 10s), snapshot dirs={1}, not OK=[{2}], loop {3:N1}s; log: {4}" -f $gap, $lDirs.Count, ($lNotOk -join ','), $swL.Elapsed.TotalSeconds, ($lLog -join ' | '))
+
 $mDone = $mp.WaitForExit(120000)
 $mDir = @(Get-ChildItem (Join-Path $manOut 'incidents') -Directory -ErrorAction SilentlyContinue)
 $mInc = if ($mDir.Count -eq 1) { Get-Content -LiteralPath (Join-Path $mDir[0].FullName 'incident.json') -Raw | ConvertFrom-Json } else { $null }

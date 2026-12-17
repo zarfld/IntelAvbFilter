@@ -8,8 +8,9 @@
 #   adapter-down   an adapter that was Up at baseline is no longer Up
 #   service        the IntelAvbFilter service was Running at baseline and is not now
 # A newly appearing anomaly saves a snapshot (tools/ci/Get-HilNetworkSnapshot.ps1, the same implementation as a manual
-# snapshot); an anomaly that disappears again is recorded as recovered in that snapshot folder.  State that was already
-# missing at baseline is never an anomaly.
+# snapshot) in a background job, so sampling continues meanwhile; one snapshot at a time (an anomaly that appears while one is
+# collected is logged only).  An anomaly that disappears again is recorded as recovered in that snapshot folder.  State that
+# was already missing at baseline is never an anomaly.
 #
 # Passive by design: reads the lock file only (never creates, changes or removes it), sends no network traffic, opens no
 # IntelAvbFilter device and changes no adapter, address, route or service.  No automatic recovery (#562 is deferred).
@@ -29,7 +30,8 @@ param(
     [int]$IdleSeconds = 15,          # lock poll period while no HIL session is active
     [int]$ProbeTimeoutSeconds = 45,  # bound for all snapshot probes together (they run in parallel)
     [int]$HistorySamples = 60,       # recent samples kept in memory and saved with a snapshot
-    [int]$KeepIncidents = 50         # newest snapshot folders kept; older ones are deleted
+    [int]$KeepIncidents = 50,        # newest snapshot folders kept; older ones are deleted
+    [int]$MaxCycles = 0              # 0 = run until stopped; > 0 = stop after that many cycles (offline tests)
 )
 
 # The one snapshot implementation (sample, probes, Save-HilNetSnapshot); same parameter values, so nothing is overridden.
@@ -89,13 +91,27 @@ function Write-HilNetLog {
     } catch { Write-Host "[observer.log not writable: $($_.Exception.Message)]" }
 }
 
+# Ends a snapshot job: stops it when it ran past its limit (the files written so far stay), logs the outcome, prunes old folders.
+function Complete-HilNetSnapshotJob {
+    param($Job, [string]$Dir, [int]$LimitSeconds, [string]$IncidentsDir)
+    $how = if ($Job.State -eq 'Running') { Stop-Job -Job $Job; "stopped after ${LimitSeconds}s, partial files kept" } else { [string]$Job.State }
+    $err = @($Job.ChildJobs | ForEach-Object { $_.Error } | ForEach-Object { "$_" }) -join '; '
+    if ($Job.State -eq 'Failed' -and $Job.ChildJobs[0].JobStateInfo.Reason) { $err = "$err $($Job.ChildJobs[0].JobStateInfo.Reason.Message)".Trim() }
+    Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+    Write-HilNetLog ("snapshot saved: {0} ({1}{2})" -f $Dir, $how, $(if ($err) { "; errors: $err" } else { '' }))
+    Get-ChildItem $IncidentsDir -Directory | Sort-Object Name | Select-Object -SkipLast $KeepIncidents | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Invoke-HilNetObserver {
     $incidentsDir = Join-Path $OutDir 'incidents'
+    $snapshotScript = Join-Path $PSScriptRoot 'Get-HilNetworkSnapshot.ps1'
+    $snapJob = $null; $snapStarted = [datetime]::MinValue; $snapLimit = $ProbeTimeoutSeconds + 60
     New-Item -ItemType Directory -Path $incidentsDir -Force | Out-Null
     Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s)"
     $sessionId = ''; $baseline = $null; $history = New-Object System.Collections.Generic.List[object]
-    $open = @(); $lastSnapshot = ''; $lastState = ''
-    while ($true) {
+    $open = @(); $lastSnapshot = ''; $lastState = ''; $cycle = 0
+    while ($MaxCycles -le 0 -or $cycle -lt $MaxCycles) {
+        $cycle++
         $lock = Get-HilLockState -Path $LockPath
         if ($lock.State -ne $lastState) { Write-HilNetLog "lock $($lock.State) $($lock.Id) $($lock.Why)"; $lastState = $lock.State }
         $sample = $null
@@ -109,12 +125,19 @@ function Invoke-HilNetObserver {
             $history.Add($sample); while ($history.Count -gt $HistorySamples) { $history.RemoveAt(0) }
             $now = Get-HilNetAnomalies -Baseline $baseline -Current $sample
             $new = @($now | Where-Object { $open -notcontains $_ }); $cleared = @($open | Where-Object { $now -notcontains $_ })
-            if ($new.Count -gt 0) {
+            if ($new.Count -gt 0 -and $snapJob) {
+                Write-HilNetLog ("ANOMALY {0} - no new snapshot: {1} is still being collected" -f ($new -join '; '), $lastSnapshot)
+            } elseif ($new.Count -gt 0) {
                 Write-HilNetLog ("ANOMALY {0} - saving snapshot" -f ($new -join '; '))
-                $lastSnapshot = Save-HilNetSnapshot -IncidentsDir $incidentsDir -Reason ('anomaly: ' + ($new -join '; ')) -LockPath $LockPath -History $history.ToArray() -Current $sample `
-                    -Context ([ordered]@{ lockId = $lock.Id; lock = $lock.Owner; newAnomalies = $new; allAnomalies = $now; baseline = $baseline }) -TimeoutSeconds $ProbeTimeoutSeconds -RunnerRoot $RunnerRoot
-                Write-HilNetLog "snapshot saved: $lastSnapshot"
-                Get-ChildItem $incidentsDir -Directory | Sort-Object Name | Select-Object -SkipLast $KeepIncidents | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                $lastSnapshot = Join-Path $incidentsDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'))
+                New-Item -ItemType Directory -Path $lastSnapshot -Force | Out-Null
+                # A background job, so sampling and recovery detection go on while the probes run (a real snapshot took 24-36 s
+                # on the HIL host, 2026-12-17; the observer was blind for that long when it waited for it).
+                $snapArgs = @{ IncidentsDir = $incidentsDir; Dir = $lastSnapshot; Reason = ('anomaly: ' + ($new -join '; ')); LockPath = $LockPath
+                               History = $history.ToArray(); Current = $sample; TimeoutSeconds = $ProbeTimeoutSeconds; RunnerRoot = $RunnerRoot
+                               Context = [ordered]@{ lockId = $lock.Id; lock = $lock.Owner; newAnomalies = $new; allAnomalies = $now; baseline = $baseline } }
+                $snapJob = Start-Job -ScriptBlock { param($Script, $A) . $Script; [void](Save-HilNetSnapshot @A) } -ArgumentList $snapshotScript, $snapArgs
+                $snapStarted = Get-Date
             }
             if ($cleared.Count -gt 0) {
                 Write-HilNetLog ("RECOVERED {0}" -f ($cleared -join '; '))
@@ -128,11 +151,20 @@ function Invoke-HilNetObserver {
             if ($sessionId -and $open.Count -gt 0) { Write-HilNetLog ("session ended with open anomalies: {0}" -f ($open -join '; ')) }
             $sessionId = ''; $open = @()
         }
+        if ($snapJob -and ($snapJob.State -ne 'Running' -or ((Get-Date) - $snapStarted).TotalSeconds -gt $snapLimit)) {
+            Complete-HilNetSnapshotJob -Job $snapJob -Dir $lastSnapshot -LimitSeconds $snapLimit -IncidentsDir $incidentsDir; $snapJob = $null
+        }
         try {
-            [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; session = $sessionId; openAnomalies = $open; lastSnapshot = $lastSnapshot } |
+            [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; session = $sessionId; openAnomalies = $open; lastSnapshot = $lastSnapshot
+                        snapshotRunning = [bool]$snapJob } |
                 ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir 'status.json') -Encoding UTF8
         } catch { }
-        Start-Sleep -Seconds $(if ($lock.State -eq 'active') { $IntervalSeconds } else { $IdleSeconds })
+        Start-Sleep -Seconds $(if ($lock.State -eq 'active' -or $snapJob) { $IntervalSeconds } else { $IdleSeconds })
+    }
+    # Only reached with -MaxCycles: let a running snapshot finish within its limit.
+    if ($snapJob) {
+        [void](Wait-Job -Job $snapJob -Timeout ([Math]::Max(1, $snapLimit - [int]((Get-Date) - $snapStarted).TotalSeconds)))
+        Complete-HilNetSnapshotJob -Job $snapJob -Dir $lastSnapshot -LimitSeconds $snapLimit -IncidentsDir $incidentsDir
     }
 }
 
