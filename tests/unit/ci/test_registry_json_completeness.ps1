@@ -1523,7 +1523,16 @@ function Invoke-RegistryChecks($R, $Validation) {
             if ($lostI.Count) { $res['informational-parity'].Add("${k}: informational memberships [$($actI -join ';')] lost or changed [$($lostI -join ';')] (reference: $($B.PolicySource))") }
         } elseif ((@($actI | Sort-Object) -join ';') -cne (@($expI | Sort-Object) -join ';')) { $res['informational-parity'].Add("${k}: informational memberships [$($actI -join ';')] differ from [$($expI -join ';')]") }
         $actR = @(Get-P (Get-P $v 'traceability') 'issueRefs' | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ } | Sort-Object -Unique)
-        if (($actR -join ',') -cne (@($B.Refs[$k]) -join ',')) { $res['traceability-parity'].Add("${k}: issue references [$($actR -join ',')] differ from the runner comment's [$(@($B.Refs[$k]) -join ',')]") }
+        $expR = @($B.Refs[$k])
+        if ($B.SuitesExact -and $B.PolicyExact) {
+            # The runner still keeps its own tables: the references in its entry comments are the exact reference.
+            if (($actR -join ',') -cne ($expR -join ',')) { $res['traceability-parity'].Add("${k}: issue references [$($actR -join ',')] differ from the runner comment's [$($expR -join ',')]") }
+        } else {
+            # Preservation (header; as Invoke-BaselinePreservation): every historical reference kept, an added one is a delta.
+            $lostR = @($expR | Where-Object { $actR -notcontains $_ })
+            if ($lostR.Count) { $res['traceability-parity'].Add("${k}: issue references [$($actR -join ',')] lost historical reference(s) [$($lostR -join ',')] (reference: $($B.PolicySource))") }
+            foreach ($n in @($actR | Where-Object { $expR -notcontains $_ })) { $script:PolicyDeltas += "${k}: issue reference #$n added" }
+        }
     }
     # --- suite declarations ------------------------------------------------------------------------------------------
     foreach ($n in $B.SuiteDefaults.Keys) {
@@ -2098,7 +2107,17 @@ if ($selfCheck -and $script:failed -eq 0) {
         @{ Name = 'authorized-per-adapter-other-value'; Expect = @('execution-policy-parity'); Mutate = {
             param($r)   # a per-adapter budget that was not approved
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { [string]$_.runnerKey -ceq 'test_tas_activate --metadata-events' })[0]
-            $v.executionPolicy.perAdapterTimeout = [pscustomobject][ordered]@{ Seconds = 6000; PerOtherAdapterSeconds = 66 }; return [string]$v.runnerKey } }
+            $v.executionPolicy.perAdapterTimeout = [pscustomobject][ordered]@{ Seconds = 6000; PerOtherAdapterSeconds = 66 }; return [string]$v.runnerKey } },
+        # Issue references (#486 header: part of the per-test policy reference, preservation): a lost historical reference
+        # is a finding naming the entry; an added reference (e.g. #442 on test_ci_driver_deploy.ps1) is a delta.
+        @{ Name = 'issue-reference-lost'; Expect = @('traceability-parity'); Mutate = {
+            param($r)   # the first invocation with issue references loses its first one
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.traceability -and @($_.traceability.issueRefs | Where-Object { $null -ne $_ }).Count -gt 0 })[0]
+            $v.traceability.issueRefs = @(@($v.traceability.issueRefs) | Select-Object -Skip 1); return [string]$v.runnerKey } },
+        @{ Name = 'issue-reference-added'; Expect = @(); Delta = 'issue reference #552 added'; Mutate = {
+            param($r)   # an invocation without issue references gets one
+            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { $_.traceability -and @($_.traceability.issueRefs | Where-Object { $null -ne $_ }).Count -eq 0 })[0]
+            $v.traceability.issueRefs = @(552); return [string]$v.runnerKey } }
     )
     $fxBad = @()
     foreach ($f in $fixtures) {
