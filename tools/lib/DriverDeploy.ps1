@@ -752,6 +752,18 @@ function Save-AvbDeploymentRecord {
     Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
 }
 
+# The record of a deployment that threw out of Invoke-AvbCiDriverDeployment (CR-06): FAILED, with the exception, keeping
+# every observation of Last - the last record that deployment persisted, held in memory by the caller for this run only
+# (never a file from an earlier run).  Without one, the minimal FAILED record.
+function New-AvbThrownDeploymentRecord {
+    param($Last, [string]$Exception, [string]$Message)
+    $r = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "deployment threw: $Message"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
+    if ($Last -is [System.Collections.IDictionary]) { foreach ($k in @($Last.Keys)) { if ($k -notin @('outcome', 'exitCode', 'reason')) { $r[$k] = $Last[$k] } } }
+    $r['exception'] = if ($r['exception']) { "$($r['exception']); then: $Exception" } else { $Exception }
+    $r.steps = @($r.steps) + ,([ordered]@{ step = 'exception'; ok = $false; detail = $Exception })
+    return $r
+}
+
 function Invoke-AvbCiDriverDeployment {
     # Persist (CR-06): called with the record after every recorded step and when the outcome is decided, so an
     # interruption (a killed installer, a lost job) keeps every completed observation; an interim record has outcome

@@ -120,7 +120,9 @@ function New-FakeSys([hashtable]$S) {
     #     Windows re-uses published names), TamperPackageOnDelete (a file appended to at the first package removal),
     #     InventoryHangsAt (1-based inventory calls whose pnputil did not finish: UNAVAILABLE, native.completed = $false),
     #     InstallProbe (scriptblock run when netcfg -l starts: what an interruption there would leave behind),
-    #     Persist (passed to Invoke-AvbCiDriverDeployment -Persist by Invoke-Deploy).
+    #     Persist (passed to Invoke-AvbCiDriverDeployment -Persist by Invoke-Deploy),
+    #     ThrowOnEtwQuery (wevtutil gp throws: an exception escaping the deployment after installation),
+    #     Runner (scriptblock ($Sys, $Pkg) run by Invoke-Deploy in place of the direct deployment call).
     $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha
              Store = @($S['Store'] | Where-Object { $null -ne $_ }); Inventories = 0 }
     $S['State'] = $st
@@ -144,6 +146,7 @@ function New-FakeSys([hashtable]$S) {
                 if (@($S['DeleteNoEffect']) -notcontains $n) { $st.Store = @($st.Store | Where-Object { $_.publishedName -ne $n }) }
                 return @{ Completed = $true; ExitCode = 0; Output = 'Driver package deleted successfully. (scripted)' } }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'im') { return @{ Completed = $true; ExitCode = $S.ImRc; Output = '' } }
+            if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'gp' -and $S['ThrowOnEtwQuery']) { throw 'wevtutil could not be started (scripted)' }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'gp') { return @{ Completed = $true; ExitCode = $S.GpRc; Output = '' } }
             return @{ Completed = $true; ExitCode = 0; Output = '' } }.GetNewClosure()
         ServiceState = { $st.Service }.GetNewClosure()
@@ -208,7 +211,8 @@ function Invoke-Deploy([hashtable]$Over = @{}, $Pkg = $pOk) {
     foreach ($k in $Over.Keys) { $S[$k] = $Over[$k] }
     # An exception escaping the deployment is recorded as outcome THREW (so one regression cannot abort the whole file).
     $extra = @{}; if ($S['Persist']) { $extra.Persist = $S['Persist'] }
-    try { $r = Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 @extra }
+    try { $r = if ($S['Runner']) { & $S['Runner'] (New-FakeSys $S) $Pkg }
+               else { Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 @extra } }
     catch { $r = [ordered]@{ outcome = 'THREW'; exitCode = $null; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null
                              managementRisk = ''; adapters = [ordered]@{ targets = @(); disable = @(); enable = @(); final = @(); restored = $null; error = '' }; exception = $null; restoreError = $null
                              packages = $null } }
@@ -1723,6 +1727,43 @@ tc_preds 'TEST-CIDEPLOY-105-the-deployment-record-is-persisted-incrementally-and
     'final record = returned record'                 = @(($finalOnDisk -and $finalOnDisk.outcome -eq 'DEPLOYED' -and @($finalOnDisk.steps).Count -eq @($d105.R.steps).Count), $(if ($finalOnDisk) { "outcome=$($finalOnDisk.outcome) steps=$(@($finalOnDisk.steps).Count)/$(@($d105.R.steps).Count)" } else { 'absent' }))
     'failing write: deployment unchanged, recorded'  = @((($d105f.R.outcome -eq 'DEPLOYED') -and ([string]$d105f.R['persistError'] -match 'disk full')), "$(Show-D $d105f) persistError=$(if ($d105f.R -is [System.Collections.IDictionary] -and $d105f.R.Contains('persistError')) { $d105f.R.persistError } else { '<none>' })")
     'Install-Driver persists through the same writer' = @(($deployCall -and @($deployCall.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Persist' }).Count -eq 1 -and $saveCalls.Count -ge 2), "Persist on the call: $(if ($deployCall) { $deployCall.Extent.Text -match '-Persist' } else { 'no call' }); Save-AvbDeploymentRecord calls: $($saveCalls.Count)") })
+
+# PR #567 review CR-06 (outer exception): an exception escaping Invoke-AvbCiDriverDeployment is caught by
+# Install-Driver.ps1, whose record then replaces install.json.  That record must keep every observation already persisted
+# (steps, package inventories and removals) and add the exception and the FAILED outcome.  Runs Install-Driver.ps1's own
+# code - from its outer try to its final record write, taken from the file's syntax tree - with production error handling
+# (StrictMode off, $ErrorActionPreference Continue); only the precondition script call (powershell.exe), New-AvbRealSystem
+# (the scripted fake) and console output are replaced.
+$instText = [IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\setup\Install-Driver.ps1'))
+$instAst106 = [System.Management.Automation.Language.Parser]::ParseInput($instText, [ref]$null, [ref]$null)
+$call106 = $instAst106.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-AvbCiDriverDeployment' }, $true)
+$try106 = $call106; while ($try106 -and $try106 -isnot [System.Management.Automation.Language.TryStatementAst]) { $try106 = $try106.Parent }
+$write106 = $instAst106.Find({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$ResultJson' -and $x.Extent.StartOffset -gt $try106.Extent.EndOffset }, $true)
+$rec106 = Join-Path $Tmp 'install106.json'
+$installer106 = [scriptblock]::Create("Set-StrictMode -Off; `$ErrorActionPreference = 'Continue'`n" +
+    "function powershell.exe { `$global:LASTEXITCODE = 0 }`nfunction New-AvbRealSystem { if (`$null -eq `$sys106) { throw 'real system unavailable (scripted)' }; `$sys106 }`n" +
+    "function Write-Host { }`nfunction Write-Info { }`n" +
+    # $PSScriptRoot is empty in a created script block: the installer's own value (tools\setup) is substituted.
+    $instText.Substring($try106.Extent.StartOffset, $write106.Extent.EndOffset - $try106.Extent.StartOffset).Replace('$PSScriptRoot', "'$((Join-Path $RepoRoot 'tools\setup').Replace("'", "''"))'") + "`n`$result")
+$run106 = { param($Sys, $Pkg) $ResultJson = $rec106; $PackageDir = $Pkg.Dir; $ExpectedSysSha256 = $Pkg.Sha; $StepTimeoutSeconds = 4; $sys106 = $Sys
+            if (Test-Path -LiteralPath $rec106) { Remove-Item -LiteralPath $rec106 -Force }
+            & $installer106 }
+$read106 = { if (Test-Path -LiteralPath $rec106) { Get-Content -LiteralPath $rec106 -Raw | ConvertFrom-Json } else { $null } }
+$d106 = Invoke-Deploy @{ Store = $redStore; ThrowOnEtwQuery = $true; Runner = $run106 }
+$j106 = & $read106
+$s106 = if ($j106) { @($j106.steps | ForEach-Object { $_.step }) } else { @() }
+$pk106 = if ($j106 -and $j106.PSObject.Properties['packages']) { $j106.packages } else { $null }
+$noSys106 = { param($Sys, $Pkg) & $run106 $null $Pkg }
+$d106n = Invoke-Deploy @{ Runner = $noSys106 }
+$j106n = & $read106
+tc_preds 'TEST-CIDEPLOY-106-an-outer-installer-exception-keeps-the-persisted-deployment-evidence' ([ordered]@{
+    'installer code located'                  = @(($null -ne $try106 -and $null -ne $write106), "try=$($null -ne $try106) write=$($null -ne $write106)")
+    'FAILED, exit 1, reason names the throw'   = @(($d106.R.outcome -eq 'FAILED' -and $d106.R.exitCode -eq 1 -and [string]$d106.R.reason -match 'deployment threw: .*scripted' -and $j106 -and $j106.outcome -eq 'FAILED' -and $j106.exitCode -eq 1), "$(Show-D $d106) | on disk: $(if ($j106) { "$($j106.outcome) exit=$($j106.exitCode)" } else { 'absent' })")
+    'completed steps kept'                     = @(((@($s106) -contains 'package-revalidate') -and (@($s106) -contains 'netcfg-install') -and (@($s106) -contains 'installed-package')), "steps on disk: $(@($s106) -join ',')")
+    'package evidence kept'                    = @(($pk106 -and @($pk106.removals).Count -eq 3 -and $pk106.afterInstall.candidates.invariant -eq $true), $(if ($pk106) { "removals=$(@($pk106.removals).Count) afterInstall.invariant=$($pk106.afterInstall.candidates.invariant)" } else { 'no package evidence on disk' }))
+    'exception recorded'                       = @(($j106 -and $j106.PSObject.Properties['exception'] -and [string]$j106.exception -match 'scripted'), "exception=$(if ($j106 -and $j106.PSObject.Properties['exception']) { $j106.exception } else { '<none>' })")
+    # Nothing persisted: FAILED with no deployment observation - its only step is the exception (as the deployment records one).
+    'nothing persisted: FAILED, only the exception' = @(($d106n.R.outcome -eq 'FAILED' -and $j106n -and $j106n.outcome -eq 'FAILED' -and [string]$j106n.reason -match 'real system unavailable' -and (@($j106n.steps | ForEach-Object { $_.step }) -join ',') -eq 'exception' -and $j106n.PSObject.Properties['exception'] -and [string]$j106n.exception -match 'real system unavailable'), "$(Show-D $d106n) | on disk: $(if ($j106n) { "$($j106n.outcome) steps=$(@($j106n.steps | ForEach-Object { $_.step }) -join ',') exception=$(if ($j106n.PSObject.Properties['exception']) { $j106n.exception } else { '<none>' })" } else { 'absent' })") })
 
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;

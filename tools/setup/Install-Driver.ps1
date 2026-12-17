@@ -727,13 +727,16 @@ if ($NonInteractive) {
         if (-not (Test-AvbExitSuccess $precondExit) -and $precondExit -ne 2) {
             $result = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "installation preconditions failed (Test-Preconditions.ps1 exit $(Format-AvbExitCode $precondExit)); installed driver untouched"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
         } else {
-            # CR-06 (#442): the record is persisted after every step, so an interrupted installation leaves its evidence.
-            $persist = if ($ResultJson) { $rj = $ResultJson; { param($r) Save-AvbDeploymentRecord -Path $rj -Record $r }.GetNewClosure() } else { $null }
+            # CR-06 (#442): the record is persisted after every step, so an interrupted installation leaves its evidence;
+            # the last one is also kept in memory ($last), so an exception escaping the deployment keeps its observations.
+            $last = @{ record = $null }; $rj = $ResultJson
+            $persist = { param($r) $last.record = $r; if ($rj) { Save-AvbDeploymentRecord -Path $rj -Record $r } }.GetNewClosure()
             $result = Invoke-AvbCiDriverDeployment -Sys (New-AvbRealSystem) -PackageDir (Resolve-Path -LiteralPath $PackageDir).Path `
                           -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds -Persist $persist
         }
     } catch {
-        $result = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
+        $result = New-AvbThrownDeploymentRecord -Last $(if ($last) { $last.record }) -Message $_.Exception.Message `
+                      -Exception "$($_.Exception.GetType().FullName): $($_.Exception.Message) $(([string]$_.InvocationInfo.PositionMessage -split "`r?`n")[0])".Trim()
     }
     foreach ($s in @($result.steps)) { Write-Host ("  [{0}] {1}: {2}" -f $(if ($s.ok) { 'OK' } else { 'FAIL' }), $s.step, $s.detail) }
     if ($result.managementRisk) { Write-Info $result.managementRisk }
