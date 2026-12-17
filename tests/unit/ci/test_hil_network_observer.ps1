@@ -63,7 +63,7 @@ tc_check 'TEST-HILNETMON-004-adapter-down-and-service-change-only-from-a-baselin
 # --- Snapshot survives failing and hanging probes ------------------------------------------------------------
 $probes = [ordered]@{ 'ok.txt' = { 'probe output ok' }; 'throws.txt' = { throw 'probe exploded' }; 'hangs.txt' = { 'partial before hang'; Start-Sleep -Seconds 120 } }
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$dir = Save-HilNetSnapshot -IncidentsDir (Join-Path $OutDir 'incidents') -Reason 'test' -Context @{ lockId = $sAct.Id } -History @(@{ utc = 'h1' }) -Current $base -LockPath $lkActive -Probes $probes -TimeoutSeconds 6
+$dir = Save-HilNetSnapshot -IncidentsDir (Join-Path $OutDir 'incidents') -Reason 'test' -Context @{ lockId = $sAct.Id } -History @(@{ utc = 'h1' }) -Current $base -LockPath $lkActive -Probes $probes -TimeoutSeconds 15   # each job is a new powershell.exe: ~4-5 s to complete when idle
 $sw.Stop()
 $st = Get-Content -LiteralPath (Join-Path $dir 'probes.json') -Raw | ConvertFrom-Json
 $inc = Get-Content -LiteralPath (Join-Path $dir 'incident.json') -Raw | ConvertFrom-Json
@@ -71,8 +71,20 @@ tc_check 'TEST-HILNETMON-005-snapshot-keeps-partial-evidence-when-a-probe-fails-
     (($inc.reason -eq 'test') -and ($inc.context.lockId -eq $sAct.Id) -and ($inc.lockFile -match "`"pid`":$PID") -and (Test-Path -LiteralPath (Join-Path $dir 'history.json')) -and
      ($st.'ok.txt' -eq 'OK') -and ((Get-Content -LiteralPath (Join-Path $dir 'ok.txt') -Raw) -match 'probe output ok') -and
      ($st.'throws.txt' -match '^FAILED') -and ($st.'hangs.txt' -match '^TIMEOUT') -and ((Get-Content -LiteralPath (Join-Path $dir 'hangs.txt') -Raw) -match 'partial before hang') -and
-     ($sw.Elapsed.TotalSeconds -lt 40)) `
+     ($sw.Elapsed.TotalSeconds -lt 50)) `
     ("status={0} elapsed={1:N1}s" -f ($st | ConvertTo-Json -Compress), $sw.Elapsed.TotalSeconds)
+
+# Observed 2026-12-16 20:43Z (HIL run 49785904614): a summary serialization that ran for ~2 h and then threw delayed every probe
+# and lost incident.json.  The probes start BEFORE the summary is written; a failing summary is recorded, never fatal.
+$swB = [System.Diagnostics.Stopwatch]::StartNew()
+$dirB = Save-HilNetSnapshot -IncidentsDir (Join-Path $OutDir 'incidents') -Reason 'bad-context' -Context @{ 1 = 'non-string key: not serializable' } `
+                            -History @(@{ utc = 'h1' }) -Current $base -Probes ([ordered]@{ 'ok.txt' = { 'probe output ok' } }) -TimeoutSeconds 20
+$swB.Stop()
+$stB = Get-Content -LiteralPath (Join-Path $dirB 'probes.json') -Raw | ConvertFrom-Json
+tc_check 'TEST-HILNETMON-010-failing-summary-does-not-prevent-or-delay-the-probes' `
+    (($stB.'ok.txt' -eq 'OK') -and ((Get-Content -LiteralPath (Join-Path $dirB 'ok.txt') -Raw) -match 'probe output ok') -and
+     ([string]$stB.'incident.json' -match '^FAILED') -and (Test-Path -LiteralPath (Join-Path $dirB 'history.json')) -and ($swB.Elapsed.TotalSeconds -lt 30)) `
+    ("status={0} elapsed={1:N1}s" -f ($stB | ConvertTo-Json -Compress), $swB.Elapsed.TotalSeconds)
 
 # --- Passive: no mutation, no traffic, no device access (source review) ---------------------------------------
 $Snapshot = Join-Path $RepoRoot 'tools\ci\Get-HilNetworkSnapshot.ps1'

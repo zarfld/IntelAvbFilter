@@ -72,16 +72,11 @@ function Save-HilNetSnapshot {
     param([string]$IncidentsDir, [string]$Reason, $Context = $null, [object[]]$History = @(), $Current = $null,
           [string]$LockPath = '', [System.Collections.IDictionary]$Probes = $script:HilNetProbes, [int]$TimeoutSeconds = 45,
           [string]$RunnerRoot = 'C:\actions-runner')
+    $detected = Get-HilUtc
     $dir = Join-Path $IncidentsDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'))
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    $lockText = $null
-    # A plain string: Get-Content output carries PSPath/PSDrive/PSProvider properties that ConvertTo-Json would walk for minutes.
-    if ($LockPath -and (Test-Path -LiteralPath $LockPath)) { try { $lockText = [System.IO.File]::ReadAllText($LockPath) } catch { $lockText = "unreadable: $($_.Exception.Message)" } }
-    if ($null -eq $Current) { try { $Current = Get-HilNetSample } catch { $Current = "sample failed: $($_.Exception.Message)" } }
-    [ordered]@{ schema = 'avb-hil-netmon-incident/1'; host = $env:COMPUTERNAME; detectedUtc = (Get-HilUtc); reason = $Reason
-                lockFile = $lockText; context = $Context; current = $Current } |
-        ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dir 'incident.json') -Encoding UTF8
-    ConvertTo-Json -InputObject @($History) -Depth 6 | Set-Content -LiteralPath (Join-Path $dir 'history.json') -Encoding UTF8
+    # Probes first: they capture the state at detection time.  The summary is written while they run and can never delay them
+    # (2026-12-16 20:43Z: a summary serialization that ran ~2 h delayed every probe and was then lost).
     $jobs = [ordered]@{}
     foreach ($name in $Probes.Keys) {
         try { $jobs[$name] = Start-Job -ScriptBlock $Probes[$name] -ArgumentList $RunnerRoot }
@@ -89,6 +84,22 @@ function Save-HilNetSnapshot {
     }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $status = [ordered]@{}
+    $lockText = $null
+    # A plain string: Get-Content output carries PSPath/PSDrive/PSProvider properties that ConvertTo-Json would walk for minutes.
+    if ($LockPath -and (Test-Path -LiteralPath $LockPath)) { try { $lockText = [System.IO.File]::ReadAllText($LockPath) } catch { $lockText = "unreadable: $($_.Exception.Message)" } }
+    if ($null -eq $Current) { try { $Current = Get-HilNetSample } catch { $Current = "sample failed: $($_.Exception.Message)" } }
+    try {
+        [ordered]@{ schema = 'avb-hil-netmon-incident/1'; host = $env:COMPUTERNAME; detectedUtc = $detected; reason = $Reason
+                    lockFile = $lockText; context = $Context; current = $Current } |
+            ConvertTo-Json -Depth 8 -ErrorAction Stop | Set-Content -LiteralPath (Join-Path $dir 'incident.json') -Encoding UTF8
+    } catch {
+        $status['incident.json'] = "FAILED: $($_.Exception.Message)"
+        # Keep the essentials as plain text when the structured summary cannot be written.
+        try { "detectedUtc: $detected`r`nreason: $Reason`r`nlockFile: $lockText`r`nerror: $($_.Exception.Message)" |
+              Set-Content -LiteralPath (Join-Path $dir 'incident.txt') -Encoding UTF8 } catch { }
+    }
+    try { ConvertTo-Json -InputObject @($History) -Depth 6 -ErrorAction Stop | Set-Content -LiteralPath (Join-Path $dir 'history.json') -Encoding UTF8 }
+    catch { $status['history.json'] = "FAILED: $($_.Exception.Message)" }
     foreach ($name in $jobs.Keys) {
         $j = $jobs[$name]
         if ($j -is [string]) { $status[$name] = "NOT_STARTED: $j"; continue }
