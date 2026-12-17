@@ -1556,6 +1556,43 @@ tc_preds 'TEST-CIDEPLOY-099-after-installation-the-authorized-package-must-be-th
     'competitor published concurrently: FAILED' = @((($dAppear.R.outcome -eq 'FAILED') -and ($dAppear.R.reason -match 'oem91')), (Show-D $dAppear))
     'final inventory unavailable: FAILED'       = @((($dLastU.R.outcome -eq 'FAILED') -and ($dLastU.R.reason -match '(?i)inventory')), (Show-D $dLastU)) })
 
+# PR #567 review CR-01: a pnputil XML structure other than the documented <PnpUtil><Driver DriverName=...> is an error, never
+# an empty or partial driver list (an unrecognised schema would otherwise read as "no competing package").  The documented
+# empty result (a PnpUtil element without Driver entries) still means: no published NetService package.
+$unsupportedXml = [ordered]@{
+    'unknown element instead of Driver' = '<?xml version="1.0"?><PnpUtil Version="1" Command="/enum-drivers"><DriverPackage DriverName="oem63.inf"><OriginalName>intelavbfilter.inf</OriginalName></DriverPackage></PnpUtil>'
+    'unknown element next to Driver'    = '<?xml version="1.0"?><PnpUtil><Driver DriverName="oem63.inf"><OriginalName>intelavbfilter.inf</OriginalName></Driver><Error>Access is denied.</Error></PnpUtil>'
+    'text content under PnpUtil'        = '<?xml version="1.0"?><PnpUtil>Access is denied.</PnpUtil>' }
+$unsupAccepted = @(foreach ($k in $unsupportedXml.Keys) { $u = ConvertFrom-AvbPnpUtilDriverXml -Text $unsupportedXml[$k]; if (-not $u.error) { "$k -> $(@($u.drivers).Count) driver(s)" } })
+$emptyXml = ConvertFrom-AvbPnpUtilDriverXml -Text '<?xml version="1.0"?><PnpUtil Version="1" Command="/enum-drivers" />'
+$unsupInvoke = { param($F, $A, $T, $W) @{ Completed = $true; ExitCode = 0; Output = $unsupportedXml['unknown element instead of Driver'] } }
+$unsupInv = Get-AvbDriverPackageInventory -Invoke $unsupInvoke -TimeoutSeconds 7 -SystemRoot (New-FakeRoot 'unsup')
+tc_preds 'TEST-CIDEPLOY-100-unsupported-pnputil-xml-structure-is-rejected-never-an-empty-store' ([ordered]@{
+    'unsupported structures rejected'          = @(($unsupAccepted.Count -eq 0), ($unsupAccepted -join '; '))
+    'documented empty result still parses'     = @(((-not $emptyXml.error) -and @($emptyXml.drivers).Count -eq 0), "error=$($emptyXml.error)")
+    'inventory of an unsupported structure is UNAVAILABLE' = @((($unsupInv.status -eq 'UNAVAILABLE') -and @($unsupInv.packages).Count -eq 0 -and $unsupInv.error), "$($unsupInv.status) $($unsupInv.error)") })
+
+# PR #567 review CR-02: INF eligibility.  A model line may continue over several lines (INF line continuation "\") or quote
+# the hardware id; both declare MS_IntelAvbFilter.  A non-comment mention outside a recognised model line is uncertain and
+# fails closed (eligible, never owned); a mention in a comment only is not a declaration.
+$setInf = { param([string]$Root, [string]$Oem, [string]$Text, [switch]$Store)
+    [System.IO.File]::WriteAllText((Join-Path $Root "INF\$Oem"), $Text)
+    if ($Store) { [System.IO.File]::WriteAllText((Join-Path $Root "System32\DriverStore\FileRepository\intelavbfilter.inf_amd64_$($Oem -replace '\.inf')\intelavbfilter.inf"), $Text) } }
+$rCont  = New-FakeRoot 'cont'  { param($r) & $setInf $r 'oem26.inf' "[Version]`r`n[M.NTamd64]`r`n%X% = Install, \`r`n    MS_IntelAvbFilter`r`n" }
+$rQuote = New-FakeRoot 'quote' { param($r) & $setInf $r 'oem26.inf' "[Version]`r`n[M.NTamd64]`r`n%X%=Install, `"MS_IntelAvbFilter`"`r`n" }
+$rUnc   = New-FakeRoot 'unc'   { param($r) & $setInf $r 'oem8.inf' "[Version]`r`n[Inst_Ndi]`r`nHKR, Ndi, ComponentId,, MS_IntelAvbFilter`r`n" }
+$rCmt   = New-FakeRoot 'cmt'   { param($r) & $setInf $r 'oem8.inf' "[Version]`r`n; replaces MS_IntelAvbFilter in a later release`r`n" }
+$rOwnC  = New-FakeRoot 'ownc'  { param($r) & $setInf $r 'oem63.inf' "[Version]`r`nDriverVer = 12/17/2026,1.0.0.63`r`n[Intel.NTamd64]`r`n%IntelAvbFilter_Desc%=Install, \`r`n MS_IntelAvbFilter`r`n" -Store }
+$eCont = & $get $rCont 'oem26.inf'; $eQuote = & $get $rQuote 'oem26.inf'; $eUnc = & $get $rUnc 'oem8.inf'; $eOwnC = & $get $rOwnC 'oem63.inf'
+$iCmt = Get-AvbDriverPackageInventory -Invoke $okInvoke -TimeoutSeconds 7 -SystemRoot $rCmt
+$show = { param($e) if ($e) { "owned=$($e.owned) problems=$(@($e.problems) -join '; ')" } else { 'not eligible' } }
+tc_preds 'TEST-CIDEPLOY-101-inf-eligibility-recognises-multiline-and-quoted-models-and-fails-closed-when-uncertain' ([ordered]@{
+    'continued model line: eligible, foreign, not owned' = @(($eCont -and -not $eCont.owned), (& $show $eCont))
+    'quoted hardware id: eligible, foreign, not owned'   = @(($eQuote -and -not $eQuote.owned), (& $show $eQuote))
+    'mention outside a model line: uncertain, not owned' = @(($eUnc -and -not $eUnc.owned -and ((@($eUnc.problems) -join ' ') -match 'uncertain')), (& $show $eUnc))
+    'mention in a comment only: not eligible'            = @(((@($iCmt.notEligible) -contains 'oem8.inf') -and -not @($iCmt.packages | Where-Object { $_.publishedName -eq 'oem8.inf' }).Count), "notEligible=$(@($iCmt.notEligible) -join ',')")
+    'own package with a continued model line: owned'     = @(($eOwnC -and $eOwnC.owned), (& $show $eOwnC)) })
+
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;
 # '/delete-driver' exactly once, inside Remove-AvbCompetingDriverPackage; no force/uninstall/reboot option and no other

@@ -586,7 +586,8 @@ function Invoke-AvbAdapterRestore {
 # that choice; it removes every verified competing own package after netcfg -u and verifies, immediately before
 # netcfg -l, that no eligible package other than the authorized one is published.  No ranking, version, date, signer or
 # configuration is compared anywhere: one algorithm for every transition.
-#   eligible  = a published NetService package whose INF declares MS_IntelAvbFilter;
+#   eligible  = a published NetService package whose INF declares MS_IntelAvbFilter, or might (Get-AvbInfFilterEligibility
+#               UNCERTAIN: eligible, never owned);
 #   identity  = SHA256 of the INF, the catalog and IntelAvbFilter.sys in the package's store directory, which is the one
 #               directory holding a byte-identical copy of the published INF;
 #   owned     = eligible, original INF name intelavbfilter.inf, store directory unique and complete.
@@ -594,8 +595,20 @@ function Invoke-AvbAdapterRestore {
 # never removed and fails the deployment.
 # ---------------------------------------------------------------------------------------------------------
 $AvbFilterInfName = 'intelavbfilter.inf'
-# A model line (name=section, hardware ids) that lists MS_IntelAvbFilter; comments are not models.
-$AvbFilterModelPattern = '(?im)^[^;\r\n=]*=[^;\r\n]*,\s*MS_IntelAvbFilter\s*(?:[,;]|$)'
+# A model line (name=section, hardware ids) that lists MS_IntelAvbFilter, quoted or not; comments are not models.
+$AvbFilterModelPattern = '(?im)^[^;\r\n=]*=[^;\r\n]*,\s*"?MS_IntelAvbFilter"?\s*(?:[,;]|$)'
+
+# Whether an INF declares the filter component (PR #567 review CR-02).  INF line continuations ("\" at the end of a line)
+# are joined first, so a model line spread over several lines is recognised.  ELIGIBLE: a model line lists
+# MS_IntelAvbFilter; NOT_ELIGIBLE: the id appears in comment lines only, or not at all; UNCERTAIN: the id appears outside
+# a comment but in no recognised model line - never read as "not eligible" (fails closed).
+function Get-AvbInfFilterEligibility {
+    param([string]$Text)
+    $joined = [regex]::Replace([string]$Text, '\\[ \t]*\r?\n', ' ')
+    if ($joined -match $AvbFilterModelPattern) { return 'ELIGIBLE' }
+    if (@($joined -split '\r?\n' | Where-Object { $_ -notmatch '^\s*;' -and $_ -match '(?i)MS_IntelAvbFilter' }).Count) { return 'UNCERTAIN' }
+    return 'NOT_ELIGIBLE'
+}
 
 # pnputil /enum-drivers /format xml -> @{ drivers = @( @{ publishedName; originalName; providerName; className;
 # classGuid; driverVersion; signerName } ); error }.  Only the documented <PnpUtil><Driver DriverName=...> schema is
@@ -606,6 +619,11 @@ function ConvertFrom-AvbPnpUtilDriverXml {
     $x = New-Object System.Xml.XmlDocument
     try { $x.LoadXml(([string]$Text).Trim()) } catch { $o.error = "pnputil output is not XML: $($_.Exception.Message)"; return $o }
     if ($x.DocumentElement.Name -cne 'PnpUtil') { $o.error = "pnputil output root element '$($x.DocumentElement.Name)' is not PnpUtil (unsupported output schema)"; return $o }
+    # Only Driver elements (and whitespace or comments) under PnpUtil: anything else is an unsupported structure, never an
+    # empty or partial driver list (PR #567 review CR-01).
+    $foreign = @($x.DocumentElement.ChildNodes | Where-Object { -not (($_.NodeType -eq 'Element' -and $_.Name -ceq 'Driver') -or $_.NodeType -in @('Whitespace', 'SignificantWhitespace', 'Comment')) } |
+                 ForEach-Object { if ($_.NodeType -eq 'Element') { "<$($_.Name)>" } else { [string]$_.NodeType } } | Select-Object -Unique)
+    if ($foreign.Count) { $o.error = "pnputil output has unsupported content under PnpUtil: $($foreign -join ', ') (unsupported output schema)"; return $o }
     $field = { param($n, [string]$e) $s = $n.SelectSingleNode($e); if ($s) { [string]$s.InnerText } else { $null } }
     foreach ($n in @($x.DocumentElement.SelectNodes('Driver'))) {
         $pub = [string]$n.GetAttribute('DriverName'); $orig = & $field $n 'OriginalName'
@@ -651,11 +669,13 @@ function Get-AvbDriverPackageInventory {
             # An unreadable published INF could declare the component: the inventory is then incomplete (throws).
             $pub = Join-Path $SystemRoot "INF\$($d.publishedName)"
             $text = [System.IO.File]::ReadAllText($pub)
-            if ($text -notmatch $AvbFilterModelPattern) { $notEligible += $d.publishedName; continue }
+            $eligibility = Get-AvbInfFilterEligibility -Text $text
+            if ($eligibility -eq 'NOT_ELIGIBLE') { $notEligible += $d.publishedName; continue }
             $pubSha = (Get-FileHash -LiteralPath $pub -Algorithm SHA256 -ErrorAction Stop).Hash
             $e = [ordered]@{ publishedName = $d.publishedName; originalName = $d.originalName; providerName = $d.providerName; driverVersion = $d.driverVersion
                              storeDir = $null; identity = $null; owned = $false; problems = @() }
-            if ($d.originalName -ine $AvbFilterInfName) { $e.problems += "declares MS_IntelAvbFilter but original INF '$($d.originalName)' is not $AvbFilterInfName (not an own package)" }
+            if ($eligibility -eq 'UNCERTAIN') { $e.problems += "mentions MS_IntelAvbFilter outside a recognised model line: eligibility uncertain (fails closed, never removed)" }
+            elseif ($d.originalName -ine $AvbFilterInfName) { $e.problems += "declares MS_IntelAvbFilter but original INF '$($d.originalName)' is not $AvbFilterInfName (not an own package)" }
             else {
                 $match = @($dirInf.Keys | Where-Object { $dirInf[$_] -eq $pubSha })
                 if ($match.Count -ne 1) { $e.problems += "store directory not unique: $($match.Count) directories hold this INF" }
