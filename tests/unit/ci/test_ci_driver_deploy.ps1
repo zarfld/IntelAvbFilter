@@ -115,7 +115,9 @@ function New-FakeSys([hashtable]$S) {
     #     #442 package store: Store (@(New-StoreEntry ...), default empty), TargetEntry (published by a successful netcfg -l
     #     when no entry with its content is present), InventoryFailsAt (1-based inventory calls that report UNAVAILABLE),
     #     DeleteFails / DeleteHangs / DeleteNoEffect (published names whose pnputil /delete-driver returns rc 5 / does not
-    #     finish / returns 0 but leaves the package), AppearAfterInstall (an entry published concurrently with netcfg -l).
+    #     finish / returns 0 but leaves the package), AppearAfterInstall (an entry published concurrently with netcfg -l),
+    #     RepublishAfterInventory (@{ At; Name; Identity }: after inventory call At, published name Name holds other content -
+    #     Windows re-uses published names), TamperPackageOnDelete (a file appended to at the first package removal).
     $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha
              Store = @($S['Store'] | Where-Object { $null -ne $_ }); Inventories = 0 }
     $S['State'] = $st
@@ -132,6 +134,7 @@ function New-FakeSys([hashtable]$S) {
                     if ($t -and @($st.Store | Where-Object { $_.identity.infSha256 -eq $t.identity.infSha256 }).Count -eq 0) { $st.Store = @($st.Store) + $t }
                     if ($S['AppearAfterInstall']) { $st.Store = @($st.Store) + $S['AppearAfterInstall'] } }; return @{ Completed = $r.Completed; ExitCode = $r.ExitCode; Output = '' } }
             if ($File -eq 'pnputil.exe' -and $Arguments[0] -eq '/delete-driver') { $n = $Arguments[1]
+                if ($S['TamperPackageOnDelete'] -and -not $st['Tampered']) { $st['Tampered'] = $true; Add-Content -LiteralPath $S['TamperPackageOnDelete'] -Value '; changed during the removals (scripted)' }
                 if (@($S['DeleteHangs']) -contains $n) { return @{ Completed = $false; ExitCode = $null; Output = 'still running (scripted)' } }
                 if (@($S['DeleteFails']) -contains $n) { return @{ Completed = $true; ExitCode = 5; Output = 'Failed to delete driver package: Access is denied. (scripted)' } }
                 if (@($S['DeleteNoEffect']) -notcontains $n) { $st.Store = @($st.Store | Where-Object { $_.publishedName -ne $n }) }
@@ -153,7 +156,10 @@ function New-FakeSys([hashtable]$S) {
         # #442 inventory (Get-AvbDriverPackageInventory shape): the scripted store, or UNAVAILABLE on the scripted calls.
         DriverPackages = { param($Invoke, $TimeoutSeconds) $st.Inventories++; $log.Add('inventory')
             if (@($S['InventoryFailsAt']) -contains $st.Inventories) { return [ordered]@{ status = 'UNAVAILABLE'; error = 'pnputil /enum-drivers rc 1 (scripted)'; packages = @(); notEligible = @() } }
-            return [ordered]@{ status = 'MEASURED'; error = $null; packages = @($st.Store); notEligible = @() } }.GetNewClosure()
+            $snap = [ordered]@{ status = 'MEASURED'; error = $null; packages = @($st.Store); notEligible = @() }
+            $rp = $S['RepublishAfterInventory']
+            if ($rp -and $rp.At -eq $st.Inventories) { $st.Store = @($st.Store | ForEach-Object { if ($_.publishedName -eq $rp.Name) { New-StoreEntry $rp.Name $rp.Identity } else { $_ } }) }
+            return $snap }.GetNewClosure()
         # Service ImagePath file (#510 identity postcondition): the staged image after netcfg -l, unless SelectedImageSha
         # scripts another store package being selected, or ImageUnobservable makes it unmeasurable.
         ServiceImage = { if ($S['ImageUnobservable']) { return @{ Path = $null; Sha256 = $null; Error = 'ImagePath not readable (scripted)' } }
@@ -1541,7 +1547,10 @@ $dDelF = Invoke-Deploy @{ Store = $redStore; DeleteFails = @('oem53.inf') }
 $dDelH = Invoke-Deploy @{ Store = $redStore; DeleteHangs = @('oem63.inf') }
 $dNoEff = Invoke-Deploy @{ Store = $redStore; DeleteNoEffect = @('oem5.inf') }
 $dReInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @(2) }
-$dPostInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @(3) }
+# Inventory calls: 1 before any change, 2 before removal, then one revalidation per competitor (CR-04), then the inventory
+# before installation and the one after it - the scripted failures address those last two by number.
+$invBeforeInstall = 3 + @($redStore).Count; $invAfterInstall = 4 + @($redStore).Count
+$dPostInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @($invBeforeInstall) }
 $noInstall = { param($d) @($d.Log | Where-Object { $_ -match '^netcfg\.exe -l|^copy IntelAvbFilter\.sys' }).Count -eq 0 }
 tc_preds 'TEST-CIDEPLOY-098-failed-removal-or-unverified-invariant-never-installs-and-restores-the-adapters' ([ordered]@{
     'removal rc != 0: FAILED, not installed'      = @((($dDelF.R.outcome -eq 'FAILED') -and (& $noInstall $dDelF) -and ($dDelF.R.reason -match 'oem53') -and ($dDelF.R.adapters.restored -eq $true)), (Show-D $dDelF))
@@ -1551,7 +1560,7 @@ tc_preds 'TEST-CIDEPLOY-098-failed-removal-or-unverified-invariant-never-install
     'invariant unverifiable: not installed'       = @((($dPostInvU.R.outcome -eq 'FAILED') -and (& $noInstall $dPostInvU)), (Show-D $dPostInvU)) })
 
 $dAppear = Invoke-Deploy @{ Store = $redStore; AppearAfterInstall = (New-StoreEntry 'oem91.inf' (New-OtherIdentity '4')) }
-$dLastU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @(4) }
+$dLastU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @($invAfterInstall) }
 tc_preds 'TEST-CIDEPLOY-099-after-installation-the-authorized-package-must-be-the-only-eligible-package' ([ordered]@{
     'competitor published concurrently: FAILED' = @((($dAppear.R.outcome -eq 'FAILED') -and ($dAppear.R.reason -match 'oem91')), (Show-D $dAppear))
     'final inventory unavailable: FAILED'       = @((($dLastU.R.outcome -eq 'FAILED') -and ($dLastU.R.reason -match '(?i)inventory')), (Show-D $dLastU)) })
@@ -1650,6 +1659,22 @@ $preds102 = [ordered]@{
     '5 StrictMode caller: handled, no exception'             = @(((-not $r102e.Error) -and $idE -and ((@($idE.problems) -join ' ') -match 'IntelAvbFilter\.sys')), $(if ($r102e.Error) { "threw $($r102e.Error)" } else { "problems=[$(@($idE.problems) -join '; ')]" })) }
 foreach ($k in $preds102.Keys) { Write-Host ("    [102] {0}: {1} -- {2}" -f $k, $(if ($preds102[$k][0]) { 'holds' } else { 'FAILS' }), $preds102[$k][1]) }
 tc_preds 'TEST-CIDEPLOY-102-a-hash-that-cannot-be-calculated-is-an-incomplete-identity-never-a-match' $preds102
+# PR #567 review CR-04: the authorized identity holds throughout.  Each removal candidate is revalidated against a fresh
+# inventory immediately before its deletion - still published, still a competitor and still the content identity that
+# was inventoried (Windows re-uses published names: on the HIL host oem5.inf named a local build, later the HIL package) -
+# and the authorized package directory is verified again immediately before netcfg -l publishes it.
+$isRevalidated = { param($d) $ix = @(for ($i = 0; $i -lt $d.Log.Count; $i++) { if ($d.Log[$i] -match '^pnputil\.exe /delete-driver ') { $i } })
+    ($ix.Count -gt 0) -and -not @($ix | Where-Object { $_ -lt 1 -or $d.Log[$_ - 1] -ne 'inventory' }).Count }
+$dReuse   = Invoke-Deploy @{ Store = $redStore; RepublishAfterInventory = @{ At = 2; Name = 'oem53.inf'; Identity = $tEntry.identity } }   # the name now holds the authorized content
+$dChanged = Invoke-Deploy @{ Store = $redStore; RepublishAfterInventory = @{ At = 2; Name = 'oem5.inf'; Identity = (New-OtherIdentity '9') } }
+$pLate = New-StagedPackage 'pkg_late_change'
+$dLate = Invoke-Deploy @{ Store = $redStore; TamperPackageOnDelete = (Join-Path $pLate.Dir 'IntelAvbFilter.inf') } $pLate
+tc_preds 'TEST-CIDEPLOY-103-removal-candidates-and-the-authorized-package-are-revalidated-immediately-before-use' ([ordered]@{
+    'each deletion follows a fresh inventory'              = @(((& $isRevalidated $dC) -and $dC.R.outcome -eq 'DEPLOYED'), (($dC.Log | Where-Object { $_ -match '^inventory$|^pnputil' }) -join ' > '))
+    'name now holds the authorized package: not removed'   = @((($dReuse.R.outcome -eq 'FAILED') -and ((Get-Deletes $dReuse) -notmatch 'oem53') -and (& $noInstall $dReuse) -and ($dReuse.R.reason -match 'oem53')), "deletes=$(Get-Deletes $dReuse) | $(Show-D $dReuse)")
+    'content changed since the inventory: not removed'     = @((($dChanged.R.outcome -eq 'FAILED') -and ((Get-Deletes $dChanged) -notmatch 'oem5\.inf') -and (& $noInstall $dChanged) -and ($dChanged.R.reason -match 'oem5\.inf')), "deletes=$(Get-Deletes $dChanged) | $(Show-D $dChanged)")
+    'authorized package changed before netcfg -l: not installed' = @((($dLate.R.outcome -eq 'FAILED') -and (@($dLate.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0) -and ($dLate.R.reason -match '(?i)authorized package')), (Show-D $dLate)) })
+
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;
 # '/delete-driver' exactly once, inside Remove-AvbCompetingDriverPackage; no force/uninstall/reboot option and no other

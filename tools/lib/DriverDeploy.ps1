@@ -776,13 +776,15 @@ function Invoke-AvbCiDriverDeployment {
     $res.packages = [ordered]@{ authorized = $tgt; beforeChange = $null; beforeRemoval = $null; removals = @(); beforeInstall = $null; afterInstall = $null }
     # Inventory + classification of one phase (#442), recorded under $res.packages[$Phase].  A probe that throws or is
     # missing is an unavailable inventory, never an empty store.
-    $take = { param([string]$Phase)
+    $probe = {
         $i = $null
         try { if ($Sys.ContainsKey('DriverPackages')) { $i = & $Sys.DriverPackages $Sys.Invoke $StepTimeoutSeconds } else { throw 'package inventory probe not available' } }
         catch { $i = [ordered]@{ status = 'UNAVAILABLE'; error = "package inventory failed: $($_.Exception.Message)"; packages = @(); notEligible = @() } }
-        $c = Get-AvbPackageCandidates -Inventory $i -Target $tgt
-        $res.packages[$Phase] = [ordered]@{ inventory = $i; candidates = $c }
-        return $c }
+        return [ordered]@{ inventory = $i; candidates = (Get-AvbPackageCandidates -Inventory $i -Target $tgt) } }
+    $take = { param([string]$Phase)
+        $p = & $probe
+        $res.packages[$Phase] = $p
+        return $p.candidates }
     $describe = { param($c) "target=[{0}] competitors=[{1}]{2}" -f (@($c.target) -join ', '), (@($c.competitors) -join ', '), $(if (@($c.blocking).Count) { " blocking: $(@($c.blocking) -join ' | ')" }) }
 
     # 2. Pre-state; refuse what only a reboot or the operator can resolve.
@@ -842,8 +844,23 @@ function Invoke-AvbCiDriverDeployment {
         if (-not $c1.ok) { return (& $finish 'FAILED' "package inventory before removal: $(@($c1.blocking) -join ' | '); no package removed, nothing installed") }
         foreach ($n in @($c1.competitors)) {
             $e = @($res.packages.beforeRemoval.inventory.packages | Where-Object { $_.publishedName -eq $n }) | Select-Object -First 1
+            # PR #567 review CR-04: revalidated against a fresh inventory immediately before its deletion - still published,
+            # still a competitor and still the content identity inventoried before the removals (Windows re-uses published
+            # names, so the name alone does not identify the package).
+            $rv = & $probe
+            $now = @($rv.inventory.packages | Where-Object { $_.publishedName -eq $n }) | Select-Object -First 1
+            $why = if (-not $rv.candidates.ok) { "inventory not classifiable: $(@($rv.candidates.blocking) -join ' | ')" }
+                   elseif ($null -eq $now) { 'no longer published' }
+                   elseif (-not (Test-AvbPackageIdentitySame $now.identity $e.identity)) { "content identity changed since the inventory before removal (now sys=$($now.identity.sysSha256))" }
+                   elseif (@($rv.candidates.competitors) -notcontains $n) { 'no longer a competitor' }
+                   else { '' }
+            $rec = [ordered]@{ publishedName = $n; storeDir = $e.storeDir; identity = $e.identity; revalidated = (-not $why)
+                             revalidation = [ordered]@{ status = $rv.inventory.status; error = $rv.inventory.error; candidates = $rv.candidates; identity = $(if ($now) { $now.identity } else { $null }) }; completed = $null; exitCode = $null; output = $null }
+            $res.packages.removals += ,$rec
+            & $step 'package-revalidate' (-not $why) "$n $(if ($why) { $why } else { 'unchanged competitor' })"
+            if ($why) { return (& $finish 'FAILED' "competing package $n not removed: $why; nothing installed") }
             $d = Remove-AvbCompetingDriverPackage -Sys $Sys -PublishedName $n -TimeoutSeconds $StepTimeoutSeconds
-            $res.packages.removals += ,([ordered]@{ publishedName = $n; storeDir = $e.storeDir; identity = $e.identity; completed = $d.Completed; exitCode = $d.ExitCode; output = $d.Output })
+            $rec.completed = $d.Completed; $rec.exitCode = $d.ExitCode; $rec.output = $d.Output
             & $step 'package-remove' ($d.Completed -and $d.ExitCode -eq 0) "$n ($($e.storeDir)) completed=$($d.Completed) rc=$($d.ExitCode) $($d.Output)"
             # (The command text stays inside Remove-AvbCompetingDriverPackage: TEST-CIDEPLOY-016d treats every string that
             # contains it as a call site.)
@@ -873,7 +890,13 @@ function Invoke-AvbCiDriverDeployment {
         if (-not $im.Completed) { return (& $finish 'NEEDS_OPERATOR' "wevtutil im did not finish in ${StepTimeoutSeconds}s (left running)") }
         if ($im.ExitCode -ne 0) { return (& $finish 'FAILED' "ETW manifest registration failed (wevtutil im rc $($im.ExitCode)): $($im.Output)") }
 
-        # 6. Install the filter component.
+        # 6. Install the filter component - from the authorized package, verified again immediately before netcfg -l
+        # publishes it (PR #567 review CR-04: the removals, the copy and the ETW steps lie between the recovery-source
+        # check and this point).
+        $atl = Get-AvbDriverPackageIdentity -Dir $PackageDir
+        $atlOk = Test-AvbPackageIdentitySame $atl $tgt
+        & $step 'authorized-package' $atlOk "$PackageDir inf=$($atl.infSha256) cat=$($atl.catSha256) sys=$($atl.sysSha256)"
+        if (-not $atlOk) { return (& $finish 'FAILED' "authorized package in $PackageDir changed or became unreadable before netcfg -l ($(if (@($atl.problems).Count) { @($atl.problems) -join '; ' } else { 'content differs from the verified identity' })): not installed") }
         $l = & $Sys.Invoke 'netcfg.exe' @('-l', 'IntelAvbFilter.inf', '-c', 's', '-i', 'MS_IntelAvbFilter') $StepTimeoutSeconds $PackageDir
         & $step 'netcfg-install' ($l.Completed -and $l.ExitCode -eq 0) "completed=$($l.Completed) rc=$($l.ExitCode) $($l.Output)"
         if (-not $l.Completed) { return (& $finish 'NEEDS_OPERATOR' "netcfg -l did not finish in ${StepTimeoutSeconds}s (left running; #328 hang signature)") }
