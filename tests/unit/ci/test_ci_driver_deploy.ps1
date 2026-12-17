@@ -118,7 +118,9 @@ function New-FakeSys([hashtable]$S) {
     #     finish / returns 0 but leaves the package), AppearAfterInstall (an entry published concurrently with netcfg -l),
     #     RepublishAfterInventory (@{ At; Name; Identity }: after inventory call At, published name Name holds other content -
     #     Windows re-uses published names), TamperPackageOnDelete (a file appended to at the first package removal),
-    #     InventoryHangsAt (1-based inventory calls whose pnputil did not finish: UNAVAILABLE, native.completed = $false).
+    #     InventoryHangsAt (1-based inventory calls whose pnputil did not finish: UNAVAILABLE, native.completed = $false),
+    #     InstallProbe (scriptblock run when netcfg -l starts: what an interruption there would leave behind),
+    #     Persist (passed to Invoke-AvbCiDriverDeployment -Persist by Invoke-Deploy).
     $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha
              Store = @($S['Store'] | Where-Object { $null -ne $_ }); Inventories = 0 }
     $S['State'] = $st
@@ -130,6 +132,7 @@ function New-FakeSys([hashtable]$S) {
         Invoke = { param($File, $Arguments, $TimeoutSeconds, $WorkDir)
             $log.Add("$File $($Arguments -join ' ')")
             if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-u') { $r = $S.UninstallResult; if ($r.Completed) { $st.Service = $r.Service; if ($r.ExitCode -eq 0) { $st.Bindings = @() } }; return @{ Completed = $r.Completed; ExitCode = $r.ExitCode; Output = '' } }
+            if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-l' -and $S['InstallProbe']) { & $S['InstallProbe'] }
             if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-l') { $r = $S.InstallResult; if ($r.Completed -and $r.ExitCode -eq 0) { $st.Service = $r.Service; $st.Bindings = @('Ethernet I226', 'Ethernet Mgmt'); $st.ImageSha = $(if ($S['SelectedImageSha']) { $S['SelectedImageSha'] } else { $st.InstalledSha })
                     $t = $S['TargetEntry']
                     if ($t -and @($st.Store | Where-Object { $_.identity.infSha256 -eq $t.identity.infSha256 }).Count -eq 0) { $st.Store = @($st.Store) + $t }
@@ -204,7 +207,8 @@ function Invoke-Deploy([hashtable]$Over = @{}, $Pkg = $pOk) {
             Store = @(); TargetEntry = $(if (Test-Path -LiteralPath $Pkg.Dir) { New-StoreEntry 'oem90.inf' (Get-OracleIdentity $Pkg.Dir) } else { $null }) }
     foreach ($k in $Over.Keys) { $S[$k] = $Over[$k] }
     # An exception escaping the deployment is recorded as outcome THREW (so one regression cannot abort the whole file).
-    try { $r = Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 }
+    $extra = @{}; if ($S['Persist']) { $extra.Persist = $S['Persist'] }
+    try { $r = Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 @extra }
     catch { $r = [ordered]@{ outcome = 'THREW'; exitCode = $null; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null
                              managementRisk = ''; adapters = [ordered]@{ targets = @(); disable = @(); enable = @(); final = @(); restored = $null; error = '' }; exception = $null; restoreError = $null
                              packages = $null } }
@@ -1695,6 +1699,30 @@ tc_preds 'TEST-CIDEPLOY-104-an-inventory-left-running-keeps-its-native-status-an
     'before any change: operator case, untouched' = @(((& $opCase $dHang0) -and (& $noMutation $dHang0)), (Show-D $dHang0))
     'at revalidation: operator case, not installed' = @(((& $opCase $dHangR) -and (& $noInstall $dHangR) -and (Get-Deletes $dHangR) -eq ''), "deletes=$(Get-Deletes $dHangR) | $(Show-D $dHangR)")
     'after installation: operator case'       = @((& $opCase $dHangA), (Show-D $dHangA)) })
+
+# PR #567 review CR-06: the deployment record is written incrementally, after every recorded step, by the same writer that
+# writes the final install.json (Save-AvbDeploymentRecord), so an interruption keeps every completed observation.  The
+# interruption point is netcfg -l (the #328 hang signature): what is on disk when it starts is what a killed installer
+# leaves behind.  A failing write never changes the deployment; it is recorded.
+$rec105 = Join-Path $Tmp 'install105.json'
+$script:onDisk105 = $null
+$persist105 = { param($r) Save-AvbDeploymentRecord -Path $rec105 -Record $r }
+$probe105 = { $script:onDisk105 = if (Test-Path -LiteralPath $rec105) { try { Get-Content -LiteralPath $rec105 -Raw | ConvertFrom-Json } catch { "unreadable: $($_.Exception.Message)" } } else { $null } }
+$d105 = Invoke-Deploy @{ Store = $redStore; Persist = $persist105; InstallProbe = $probe105 }
+$disk = $script:onDisk105
+$diskSteps = if ($disk -and $disk -isnot [string]) { @($disk.steps | ForEach-Object { $_.step }) } else { @() }
+$d105f = Invoke-Deploy @{ Store = $redStore; Persist = { param($r) throw 'disk full (scripted)' } }
+$finalOnDisk = if (Test-Path -LiteralPath $rec105) { Get-Content -LiteralPath $rec105 -Raw | ConvertFrom-Json } else { $null }
+$instAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\setup\Install-Driver.ps1'), [ref]$null, [ref]$null)
+$deployCall = $instAst.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-AvbCiDriverDeployment' }, $true)
+$saveCalls = @($instAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Save-AvbDeploymentRecord' }, $true))
+tc_preds 'TEST-CIDEPLOY-105-the-deployment-record-is-persisted-incrementally-and-survives-an-interruption' ([ordered]@{
+    'deployed with incremental persistence'          = @(($d105.R.outcome -eq 'DEPLOYED'), (Show-D $d105))
+    'on disk when netcfg -l starts: steps so far'    = @(((@($diskSteps) -contains 'package-revalidate') -and (@($diskSteps)[-1] -eq 'authorized-package') -and (@($diskSteps) -notcontains 'netcfg-install')), "steps on disk: $(@($diskSteps) -join ',') $(if ($disk -is [string]) { $disk })")
+    'on disk when netcfg -l starts: package evidence' = @(($disk -and $disk -isnot [string] -and @($disk.packages.removals).Count -eq 3 -and $disk.packages.beforeInstall.candidates.invariant -eq $true -and $disk.packages.removals[0].identity.sysSha256 -match '^[0-9A-F]{64}$'), $(if ($disk -and $disk -isnot [string]) { "removals=$(@($disk.packages.removals).Count) invariant=$($disk.packages.beforeInstall.candidates.invariant)" } else { 'no record on disk' }))
+    'final record = returned record'                 = @(($finalOnDisk -and $finalOnDisk.outcome -eq 'DEPLOYED' -and @($finalOnDisk.steps).Count -eq @($d105.R.steps).Count), $(if ($finalOnDisk) { "outcome=$($finalOnDisk.outcome) steps=$(@($finalOnDisk.steps).Count)/$(@($d105.R.steps).Count)" } else { 'absent' }))
+    'failing write: deployment unchanged, recorded'  = @((($d105f.R.outcome -eq 'DEPLOYED') -and ([string]$d105f.R['persistError'] -match 'disk full')), "$(Show-D $d105f) persistError=$(if ($d105f.R -is [System.Collections.IDictionary] -and $d105f.R.Contains('persistError')) { $d105f.R.persistError } else { '<none>' })")
+    'Install-Driver persists through the same writer' = @(($deployCall -and @($deployCall.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Persist' }).Count -eq 1 -and $saveCalls.Count -ge 2), "Persist on the call: $(if ($deployCall) { $deployCall.Extent.Text -match '-Persist' } else { 'no call' }); Save-AvbDeploymentRecord calls: $($saveCalls.Count)") })
 
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;

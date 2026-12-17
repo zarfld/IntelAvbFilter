@@ -743,9 +743,21 @@ function Remove-AvbCompetingDriverPackage {
     return (& $Sys.Invoke 'pnputil.exe' @('/delete-driver', $PublishedName) $TimeoutSeconds '')
 }
 
+# The deployment record on disk (install.json): written to <Path>.tmp and moved over <Path>, so a reader sees the previous
+# complete record or the new one, never a partial file.  Used for every interim record and for the final one (CR-06).
+function Save-AvbDeploymentRecord {
+    param([string]$Path, $Record)
+    $tmp = "$Path.tmp"
+    ($Record | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding UTF8 -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+}
+
 function Invoke-AvbCiDriverDeployment {
+    # Persist (CR-06): called with the record after every recorded step and when the outcome is decided, so an
+    # interruption (a killed installer, a lost job) keeps every completed observation; an interim record has outcome
+    # $null.  A failing write never changes the deployment: the first error is kept in persistError.
     param([hashtable]$Sys, [string]$PackageDir, [string]$ExpectedSysSha256, [int]$StepTimeoutSeconds = 180, [int]$CopyAttempts = 10,
-          [int]$AdapterTimeoutSeconds = 60)
+          [int]$AdapterTimeoutSeconds = 60, [scriptblock]$Persist)
     # exception: an exception that ended the deployment block (the original error); restoreError: the adapter
     # restoration problem (the cleanup error) - kept apart, never merged into one another.
     # packages (#442): the authorized package identity and, per phase, the inventory with its classification, and every
@@ -756,7 +768,12 @@ function Invoke-AvbCiDriverDeployment {
     # adapter record.  While any is outstanding the post-failure state is taken only after the restoration (deferPost), so
     # machine_ok judges the restored machine.
     $ctx = @{ sent = @(); deferPost = $false; record = $null }
-    $step = { param([string]$Name, [bool]$Ok, [string]$Detail) $res.steps += ,([ordered]@{ step = $Name; ok = $Ok; detail = $Detail }) }
+    $save = {
+        if ($null -eq $Persist) { return }
+        try { $null = & $Persist $res }
+        catch { if (-not $res.Contains('persistError')) { $res.persistError = "deployment record not persisted: $($_.Exception.Message)" } }
+    }
+    $step = { param([string]$Name, [bool]$Ok, [string]$Detail) $res.steps += ,([ordered]@{ step = $Name; ok = $Ok; detail = $Detail }); & $save }
     $finish = { param([string]$Outcome, [string]$Reason)
         $res.outcome = $Outcome; $res.reason = $Reason
         # The state a failure left behind (read-only queries) decides machine_ok.  Not after NEEDS_OPERATOR: netcfg may
@@ -765,6 +782,7 @@ function Invoke-AvbCiDriverDeployment {
             try { $res.postState = Get-AvbDeployState $Sys } catch { $res.postState = [ordered]@{ service = "UNKNOWN:UNRESOLVED (post-state query failed: $($_.Exception.Message))" } }
         }
         $res.exitCode = switch ($Outcome) { 'DEPLOYED' { 0 } 'NEEDS_OPERATOR' { 3 } default { 1 } }
+        & $save
         return $res }
     $drivers = $Sys.DriversDir
     $installedSys = Join-Path $drivers 'IntelAvbFilter.sys'
@@ -940,6 +958,7 @@ function Invoke-AvbCiDriverDeployment {
             try { $res.postState = Get-AvbDeployState $Sys } catch { $res.postState = [ordered]@{ service = "UNKNOWN:UNRESOLVED (post-state query failed: $($_.Exception.Message))" } }
         }
         if ($restoreProblem) { $res.outcome = 'NEEDS_OPERATOR'; $res.exitCode = 3; $res.reason = "$($res.reason); $restoreProblem" }
+        & $save
         return $res
     }
 

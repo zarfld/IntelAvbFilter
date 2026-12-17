@@ -727,8 +727,10 @@ if ($NonInteractive) {
         if (-not (Test-AvbExitSuccess $precondExit) -and $precondExit -ne 2) {
             $result = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "installation preconditions failed (Test-Preconditions.ps1 exit $(Format-AvbExitCode $precondExit)); installed driver untouched"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
         } else {
+            # CR-06 (#442): the record is persisted after every step, so an interrupted installation leaves its evidence.
+            $persist = if ($ResultJson) { $rj = $ResultJson; { param($r) Save-AvbDeploymentRecord -Path $rj -Record $r }.GetNewClosure() } else { $null }
             $result = Invoke-AvbCiDriverDeployment -Sys (New-AvbRealSystem) -PackageDir (Resolve-Path -LiteralPath $PackageDir).Path `
-                          -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds
+                          -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds -Persist $persist
         }
     } catch {
         $result = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
@@ -737,7 +739,7 @@ if ($NonInteractive) {
     if ($result.managementRisk) { Write-Info $result.managementRisk }
     $color = if ($result.exitCode -eq 0) { 'Green' } else { 'Red' }
     Write-Host "[DEPLOY] $($result.outcome): $($result.reason)" -ForegroundColor $color
-    if ($ResultJson) { ($result | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $ResultJson -Encoding UTF8 }
+    if ($ResultJson) { Save-AvbDeploymentRecord -Path $ResultJson -Record $result }
     exit ([int]$result.exitCode)
 }
 
