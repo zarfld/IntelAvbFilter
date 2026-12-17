@@ -1593,6 +1593,63 @@ tc_preds 'TEST-CIDEPLOY-101-inf-eligibility-recognises-multiline-and-quoted-mode
     'mention in a comment only: not eligible'            = @(((@($iCmt.notEligible) -contains 'oem8.inf') -and -not @($iCmt.packages | Where-Object { $_.publishedName -eq 'oem8.inf' }).Count), "notEligible=$(@($iCmt.notEligible) -join ',')")
     'own package with a continued model line: owned'     = @(($eOwnC -and $eOwnC.owned), (& $show $eOwnC)) })
 
+# PR #567 review CR-03: a hash that cannot be calculated is a recorded problem, never a missing value that compares equal.
+# Production execution environment: Invoke-HilDeployment.ps1 starts tools/setup/Install-Driver.ps1 as
+# "powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File", which sets no StrictMode and no
+# $ErrorActionPreference.  An in-process child scope does not reproduce it (measured 2026-12-17: Get-FileHash still threw
+# there, while a separate process returned a silent $null), so sub-cases 1-2 run Get-AvbDriverPackageIdentity in exactly
+# that invocation: a probe script in this test's temporary folder, stdout (JSON after a marker), stderr and the exit code
+# captured separately, bounded, with IntelAvbFilter.sys held open without sharing by this process for the whole child run.
+# A probe that cannot deliver its result is PROBE-INFRA (test infrastructure), not a statement about the library.
+# Sub-cases 3-5 run in-process under this file's StrictMode Latest / 'Stop', each with its own try/catch (an exception is a
+# failed assertion of that case, never an abort); sub-case 5 is the StrictMode caller, where the failure must be handled.
+$pLocked = New-StagedPackage 'pkg_locked'
+$probe102 = Join-Path $Tmp 'probe102.ps1'
+[System.IO.File]::WriteAllText($probe102, @"
+param([string]`$Lib, [string]`$Dir)
+. `$Lib
+try { `$id = Get-AvbDriverPackageIdentity -Dir `$Dir; `$r = [ordered]@{ threw = `$null; identity = `$id } }
+catch { `$r = [ordered]@{ threw = "`$(`$_.Exception.GetType().Name): `$(`$_.Exception.Message)"; identity = `$null } }
+'PROBE102-JSON:' + (ConvertTo-Json -InputObject `$r -Compress -Depth 4)
+exit 0
+"@)
+$runProbe102 = {
+    $o = @{ Infra = $null; Json = $null; Stderr = ''; ExitCode = $null }
+    $fs = [System.IO.File]::Open((Join-Path $pLocked.Dir 'IntelAvbFilter.sys'), 'Open', 'Read', 'None')
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$probe102`" -Lib `"$(Join-Path $RepoRoot 'tools\lib\DriverDeploy.ps1')`" -Dir `"$($pLocked.Dir)`""
+        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $so = $proc.StandardOutput.ReadToEndAsync(); $se = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(60000)) { try { $proc.Kill() } catch { }; $o.Infra = 'probe did not finish in 60 s'; return $o }
+        $o.ExitCode = $proc.ExitCode; $o.Stderr = $se.Result.Trim()
+        $line = @($so.Result -split "`r?`n" | Where-Object { $_ -like 'PROBE102-JSON:*' }) | Select-Object -Last 1
+        if ($o.ExitCode -ne 0) { $o.Infra = "probe exit code $($o.ExitCode)" }
+        elseif (-not $line) { $o.Infra = "probe printed no result (stdout: $($so.Result.Trim()))" }
+        else { try { $o.Json = $line.Substring('PROBE102-JSON:'.Length) | ConvertFrom-Json } catch { $o.Infra = "probe result is not JSON: $($_.Exception.Message)" } }
+    } catch { $o.Infra = "probe could not run: $($_.Exception.Message)" } finally { $fs.Dispose() }
+    return $o }
+$pr102 = & $runProbe102
+$pid102 = if ($pr102.Json) { $pr102.Json.identity } else { $null }
+$infra102 = if ($pr102.Infra) { "PROBE-INFRA: $($pr102.Infra) (stderr: $($pr102.Stderr))" } elseif ($pr102.Json.threw) { "threw in the production environment: $($pr102.Json.threw)" } else { $null }
+$guard102 = { param([scriptblock]$Case) try { @{ Value = (& $Case); Error = $null } } catch { @{ Value = $null; Error = "$($_.Exception.GetType().Name): $($_.Exception.Message)" } } }
+$tOk = Get-AvbDriverPackageIdentity -Dir $pOk.Dir
+$noHash = [ordered]@{ dir = 'x'; infSha256 = $tOk.infSha256; catSha256 = $tOk.catSha256; sysSha256 = $null; problems = @() }   # incomplete, no problem recorded
+$r102c = & $guard102 { Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem64.inf' $noHash)) }) -Target $noHash }
+$r102d = & $guard102 { Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem63.inf' $noHash)) }) -Target $tOk }
+$fs102 = [System.IO.File]::Open((Join-Path $pLocked.Dir 'IntelAvbFilter.sys'), 'Open', 'Read', 'None')
+try { $r102e = & $guard102 { Get-AvbDriverPackageIdentity -Dir $pLocked.Dir } } finally { $fs102.Dispose() }
+$cC = $r102c.Value; $cD = $r102d.Value; $idE = $r102e.Value
+$preds102 = [ordered]@{
+    '1 production process: locked sys is a recorded problem' = @(((-not $infra102) -and $pid102 -and ((@($pid102.problems) -join ' ') -match 'IntelAvbFilter\.sys') -and -not $pid102.sysSha256), $(if ($infra102) { $infra102 } else { "sys=[$($pid102.sysSha256)] problems=[$(@($pid102.problems) -join '; ')] exit=$($pr102.ExitCode) stderr=[$($pr102.Stderr -replace '\s+', ' ')]" }))
+    '2 production process: other hashes still calculated'    = @(((-not $infra102) -and $pid102 -and $pid102.infSha256 -match '^[0-9A-F]{64}$' -and $pid102.catSha256 -match '^[0-9A-F]{64}$'), $(if ($infra102) { $infra102 } else { "inf=[$($pid102.infSha256)] cat=[$($pid102.catSha256)]" }))
+    '3 incomplete authorized identity blocks'                = @(((-not $r102c.Error) -and $cC -and (-not $cC.ok) -and (-not $cC.invariant) -and @($cC.target).Count -eq 0), $(if ($r102c.Error) { "threw $($r102c.Error)" } else { "ok=$($cC.ok) invariant=$($cC.invariant) target=[$(@($cC.target) -join ',')] blocking=[$(@($cC.blocking) -join '; ')]" }))
+    '4 incomplete store identity blocks'                     = @(((-not $r102d.Error) -and $cD -and (-not $cD.ok) -and ((@($cD.blocking) -join ' ') -match 'oem63')), $(if ($r102d.Error) { "threw $($r102d.Error)" } else { "ok=$($cD.ok) competitors=[$(@($cD.competitors) -join ',')] blocking=[$(@($cD.blocking) -join '; ')]" }))
+    '5 StrictMode caller: handled, no exception'             = @(((-not $r102e.Error) -and $idE -and ((@($idE.problems) -join ' ') -match 'IntelAvbFilter\.sys')), $(if ($r102e.Error) { "threw $($r102e.Error)" } else { "problems=[$(@($idE.problems) -join '; ')]" })) }
+foreach ($k in $preds102.Keys) { Write-Host ("    [102] {0}: {1} -- {2}" -f $k, $(if ($preds102[$k][0]) { 'holds' } else { 'FAILS' }), $preds102[$k][1]) }
+tc_preds 'TEST-CIDEPLOY-102-a-hash-that-cannot-be-calculated-is-an-incomplete-identity-never-a-match' $preds102
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;
 # '/delete-driver' exactly once, inside Remove-AvbCompetingDriverPackage; no force/uninstall/reboot option and no other

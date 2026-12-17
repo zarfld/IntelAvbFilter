@@ -643,9 +643,29 @@ function Get-AvbDriverPackageIdentity {
     foreach ($k in @(@('infSha256', '*.inf'), @('catSha256', '*.cat'), @('sysSha256', 'IntelAvbFilter.sys'))) {
         $m = @($files | Where-Object { $_.Name -like $k[1] })
         if ($m.Count -ne 1) { $id.problems += "expected one $($k[1]) in '$Dir', found $($m.Count)"; continue }
-        $id[$k[0]] = (Get-FileHash -LiteralPath $m[0].FullName -Algorithm SHA256).Hash
+        # A hash that cannot be calculated is a recorded problem, whatever the caller's StrictMode or $ErrorActionPreference
+        # (PR #567 review CR-03: under the installer's default 'Continue' it was a silent $null).
+        $h = $null
+        try { $h = (Get-FileHash -LiteralPath $m[0].FullName -Algorithm SHA256 -ErrorAction Stop).Hash }
+        catch { $id.problems += "cannot hash $($m[0].Name) in '$Dir': $($_.Exception.Message)"; continue }
+        if ([string]$h -notmatch '^[0-9A-F]{64}$') { $id.problems += "no SHA256 for $($m[0].Name) in '$Dir'"; continue }
+        $id[$k[0]] = $h
     }
     return $id
+}
+
+# A package identity is complete when it records no problem and carries the three SHA256 values; two identities are the
+# same package only when both are complete and all three values are equal (an incomplete identity never matches).
+function Test-AvbPackageIdentityComplete {
+    param($Identity)
+    if ($null -eq $Identity -or @($Identity.problems).Count -gt 0) { return $false }
+    foreach ($n in 'infSha256', 'catSha256', 'sysSha256') { if ([string]$Identity.$n -notmatch '^[0-9A-F]{64}$') { return $false } }
+    return $true
+}
+function Test-AvbPackageIdentitySame {
+    param($A, $B)
+    if (-not (Test-AvbPackageIdentityComplete $A) -or -not (Test-AvbPackageIdentityComplete $B)) { return $false }
+    return ($A.infSha256 -eq $B.infSha256 -and $A.catSha256 -eq $B.catSha256 -and $A.sysSha256 -eq $B.sysSha256)
 }
 
 # Read-only inventory of the eligible packages.  $Invoke: the bounded native call of the system adapter.
@@ -697,12 +717,12 @@ function Get-AvbDriverPackageInventory {
 function Get-AvbPackageCandidates {
     param($Inventory, $Target)
     $c = [ordered]@{ ok = $false; invariant = $false; target = @(); competitors = @(); blocking = @() }
-    if (@($Target.problems).Count -gt 0) { $c.blocking += "authorized package identity incomplete: $(@($Target.problems) -join '; ')" }
+    if (-not (Test-AvbPackageIdentityComplete $Target)) { $c.blocking += "authorized package identity incomplete: $(if ($Target) { (@($Target.problems) + 'SHA256 values required') -join '; ' } else { 'no identity' })" }
     if ($null -eq $Inventory -or $Inventory.status -ne 'MEASURED') { $c.blocking += "package inventory unavailable: $(if ($Inventory) { $Inventory.error } else { 'no inventory' })"; return $c }
     foreach ($p in @($Inventory.packages)) {
         if (-not $p.owned) { $c.blocking += "$($p.publishedName): $(@($p.problems) -join '; ')"; continue }
-        $same = ($p.identity.infSha256 -eq $Target.infSha256 -and $p.identity.catSha256 -eq $Target.catSha256 -and $p.identity.sysSha256 -eq $Target.sysSha256)
-        if ($same) { $c.target += $p.publishedName } else { $c.competitors += $p.publishedName }
+        if (-not (Test-AvbPackageIdentityComplete $p.identity)) { $c.blocking += "$($p.publishedName): package identity incomplete (SHA256 values required)"; continue }
+        if (Test-AvbPackageIdentitySame $p.identity $Target) { $c.target += $p.publishedName } else { $c.competitors += $p.publishedName }
     }
     $c.ok = ($c.blocking.Count -eq 0)
     $c.invariant = ($c.ok -and $c.competitors.Count -eq 0 -and $c.target.Count -le 1)
@@ -814,7 +834,7 @@ function Invoke-AvbCiDriverDeployment {
         # verified one; then every verified competing own package is removed, whatever its configuration, date or
         # version, and the single-candidate invariant is verified immediately before installation.
         $again = Get-AvbDriverPackageIdentity -Dir $PackageDir
-        $intact = (@($again.problems).Count -eq 0 -and $again.infSha256 -eq $tgt.infSha256 -and $again.catSha256 -eq $tgt.catSha256 -and $again.sysSha256 -eq $tgt.sysSha256)
+        $intact = Test-AvbPackageIdentitySame $again $tgt
         & $step 'recovery-source' $intact "authorized package $PackageDir inf=$($again.infSha256) cat=$($again.catSha256) sys=$($again.sysSha256)"
         if (-not $intact) { return (& $finish 'FAILED' "authorized package in $PackageDir changed or became unreadable since verification ($(@($again.problems) -join '; ')): no package removed, nothing installed") }
         $c1 = & $take 'beforeRemoval'
