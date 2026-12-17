@@ -92,6 +92,17 @@ param(
     [Parameter(Mandatory=$false)]
     [string]$ExpectedSysSha256,
 
+    # -NonInteractive: the rest of the package identity the caller verified (Invoke-HilDeployment.ps1, from the package
+    # manifest); all three together.  Given, the package must still hold exactly this identity until netcfg -l.
+    [Parameter(Mandatory=$false)]
+    [string]$ExpectedInfSha256,
+
+    [Parameter(Mandatory=$false)]
+    [string]$ExpectedCatSha256,
+
+    [Parameter(Mandatory=$false)]
+    [string]$ExpectedManSha256,
+
     [Parameter(Mandatory=$false)]
     [int]$StepTimeoutSeconds = 180,
 
@@ -732,7 +743,8 @@ if ($NonInteractive) {
             $last = @{ record = $null }; $rj = $ResultJson
             $persist = { param($r) $last.record = $r; if ($rj) { Save-AvbDeploymentRecord -Path $rj -Record $r } }.GetNewClosure()
             $result = Invoke-AvbCiDriverDeployment -Sys (New-AvbRealSystem) -PackageDir (Resolve-Path -LiteralPath $PackageDir).Path `
-                          -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds -Persist $persist
+                          -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds -Persist $persist `
+                          -ExpectedInfSha256 $ExpectedInfSha256 -ExpectedCatSha256 $ExpectedCatSha256 -ExpectedManSha256 $ExpectedManSha256
         }
     } catch {
         $result = New-AvbThrownDeploymentRecord -Last $(if ($last) { $last.record }) -Message $_.Exception.Message `

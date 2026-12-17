@@ -220,7 +220,8 @@ $record.verdict = 'IN_FLIGHT'; $record.reason = 'installation started; if this i
 $installJson = Join-Path $EvidenceDir 'install.json'
 Reset-AvbExitCode
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File $InstallScript -Configuration $Configuration -Reinstall -NonInteractive `
-    -PackageDir $PackageDir -ExpectedSysSha256 $ExpectedDriverSha256 -StepTimeoutSeconds $StepTimeoutSeconds -ResultJson $installJson
+    -PackageDir $PackageDir -ExpectedSysSha256 $ExpectedDriverSha256 -StepTimeoutSeconds $StepTimeoutSeconds -ResultJson $installJson `
+    -ExpectedInfSha256 $pv.Manifest.files.'IntelAvbFilter.inf' -ExpectedCatSha256 $pv.Manifest.files.'intelavbfilter.cat' -ExpectedManSha256 $pv.Manifest.files.'IntelAvbFilter.man'
 $rc = Get-AvbExitCode
 $record.installExitCode = $rc
 if (Test-Path -LiteralPath $installJson) { $record.install = Get-Content -LiteralPath $installJson -Raw | ConvertFrom-Json }

@@ -768,8 +768,12 @@ function Invoke-AvbCiDriverDeployment {
     # Persist (CR-06): called with the record after every recorded step and when the outcome is decided, so an
     # interruption (a killed installer, a lost job) keeps every completed observation; an interim record has outcome
     # $null.  A failing write never changes the deployment: the first error is kept in persistError.
+    # ExpectedInfSha256 / ExpectedCatSha256 / ExpectedManSha256 (PR #567 review CR-04): the package identity the caller
+    # verified (Invoke-HilDeployment.ps1: Test-AvbDriverPackage against the manifest).  Given, it is the authorized identity
+    # (all three required); not given (other callers), the identity is measured here and only the .sys is caller-pinned.
     param([hashtable]$Sys, [string]$PackageDir, [string]$ExpectedSysSha256, [int]$StepTimeoutSeconds = 180, [int]$CopyAttempts = 10,
-          [int]$AdapterTimeoutSeconds = 60, [scriptblock]$Persist)
+          [int]$AdapterTimeoutSeconds = 60, [scriptblock]$Persist,
+          [string]$ExpectedInfSha256, [string]$ExpectedCatSha256, [string]$ExpectedManSha256)
     # exception: an exception that ended the deployment block (the original error); restoreError: the adapter
     # restoration problem (the cleanup error) - kept apart, never merged into one another.
     # packages (#442): the authorized package identity and, per phase, the inventory with its classification, and every
@@ -807,9 +811,24 @@ function Invoke-AvbCiDriverDeployment {
     foreach ($f in $inf, $pkgSys, $pkgMan) { if (-not (& $Sys.TestPath $f)) { & $step 'package' $false "missing $f"; return (& $finish 'FAILED' "package file missing: $f (installed driver untouched)") } }
     $h = & $Sys.FileHash $pkgSys
     if ($h -ne $want) { & $step 'package' $false "sys $h"; return (& $finish 'FAILED' "package .sys SHA256 $h is not the expected $want (installed driver untouched)") }
-    & $step 'package' $true $pkgSys
     $tgt = Get-AvbDriverPackageIdentity -Dir $PackageDir
-    $res.packages = [ordered]@{ authorized = $tgt; beforeChange = $null; beforeRemoval = $null; removals = @(); beforeInstall = $null; afterInstall = $null }
+    $manNow = & $Sys.FileHash $pkgMan
+    $given = @($ExpectedInfSha256, $ExpectedCatSha256, $ExpectedManSha256 | Where-Object { $_ })
+    if ($given.Count -gt 0) {
+        $verified = [ordered]@{ source = 'caller'; infSha256 = ([string]$ExpectedInfSha256).ToUpperInvariant(); catSha256 = ([string]$ExpectedCatSha256).ToUpperInvariant(); sysSha256 = $want; manSha256 = ([string]$ExpectedManSha256).ToUpperInvariant() }
+        $bad = @(foreach ($k in 'infSha256', 'catSha256', 'manSha256') { if ($verified[$k] -notmatch '^[0-9A-F]{64}$') { $k } })
+        if ($bad.Count -gt 0) { & $step 'package' $false "verified identity incomplete: $($bad -join ', ')"; return (& $finish 'FAILED' "verified package identity incomplete (no SHA256 for $($bad -join ', ')): -ExpectedInfSha256, -ExpectedCatSha256 and -ExpectedManSha256 are required together; installed driver untouched") }
+    } else {
+        $verified = [ordered]@{ source = 'measured at deployment start (only the .sys is caller-pinned)'; infSha256 = $tgt.infSha256; catSha256 = $tgt.catSha256; sysSha256 = $want; manSha256 = $manNow }
+    }
+    # The authorized identity: the verified one, compared with what the package holds now.
+    $diff = @(if (-not (Test-AvbPackageIdentityComplete $tgt)) { "identity incomplete: $(@($tgt.problems) -join '; ')" }
+              if ($tgt.infSha256 -ne $verified.infSha256) { ".inf $($tgt.infSha256)" }
+              if ($tgt.catSha256 -ne $verified.catSha256) { ".cat $($tgt.catSha256)" }
+              if ($manNow -ne $verified.manSha256 -or [string]$manNow -notmatch '^[0-9A-F]{64}$') { ".man $manNow" })
+    if ($diff.Count -gt 0) { & $step 'package' $false "differs from the verified identity: $($diff -join ', ')"; return (& $finish 'FAILED' "package in $PackageDir differs from the identity verified before installation ($($diff -join ', ')): installed driver untouched") }
+    & $step 'package' $true "$pkgSys (identity: $($verified.source))"
+    $res.packages = [ordered]@{ verified = $verified; authorized = $tgt; beforeChange = $null; beforeRemoval = $null; removals = @(); beforeInstall = $null; atInstall = $null; afterInstall = $null }
     # Inventory + classification of one phase (#442), recorded under $res.packages[$Phase].  A probe that throws or is
     # missing is an unavailable inventory, never an empty store.
     $probe = {
@@ -934,9 +953,15 @@ function Invoke-AvbCiDriverDeployment {
         # publishes it (PR #567 review CR-04: the removals, the copy and the ETW steps lie between the recovery-source
         # check and this point).
         $atl = Get-AvbDriverPackageIdentity -Dir $PackageDir
-        $atlOk = Test-AvbPackageIdentitySame $atl $tgt
-        & $step 'authorized-package' $atlOk "$PackageDir inf=$($atl.infSha256) cat=$($atl.catSha256) sys=$($atl.sysSha256)"
+        $atlMan = & $Sys.FileHash $pkgMan
+        $atlOk = (Test-AvbPackageIdentitySame $atl $tgt) -and $atlMan -eq $verified.manSha256
+        & $step 'authorized-package' $atlOk "$PackageDir inf=$($atl.infSha256) cat=$($atl.catSha256) sys=$($atl.sysSha256) man=$atlMan"
         if (-not $atlOk) { return (& $finish 'FAILED' "authorized package in $PackageDir changed or became unreadable before netcfg -l ($(if (@($atl.problems).Count) { @($atl.problems) -join '; ' } else { 'content differs from the verified identity' })): not installed") }
+        # The single-candidate invariant again, as the last operation before netcfg -l (PR #567 review CR-04): the copy and
+        # the ETW steps since the pre-copy check do not prevent another publication of an eligible package.
+        $c4 = & $take 'atInstall'
+        & $step 'single-candidate-at-install' $c4.invariant (& $describe $c4)
+        if (-not $c4.invariant) { return (& $finish (& $gate $c4) "immediately before netcfg -l the authorized package would not be the only eligible package: $(& $describe $c4); not installed (driver image and ETW manifest already copied)$(& $leftNote $c4)") }
         $l = & $Sys.Invoke 'netcfg.exe' @('-l', 'IntelAvbFilter.inf', '-c', 's', '-i', 'MS_IntelAvbFilter') $StepTimeoutSeconds $PackageDir
         & $step 'netcfg-install' ($l.Completed -and $l.ExitCode -eq 0) "completed=$($l.Completed) rc=$($l.ExitCode) $($l.Output)"
         if (-not $l.Completed) { return (& $finish 'NEEDS_OPERATOR' "netcfg -l did not finish in ${StepTimeoutSeconds}s (left running; #328 hang signature)") }

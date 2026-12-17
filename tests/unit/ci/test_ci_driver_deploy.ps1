@@ -122,7 +122,9 @@ function New-FakeSys([hashtable]$S) {
     #     InstallProbe (scriptblock run when netcfg -l starts: what an interruption there would leave behind),
     #     Persist (passed to Invoke-AvbCiDriverDeployment -Persist by Invoke-Deploy),
     #     ThrowOnEtwQuery (wevtutil gp throws: an exception escaping the deployment after installation),
-    #     Runner (scriptblock ($Sys, $Pkg) run by Invoke-Deploy in place of the direct deployment call).
+    #     Runner (scriptblock ($Sys, $Pkg) run by Invoke-Deploy in place of the direct deployment call),
+    #     ExpectedInfSha256 / ExpectedCatSha256 / ExpectedManSha256 (the caller-verified identity, passed by Invoke-Deploy),
+    #     AppearAtEtwRegister (an entry published while wevtutil im runs: after the pre-copy single-candidate check).
     $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha
              Store = @($S['Store'] | Where-Object { $null -ne $_ }); Inventories = 0 }
     $S['State'] = $st
@@ -145,6 +147,7 @@ function New-FakeSys([hashtable]$S) {
                 if (@($S['DeleteFails']) -contains $n) { return @{ Completed = $true; ExitCode = 5; Output = 'Failed to delete driver package: Access is denied. (scripted)' } }
                 if (@($S['DeleteNoEffect']) -notcontains $n) { $st.Store = @($st.Store | Where-Object { $_.publishedName -ne $n }) }
                 return @{ Completed = $true; ExitCode = 0; Output = 'Driver package deleted successfully. (scripted)' } }
+            if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'im' -and $S['AppearAtEtwRegister']) { $st.Store = @($st.Store) + $S['AppearAtEtwRegister'] }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'im') { return @{ Completed = $true; ExitCode = $S.ImRc; Output = '' } }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'gp' -and $S['ThrowOnEtwQuery']) { throw 'wevtutil could not be started (scripted)' }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'gp') { return @{ Completed = $true; ExitCode = $S.GpRc; Output = '' } }
@@ -211,6 +214,7 @@ function Invoke-Deploy([hashtable]$Over = @{}, $Pkg = $pOk) {
     foreach ($k in $Over.Keys) { $S[$k] = $Over[$k] }
     # An exception escaping the deployment is recorded as outcome THREW (so one regression cannot abort the whole file).
     $extra = @{}; if ($S['Persist']) { $extra.Persist = $S['Persist'] }
+    foreach ($k in 'ExpectedInfSha256', 'ExpectedCatSha256', 'ExpectedManSha256') { if ($S[$k]) { $extra[$k] = $S[$k] } }
     try { $r = if ($S['Runner']) { & $S['Runner'] (New-FakeSys $S) $Pkg }
                else { Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 @extra } }
     catch { $r = [ordered]@{ outcome = 'THREW'; exitCode = $null; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null
@@ -1560,7 +1564,7 @@ $dNoEff = Invoke-Deploy @{ Store = $redStore; DeleteNoEffect = @('oem5.inf') }
 $dReInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @(2) }
 # Inventory calls: 1 before any change, 2 before removal, then one revalidation per competitor (CR-04), then the inventory
 # before installation and the one after it - the scripted failures address those last two by number.
-$invBeforeInstall = 3 + @($redStore).Count; $invAfterInstall = 4 + @($redStore).Count
+$invBeforeInstall = 3 + @($redStore).Count; $invAfterInstall = 5 + @($redStore).Count   # after: the final check before netcfg -l (CR-04) precedes it
 $dPostInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @($invBeforeInstall) }
 $noInstall = { param($d) @($d.Log | Where-Object { $_ -match '^netcfg\.exe -l|^copy IntelAvbFilter\.sys' }).Count -eq 0 }
 tc_preds 'TEST-CIDEPLOY-098-failed-removal-or-unverified-invariant-never-installs-and-restores-the-adapters' ([ordered]@{
@@ -1722,7 +1726,7 @@ $deployCall = $instAst.Find({ param($x) $x -is [System.Management.Automation.Lan
 $saveCalls = @($instAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Save-AvbDeploymentRecord' }, $true))
 tc_preds 'TEST-CIDEPLOY-105-the-deployment-record-is-persisted-incrementally-and-survives-an-interruption' ([ordered]@{
     'deployed with incremental persistence'          = @(($d105.R.outcome -eq 'DEPLOYED'), (Show-D $d105))
-    'on disk when netcfg -l starts: steps so far'    = @(((@($diskSteps) -contains 'package-revalidate') -and (@($diskSteps)[-1] -eq 'authorized-package') -and (@($diskSteps) -notcontains 'netcfg-install')), "steps on disk: $(@($diskSteps) -join ',') $(if ($disk -is [string]) { $disk })")
+    'on disk when netcfg -l starts: steps so far'    = @(((@($diskSteps) -contains 'package-revalidate') -and ((@($diskSteps | Select-Object -Last 2) -join ',') -eq 'authorized-package,single-candidate-at-install') -and (@($diskSteps) -notcontains 'netcfg-install')), "steps on disk: $(@($diskSteps) -join ',') $(if ($disk -is [string]) { $disk })")
     'on disk when netcfg -l starts: package evidence' = @(($disk -and $disk -isnot [string] -and @($disk.packages.removals).Count -eq 3 -and $disk.packages.beforeInstall.candidates.invariant -eq $true -and $disk.packages.removals[0].identity.sysSha256 -match '^[0-9A-F]{64}$'), $(if ($disk -and $disk -isnot [string]) { "removals=$(@($disk.packages.removals).Count) invariant=$($disk.packages.beforeInstall.candidates.invariant)" } else { 'no record on disk' }))
     'final record = returned record'                 = @(($finalOnDisk -and $finalOnDisk.outcome -eq 'DEPLOYED' -and @($finalOnDisk.steps).Count -eq @($d105.R.steps).Count), $(if ($finalOnDisk) { "outcome=$($finalOnDisk.outcome) steps=$(@($finalOnDisk.steps).Count)/$(@($d105.R.steps).Count)" } else { 'absent' }))
     'failing write: deployment unchanged, recorded'  = @((($d105f.R.outcome -eq 'DEPLOYED') -and ([string]$d105f.R['persistError'] -match 'disk full')), "$(Show-D $d105f) persistError=$(if ($d105f.R -is [System.Collections.IDictionary] -and $d105f.R.Contains('persistError')) { $d105f.R.persistError } else { '<none>' })")
@@ -1764,6 +1768,70 @@ tc_preds 'TEST-CIDEPLOY-106-an-outer-installer-exception-keeps-the-persisted-dep
     'exception recorded'                       = @(($j106 -and $j106.PSObject.Properties['exception'] -and [string]$j106.exception -match 'scripted'), "exception=$(if ($j106 -and $j106.PSObject.Properties['exception']) { $j106.exception } else { '<none>' })")
     # Nothing persisted: FAILED with no deployment observation - its only step is the exception (as the deployment records one).
     'nothing persisted: FAILED, only the exception' = @(($d106n.R.outcome -eq 'FAILED' -and $j106n -and $j106n.outcome -eq 'FAILED' -and [string]$j106n.reason -match 'real system unavailable' -and (@($j106n.steps | ForEach-Object { $_.step }) -join ',') -eq 'exception' -and $j106n.PSObject.Properties['exception'] -and [string]$j106n.exception -match 'real system unavailable'), "$(Show-D $d106n) | on disk: $(if ($j106n) { "$($j106n.outcome) steps=$(@($j106n.steps | ForEach-Object { $_.step }) -join ',') exception=$(if ($j106n.PSObject.Properties['exception']) { $j106n.exception } else { '<none>' })" } else { 'absent' })") })
+
+# PR #567 review CR-04 (identity propagation): the authorized identity is the one Invoke-HilDeployment.ps1 verified
+# (Test-AvbDriverPackage: every package file against the manifest), not one measured later by the installer.  Before:
+# only the .sys SHA256 reached the installer, which measured the .inf/.cat itself at its start, so a package changed
+# after verification became the "authorized" one; the .man was never identity-checked.  Each file of the verified
+# identity is changed after verification; the deployment must refuse before any change.  A change to the .man during
+# the removals must stop the deployment before netcfg -l.  Install-Driver.ps1's own code (TEST-CIDEPLOY-106 harness)
+# must pass the identity through; Invoke-HilDeployment.ps1 must pass the verified values (STATIC: no offline orchestrator
+# scenario reaches the installer - the real signature reader rejects the synthetic package).
+$verified107 = { param($p) $v = Test-Pkg $p; [ordered]@{ ok = $v.Ok; ExpectedInfSha256 = [string]$v.Manifest.files.'IntelAvbFilter.inf'; ExpectedCatSha256 = [string]$v.Manifest.files.'intelavbfilter.cat'; ExpectedManSha256 = [string]$v.Manifest.files.'IntelAvbFilter.man' } }
+$with107 = { param($id, [hashtable]$Over = @{}) $o = @{ ExpectedInfSha256 = $id.ExpectedInfSha256; ExpectedCatSha256 = $id.ExpectedCatSha256; ExpectedManSha256 = $id.ExpectedManSha256 }; foreach ($k in $Over.Keys) { $o[$k] = $Over[$k] }; $o }
+$p107 = New-StagedPackage 'pkg_verified107'; $id107 = & $verified107 $p107
+$changed107 = [ordered]@{}
+foreach ($f in 'IntelAvbFilter.inf', 'intelavbfilter.cat', 'IntelAvbFilter.man') {
+    $pc = New-StagedPackage ("pkg_after107_" + $f.Replace('.', '_')); $idc = & $verified107 $pc
+    Add-Content -LiteralPath (Join-Path $pc.Dir $f) -Value '; changed after verification (scripted)'
+    $changed107[$f] = Invoke-Deploy (& $with107 $idc @{ Store = $redStore }) $pc }
+$dV107 = Invoke-Deploy (& $with107 $id107 @{ Store = $redStore }) $p107
+$dPart107 = Invoke-Deploy @{ ExpectedInfSha256 = $id107.ExpectedInfSha256; Store = $redStore } $p107
+$pMan107 = New-StagedPackage 'pkg_man_late107'; $idMan107 = & $verified107 $pMan107
+$dManLate107 = Invoke-Deploy (& $with107 $idMan107 @{ Store = $redStore; TamperPackageOnDelete = (Join-Path $pMan107.Dir 'IntelAvbFilter.man') }) $pMan107
+$pkgOf107 = { param($d) $pk = $d.R['packages']; if ($pk -is [System.Collections.IDictionary] -and $pk.Contains('verified')) { $pk.verified } else { $null } }
+$refused107 = { param($d) ($d.R.outcome -eq 'FAILED') -and (& $noMutation $d) -and @($d.R.steps | Where-Object { $_.step -eq 'package' -and -not $_.ok }).Count -eq 1 }
+# Install-Driver.ps1's own code with the verified identity in its parameters ($installer106: try/catch/final write).
+$script:exp107 = $null
+$run107 = { param($Sys, $Pkg) $ExpectedInfSha256 = $script:exp107.ExpectedInfSha256; $ExpectedCatSha256 = $script:exp107.ExpectedCatSha256; $ExpectedManSha256 = $script:exp107.ExpectedManSha256; & $run106 $Sys $Pkg }
+$pInst107 = New-StagedPackage 'pkg_inst107'; $script:exp107 = & $verified107 $pInst107
+Add-Content -LiteralPath (Join-Path $pInst107.Dir 'IntelAvbFilter.inf') -Value '; changed after verification (scripted)'
+$dInst107 = Invoke-Deploy @{ Runner = $run107 } $pInst107
+$script:exp107 = $id107
+$dInstOk107 = Invoke-Deploy @{ Runner = $run107 } $p107
+# STATIC: the orchestrator's installer call passes the verified identity of the package verification ($pv).
+$orchAst107 = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\ci\Invoke-HilDeployment.ps1'), [ref]$null, [ref]$null)
+$instCall107 = $orchAst107.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and @($x.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'ExpectedSysSha256' }).Count -eq 1 }, $true)
+$argOf107 = { param([string]$n) if (-not $instCall107) { return $null }; $e = @($instCall107.CommandElements); for ($i = 0; $i -lt $e.Count - 1; $i++) { if ($e[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $e[$i].ParameterName -eq $n) { return $e[$i + 1].Extent.Text } }; return $null }
+$orchArgs107 = [ordered]@{ ExpectedInfSha256 = (& $argOf107 'ExpectedInfSha256'); ExpectedCatSha256 = (& $argOf107 'ExpectedCatSha256'); ExpectedManSha256 = (& $argOf107 'ExpectedManSha256') }
+tc_preds 'TEST-CIDEPLOY-107-the-identity-verified-by-the-orchestrator-is-the-authorized-identity-throughout-installation' ([ordered]@{
+    'verification of the fixtures'               = @(($id107.ok -and $script:exp107.ok), "verified=$($id107.ok)")
+    'verified identity: deployed, recorded'      = @(($dV107.R.outcome -eq 'DEPLOYED' -and (& $pkgOf107 $dV107) -and (& $pkgOf107 $dV107).source -eq 'caller' -and (& $pkgOf107 $dV107).infSha256 -eq $id107.ExpectedInfSha256 -and (& $pkgOf107 $dV107).catSha256 -eq $id107.ExpectedCatSha256 -and (& $pkgOf107 $dV107).manSha256 -eq $id107.ExpectedManSha256), "$(Show-D $dV107) verified=$(if (& $pkgOf107 $dV107) { (& $pkgOf107 $dV107) | ConvertTo-Json -Compress } else { '<none>' })")
+    '.inf changed after verification: refused'   = @((& $refused107 $changed107['IntelAvbFilter.inf']), (Show-D $changed107['IntelAvbFilter.inf']))
+    '.cat changed after verification: refused'   = @((& $refused107 $changed107['intelavbfilter.cat']), (Show-D $changed107['intelavbfilter.cat']))
+    '.man changed after verification: refused'   = @((& $refused107 $changed107['IntelAvbFilter.man']), (Show-D $changed107['IntelAvbFilter.man']))
+    'incomplete verified identity: refused'      = @(((& $refused107 $dPart107) -and [string]$dPart107.R.reason -match 'incomplete'), (Show-D $dPart107))
+    '.man changed during removals: not installed' = @(($dManLate107.R.outcome -eq 'FAILED' -and @($dManLate107.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0 -and [string]$dManLate107.R.reason -match 'before netcfg -l'), (Show-D $dManLate107))
+    'Install-Driver passes it: changed refused'  = @((& $refused107 $dInst107), (Show-D $dInst107))
+    'Install-Driver passes it: verified deploys' = @(($dInstOk107.R.outcome -eq 'DEPLOYED'), (Show-D $dInstOk107))
+    'STATIC orchestrator passes the verified identity' = @((@($orchArgs107.Values | Where-Object { $_ -match '^\$pv\.Manifest\.files\.' }).Count -eq 3), ($orchArgs107 | ConvertTo-Json -Compress)) })
+
+# PR #567 review CR-04 (single-candidate interval): the driver image copy (bounded retries) and the ETW manifest steps
+# (each bounded by StepTimeoutSeconds) lie between the pre-copy single-candidate check and netcfg -l, and nothing there
+# prevents another publication of an eligible package.  The pre-copy check stays (an invariant failure leaves the image
+# uncopied: $noInstall); a final single-candidate check is the last operation before netcfg -l.
+$dOrder108 = Invoke-Deploy @{ Store = $redStore }
+$log108 = @($dOrder108.Log); $iL108 = [array]::IndexOf($log108, ($log108 | Where-Object { $_ -match '^netcfg\.exe -l' } | Select-Object -First 1))
+$st108 = @($dOrder108.R.steps | ForEach-Object { $_.step }); $iN108 = [array]::IndexOf($st108, 'netcfg-install')
+$late108 = New-StoreEntry 'oem77.inf' (New-OtherIdentity '5')
+$dLate108 = Invoke-Deploy @{ Store = $redStore; AppearAtEtwRegister = $late108 }
+$dPre108 = Invoke-Deploy @{ Store = $redStore; DeleteNoEffect = @('oem53.inf') }
+tc_preds 'TEST-CIDEPLOY-108-the-single-candidate-invariant-is-verified-immediately-before-netcfg-l' ([ordered]@{
+    'deployed'                                         = @(($dOrder108.R.outcome -eq 'DEPLOYED'), (Show-D $dOrder108))
+    'inventory is the last call before netcfg -l'      = @(($iL108 -gt 0 -and $log108[$iL108 - 1] -eq 'inventory'), "before netcfg -l: $(if ($iL108 -gt 0) { $log108[$iL108 - 1] } else { '<no netcfg -l>' })")
+    'final check is the last step before netcfg-install' = @(($iN108 -gt 0 -and $st108[$iN108 - 1] -eq 'single-candidate-at-install' -and $dOrder108.R.packages.Contains('atInstall') -and $dOrder108.R.packages.atInstall.candidates.invariant -eq $true), "steps: $($st108 -join ',')")
+    'published during ETW registration: not installed' = @(($dLate108.R.outcome -eq 'FAILED' -and @($dLate108.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0 -and [string]$dLate108.R.reason -match 'oem77'), (Show-D $dLate108))
+    'pre-copy check kept: image not copied'            = @(($dPre108.R.outcome -ne 'DEPLOYED' -and (& $noInstall $dPre108) -and @($dPre108.R.steps | Where-Object { $_.step -eq 'single-candidate' -and -not $_.ok }).Count -eq 1), (Show-D $dPre108)) })
 
 # TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
 # rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;
