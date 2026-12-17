@@ -10670,6 +10670,36 @@
       ]
     },
     {
+      "id": "tests/unit/ci/test_hil_network_observer.ps1",
+      "kind": "script",
+      "script": "tests/unit/ci/test_hil_network_observer.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/unit/ci/test_hil_network_observer.ps1",
+          "runnerKey": "ps1:tests/unit/ci/test_hil_network_observer.ps1",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "Unit",
+              "disposition": "scheduled",
+              "order": 45
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              561
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "tests/unit/build/test_native_exit_codes.ps1",
       "kind": "script",
       "script": "tests/unit/build/test_native_exit_codes.ps1",

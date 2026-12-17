@@ -252,6 +252,20 @@ tc_check 'TEST-RESULTSJSON-018-summary-counts-executed-vs-not-executed-and-overa
      ($rA.Doc.overall -eq 'FAILED') -and ($rA.Doc.exitCode -eq 1) -and ($rA.Exit -eq 1) -and ($rA.Doc.evidenceClass -eq 'sandbox')) `
     ("executed={0} notExecuted={1} counts={2} observations={6} incidents={7} overall={3} doc.exit={4} exit={5}" -f $rA.Doc.executedCount, $rA.Doc.notExecutedCount, ($c | ConvertTo-Json -Compress), $rA.Doc.overall, $rA.Doc.exitCode, $rA.Exit, $rA.Doc.cleanupObservations, @($rA.Doc.cleanupIncidents).Count)
 
+# #560 (minimal increment): one UTC progress line right before each started test and one right after its verdict, carrying
+# the results document's status.  Order: START, the test's own output, END.  A blocked item is never started: no START/END.
+$outA = @($rA.Out -split "`r?`n")
+function Get-LineIndex([string]$Pattern) { for ($i = 0; $i -lt $outA.Count; $i++) { if ($outA[$i] -match $Pattern) { return $i } }; return -1 }
+$progBad = @()
+foreach ($p in @(@('rj_pass', $recPass, 'TC-RJ-001: ok'), @('rj_fail', $recFail, 'TC-RJ-010: register mismatch'), @('rj_timeout', $recTime, '\[INFO\] hanging'))) {
+    $iS = Get-LineIndex ('^\[\d\d:\d\d:\d\d\.\d{3}Z\] START ' + $p[0] + '\.ps1')
+    $iO = Get-LineIndex $p[2]
+    $iE = Get-LineIndex ('^\[\d\d:\d\d:\d\d\.\d{3}Z\] END   ' + $p[0] + '\.ps1 ' + [regex]::Escape([string]$p[1].status) + '$')
+    if (-not ($iS -ge 0 -and $iO -gt $iS -and $iE -gt $iO)) { $progBad += "$($p[0]): start=$iS output=$iO end=$iE (status $($p[1].status))" }
+}
+if ((Get-LineIndex '\] (START|END  ) rj_noprov') -ge 0) { $progBad += 'rj_noprov (never started) has a START/END line' }
+tc_check 'TEST-RESULTSJSON-030-progress-start-before-and-end-with-status-after-each-started-test' ($progBad.Count -eq 0) ($progBad -join '; ')
+
 # --- Run B: everything blocked - not success, zero executed --------------------------------------------------
 $rB = Invoke-Sandbox 'runB' @((Get-Entry $pNoProv))
 tc_check 'TEST-RESULTSJSON-019-all-blocked-run-is-not-success-and-reports-zero-executed' `

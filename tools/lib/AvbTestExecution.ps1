@@ -2284,6 +2284,8 @@ function Invoke-AvbTestWorkItem {
         # reason, its log and testcase line TC-INFRA-START-001 (so the JUnit report carries it too); later entries run, and the
         # run ends non-zero.  -FailFast stops after it.  An error after the process started is not a start failure: it is thrown
         # as before.
+        # #560: UTC progress line right before the test starts (and END after its verdict below).
+        Write-Host ("[{0}] START {1}{2}" -f (Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff"Z"'), $exeName, $(if ($testArgs) { " $testArgs" } else { '' }))
         try {
             $script:run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid `
                        -OnStarted { $script:AvbItem.Executed = $true } -OnTimeout $onTimeout
@@ -2397,6 +2399,8 @@ function Invoke-AvbTestWorkItem {
                 $script:failFastStop = $true
             }
         }
+        # #560: UTC progress line right after the verdict, with the status the verdict chain above just recorded.
+        Write-Host ("[{0}] END   {1}{2} {3}" -f (Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff"Z"'), $exeName, $(if ($testArgs) { " $testArgs" } else { '' }), $script:AvbResultRecords[-1].status)
 
         # After each hardware test: verify the driver is still accessible.
         # MANDATORY: driver loss = hard infrastructure failure (#328 sentinel).
