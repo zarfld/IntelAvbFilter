@@ -3,6 +3,9 @@ description: "Phase 06 guidance for integration following ISO/IEC/IEEE 12207:201
 applyTo: "06-integration/**"
 ---
 
+
+> Issue status and closure: follow the canonical [artifact-specific lifecycle guidance](../../docs/github-issue-status-management.md#normative-issue-closure-and-historical-evidence-2026-11-27). Phase readiness is distinct from issue completion; existing acceptance criteria and verification gates remain unchanged.
+
 # Phase 06: Integration
 
 **Standards**: ISO/IEC/IEEE 12207:2017 (Integration Process)  
@@ -22,7 +25,7 @@ applyTo: "06-integration/**"
 ### Pull Request Integration Workflow
 
 **Every PR is an integration event**. PRs MUST:
-- Link to implementing issues (`Fixes #N`, `Implements #N`)
+- Link to governing issues for tracked implementation work (`Implements #N` while closure is pending)
 - Pass all CI checks (tests, lint, coverage)
 - Include integration test results
 - Update related TEST issues with results
@@ -31,7 +34,8 @@ applyTo: "06-integration/**"
 ```markdown
 ## Integration PR: Merge User Authentication Service
 
-Fixes #45, #46 (requirements)
+Implements #45 (requirement)
+Implements #46 (requirement)
 Implements #79 (ARC-C-AUTH component)
 Based on #78 (ADR-SECU-001)
 
@@ -48,7 +52,7 @@ Based on #78 (ADR-SECU-001)
 - [x] API Gateway ↔ UserService endpoints
 
 ## Deployment
-Merged to `develop` branch
+Merged into `master` for formal implementation-related issue closure (temporary working branches provide candidate evidence; see `docs/branching-policy.md`).
 Deployed to staging environment
 ```
 
@@ -161,19 +165,21 @@ Phase 3: UI Components
 
 ## 2. Integration Environment
 
+Illustrative environment model; `master` is the sole permanent integration branch. Development and staging use temporary candidates; production delivery uses an authorized integrated `master` revision. Actual repository workflows and applicable gates remain authoritative.
+
 ### Development Integration
-- **Trigger**: Every commit to feature branch
+- **Trigger**: Every commit to the temporary work-item branch (PR CI for candidate changes)
 - **Tests**: Unit + Integration tests
 - **Deployment**: None
 
 ### Staging Integration
-- **Trigger**: Merge to `develop` branch
+- **Trigger**: Authorized candidate for a PR targeting `master`
 - **Tests**: Full test suite
 - **Deployment**: Staging environment
 - **Data**: Anonymized production data
 
 ### Production Integration
-- **Trigger**: Merge to `main` branch
+- **Trigger**: Explicitly authorized delivery from an integrated `master` revision
 - **Tests**: Smoke tests
 - **Deployment**: Production (blue-green)
 - **Rollback**: Automated on failure
@@ -302,14 +308,17 @@ For recurring integration issues:
 ### 2. CI/CD Pipeline Configuration
 **Location**: `ci-config/github-actions.yml`
 
+Illustrative configuration only; do not activate or substitute it for `.github/workflows/`. The deployment environments require appropriate authorization and protection; staging is for trusted PR candidates, and production requires an explicit delivery decision. No branch-policy example changes current CI/HIL or release gates.
+
 ```yaml
 name: CI/CD Pipeline
 
 on:
   push:
-    branches: [main, develop, 'feature/**']
+    branches: [master, 'feature/**']
   pull_request:
-    branches: [main, develop]
+    branches: [master]
+  workflow_dispatch:  # Explicitly authorized delivery
 
 env:
   NODE_VERSION: '18'
@@ -465,7 +474,7 @@ jobs:
     name: Deploy to Staging
     runs-on: ubuntu-latest
     needs: build
-    if: github.ref == 'refs/heads/develop'
+    if: github.event_name == 'pull_request' && github.base_ref == 'master' && github.event.pull_request.head.repo.full_name == github.repository
     environment:
       name: staging
       url: https://staging.example.com
@@ -492,7 +501,7 @@ jobs:
     name: Deploy to Production
     runs-on: ubuntu-latest
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     environment:
       name: production
       url: https://example.com

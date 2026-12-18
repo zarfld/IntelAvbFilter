@@ -261,7 +261,7 @@ Then [error handling expected]
 - [ ] Acceptance tests pass
 - [ ] Code reviewed
 - [ ] Documentation updated
-- [ ] Integrated into main branch
+- [ ] Integrated into `master`
 
 ## Story Points
 [Estimate: 1, 2, 3, 5, 8, 13]

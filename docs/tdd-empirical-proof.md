@@ -114,11 +114,11 @@ describe('Array.sort() for numbers', () => {
 
 **Process**:
 1. **Identify Risk**: "We don't know if this external API works as documented"
-2. **Create Spike Branch**: `git checkout -b spike/legacy-api`
+2. **Create Spike Branch**: In a clean worktree, `git fetch origin` then `git switch -c spike/legacy-api origin/master`
 3. **Time Box**: Set timer for 4 hours
 4. **Experiment**: Write throwaway code to learn
 5. **Document Findings**: Capture what you learned
-6. **Delete Spike Code**: `git branch -D spike/legacy-api`
+6. **Retire Spike Branch**: Preserve findings and any needed work; only discard unmerged work with explicit authorization under the [branching policy](branching-policy.md).
 7. **Implement Properly**: Start fresh with TDD using knowledge gained
 
 ### 3. Test Initial Architecture with Walking Skeleton

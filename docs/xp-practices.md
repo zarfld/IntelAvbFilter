@@ -307,11 +307,11 @@ Developer commits → GitHub triggers CI → Build → Tests → Deploy to stagi
 
 ```bash
 # Development workflow:
-1. Pull latest code
-   git pull origin main
+1. Fetch current integration baseline (start in a clean worktree)
+   git fetch origin
 
-2. Create feature branch
-   git checkout -b feature/user-authentication
+2. Create a temporary issue-specific branch
+   git switch -c feature/user-authentication origin/master
 
 3. Write test (TDD)
    # Edit tests/auth.test.ts
@@ -343,7 +343,7 @@ Developer commits → GitHub triggers CI → Build → Tests → Deploy to stagi
 10. If CI passes:
     - Create pull request
     - Get code review
-    - Merge to main
+    - Merge to master via PR after all applicable gates pass
 ```
 
 **Integration Frequency**:

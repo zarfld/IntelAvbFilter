@@ -496,9 +496,10 @@ name: Acceptance Tests
 
 on:
   pull_request:
+    branches: [master]
     types: [opened, synchronize]
   push:
-    branches: [main, master]
+    branches: [master]
   schedule:
     - cron: '0 4 * * *'  # Daily at 4 AM
 

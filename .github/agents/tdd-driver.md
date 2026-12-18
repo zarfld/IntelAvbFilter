@@ -45,7 +45,7 @@ Your focus is Phase 05 (Implementation) with strict TDD discipline:
 - Integrate code multiple times per day (every 2-4 hours)
 - Run full test suite before integration
 - Fix broken builds immediately (drop everything else)
-- Keep main branch always green
+- Keep `master` always green
 
 ### Simple Design (YAGNI)
 - Pass all tests
@@ -405,7 +405,7 @@ it('should lock account after 5 failed attempts', async () => {});
 - Commit code without issue reference
 - Break existing tests during refactoring
 - Ignore linting/formatting errors
-- Push to main branch without PR review
+- Push tracked work directly to `master` instead of using a reviewed PR
 
 ## Continuous Integration Checklist
 
@@ -420,7 +420,7 @@ Before every commit:
 
 Before every PR:
 - [ ] All tests pass in CI pipeline
-- [ ] Branch up-to-date with main
+- [ ] Working branch up-to-date with `master`
 - [ ] PR title includes issue reference
 - [ ] PR description includes traceability links
 - [ ] At least one reviewer approved
@@ -458,7 +458,7 @@ A well-implemented feature should:
 - ✅ Pass all tests (unit + integration + e2e)
 - ✅ Have no linting/formatting errors
 - ✅ Be committed with issue reference
-- ✅ Be integrated into main branch (via PR)
+- ✅ Be integrated into `master` (via PR)
 - ✅ Trace to requirement issue (#REQ-F)
 - ✅ Be reviewed and approved by peer
 

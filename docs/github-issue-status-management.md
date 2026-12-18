@@ -8,10 +8,36 @@
 - ISO/IEC/IEEE 42010:2011 (Architecture Decisions)
 - IEEE 1012-2016 (Verification Status)
 
-**Version**: 1.0  
-**Last Updated**: 2025-12-09
+**Version**: 1.1  
+**Last Updated**: 2026-11-27
 
 ---
+
+## Normative issue closure and historical evidence (2026-11-27)
+
+This is repository governance, not a driver requirement or driver lifecycle specification. No new product lifecycle artifact is needed to apply this policy. GitHub Issues remain the lifecycle SSOT; the current issue and its accepted amendments define the scope. This section governs closure and supersedes conflicting older examples. It does not change product acceptance criteria, test applicability, safety authorization or CI/HIL gates.
+
+| Artifact | Close as completed only when |
+|---|---|
+| StR | Stakeholder need validated and baselined, refinement complete, child REQs linked and baselined. Product satisfaction is evaluated separately. |
+| REQ-F / REQ-NF | Approved scope fulfilled, implementation (where applicable) in master, all accepted verification obligations satisfied by objective evidence. |
+| ADR | Decision finalized and recorded with rationale, alternatives and consequences; rejection/supersession is a disposition, not implementation. |
+| ARC-C / ADC | Component implemented, integrated into master and verified against its interfaces and allocated requirements. |
+| DES-C | Detailed design complete, reviewed, approved and traceable; associated version-controlled design artifact integrated where required. Code completion is separate. |
+| QA-SC | Accepted scenario response and response measure demonstrated using its approved verification method. For implemented behaviour, evidence covers the integrated baseline; architecture-analysis-only scenarios may use accepted analysis. |
+| TEST | Accepted test specification correctly implemented, registered, integrated and all required applicable cases actually executed and verified. Closed TESTs remain in regression selection. |
+| BUG / TEST-INTEGRITY | Original defect established, correction integrated into master, original symptom and applicable regressions verified; preserve separate defect ownership. |
+| INV | Questions answered with objective evidence and resulting defects tracked separately; no merge needed for evidence-only investigations. |
+
+### Implementation-related transitions
+
+Temporary working-branch/local GREEN is candidate evidence, not closure. Only integration into `master` counts as master integration under the [single-branch integration policy](branching-policy.md); historical non-master merges remain candidate evidence. A merge to master alone is not verification. Close only after issue-specific applicable integrated verification, with a record of the tested revision and evidence. Debug and Release are build configurations; publication of a GitHub Release is not required except for an explicit release/delivery obligation. A global GREEN workflow alone proves neither individual issue fulfilment nor testcase completeness. Record targeted passing evidence even if unrelated tests fail; do not treat it as global acceptance or bypass a merge gate. Automatically close the issue as completed when all its applicable artifact-specific gates pass. No additional manual closure approval is required. An unrelated RED result does not prevent closure of an issue already integrated into master if its own required evidence is complete, valid and independent of that failure. Existing global merge and milestone acceptance gates remain unchanged. A shared infrastructure or provenance failure that invalidates the issue's own evidence prevents closure.
+
+Evaluate the applicable gates when new approval, integration or verification evidence arrives. Required stakeholder, decision or design approvals remain gates where specified; do not infer them from CI success. Missing, ambiguous or invalid evidence leaves the relevant gate unsatisfied; record the reason, rather than inventing a further closure approval gate. Use the existing native issue state and recorded decisions; status labels and Project fields are progress views, not independent evidence or authority to close. Until status ownership/synchronization is reconciled, neither free-text status nor a label alone authorizes closure. No bulk auto-close based on labels, PR merge or workflow conclusion. Use non-closing `Implements #N` links for pending closure. Record the closure disposition (completed, duplicate, not planned/superseded as applicable); do not count non-completion dispositions as verified requirements. Record rationale and evidence in an append-only issue comment without rewriting unrelated issue body content. A subsequent regression must be reported and tracked; reopen when original closure was invalid or implementation reverted, otherwise link a separate regression defect. Keep historical completion distinct from current verification.
+
+### Retrospective reconciliation of existing issues
+
+Use original combined CI/HIL runs before the workflow split as well as current CI/HIL runs. Historical evidence can establish completed work at its actual revision, not current GREEN by itself. For each open issue: (1) read its current accepted scope, comments, links and dependencies; (2) map every required verification obligation to actual testcase/analysis/inspection evidence; (3) identify source SHA, branch/event, run/attempt/job/artifact, configuration, physical adapter and deployment/test provenance where applicable; (4) inspect native outcomes, skipped/missing cases, cleanup/restoration and known test-integrity defects; (5) establish integration in master and review subsequent relevant changes, amended acceptance criteria, regressions and newer evidence; (6) automatically close as completed where every applicable gate is established, otherwise record partial/historical evidence and the remaining gap. Rerun applicable verification when evidence is missing, invalid, stale for the affected implementation, or contradicted. Historical committed XML, stale artifacts, aggregate PASS counts or an absent failure are not substitutes for provenance-verified actual execution. Do not mix revisions into a fictitious current baseline. For hardware claims follow the canonical intelavbfilter-testing contract. Preserve all existing gates. A read-only evidence inventory does not mutate issues; in an authorized reconciliation execution apply the same automatic closure rule to valid historical evidence, with no additional closure approval.
 
 ## 🎯 Overview
 
@@ -22,7 +48,7 @@ This guide defines when to set issues to "In Work" (Open), when to close them, a
 1. **Configuration Status Accounting**: Maintain status information for system elements and baselines to support decision-making (ISO/IEC/IEEE 12207)
 2. **Requirements Attributes**: Track inclusion in baselines, verification status, and priority (ISO/IEC/IEEE 29148)
 3. **Traceability**: Maintain bidirectional links between issues (StR ↔ REQ ↔ ADR ↔ ADC ↔ TEST)
-4. **Custom Fields Over Labels**: Use GitHub Projects Custom Fields for detailed states while keeping simple Open/Closed states
+4. **Status Views**: Use native issue state and recorded decisions as authority. Project fields and labels are derived progress views; neither authorizes closure.
 
 ---
 
@@ -66,9 +92,9 @@ This guide defines when to set issues to "In Work" (Open), when to close them, a
 
 ### When to Close
 
-**Close only when**: Requirement has been **Baselined (Approved)** and **Validated** (confirmed with stakeholders)
+**Close only when**: The stakeholder need is **Validated**, **Baselined (Approved)** and fully **Refined**, with linked child requirements baselined.
 
-**Note**: Keep Open while requirement is active; use Custom Field "Status" to track detailed states
+**Note**: Close when the StR-specific gates pass. The stakeholder need can remain active after closure; product satisfaction is evaluated separately.
 
 ### Detailed States (GitHub Projects Custom Field)
 
@@ -80,7 +106,7 @@ Create a **"Status"** custom field with these values:
 | **Analyzed** | Need analyzed for feasibility, criticality, risk | Description complete | Feasibility confirmed, risks assessed |
 | **Validated** | Stakeholders confirm this represents their need | Analysis complete | Stakeholder sign-off obtained |
 | **Baselined** | Formally approved and under configuration control | Validated | Included in approved baseline document |
-| **Refined** | Transformed into system requirements (Phase 02) | Baselined | Child REQ issues created and linked |
+| **Refined** | Transformed into system requirements (Phase 02) | Baselined | Child REQ issues linked and baselined |
 
 ### Status Transitions
 
@@ -133,7 +159,7 @@ Status Options:
 ## Closure (2025-12-15)
 **Status**: Baselined → Refined → Closed
 **Baseline**: Release 1.0 Stakeholder Requirements Baseline (approved 2025-12-12)
-**Refined By**: #45 (REQ-F-AUTH-001), #46 (REQ-NF-SECU-002)
+**Refined By**: #45 (REQ-F-AUTH-001, baselined), #46 (REQ-NF-SECU-002, baselined)
 **Validated By**: Maria Schmidt (EU CSM), Yuki Tanaka (APAC Sales)
 **Configuration Control**: SRB-2025-001
 ```
@@ -152,9 +178,9 @@ Status Options:
 
 ### When to Close
 
-**Close only when**: Requirement has been **Approved/Baselined**, **Implemented**, and **Verified** (tests pass with objective evidence)
+**Close only when**: Requirement has been **Approved/Baselined**, **Implemented** (integrated into `master` where applicable), and **Verified** (all applicable acceptance obligations supported by objective evidence). Follow the normative section above.
 
-**Note**: Keep Open while requirement is active in system; use Custom Field for detailed tracking
+**Note**: Keep open until the applicable closure gates pass. A fulfilled requirement remains part of the system baseline and regression scope after issue closure.
 
 ### Detailed States (GitHub Projects Custom Field)
 
@@ -164,8 +190,8 @@ Status Options:
 | **Analyzed** | Checked for ambiguity, consistency, necessity | Specified | Criticality assigned, conflicts resolved |
 | **Traceable** | Linked upward (StR) and downward (ADC) | Analyzed | All traceability links present |
 | **Approved** | Formally approved and baselined | Traceable | Stakeholder/technical approval obtained |
-| **Implemented** | Design and code completed | Approved | PR merged, code references REQ issue |
-| **Verified** | Objective evidence confirms fulfillment | Implemented | All test cases pass (unit/integration/acceptance) |
+| **Implemented** | Design and code completed and integrated where applicable | Approved | Integration into master recorded, code references REQ issue |
+| **Verified** | Objective evidence confirms fulfillment | Implemented | All applicable issue-specific verification obligations satisfied |
 
 ### Status Transitions
 
@@ -175,9 +201,9 @@ stateDiagram-v2
     Specified --> Analyzed: EARS Check Pass
     Analyzed --> Traceable: Criticality Assigned
     Traceable --> Approved: Conflicts Resolved
-    Approved --> Implemented: Baseline Approval
-    Implemented --> Verified: PR Merged
-    Verified --> [*]: Close (all tests pass)
+    Approved --> Implemented: Implementation integrated into master where applicable
+    Implemented --> Verified: Applicable issue-specific verification demonstrated
+    Verified --> [*]: Close (all applicable gates passed)
     
     Specified --> [*]: Close (Duplicate)
     Analyzed --> Specified: Ambiguity Found
@@ -224,7 +250,8 @@ Status Options:
 ```markdown
 ## Verification Complete (2025-12-18)
 **Status**: Verified
-**Test Cases**: #120 (PASS), #121 (PASS), #122 (PASS)
+**Integration**: Master revision `<sha>`
+**Test Cases**: #120 (PASS), #121 (PASS), #122 (PASS); record actual runs/attempts and artifacts for the integrated baseline
 **Coverage**: 94% lines, 89% branches
 **Acceptance Criteria**: All 5 scenarios passed
 **Evidence**: 
@@ -233,7 +260,7 @@ Status Options:
 - Manual verification: Staging deployment (2025-12-17)
 
 **Verified By**: John Doe (QA Lead)
-**Closure Recommendation**: Ready to close after deployment to production
+**Closure**: Automatically close once all applicable issue-specific gates pass; production deployment is required only for an explicit delivery obligation.
 ```
 
 ---
@@ -270,7 +297,7 @@ stateDiagram-v2
     Proposed --> UnderReview: Alternatives Identified
     UnderReview --> Accepted: Approval Obtained
     UnderReview --> Rejected: Not Viable
-    Accepted --> [*]: Close (implemented)
+    Accepted --> [*]: Close (decision recorded)
     Rejected --> [*]: Close (rationale documented)
     Accepted --> Deprecated: System Evolution
     Deprecated --> [*]: Close (replacement recorded)
@@ -349,7 +376,7 @@ Status Options:
 
 ### When to Close
 
-**Close when**: Component has been **Implemented** (coded), **Integrated**, and **Verified** (unit tested and integration tested)
+**Close when**: Component has been **Implemented**, **Integrated into master**, and **Verified** against its interfaces and allocated requirements.
 
 ### Detailed States (GitHub Projects Custom Field)
 
@@ -357,9 +384,9 @@ Status Options:
 |-------|------------|----------------|---------------|
 | **Specified** | Interfaces and responsibilities defined | Issue created | Interface contracts documented |
 | **Designed** | Internal structure and algorithms defined | Interfaces specified | Detailed design complete (class diagrams, sequence diagrams) |
-| **Implemented** | Code or artifact created | Design approved | PR merged, code references ADC issue |
+| **Implemented** | Code or artifact created | Design approved | Candidate implementation complete, code references ADC issue |
 | **Verified** | Unit tests and inspections passed | Implemented | White-box coverage achieved (>80%) |
-| **Integrated** | Successfully combined with other components | Verified | Integration tests pass, interfaces validated |
+| **Integrated** | Successfully combined with other components in master | Verified | Integrated verification complete, interfaces validated, allocated requirements verified |
 
 ### Status Transitions
 
@@ -367,10 +394,10 @@ Status Options:
 stateDiagram-v2
     [*] --> Specified: Issue Created
     Specified --> Designed: Interfaces Documented
-    Designed --> Implemented: Design Approved
-    Implemented --> Verified: PR Merged
-    Verified --> Integrated: Unit Tests Pass
-    Integrated --> [*]: Close (integration tests pass)
+    Designed --> Implemented: Candidate implementation complete
+    Implemented --> Verified: Component unit tests and inspections passed
+    Verified --> Integrated: Integrated into master and applicable integration verification passed
+    Integrated --> [*]: Close (all applicable gates passed)
     
     Designed --> Specified: Interface Changes
     Verified --> Implemented: Test Failure
@@ -443,7 +470,7 @@ Status Options:
 **Integration Tests**: 8/8 passing (100%)
 **End-to-End Tests**: 3/3 passing (login, logout, token refresh)
 
-**Deployment**: Merged to develop, deployed to staging
+**Integration**: Merged into master and integrated verification complete (staging alone is insufficient).
 **Configuration Control**: DRB-2025-005
 ```
 
@@ -500,136 +527,29 @@ Status Options:
 - Filter: `is:issue is:open label:type:stakeholder-requirement OR label:type:requirement OR label:type:architecture`
 
 **Auto-update Status** (via GitHub Actions - see below):
-- When PR merged → Update status to "Implemented"
-- When tests pass → Update status to "Verified"
+- When PR merged → Record integration into its actual target; master integration is required where applicable
+- When applicable issue-specific verification obligations are satisfied → Update the derived verification status
 - When issue closed → Archive or set final status
 
 ---
 
-## 🤖 Automation via GitHub Actions
+## Automation via GitHub Actions
 
-### Update Status on PR Merge
-
-```yaml
-name: Update Issue Status on PR Merge
-
-on:
-  pull_request:
-    types: [closed]
-
-jobs:
-  update-status:
-    if: github.event.pull_request.merged == true
-    runs-on: ubuntu-latest
-    permissions:
-      issues: write
-      contents: read
-    
-    steps:
-      - name: Update implemented requirements to "Implemented"
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const body = context.payload.pull_request.body || '';
-            const issueNumbers = [...body.matchAll(/(?:Fixes|Implements|Closes)\s+#(\d+)/gi)]
-              .map(m => parseInt(m[1]));
-            
-            for (const issueNum of issueNumbers) {
-              try {
-                // Get issue details
-                const issue = await github.rest.issues.get({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: issueNum
-                });
-                
-                // Add comment with status update
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: issueNum,
-                  body: `✅ PR #${context.payload.pull_request.number} merged.\n\n**Status Update**: Implemented (Code Complete)\n**Next Step**: Verify via tests (move to "Verified" status after CI passes)`
-                });
-                
-                console.log(`Updated issue #${issueNum} status to Implemented`);
-              } catch (error) {
-                console.log(`Could not update issue #${issueNum}: ${error.message}`);
-              }
-            }
-```
-
-### Update Status on Test Pass
-
-```yaml
-name: Update Issue Status on Tests Pass
-
-on:
-  push:
-    branches: [master, main, develop]
-
-jobs:
-  test-and-update:
-    runs-on: ubuntu-latest
-    permissions:
-      issues: write
-      contents: read
-    
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Run tests
-        run: npm test
-      
-      - name: Update verified issues
-        if: success()
-        uses: actions/github-script@v7
-        with:
-          script: |
-            // Find all issues mentioned in recent commits
-            const commits = await github.rest.repos.listCommits({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: context.sha,
-              per_page: 10
-            });
-            
-            const issueNumbers = new Set();
-            for (const commit of commits.data) {
-              const matches = commit.commit.message.matchAll(/#(\d+)/g);
-              for (const match of matches) {
-                issueNumbers.add(parseInt(match[1]));
-              }
-            }
-            
-            for (const issueNum of issueNumbers) {
-              try {
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: issueNum,
-                  body: `✅ All tests passed for commit ${context.sha.substring(0, 7)}.\n\n**Status Update**: Verified (Tests Pass)\n**Next Step**: Integration testing or deployment`
-                });
-              } catch (error) {
-                console.log(`Could not update issue #${issueNum}: ${error.message}`);
-              }
-            }
-```
-
----
+The former illustrative merge/status and test-pass scripts are superseded. Do not deploy automatic closure based on generic CI success or free-text issue status. Evaluate the artifact-specific gates above and automatically close each eligible issue, recording issue-specific evidence in an append-only comment. The evaluator must be idempotent and recheck the current issue scope/state and evidence before mutation. Do not require a separate manual closure review. Until executable automation is available, agents performing authorized lifecycle reconciliation apply the same rule directly. This guidance does not itself implement a workflow. Existing project synchronization is a derived view and its mapping defects must be handled independently.
 
 ## ✅ Best Practices
 
 ### Always Do
-✅ Use GitHub Projects Custom Fields for detailed states (not labels)  
+✅ Treat Project fields and status labels as derived progress views; do not infer acceptance from either.  
 ✅ Keep GitHub Issue state simple (Open vs. Closed)  
 ✅ Update status in issue comments with rationale and next steps  
 ✅ Maintain traceability links when status changes  
-✅ Close issues only when fully complete and baselined  
+✅ Close issues as completed only when all applicable artifact-specific gates pass  
 ✅ Document evidence for status transitions (test results, approvals)  
 ✅ Use automation to reduce manual status updates  
 
 ### Never Do
-❌ Use status labels for workflow states (use Custom Fields instead)  
+❌ Treat status labels, Project fields or free-text status as independent closure authority.  
 ❌ Close issues prematurely (before verification complete)  
 ❌ Skip status updates when making changes  
 ❌ Forget to document rationale for status changes  

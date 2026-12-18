@@ -3,6 +3,9 @@ description: "Phase 01 guidance for stakeholder requirements definition followin
 applyTo: "01-stakeholder-requirements/**"
 ---
 
+
+> Issue status and closure: follow the canonical [artifact-specific lifecycle guidance](../../docs/github-issue-status-management.md#normative-issue-closure-and-historical-evidence-2026-11-27). Phase readiness is distinct from issue completion; existing acceptance criteria and verification gates remain unchanged.
+
 # Phase 01: Stakeholder Requirements Definition
 
 **Standards**: ISO/IEC/IEEE 29148:2018 (Stakeholder Requirements), ISO/IEC/IEEE 12207:2017  
@@ -96,7 +99,7 @@ So that [benefit/value]
 6. **Set Status in GitHub Project** (see [Status Management Guide](../../docs/github-issue-status-management.md#1️⃣-stakeholder-requirements-str)):
    - **Initial Status**: "Draft"
    - **Progression**: Draft → Analyzed → Validated → Baselined → Refined
-   - **Close When**: Baselined and refined into system requirements (child REQ issues created)
+   - **Close When**: Validated, baselined and fully refined into linked, baselined child requirements
 
 #### Traceability via GitHub Issues
 
@@ -203,8 +206,8 @@ List all stakeholder requirements (label: stakeholder-requirement)
 **Status**: Refined → Close
 **Baseline**: Release 1.0 Stakeholder Requirements Baseline (approved 2025-12-12)
 **Refined By**: 
-- #45 (REQ-F-AUTH-001: User login functionality)
-- #46 (REQ-NF-SECU-002: Session security requirements)
+- #45 (REQ-F-AUTH-001: User login functionality, baselined)
+- #46 (REQ-NF-SECU-002: Session security requirements, baselined)
 **Validated By**: Maria Schmidt (EU CSM), Yuki Tanaka (APAC Sales)
 **Configuration Control**: SRB-2025-001
 ```
@@ -213,8 +216,8 @@ List all stakeholder requirements (label: stakeholder-requirement)
 - ✅ Set status to "Draft" immediately upon creation
 - ✅ Update status with each significant change (with rationale)
 - ✅ Document evidence for status transitions (meeting notes, approvals)
-- ✅ Close only when baselined AND refined (child REQ issues exist)
-- ✅ Keep issue open while requirement is active in system
+- ✅ Close automatically when the stakeholder need is validated, baselined and fully refined into linked, baselined child requirements
+- ✅ Keep the issue open until its artifact-specific gates pass; product satisfaction is evaluated separately
 - ❌ Never skip "Analyzed" or "Validated" states
 - ❌ Don't close without documenting traceability to child requirements
 

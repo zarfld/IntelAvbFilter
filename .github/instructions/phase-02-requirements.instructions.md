@@ -3,6 +3,9 @@ description: "Phase 02 guidance for requirements analysis and specification foll
 applyTo: "02-requirements/**"
 ---
 
+
+> Issue status and closure: follow the canonical [artifact-specific lifecycle guidance](../../docs/github-issue-status-management.md#normative-issue-closure-and-historical-evidence-2026-11-27). Phase readiness is distinct from issue completion; existing acceptance criteria and verification gates remain unchanged.
+
 # Phase 02: Requirements Analysis & Specification
 
 **Standards**: ISO/IEC/IEEE 29148:2018 (System Requirements), ISO/IEC/IEEE 12207:2017  
@@ -512,7 +515,7 @@ These Gherkin scenarios serve as:
 6. **Set Status in GitHub Project** (see [Status Management Guide](../../docs/github-issue-status-management.md#2️⃣-system-requirements-req)):
    - **Initial Status**: "Specified"
    - **Progression**: Specified → Analyzed → Traceable → Approved → Implemented → Verified
-   - **Close When**: Fully implemented and verified (all tests pass)
+   - **Close When**: Accepted scope fulfilled, integrated into master where applicable, and all applicable issue-specific verification obligations satisfied
 
 #### Creating Non-Functional Requirements as GitHub Issues
 
@@ -715,8 +718,9 @@ Produces ISO/IEC/IEEE 29148-compliant specification document from issues.
 **Verification Evidence** (when moving to "Verified"):
 ```markdown
 ## Verification Complete (2025-12-18)
-**Status**: Verified → Ready to Close
-**Test Cases**: #120 (PASS), #121 (PASS), #122 (PASS)
+**Status**: Verified → Close automatically once all applicable gates pass
+**Integration**: Master revision `<sha>`
+**Test Cases**: #120 (PASS), #121 (PASS), #122 (PASS); record actual runs/attempts and artifacts for the integrated baseline
 **Coverage**: 94% lines, 89% branches
 **Acceptance Criteria**: All 5 scenarios passed
 **Evidence**: 
@@ -725,14 +729,14 @@ Produces ISO/IEC/IEEE 29148-compliant specification document from issues.
 - Manual verification: Staging deployment (2025-12-17)
 
 **Verified By**: John Doe (QA Lead)
-**Closure Recommendation**: Close after production deployment
+**Closure**: Automatically close once all applicable issue-specific gates pass; production deployment is required only for an explicit delivery obligation.
 ```
 
 **Best Practices**:
 - ✅ Set status to "Specified" upon creation (after template validation)
 - ✅ Update status with evidence at each transition
 - ✅ Don't skip "Analyzed" or "Traceable" states (required for compliance)
-- ✅ Close only when fully verified (tests pass with objective evidence)
+- ✅ Close automatically only when all applicable artifact-specific gates pass, including master integration where applicable and objective issue-specific verification
 - ✅ Link PRs and test results in status update comments
 - ❌ Never move to "Approved" without criticality analysis
 - ❌ Don't move to "Implemented" without PR link
@@ -838,7 +842,7 @@ Then [error handling expected]
 - [ ] Acceptance tests pass
 - [ ] Code reviewed
 - [ ] Documentation updated
-- [ ] Integrated into main branch
+- [ ] Integrated into `master`
 
 ## Story Points
 [Estimate: 1, 2, 3, 5, 8, 13]
