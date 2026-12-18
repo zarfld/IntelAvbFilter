@@ -10737,13 +10737,14 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": null,
+            "fixedTimeoutSeconds": 180,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
           "traceability": {
             "issueRefs": [
-              561
+              561,
+              566
             ]
           }
         }

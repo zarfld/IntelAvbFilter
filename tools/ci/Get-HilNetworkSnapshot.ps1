@@ -27,16 +27,43 @@ param(
 function Get-HilUtc { return (Get-Date).ToUniversalTime().ToString('o') }
 
 # One cheap sample of the local network state (no traffic is sent).
+#   adapters[].id        InterfaceGuid: the stable interface identity (ifIndex and name are diagnostic attributes)
+#   connectivity         per-interface IPv4Connectivity of the connection profiles (Disconnected, NoTraffic, Subnet,
+#                        LocalNetwork, Internet): the state Windows NLA/NCSI maintains itself; reading it sends nothing.
+#                        $null with connectivityError set when it could not be measured.  ~50 ms (HIL host, 2026-12-18).
+#   measurementErrors    query -> error message for every query that failed.  A failed query leaves its field $null
+#                        (unmeasured); a query that found nothing gives an empty list or 'absent' (measured).
 function Get-HilNetSample {
-    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-                ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; nextHop = $_.NextHop; metric = $_.RouteMetric } })
-    $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' } |
-             ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; ip = $_.IPAddress; origin = [string]$_.PrefixOrigin } })
-    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
-                  ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; name = $_.Name; status = [string]$_.Status; admin = [string]$_.AdminStatus; speed = $_.LinkSpeed } })
-    $svc = Get-Service -Name IntelAvbFilter -ErrorAction SilentlyContinue
-    return [ordered]@{ utc = (Get-HilUtc); defaultRoutes = $routes; ipv4 = $ips; adapters = $adapters
-                       filterService = $(if ($svc) { [string]$svc.Status } else { 'absent' }) }
+    $err = [ordered]@{}
+    $routes = Invoke-HilNetQuery 'defaultRoutes' $err { Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+                ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; nextHop = $_.NextHop; metric = $_.RouteMetric } } }
+    $ips = Invoke-HilNetQuery 'ipv4' $err { Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notlike '127.*' } |
+             ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; ip = $_.IPAddress; origin = [string]$_.PrefixOrigin } } }
+    $adapters = Invoke-HilNetQuery 'adapters' $err { Get-NetAdapter -ErrorAction Stop |
+                  ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; id = [string]$_.InterfaceGuid; name = $_.Name; status = [string]$_.Status
+                                               admin = [string]$_.AdminStatus; media = [string]$_.MediaConnectionState; speed = $_.LinkSpeed } } }
+    # No profile at all (every interface down) is a measured empty list.  ObjectNotFound was observed for a filtered query on a
+    # disconnected interface (HIL host, 2026-12-18); the unfiltered case with zero profiles is UNVERIFIED.
+    $conn = Invoke-HilNetQuery 'connectivity' $err { Get-NetConnectionProfile -ErrorAction Stop |
+              ForEach-Object { [ordered]@{ ifIndex = $_.InterfaceIndex; ifAlias = $_.InterfaceAlias; ipv4 = [string]$_.IPv4Connectivity } } }
+    $svc = Invoke-HilNetQuery 'filterService' $err { Get-Service -Name IntelAvbFilter -ErrorAction Stop }
+    $s = [ordered]@{ utc = (Get-HilUtc); defaultRoutes = $routes; ipv4 = $ips; adapters = $adapters; connectivity = $conn
+                     connectivityError = $(if ($err.Contains('connectivity')) { $err['connectivity'] } else { '' })
+                     filterService = $(if ($null -eq $svc) { $null } elseif (@($svc).Count -eq 0) { 'absent' } else { [string]@($svc)[0].Status })
+                     measurementErrors = $err }
+    return $s
+}
+
+# Runs one read-only query.  Returns its results as one array; an empty array when the query reports ObjectNotFound (every
+# query used here reports "nothing found" that way, observed on the HIL host 2026-12-18); $null after any other failure, which
+# is recorded in $Errors[$Name].
+function Invoke-HilNetQuery {
+    param([string]$Name, [System.Collections.IDictionary]$Errors, [scriptblock]$Query)
+    try { return ,@(& $Query) }
+    catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return ,@() }
+        $Errors[$Name] = $_.Exception.Message; return $null
+    }
 }
 
 # Diagnostic probes: file name -> scriptblock(runnerRoot) returning text.  Each runs as a separate job.
@@ -54,7 +81,12 @@ $script:HilNetProbes = [ordered]@{
                         Get-Service IntelAvbFilter, Dhcp, Dnscache, NlaSvc, netprofm -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Status, StartType | Out-String }
     'events.txt'    = { Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 2000 -ErrorAction SilentlyContinue |
                         Where-Object { $_.Level -le 3 -or $_.ProviderName -match 'Dhcp|Tcpip|NDIS|NetAdapter|IntelAvb|e2f|Kernel-PnP|NetworkProfile' } |
-                        Select-Object -First 400 | Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message | Out-String -Width 300 }
+                        Select-Object -First 400 | Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message | Out-String -Width 300
+                        # NCSI capability changes per interface GUID with their reason (e.g. SuspectArpProbeFailed, #562 2026-12-17).
+                        "===== Microsoft-Windows-NCSI/Operational (last 30 min)"
+                        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-NCSI/Operational'; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 400 -ErrorAction SilentlyContinue |
+                        Format-Table -AutoSize -Wrap TimeCreated, Id, Message | Out-String -Width 300
+                        Get-NetConnectionProfile -ErrorAction SilentlyContinue | Format-Table -AutoSize InterfaceIndex, InterfaceAlias, NetworkCategory, IPv4Connectivity, IPv6Connectivity | Out-String -Width 300 }
     'runner-and-test-logs.txt' = { param($RunnerRoot)
                         foreach ($pat in 'Worker_*.log', 'Runner_*.log') {
                             $f = Get-ChildItem (Join-Path $RunnerRoot '_diag') -Filter $pat -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
