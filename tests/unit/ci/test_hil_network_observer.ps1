@@ -62,6 +62,16 @@ tc_check 'TEST-HILNETMON-012-unverifiable-lock-ownership-is-indeterminate-not-st
     (($sQueryFail.State -eq 'indeterminate') -and ($sCiOld.State -eq 'indeterminate') -and ($sCiGone.State -eq 'stale') -and ($sCiReuse.State -eq 'stale') -and ($sQueryFail.Id -eq $sAct.Id)) `
     ("queryFail={0} ({1}) ciNoWorker={2} ciWorkerGone={3} ciPidReused={4}" -f $sQueryFail.State, $sQueryFail.Why, $sCiOld.State, $sCiGone.State, $sCiReuse.State)
 
+# PR #572 CR-02: only a confirmed absence (the file system reports the item not found) is 'none'.  A failing existence query is
+# indeterminate.  Real query, no mock: an invalid path makes Test-Path report False with a non-terminating error and Get-Item
+# throw ArgumentException (observed on the HIL host 2026-12-18); the old observer read that as "no lock" or terminated.
+$lkBadPath = Join-Path $Tmp 'bad|name<>.lock'
+$sBadPath = try { Get-HilLockState -Path $lkBadPath } catch { @{ State = 'threw'; Id = ''; Why = $_.Exception.Message } }
+$sAbsent = Get-HilLockState -Path (Join-Path $Tmp 'confirmed-absent.lock')
+tc_check 'TEST-HILNETMON-032-lock-absence-is-only-a-confirmed-not-found-never-a-failed-existence-query' `
+    (($sBadPath.State -eq 'indeterminate') -and ($sAbsent.State -eq 'none') -and ($sAbsent.Why -match 'no lock file')) `
+    ("invalidPath={0} ({1}) absent={2} ({3})" -f $sBadPath.State, $sBadPath.Why, $sAbsent.State, $sAbsent.Why)
+
 # --- Per-path anomalies against the session baseline ---------------------------------------------------------
 function New-Sample($Routes, $Ips, $Adapters, [string]$Svc = 'Running') { @{ defaultRoutes = @($Routes); ipv4 = @($Ips); adapters = @($Adapters); filterService = $Svc } }
 $r7 = @{ ifIndex = 7; ifAlias = 'Ethernet'; nextHop = '10.0.0.1' }; $r9 = @{ ifIndex = 9; ifAlias = 'Ethernet 3'; nextHop = '10.0.1.1' }
@@ -136,6 +146,30 @@ tc_check 'TEST-HILNETMON-029-real-sample-has-stable-interface-ids-and-connectivi
     ("adapters without id={0} connectivity stated={1} profiles={2} error='{3}'" -f $realNoId.Count, $realConnStated,
      $(if ($real.Contains('connectivity')) { @($real['connectivity']).Count } else { 'n/a' }), $(if ($real.Contains('connectivityError')) { $real['connectivityError'] } else { 'n/a' }))
 
+# PR #572 CR-03: a failed query is unmeasured ($null field + measurementErrors entry); a query that finds nothing is a measured
+# empty or absent state.  Every query on the HIL host reports "nothing found" as ObjectNotFound (observed 2026-12-18: Get-NetRoute,
+# Get-NetIPAddress, Get-NetAdapter, Get-NetConnectionProfile CmdletizationQuery_NotFound; Get-Service NoServiceFoundForGivenName).
+# The query cmdlets are shadowed for this check only (removed in finally); no real query fails.
+$qNames = 'Get-NetRoute', 'Get-NetIPAddress', 'Get-NetAdapter', 'Get-Service'
+function Set-QueryShadow([string]$Mode) {   # Mode: fail | notfound
+    foreach ($n in $qNames) {
+        $body = if ($Mode -eq 'fail') { "[CmdletBinding()] param([Parameter(ValueFromRemainingArguments)]`$Rest) throw 'simulated $n provider failure'" }
+                else { "[CmdletBinding()] param([Parameter(ValueFromRemainingArguments)]`$Rest) `$PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new([Exception]'No objects found', 'NotFound', 'ObjectNotFound', `$null))" }
+        Set-Item -Path "function:script:$n" -Value ([scriptblock]::Create($body)) } }
+function Get-ShadowSample([string]$Mode) {
+    try { Set-QueryShadow $Mode; return (Get-HilNetSample) } catch { return @{ threw = $_.Exception.Message } }
+    finally { foreach ($n in $qNames) { Remove-Item -Path "function:script:$n" -ErrorAction SilentlyContinue } } }
+tc_scenario 'TEST-HILNETMON-033-failed-queries-are-unmeasured-and-not-found-queries-are-measured-empty' {
+    $f = Get-ShadowSample 'fail'; $e = Get-ShadowSample 'notfound'
+    $fErr = Get-HilField $f 'measurementErrors'; $eErr = Get-HilField $e 'measurementErrors'
+    $fNull = @(foreach ($k in 'defaultRoutes', 'ipv4', 'adapters', 'filterService') { if ($null -eq (Get-HilField $f $k)) { $k } })
+    $fErrK = @(if ($fErr) { @($fErr.Keys) | Where-Object { @('defaultRoutes', 'ipv4', 'adapters', 'filterService') -contains $_ } })
+    $eEmpty = @(foreach ($k in 'defaultRoutes', 'ipv4', 'adapters') { $v = Get-HilField $e $k; if ($null -ne $v -and @($v).Count -eq 0) { $k } })
+    @{ Ok = ($fNull.Count -eq 4) -and ($fErrK.Count -eq 4) -and ($eEmpty.Count -eq 3) -and ((Get-HilField $e 'filterService') -eq 'absent') -and
+            (-not $eErr -or @(@($eErr.Keys) | Where-Object { $_ -ne 'connectivity' }).Count -eq 0)
+       Why = "failed: null=[{0}] errors=[{1}] | notfound: empty=[{2}] service={3} errors=[{4}] | threw: {5} {6}" -f ($fNull -join ','), ($fErrK -join ','), ($eEmpty -join ','),
+             (Get-HilField $e 'filterService'), $(if ($eErr) { @($eErr.Keys) -join ',' }), (Get-HilField $f 'threw'), (Get-HilField $e 'threw') } }
+
 # --- Manual snapshot: separate process, no lock file, same implementation -----------------------------------
 $manOut = Join-Path $Tmp 'manual'
 $mp = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Snapshot`"", '-OutDir', "`"$manOut`"",
@@ -150,7 +184,8 @@ $script:seq = 0
 function Get-HilLockState { param([string]$Path) return @{ State = 'active'; Id = 'loop-test'; Owner = $null; Why = '' } }
 function Get-HilNetSample {
     $script:seq++
-    $r = if ($script:seq -eq 2) { @() } else { @(@{ ifIndex = 9; ifAlias = 'Ethernet'; nextHop = '10.0.0.1'; metric = 0 }) }
+    # A measured empty route list (not $null = failed query, PR #572 CR-03); 'if' output would unroll @() to $null.
+    $r = @(); if ($script:seq -ne 2) { $r = @(@{ ifIndex = 9; ifAlias = 'Ethernet'; nextHop = '10.0.0.1'; metric = 0 }) }
     return @{ utc = (Get-HilUtc); defaultRoutes = $r; ipv4 = @(); adapters = @(); filterService = 'Running' } }
 $OutDir = $loopOut; $IntervalSeconds = 1; $ProbeTimeoutSeconds = 20; $MaxCycles = 6
 $swL = [System.Diagnostics.Stopwatch]::StartNew(); Invoke-HilNetObserver *> $null; $swL.Stop()
@@ -197,7 +232,7 @@ function New-ScAdapter([int]$If, [string]$Status) {
 # -Lost: ifIndex whose route and address are gone while the link stays Up.  -Cn ifIndex->IPv4Connectivity ('none' = no
 # profile).  -ConnError: the profile query failed (connectivity unmeasured).
 function New-ScSample {
-    param([hashtable]$St = @{}, [hashtable]$Cn = @{}, [int[]]$Lost = @(), [string]$ConnError = '', [string]$Svc = 'Running')
+    param([hashtable]$St = @{}, [hashtable]$Cn = @{}, [int[]]$Lost = @(), [string]$ConnError = '', [string]$Svc = 'Running', [string[]]$Fail = @())
     $hop = @{ 9 = '192.0.2.1'; 19 = '198.51.100.1' }; $ip = @{ 9 = '192.0.2.9'; 19 = '198.51.100.19' }
     $ifs = @(@(7, 9, 19) + @($St.Keys | ForEach-Object { [int]$_ }) | Sort-Object -Unique)
     $ads = @(foreach ($i in $ifs) { New-ScAdapter $i $(if ($St.ContainsKey($i)) { $St[$i] } elseif ($i -eq 7) { 'Disconnected' } else { 'Up' }) })
@@ -209,6 +244,9 @@ function New-ScSample {
     # Assigned directly: an empty profile list is a measurement ("no profile anywhere") and must stay an empty array.
     $s = [ordered]@{ utc = ''; defaultRoutes = $routes; ipv4 = $ips; adapters = $ads; connectivity = $conn; connectivityError = $ConnError; filterService = $Svc }
     if ($ConnError) { $s.connectivity = $null }
+    # -Fail: these queries failed (unmeasured): the field is $null and the error is recorded (PR #572 CR-03).
+    $s.measurementErrors = [ordered]@{}; if ($ConnError) { $s.measurementErrors.connectivity = $ConnError }
+    foreach ($k in $Fail) { $s[$k] = $null; $s.measurementErrors[$k] = "simulated $k query failure" }
     return $s
 }
 $LkA = @{ State = 'active'; Id = 'ci|HILHOST|101|run-A|1|hil-debug|Debug|tA'; Owner = $null; Why = '' }
@@ -228,6 +266,7 @@ function Get-HilNetSample {
     $script:scCalls++
     $s = $script:scSteps[[Math]::Min($script:scCycle, $script:scSteps.Count) - 1]
     if ($s.Delay -gt 0) { Start-Sleep -Seconds $s.Delay }
+    if ($s.Sample -is [string] -and $s.Sample -eq 'THROW') { throw 'simulated: the whole sample failed' }
     $x = [ordered]@{}; foreach ($k in $s.Sample.Keys) { $x[$k] = $s.Sample[$k] }; $x.utc = (Get-HilUtc); return $x }
 function Start-HilNetSnapshotJob { param([string]$Script, $Arguments)
     $flag = Join-Path $Tmp ('flag-{0}' -f [guid]::NewGuid().ToString('N'))
@@ -432,6 +471,63 @@ tc_scenario 'TEST-HILNETMON-030-retention-never-prunes-evidence-of-an-open-incid
     $openInc = @(Get-Prop $r.Status 'openAnomalies' | Where-Object { $_ } | ForEach-Object { Get-Prop $_ 'incident' } | Sort-Object -Unique)
     @{ Ok = ($openInc.Count -eq 2) -and (@($openInc | Where-Object { $r.Dirs -notcontains $_ }).Count -eq 0) -and ($r.Jobs.Count -eq 3)
        Why = "open incidents=[$($openInc -join ',')] " + (Why $r) } }
+
+# PR #572 CR-01: the open management anomaly survives missing observations, but only fresh consecutive samples that confirm the
+# management loss with verified lock absence qualify the recovery candidate.  An unmeasured or failed sample, an excessive gap or
+# a lock that is not verifiably absent makes it ineligible and restarts its persistence window; recovery starts a new window.
+# Persistence 2 s; a 3 s sample delay passes it (gap tolerance 30 s: no gap here).
+tc_scenario 'TEST-HILNETMON-031-recovery-candidate-needs-consecutive-confirmed-outage-samples-and-restarts-after-missing-observations' {
+    $ln = New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' }; $un = New-ScSample -ConnError 'simulated profile query failure'
+    $r = Invoke-Scenario 'candidate-window' -Candidate 2 @(
+        (Step $LkN $H),                 # 1 baseline
+        (Step $LkN $ln),                # 2 confirmed loss: window starts
+        (Step $LkN $un -Delay 3),       # 3 unmeasured past the threshold: not eligible, window reset
+        (Step $LkN $ln),                # 4 confirmed again: new window
+        (Step $LkN $ln -Delay 3),       # 5 eligible
+        (Step $LkN $un),                # 6 unmeasured: invalidated
+        (Step $LkN $ln),                # 7 new window
+        (Step $LkN $ln -Delay 3),       # 8 eligible
+        (Step $LkN 'THROW'),            # 9 whole sample failed: invalidated
+        (Step $LkN $ln),                # 10 new window
+        (Step $LkN $ln -Delay 3),       # 11 eligible
+        (Step $LkA $ln),                # 12 lock reacquired: invalidated
+        (Step $LkN $ln),                # 13 lock absent again: new window
+        (Step $LkN $H),                 # 14 recovered: management incident closed
+        (Step $LkN $ln),                # 15 new outage: new incident, new window, not eligible yet
+        (Step $LkN $ln -Delay 3))       # 16 eligible
+    $cl = @((Lines $r 'RECOVERY-CANDIDATE') | ForEach-Object { if ($_ -match 'RECOVERY-CANDIDATE (\w+): (.*)$') { "$($Matches[1])" } })
+    $inv = Lines $r 'RECOVERY-CANDIDATE invalidated'
+    # Step 14 logs no 'cleared': the candidate is already ineligible since step 12.
+    @{ Ok = (($cl -join ',') -eq 'eligible,invalidated,eligible,invalidated,eligible,invalidated,eligible') -and
+            ($inv.Count -eq 3) -and ($inv[0] -match 'not confirmed') -and ($inv[1] -match 'sample failed') -and ($inv[2] -match 'lock active') -and
+            ((Lines $r ('ANOMALY ' + [regex]::Escape($kM))).Count -eq 2) -and ((Lines $r ('RECOVERED ' + [regex]::Escape($kM))).Count -eq 1) -and
+            ((LineAt $r ('RECOVERED ' + [regex]::Escape($kM))) -gt (LineAt $r 'RECOVERY-CANDIDATE invalidated: lock active'))
+       Why = "candidate=[$($cl -join ',')] " + (Why $r) } }
+
+tc_scenario 'TEST-HILNETMON-031b-an-excessive-sampling-gap-invalidates-the-recovery-candidate' {
+    $ln = New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' }
+    $r = Invoke-Scenario 'candidate-gap' -Candidate 0 -GapTolerance 1 @((Step $LkN $H), (Step $LkN $ln), (Step $LkN $ln), (Step $LkN $ln -Delay 3), (Step $LkN $ln))
+    $cl = @((Lines $r 'RECOVERY-CANDIDATE') | ForEach-Object { if ($_ -match 'RECOVERY-CANDIDATE (\w+): ') { $Matches[1] } })
+    $inv = Lines $r 'RECOVERY-CANDIDATE invalidated'
+    @{ Ok = (($cl -join ',') -eq 'eligible,invalidated,eligible') -and ($inv.Count -eq 1) -and ($inv[0] -match 'sampling gap') -and ((Lines $r '\bRECOVERED\b').Count -eq 0)
+       Why = "candidate=[$($cl -join ',')] " + (Why $r) } }
+
+# PR #572 CR-03: failed route, address, adapter or service queries neither open nor close anomalies nor extend the baseline;
+# independent signals that were measured are still assessed.
+tc_scenario 'TEST-HILNETMON-034-failed-measurements-create-no-false-anomaly-recovery-or-baseline-change' {
+    $r = Invoke-Scenario 'measure-fail' @(
+        (Step $LkA $H),                                                                        # 1 baseline
+        (Step $LkA (New-ScSample -Fail 'defaultRoutes', 'ipv4', 'adapters' -Svc 'Stopped')),    # 2 queries failed; service Stopped is measured
+        (Step $LkA (New-ScSample -Lost 19 -Svc 'Stopped')),                                    # 3 route/address of 19 really lost
+        (Step $LkA (New-ScSample -Fail 'defaultRoutes', 'ipv4', 'adapters', 'filterService')),  # 4 failed again: nothing recovers
+        (Step $LkA (New-ScSample -Lost 19 -Fail 'filterService')),                             # 5 service unmeasured: service stays open
+        (Step $LkA $H))                                                                        # 6 everything measured and back
+    $an = @((Lines $r '\bANOMALY\b') | ForEach-Object { if ($_ -match 'ANOMALY (\S+) ') { $Matches[1] } })
+    $iSvcRec = LineAt $r 'RECOVERED service\|IntelAvbFilter'; $iR19 = LineAt $r ('RECOVERED ' + [regex]::Escape($kR19))
+    @{ Ok = ((@($an | Sort-Object) -join ',') -eq (@('service|IntelAvbFilter', $kR19, 'ipv4-lost|{GUID-19}|198.51.100.19') | Sort-Object) -join ',') -and
+            ((Lines $r '\bRECOVERED\b').Count -eq 3) -and ($iSvcRec -ge 0) -and ($iR19 -ge 0) -and
+            ((Lines $r 'BASELINE extended').Count -eq 0) -and ((Lines $r 'UNMEASURED').Count -ge 1) -and ((OpenKeys $r).Count -eq 0)
+       Why = "anomalies=[$($an -join ',')] " + (Why $r) } }
 
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue

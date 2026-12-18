@@ -67,7 +67,11 @@ param(
 # indeterminate - never proof that no owner exists.
 function Get-HilLockState {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return @{ State = 'none'; Id = ''; Owner = $null; Why = 'no lock file' } }
+    # 'none' only when the file system confirms that the item does not exist; any other failure of the existence query is
+    # indeterminate (Test-Path reports False for a failed query, e.g. an invalid path; PR #572 CR-02).
+    try { $null = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return @{ State = 'none'; Id = ''; Owner = $null; Why = 'no lock file' } }
+    catch { return @{ State = 'indeterminate'; Id = ''; Owner = $null; Why = "lock existence query failed: $($_.Exception.Message)" } }
     try { $o = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
     catch { return @{ State = 'unreadable'; Id = ''; Owner = $null; Why = $_.Exception.Message } }
     # Fields may be missing (older or hand-written lock): absent = empty, never an error.
@@ -112,12 +116,16 @@ function Get-HilField {
 
 function Get-HilAdapterId { param($Adapter) $g = [string](Get-HilField $Adapter 'id'); if ($g) { return $g } return "if$($Adapter.ifIndex)" }
 
+# The elements of a measured list, without $null entries; an empty array for an unmeasured ($null) list.  Use it in an
+# expression (foreach, assignment); it returns one array.
+function Get-HilList { param($List) if ($null -eq $List) { return ,@() } return ,@(@($List) | Where-Object { $null -ne $_ }) }
+
 # Stable identity of the interface with $IfIndex in $Sample (or, failing that, in $Ref).
 function Get-HilIfId {
     param($Sample, $Ref, $IfIndex)
     foreach ($s in $Sample, $Ref) {
         if ($null -eq $s) { continue }
-        $a = @($s.adapters | Where-Object { $_.ifIndex -eq $IfIndex }) | Select-Object -First 1
+        $a = @((Get-HilList $s.adapters) | Where-Object { $_.ifIndex -eq $IfIndex }) | Select-Object -First 1
         if ($a) { return (Get-HilAdapterId $a) }
     }
     return "if$IfIndex"
@@ -142,16 +150,17 @@ function Format-HilAdapter {
 $script:HilConnRank = @{ Disconnected = 0; NoTraffic = 1; Subnet = 2; LocalNetwork = 3; Internet = 4 }
 
 # Per-interface IPv4 connectivity of a sample: id -> @{ Rank = 0..4, -1 = inconclusive; Detail }.  $null = not measured.
+# An interface without a profile counts as disconnected only when the adapter query succeeded and shows it not Up.
 function Get-HilNetConnectivity {
     param($Sample, $Ref)
     $c = Get-HilField $Sample 'connectivity'
     if ($null -eq $c) { return $null }
     $out = @{}
-    foreach ($p in @($c)) {
+    foreach ($p in (Get-HilList $c)) {
         $r = if ($script:HilConnRank.ContainsKey([string]$p.ipv4)) { $script:HilConnRank[[string]$p.ipv4] } else { -1 }
         $out[(Get-HilIfId $Sample $Ref $p.ifIndex)] = @{ Rank = $r; Detail = "ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
     }
-    foreach ($a in @($Sample.adapters)) {
+    foreach ($a in (Get-HilList $Sample.adapters)) {
         $id = Get-HilAdapterId $a
         if ($out.ContainsKey($id)) { continue }
         $out[$id] = if ([string]$a.status -ne 'Up') { @{ Rank = 0; Detail = "ifIndex=$($a.ifIndex) no connection profile, adapter $($a.status)" } }
@@ -160,27 +169,43 @@ function Get-HilNetConnectivity {
     return $out
 }
 
-# Anomalies of $Current against $Baseline (see the header): Anomalies = ordered key -> detail; Unknown = keys whose state
-# cannot be determined from this sample (neither opened nor closed).
+# Anomalies of $Current against $Baseline (see the header).  Anomalies = ordered key -> detail.  Unknown = keys, UnknownKinds =
+# anomaly kinds whose state this sample cannot determine because a query failed or the evidence is inconclusive: they are
+# neither opened nor closed.  A signal that is unmeasured in the baseline has no baseline yet (no anomaly).  PR #572 CR-03.
 function Get-HilNetAssessment {
     param($Baseline, $Current)
-    $out = [ordered]@{}; $unknown = @()
-    $curRoutes = @($Current.defaultRoutes | ForEach-Object { "$(Get-HilIfId $Current $Baseline $_.ifIndex)|$($_.nextHop)" })
-    foreach ($r in @($Baseline.defaultRoutes)) {
-        $id = Get-HilIfId $Baseline $null $r.ifIndex
-        if ($curRoutes -notcontains "$id|$($r.nextHop)") { $out["route-lost|$id|$($r.nextHop)"] = "ifIndex=$($r.ifIndex) alias='$($r.ifAlias)' nextHop=$($r.nextHop)" } }
-    $routeIds = @($Baseline.defaultRoutes | ForEach-Object { Get-HilIfId $Baseline $null $_.ifIndex } | Select-Object -Unique)
-    $curIps = @($Current.ipv4 | ForEach-Object { "$(Get-HilIfId $Current $Baseline $_.ifIndex)|$($_.ip)" })
-    foreach ($a in @($Baseline.ipv4)) {
-        $id = Get-HilIfId $Baseline $null $a.ifIndex
-        if ($routeIds -contains $id -and $curIps -notcontains "$id|$($a.ip)") { $out["ipv4-lost|$id|$($a.ip)"] = "ifIndex=$($a.ifIndex) alias='$($a.ifAlias)' ip=$($a.ip)" } }
-    $curById = @{}; foreach ($c in @($Current.adapters)) { $curById[(Get-HilAdapterId $c)] = $c }
-    foreach ($ad in @($Baseline.adapters)) {
-        $id = Get-HilAdapterId $ad; $now = $curById[$id]
-        $b = Get-HilAdapterRank $ad; $c = Get-HilAdapterRank $now
-        $detail = if ($now) { Format-HilAdapter $now } else { "ifIndex=$($ad.ifIndex) name='$($ad.name)' status=absent" }
-        if ($b -eq 3 -and $c -lt 3) { $out["adapter-down|$id"] = $detail }
-        elseif ($b -eq 2 -and $c -lt 2) { $out["adapter-disabled|$id"] = $detail }
+    $out = [ordered]@{}; $unknown = @(); $kinds = @()
+    if ($null -ne $Baseline.defaultRoutes) {
+        if ($null -eq $Current.defaultRoutes) { $kinds += 'route-lost' }
+        else {
+            $curRoutes = @(foreach ($r in (Get-HilList $Current.defaultRoutes)) { "$(Get-HilIfId $Current $Baseline $r.ifIndex)|$($r.nextHop)" })
+            foreach ($r in (Get-HilList $Baseline.defaultRoutes)) {
+                $id = Get-HilIfId $Baseline $null $r.ifIndex
+                if ($curRoutes -notcontains "$id|$($r.nextHop)") { $out["route-lost|$id|$($r.nextHop)"] = "ifIndex=$($r.ifIndex) alias='$($r.ifAlias)' nextHop=$($r.nextHop)" } }
+        }
+        if ($null -ne $Baseline.ipv4) {
+            if ($null -eq $Current.ipv4) { $kinds += 'ipv4-lost' }
+            else {
+                $routeIds = @(foreach ($r in (Get-HilList $Baseline.defaultRoutes)) { Get-HilIfId $Baseline $null $r.ifIndex })
+                $curIps = @(foreach ($a in (Get-HilList $Current.ipv4)) { "$(Get-HilIfId $Current $Baseline $a.ifIndex)|$($a.ip)" })
+                foreach ($a in (Get-HilList $Baseline.ipv4)) {
+                    $id = Get-HilIfId $Baseline $null $a.ifIndex
+                    if ($routeIds -contains $id -and $curIps -notcontains "$id|$($a.ip)") { $out["ipv4-lost|$id|$($a.ip)"] = "ifIndex=$($a.ifIndex) alias='$($a.ifAlias)' ip=$($a.ip)" } }
+            }
+        }
+    }
+    if ($null -ne $Baseline.adapters) {
+        if ($null -eq $Current.adapters) { $kinds += 'adapter-down', 'adapter-disabled' }
+        else {
+            $curById = @{}; foreach ($c in (Get-HilList $Current.adapters)) { $curById[(Get-HilAdapterId $c)] = $c }
+            foreach ($ad in (Get-HilList $Baseline.adapters)) {
+                $id = Get-HilAdapterId $ad; $now = $curById[$id]
+                $b = Get-HilAdapterRank $ad; $c = Get-HilAdapterRank $now
+                $detail = if ($now) { Format-HilAdapter $now } else { "ifIndex=$($ad.ifIndex) name='$($ad.name)' status=absent" }
+                if ($b -eq 3 -and $c -lt 3) { $out["adapter-down|$id"] = $detail }
+                elseif ($b -eq 2 -and $c -lt 2) { $out["adapter-disabled|$id"] = $detail }
+            }
+        }
     }
     $bc = Get-HilNetConnectivity $Baseline $null
     if ($null -ne $bc) {
@@ -189,7 +214,9 @@ function Get-HilNetAssessment {
             if ($bc[$id].Rank -lt 3) { continue }
             $k = "connectivity-lost|$id"
             if ($null -eq $cc) { $unknown += $k; continue }
-            $now = if ($cc.ContainsKey($id)) { $cc[$id] } else { @{ Rank = 0; Detail = 'interface absent' } }
+            # Without a profile and without a successful adapter query the interface's state is unknown, not lost.
+            $now = if ($cc.ContainsKey($id)) { $cc[$id] } elseif ($null -eq $Current.adapters) { @{ Rank = -1; Detail = 'adapters unmeasured' } } else { @{ Rank = 0; Detail = 'interface absent' } }
+            if (-not $cc.ContainsKey($id)) { $cc[$id] = $now }   # the management check below sees the same state
             if ($now.Rank -lt 0) { $unknown += $k } elseif ($now.Rank -lt $bc[$id].Rank) { $out[$k] = $now.Detail }
         }
         if (@($bc.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) {
@@ -200,8 +227,12 @@ function Get-HilNetAssessment {
             else { $out[$k] = 'no interface with IPv4 Internet connectivity: ' + (@($cc.Keys | Sort-Object | ForEach-Object { $cc[$_].Detail }) -join '; ') }
         }
     }
-    if ($Baseline.filterService -eq 'Running' -and $Current.filterService -ne 'Running') { $out['service|IntelAvbFilter'] = "status=$($Current.filterService)" }
-    return @{ Anomalies = $out; Unknown = $unknown }
+    if ($null -ne $Baseline.filterService) {
+        if ($null -eq $Current.filterService) { $kinds += 'service' }
+        elseif ($Baseline.filterService -eq 'Running' -and $Current.filterService -ne 'Running') { $out['service|IntelAvbFilter'] = "status=$($Current.filterService)" }
+    }
+    $unmeasured = @(foreach ($n in 'defaultRoutes', 'ipv4', 'adapters', 'connectivity', 'filterService') { if ($null -eq (Get-HilField $Current $n)) { $n } })
+    return @{ Anomalies = $out; Unknown = $unknown; UnknownKinds = $kinds; Unmeasured = $unmeasured }
 }
 
 # Anomaly keys of $Current against $Baseline: ordered key -> detail.
@@ -211,53 +242,66 @@ function Get-HilNetAnomalies {
 }
 
 # Adopts improvements of interfaces without an open anomaly into a copy of the baseline.  @{ Baseline; Changes }
+# A signal whose query failed in $Current changes nothing; a signal unmeasured in the baseline is adopted once measured.
 function Update-HilNetBaseline {
     param($Baseline, $Current, [string[]]$OpenKeys)
     $busy = { param([string]$Id) @($OpenKeys | Where-Object { $_ -like "*|$Id" -or $_ -like "*|$Id|*" }).Count -gt 0 }
     $nb = [ordered]@{}; foreach ($k in $Baseline.Keys) { $nb[$k] = $Baseline[$k] }
     $changes = @()
-    $ads = @($Baseline.adapters)
-    foreach ($c in @($Current.adapters)) {
-        $id = Get-HilAdapterId $c
-        $old = @($ads | Where-Object { (Get-HilAdapterId $_) -eq $id }) | Select-Object -First 1
-        $was = if ($old) { Get-HilAdapterRank $old } else { -1 }
-        if ((Get-HilAdapterRank $c) -gt $was -and -not (& $busy $id)) {
-            $ads = @($ads | Where-Object { (Get-HilAdapterId $_) -ne $id }) + @($c); $changes += "adapter $(Format-HilAdapter $c)" }
+    if ($null -ne $Current.adapters) {
+        $ads = Get-HilList $Baseline.adapters
+        foreach ($c in (Get-HilList $Current.adapters)) {
+            $id = Get-HilAdapterId $c
+            $old = @($ads | Where-Object { (Get-HilAdapterId $_) -eq $id }) | Select-Object -First 1
+            $was = if ($old) { Get-HilAdapterRank $old } else { -1 }
+            if ((Get-HilAdapterRank $c) -gt $was -and -not (& $busy $id)) {
+                $ads = @(@($ads | Where-Object { (Get-HilAdapterId $_) -ne $id }) + @($c)); $changes += "adapter $(Format-HilAdapter $c)" }
+        }
+        if ($null -eq $Baseline.adapters) { $changes += 'adapters measured' }
+        $nb.adapters = $ads
     }
-    $nb.adapters = $ads
-    $has = @($Baseline.defaultRoutes | ForEach-Object { "$(Get-HilIfId $Baseline $null $_.ifIndex)|$($_.nextHop)" })
-    $add = @($Current.defaultRoutes | Where-Object { $id = Get-HilIfId $Current $Baseline $_.ifIndex; ($has -notcontains "$id|$($_.nextHop)") -and -not (& $busy $id) })
-    if ($add.Count) { $nb.defaultRoutes = @($Baseline.defaultRoutes) + $add; $changes += @($add | ForEach-Object { "route ifIndex=$($_.ifIndex)" }) }
-    $has = @($Baseline.ipv4 | ForEach-Object { "$(Get-HilIfId $Baseline $null $_.ifIndex)|$($_.ip)" })
-    $add = @($Current.ipv4 | Where-Object { $id = Get-HilIfId $Current $Baseline $_.ifIndex; ($has -notcontains "$id|$($_.ip)") -and -not (& $busy $id) })
-    if ($add.Count) { $nb.ipv4 = @($Baseline.ipv4) + $add; $changes += @($add | ForEach-Object { "ipv4 ifIndex=$($_.ifIndex)" }) }
+    foreach ($spec in @(@('defaultRoutes', 'nextHop', 'route'), @('ipv4', 'ip', 'ipv4'))) {
+        $f = $spec[0]; $v = $spec[1]
+        if ($null -eq $Current[$f]) { continue }
+        $base = Get-HilList $Baseline[$f]
+        $has = @(foreach ($e in $base) { "$(Get-HilIfId $Baseline $null $e.ifIndex)|$($e[$v])" })
+        $add = @(foreach ($e in (Get-HilList $Current[$f])) { $id = Get-HilIfId $Current $Baseline $e.ifIndex
+                     if (($has -notcontains "$id|$($e[$v])") -and -not (& $busy $id)) { $e } })
+        if ($add.Count -or $null -eq $Baseline[$f]) {
+            $nb[$f] = @($base + $add)
+            $changes += @(foreach ($e in $add) { "$($spec[2]) ifIndex=$($e.ifIndex)" }); if ($null -eq $Baseline[$f]) { $changes += "$f measured" } }
+    }
     $cc = Get-HilField $Current 'connectivity'
     if ($null -ne $cc) {
         $bc = Get-HilNetConnectivity $Baseline $null
         $bl = Get-HilField $Baseline 'connectivity'
-        $list = @(); if ($null -ne $bc) { $list = @($bl) }
-        foreach ($p in @($cc)) {
+        $list = @(); if ($null -ne $bc) { $list = Get-HilList $bl }
+        foreach ($p in (Get-HilList $cc)) {
             $id = Get-HilIfId $Current $Baseline $p.ifIndex
             $r = if ($script:HilConnRank.ContainsKey([string]$p.ipv4)) { $script:HilConnRank[[string]$p.ipv4] } else { -1 }
             $was = if ($null -ne $bc -and $bc.ContainsKey($id)) { $bc[$id].Rank } else { -1 }
             if ($r -gt $was -and -not (& $busy $id)) {
-                $list = @($list | Where-Object { $_ -and (Get-HilIfId $Baseline $null $_.ifIndex) -ne $id }) + @($p); $changes += "connectivity ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
+                $list = @(@($list | Where-Object { (Get-HilIfId $Baseline $null $_.ifIndex) -ne $id }) + @($p)); $changes += "connectivity ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
         }
+        if ($null -eq $bc) { $changes += 'connectivity measured' }
         $nb.connectivity = $list
     }
-    if ($Current.filterService -eq 'Running' -and $Baseline.filterService -ne 'Running') { $nb.filterService = 'Running'; $changes += 'service Running' }
+    if ($null -ne $Current.filterService -and (($Current.filterService -eq 'Running' -and $Baseline.filterService -ne 'Running') -or $null -eq $Baseline.filterService)) {
+        $nb.filterService = $Current.filterService; $changes += "service $($Current.filterService)" }
     return @{ Baseline = $(if ($changes.Count) { $nb } else { $Baseline }); Changes = $changes }
 }
 
 function Format-HilNetBaseline {
     param($B)
-    $by = { param([int]$R) (@($B.adapters | Where-Object { (Get-HilAdapterRank $_) -eq $R } | ForEach-Object { [int]$_.ifIndex } | Sort-Object) -join ',') }
+    $by = { param([int]$R) (@((Get-HilList $B.adapters) | Where-Object { (Get-HilAdapterRank $_) -eq $R } | ForEach-Object { [int]$_.ifIndex } | Sort-Object) -join ',') }
+    $n = { param($L) if ($null -eq $L) { 'unmeasured' } else { (Get-HilList $L).Count } }
     $c = Get-HilNetConnectivity $B $null
     $bl = Get-HilField $B 'connectivity'
-    $cs = if ($null -eq $c) { 'unmeasured' } else { '[' + (@($bl | ForEach-Object { "$($_.ifIndex):$($_.ipv4)" }) -join ',') + ']' }
+    $cs = if ($null -eq $c) { 'unmeasured' } else { '[' + (@(foreach ($e in (Get-HilList $bl)) { "$($e.ifIndex):$($e.ipv4)" }) -join ',') + ']' }
     $mg = if ($null -ne $c -and @($c.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) { 'ok' } else { 'unverified' }
-    "BASELINE adaptersUp=[{0}] enabledNotUp=[{1}] disabled=[{2}] defaultRoutes={3} ipv4={4} connectivity={5} management={6} service={7}" -f (& $by 3), (& $by 2), (& $by 1),
-        @($B.defaultRoutes).Count, @($B.ipv4).Count, $cs, $mg, $B.filterService
+    $ad = if ($null -eq $B.adapters) { 'adapters=unmeasured' } else { 'adaptersUp=[{0}] enabledNotUp=[{1}] disabled=[{2}]' -f (& $by 3), (& $by 2), (& $by 1) }
+    $sv = if ($null -eq $B.filterService) { 'unmeasured' } else { $B.filterService }
+    "BASELINE {0} defaultRoutes={1} ipv4={2} connectivity={3} management={4} service={5}" -f $ad, (& $n $B.defaultRoutes), (& $n $B.ipv4), $cs, $mg, $sv
 }
 
 function Write-HilNetLog {
@@ -308,8 +352,8 @@ function Invoke-HilNetObserver {
     $incidents = @{}                                            # incident id -> folder
     $pending = New-Object System.Collections.Generic.List[string]
     $snap = $null                                               # @{ Job; Incident; Started }
-    $lock = $null; $lastLock = $null; $noneSince = $null; $sample = $null
-    $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''
+    $lock = $null; $lastLock = $null; $sample = $null; $lastUnmeasured = ''
+    $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''; $candSince = $null
     $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
     $openIncidents = { @($open.Values | ForEach-Object { $_.incident } | Select-Object -Unique) }
     $toOpen = { param($Ev) foreach ($i in (& $openIncidents)) { Add-HilNetLifecycle $incidents[$i] $Ev } }
@@ -347,15 +391,15 @@ function Invoke-HilNetObserver {
                 if ($lastLock) { & $toOpen ([ordered]@{ utc = (Get-HilUtc); event = 'lock'; from = $from; to = $lock.State; lockId = $lock.Id; why = $lock.Why }) }
                 $lastLock = $lock
             }
-            if ($lock.State -eq 'none') { if ($null -eq $noneSince) { $noneSince = (Get-Date).ToUniversalTime() } } else { $noneSince = $null }
             # --- Sample -----------------------------------------------------------------------------------------------
-            $sample = $null
+            $sample = $null; $gapNow = 0.0; $mgConfirmed = $false
             try { $sample = Get-HilNetSample } catch { Write-HilNetLog "SAMPLE failed: $($_.Exception.Message)" }
             if ($sample) {
                 $t = Get-Date; $samples++; $lastSampleUtc = $sample.utc
                 if ($lastSampleAt) {
                     $g = ($t - $lastSampleAt).TotalSeconds; if ($g -gt $maxGap) { $maxGap = $g }
                     if ($g -gt $plannedWait + $GapToleranceSeconds) {
+                        $gapNow = $g
                         Write-HilNetLog ("SAMPLING GAP {0:N1}s since the previous sample (planned wait {1}s)" -f $g, $plannedWait)
                         & $toOpen ([ordered]@{ utc = (Get-HilUtc); event = 'gap'; seconds = [Math]::Round($g, 1); plannedWaitSeconds = $plannedWait })
                     }
@@ -371,8 +415,19 @@ function Invoke-HilNetObserver {
                 # --- Anomalies: transitions, recoveries, onsets -----------------------------------------------------
                 $a = Get-HilNetAssessment -Baseline $baseline -Current $sample
                 $now = $a.Anomalies
+                $mgConfirmed = $now.Contains('management-lost|host')   # confirmed by this sample, not merely still open
+                # Failed queries other than connectivity (logged above): recorded, never read as loss or recovery (PR #572 CR-03).
+                $um = @($a.Unmeasured | Where-Object { $_ -ne 'connectivity' }) -join ', '
+                if ($um -ne $lastUnmeasured) {
+                    $errs = Get-HilField $sample 'measurementErrors'
+                    $msg = if ($um) { "UNMEASURED $um" + $(if ($errs) { ': ' + (@(foreach ($n in @($um -split ', ')) { if ($errs.Contains($n)) { "$n=$($errs[$n])" } }) -join '; ') } else { '' }) }
+                           else { "MEASURED again: $lastUnmeasured" }
+                    Write-HilNetLog $msg
+                    & $toOpen ([ordered]@{ utc = $sample.utc; event = $(if ($um) { 'unmeasured' } else { 'measured' }); signals = $(if ($um) { $um } else { $lastUnmeasured }) })
+                    $lastUnmeasured = $um
+                }
                 $new = @($now.Keys | Where-Object { -not $open.Contains($_) })
-                $cleared = @($open.Keys | Where-Object { -not $now.Contains($_) -and $a.Unknown -notcontains $_ })
+                $cleared = @($open.Keys | Where-Object { -not $now.Contains($_) -and $a.Unknown -notcontains $_ -and $a.UnknownKinds -notcontains ($_ -split '\|')[0] })
                 foreach ($k in @($open.Keys | Where-Object { $now.Contains($_) -and $now[$_] -ne $open[$_].detail })) {
                     Write-HilNetLog ("TRANSITION {0} ({1}) -> ({2}) incident {3}" -f $k, $open[$k].detail, $now[$k], $open[$k].incident)
                     Add-HilNetLifecycle $incidents[$open[$k].incident] ([ordered]@{ utc = $sample.utc; event = 'transition'; key = $k; from = $open[$k].detail; to = $now[$k] })
@@ -415,16 +470,24 @@ function Invoke-HilNetObserver {
                 if ($u.Changes.Count) { $baseline = $u.Baseline; Write-HilNetLog ("BASELINE extended: {0}" -f ($u.Changes -join '; ')) }
             }
             # --- Recovery candidate (observational only) --------------------------------------------------------------
+            # Only consecutive samples that confirm the management loss while the lock is verifiably absent count (PR #572 CR-01).
+            # A failed or inconclusive observation, a sampling gap or a lock that is not verifiably absent makes the candidate
+            # ineligible and restarts its persistence window; the open management anomaly itself stays open.
             $mg = if ($open.Contains('management-lost|host')) { $open['management-lost|host'] } else { $null }
             if ($mg) { $candIncident = $mg.incident }
+            $persisting = $false
             $why = if (-not $mg) { 'no management outage' }
+                   elseif (-not $sample) { 'sample failed: management outage not confirmed' }
                    elseif ($lock.State -ne 'none') { "lock $($lock.State): HIL lock absence not verified" }
+                   elseif ($gapNow -gt 0) { "sampling gap {0:N1}s: observation interrupted" -f $gapNow }
+                   elseif (-not $mgConfirmed) { 'management outage not confirmed in this sample (unmeasured or inconclusive)' }
                    else {
-                       $on = [datetime]::Parse($mg.onsetUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-                       $since = if ($noneSince -gt $on) { $noneSince } else { $on }
-                       $held = ((Get-Date).ToUniversalTime() - $since).TotalSeconds
-                       if ($held -lt $CandidateSeconds) { "management outage and verified lock absence persisted {0:N0}s < {1}s" -f $held, $CandidateSeconds } else { '' }
+                       $persisting = $true
+                       if ($null -eq $candSince) { $candSince = $t }
+                       $held = ((Get-Date) - $candSince).TotalSeconds
+                       if ($held -lt $CandidateSeconds) { "confirmed management outage with verified lock absence persisted {0:N0}s < {1}s" -f $held, $CandidateSeconds } else { '' }
                    }
+            if (-not $persisting) { $candSince = $null }
             $elig = -not $why
             if ($elig) { $why = 'observational only: persistent management outage with verified HIL lock absence; no recovery is authorized or performed (#562)' }
             if ($elig -ne $candidate) {

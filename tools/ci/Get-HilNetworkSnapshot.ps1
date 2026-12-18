@@ -31,26 +31,39 @@ function Get-HilUtc { return (Get-Date).ToUniversalTime().ToString('o') }
 #   connectivity         per-interface IPv4Connectivity of the connection profiles (Disconnected, NoTraffic, Subnet,
 #                        LocalNetwork, Internet): the state Windows NLA/NCSI maintains itself; reading it sends nothing.
 #                        $null with connectivityError set when it could not be measured.  ~50 ms (HIL host, 2026-12-18).
+#   measurementErrors    query -> error message for every query that failed.  A failed query leaves its field $null
+#                        (unmeasured); a query that found nothing gives an empty list or 'absent' (measured).
 function Get-HilNetSample {
-    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-                ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; nextHop = $_.NextHop; metric = $_.RouteMetric } })
-    $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' } |
-             ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; ip = $_.IPAddress; origin = [string]$_.PrefixOrigin } })
-    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+    $err = [ordered]@{}
+    $routes = Invoke-HilNetQuery 'defaultRoutes' $err { Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+                ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; nextHop = $_.NextHop; metric = $_.RouteMetric } } }
+    $ips = Invoke-HilNetQuery 'ipv4' $err { Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notlike '127.*' } |
+             ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; ip = $_.IPAddress; origin = [string]$_.PrefixOrigin } } }
+    $adapters = Invoke-HilNetQuery 'adapters' $err { Get-NetAdapter -ErrorAction Stop |
                   ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; id = [string]$_.InterfaceGuid; name = $_.Name; status = [string]$_.Status
-                                               admin = [string]$_.AdminStatus; media = [string]$_.MediaConnectionState; speed = $_.LinkSpeed } })
-    $conn = $null; $connErr = ''
-    try {
-        $conn = @(Get-NetConnectionProfile -ErrorAction Stop |
-                  ForEach-Object { [ordered]@{ ifIndex = $_.InterfaceIndex; ifAlias = $_.InterfaceAlias; ipv4 = [string]$_.IPv4Connectivity } })
-    } catch {
-        # ObjectNotFound = no profile at all, which is a measurement (no interface has connectivity).  Observed for a filtered
-        # query on a disconnected interface (HIL host, 2026-12-18); the unfiltered case with zero profiles is UNVERIFIED.
-        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $conn = @() } else { $connErr = $_.Exception.Message }
+                                               admin = [string]$_.AdminStatus; media = [string]$_.MediaConnectionState; speed = $_.LinkSpeed } } }
+    # No profile at all (every interface down) is a measured empty list.  ObjectNotFound was observed for a filtered query on a
+    # disconnected interface (HIL host, 2026-12-18); the unfiltered case with zero profiles is UNVERIFIED.
+    $conn = Invoke-HilNetQuery 'connectivity' $err { Get-NetConnectionProfile -ErrorAction Stop |
+              ForEach-Object { [ordered]@{ ifIndex = $_.InterfaceIndex; ifAlias = $_.InterfaceAlias; ipv4 = [string]$_.IPv4Connectivity } } }
+    $svc = Invoke-HilNetQuery 'filterService' $err { Get-Service -Name IntelAvbFilter -ErrorAction Stop }
+    $s = [ordered]@{ utc = (Get-HilUtc); defaultRoutes = $routes; ipv4 = $ips; adapters = $adapters; connectivity = $conn
+                     connectivityError = $(if ($err.Contains('connectivity')) { $err['connectivity'] } else { '' })
+                     filterService = $(if ($null -eq $svc) { $null } elseif (@($svc).Count -eq 0) { 'absent' } else { [string]@($svc)[0].Status })
+                     measurementErrors = $err }
+    return $s
+}
+
+# Runs one read-only query.  Returns its results as one array; an empty array when the query reports ObjectNotFound (every
+# query used here reports "nothing found" that way, observed on the HIL host 2026-12-18); $null after any other failure, which
+# is recorded in $Errors[$Name].
+function Invoke-HilNetQuery {
+    param([string]$Name, [System.Collections.IDictionary]$Errors, [scriptblock]$Query)
+    try { return ,@(& $Query) }
+    catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return ,@() }
+        $Errors[$Name] = $_.Exception.Message; return $null
     }
-    $svc = Get-Service -Name IntelAvbFilter -ErrorAction SilentlyContinue
-    return [ordered]@{ utc = (Get-HilUtc); defaultRoutes = $routes; ipv4 = $ips; adapters = $adapters; connectivity = $conn; connectivityError = $connErr
-                       filterService = $(if ($svc) { [string]$svc.Status } else { 'absent' }) }
 }
 
 # Diagnostic probes: file name -> scriptblock(runnerRoot) returning text.  Each runs as a separate job.
