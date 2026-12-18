@@ -99,14 +99,14 @@ GitHub will:
 
 ### In Pull Requests
 
-**Every PR MUST link to implementing issue:**
+**Every PR implementing tracked work MUST link to its governing issue; use `Implements #N` while closure is pending:**
 
 ```markdown
 ## Description
 Implement user login functionality with email/password authentication.
 
 ## Related Issues
-Fixes #145
+Implements #145
 Implements #146, #147
 
 ## Traceability
@@ -123,7 +123,7 @@ Implements #146, #147
 **Commit messages** should also reference issues:
 
 ```bash
-git commit -m "feat: Implement user login endpoint (Fixes #145)"
+git commit -m "feat: Implement user login endpoint (Implements #145)"
 ```
 
 ### In Code
@@ -398,7 +398,7 @@ Submit → Assigned **#200**
 ```bash
 git checkout -b feature/user-login
 # Implement code with issue references in docstrings
-git commit -m "feat: Implement user login endpoint (Fixes #145)"
+git commit -m "feat: Implement user login endpoint (Implements #145)"
 git push origin feature/user-login
 ```
 
@@ -408,7 +408,7 @@ git push origin feature/user-login
 Implement user login functionality with JWT authentication.
 
 ## Related Issues
-Fixes #145
+Implements #145
 Implements ADR #150
 
 ## Traceability
@@ -427,7 +427,7 @@ Implements ADR #150
 
 - GitHub Actions validate traceability
 - Tests pass
-- PR merged → Issue #145 auto-closed
+- PR merged → Issue #145 remains open until all applicable artifact-specific gates pass; then automatically close it (use `Implements #145` while pending).
 
 #### 7. Update Parent
 
@@ -500,7 +500,7 @@ Traceability reports are generated automatically:
 **Solution**:
 1. Use exact syntax: `Traces to:  #N`
 2. Ensure `#N` is actual issue number, not placeholder
-3. Check parent issue exists and is not closed
+3. Check the parent issue exists and represents the intended lineage; completed parent requirements remain valid traceability targets
 4. Re-edit issue to trigger validation
 
 ### Tests Not Linking

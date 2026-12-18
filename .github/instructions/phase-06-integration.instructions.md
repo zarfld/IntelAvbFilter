@@ -3,6 +3,9 @@ description: "Phase 06 guidance for integration following ISO/IEC/IEEE 12207:201
 applyTo: "06-integration/**"
 ---
 
+
+> Issue status and closure: follow the canonical [artifact-specific lifecycle guidance](../../docs/github-issue-status-management.md#normative-issue-closure-and-historical-evidence-2026-11-27). Phase readiness is distinct from issue completion; existing acceptance criteria and verification gates remain unchanged.
+
 # Phase 06: Integration
 
 **Standards**: ISO/IEC/IEEE 12207:2017 (Integration Process)  
@@ -22,7 +25,7 @@ applyTo: "06-integration/**"
 ### Pull Request Integration Workflow
 
 **Every PR is an integration event**. PRs MUST:
-- Link to implementing issues (`Fixes #N`, `Implements #N`)
+- Link to governing issues for tracked implementation work (`Implements #N` while closure is pending)
 - Pass all CI checks (tests, lint, coverage)
 - Include integration test results
 - Update related TEST issues with results
@@ -31,7 +34,8 @@ applyTo: "06-integration/**"
 ```markdown
 ## Integration PR: Merge User Authentication Service
 
-Fixes #45, #46 (requirements)
+Implements #45 (requirement)
+Implements #46 (requirement)
 Implements #79 (ARC-C-AUTH component)
 Based on #78 (ADR-SECU-001)
 
@@ -48,7 +52,7 @@ Based on #78 (ADR-SECU-001)
 - [x] API Gateway ↔ UserService endpoints
 
 ## Deployment
-Merged to `develop` branch
+Merged into `master` for formal implementation-related issue closure (development/integration branches are candidate baselines).
 Deployed to staging environment
 ```
 
