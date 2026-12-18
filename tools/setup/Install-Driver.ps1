@@ -92,6 +92,17 @@ param(
     [Parameter(Mandatory=$false)]
     [string]$ExpectedSysSha256,
 
+    # -NonInteractive: the rest of the package identity the caller verified (Invoke-HilDeployment.ps1, from the package
+    # manifest); all three together.  Given, the package must still hold exactly this identity until netcfg -l.
+    [Parameter(Mandatory=$false)]
+    [string]$ExpectedInfSha256,
+
+    [Parameter(Mandatory=$false)]
+    [string]$ExpectedCatSha256,
+
+    [Parameter(Mandatory=$false)]
+    [string]$ExpectedManSha256,
+
     [Parameter(Mandatory=$false)]
     [int]$StepTimeoutSeconds = 180,
 
@@ -727,17 +738,23 @@ if ($NonInteractive) {
         if (-not (Test-AvbExitSuccess $precondExit) -and $precondExit -ne 2) {
             $result = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "installation preconditions failed (Test-Preconditions.ps1 exit $(Format-AvbExitCode $precondExit)); installed driver untouched"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
         } else {
+            # CR-06 (#442): the record is persisted after every step, so an interrupted installation leaves its evidence;
+            # the last one is also kept in memory ($last), so an exception escaping the deployment keeps its observations.
+            $last = @{ record = $null }; $rj = $ResultJson
+            $persist = { param($r) $last.record = $r; if ($rj) { Save-AvbDeploymentRecord -Path $rj -Record $r } }.GetNewClosure()
             $result = Invoke-AvbCiDriverDeployment -Sys (New-AvbRealSystem) -PackageDir (Resolve-Path -LiteralPath $PackageDir).Path `
-                          -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds
+                          -ExpectedSysSha256 $ExpectedSysSha256 -StepTimeoutSeconds $StepTimeoutSeconds -Persist $persist `
+                          -ExpectedInfSha256 $ExpectedInfSha256 -ExpectedCatSha256 $ExpectedCatSha256 -ExpectedManSha256 $ExpectedManSha256
         }
     } catch {
-        $result = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
+        $result = New-AvbThrownDeploymentRecord -Last $(if ($last) { $last.record }) -Message $_.Exception.Message `
+                      -Exception "$($_.Exception.GetType().FullName): $($_.Exception.Message) $(([string]$_.InvocationInfo.PositionMessage -split "`r?`n")[0])".Trim()
     }
     foreach ($s in @($result.steps)) { Write-Host ("  [{0}] {1}: {2}" -f $(if ($s.ok) { 'OK' } else { 'FAIL' }), $s.step, $s.detail) }
     if ($result.managementRisk) { Write-Info $result.managementRisk }
     $color = if ($result.exitCode -eq 0) { 'Green' } else { 'Red' }
     Write-Host "[DEPLOY] $($result.outcome): $($result.reason)" -ForegroundColor $color
-    if ($ResultJson) { ($result | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $ResultJson -Encoding UTF8 }
+    if ($ResultJson) { Save-AvbDeploymentRecord -Path $ResultJson -Record $result }
     exit ([int]$result.exitCode)
 }
 

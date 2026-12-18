@@ -10993,7 +10993,9 @@
           },
           "informationalMemberships": [],
           "traceability": {
-            "issueRefs": []
+            "issueRefs": [
+              442
+            ]
           }
         }
       ]
@@ -11186,7 +11188,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": 300,
+            "fixedTimeoutSeconds": 600,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
