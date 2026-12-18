@@ -922,7 +922,7 @@ Key steps:
 - Apply minimal-scoped fix; treat as development (requirements → design → code → test)
 - Execute impact-based regression suite and reliability checks (if affected)
 - Update traceability (Requirement ↔ Design ↔ Code ↔ Test ↔ CAP ↔ SFMEA)
-- Close with objective evidence (CI runs, reports) and stakeholder sign-off
+- Record objective evidence (CI runs, reports) and the stakeholder sign-off required by the corrective-action process; automatically close once all applicable gates pass, without a separate closure approval
 
 ## �🚨 Critical Requirements for This Phase
 

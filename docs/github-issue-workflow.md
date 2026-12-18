@@ -63,7 +63,7 @@ GitHub provides two primary states: **Open** and **Closed**. We extend these wit
 | `status:review` | Implementation complete, awaiting review | PR submitted |
 | `status:testing` | In verification/validation phase | Tests being executed |
 | `status:blocked` | Work stopped due to dependency or issue | When blocker identified |
-| `status:completed` | Fully implemented and verified | When PR merged and verified |
+| `status:completed` | All applicable completion gates passed | Derived from recorded issue-specific evidence |
 | `status:closed` | Issue closed (completed, duplicate, or won't fix) | Final closure |
 
 **Note**: For systems engineering artifacts (StR, REQ, ADR, ADC), use **GitHub Projects Custom Fields** with artifact-specific states instead of these generic labels. See [Status Management Guide](github-issue-status-management.md) for details.
@@ -81,7 +81,7 @@ stateDiagram-v2
     Review --> InProgress: Changes Requested
     Review --> Testing: PR Approved
     Testing --> InProgress: Test Failed
-    Testing --> Completed: All Tests Pass
+    Testing --> Completed: All applicable issue-specific gates passed
     Completed --> Closed: All artifact-specific gates passed (automatic)
     Closed --> [*]
     
@@ -151,10 +151,12 @@ mcp_io_github_git_add_issue_comment(
 )
 ```
 
-#### 3. Tests Pass (Testing → Completed)
+#### 3. Applicable gates pass (Testing → Completed)
+
+Illustrative only: substitute and validate the actual issue-specific evidence before executing the status/closure operations below. A placeholder or generic test-success statement is not closure evidence.
 
 ```python
-# After all tests pass
+# Only after all artifact-specific closure gates have been checked, including master integration where applicable and issue-specific verification
 mcp_io_github_git_issue_write(
     method='update',
     owner='zarfld',
@@ -167,14 +169,14 @@ mcp_io_github_git_add_issue_comment(
     owner='zarfld',
     repo='copilot-instructions-template',
     issue_number=123,
-    body='✅ All tests passed. Implementation verified. Closing issue.\n\nVerified by: #89, #90'
+    body='All applicable issue-specific gates passed. Integrated revision: <sha>; evidence: <actual run/attempt/artifact or accepted analysis>; verified obligations: <issue-specific results>; rationale: <closure disposition>'
 )
 ```
 
 #### 4. Close Issue (Completed → Closed)
 
 ```python
-# Close with 'completed' reason
+# Automatically close with 'completed' reason only after recording the issue-specific evidence and rechecking the current issue scope/state
 mcp_io_github_git_issue_write(
     method='update',
     owner='zarfld',
@@ -485,15 +487,15 @@ After importing, verify issues were added:
 
 ### Always Do
 ✅ Update status when starting work (assign + `status:in-progress`)  
-✅ Link PRs to issues with `Fixes #N` or `Implements #N`  
+✅ Link tracked PRs to governing issues using `Implements #N` while closure is pending  
 ✅ Add comments when changing status to blocked  
-✅ Verify tests before closing issues  
+✅ Verify all applicable issue-specific completion gates before closing issues as completed  
 ✅ Use `state_reason: 'completed'` when closing successfully implemented issues  
 ✅ Keep status labels synchronized with actual work state  
 
 ### Never Do
 ❌ Start work without assigning yourself  
-❌ Close issues without verification  
+❌ Close issues as completed without the applicable artifact-specific evidence  
 ❌ Leave issues in `status:in-progress` for >3 days without updates  
 ❌ Forget to link PRs to issues  
 ❌ Mix multiple unrelated fixes in one PR  

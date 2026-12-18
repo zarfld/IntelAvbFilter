@@ -92,9 +92,9 @@ This guide defines when to set issues to "In Work" (Open), when to close them, a
 
 ### When to Close
 
-**Close only when**: Requirement has been **Baselined (Approved)** and **Validated** (confirmed with stakeholders)
+**Close only when**: The stakeholder need is **Validated**, **Baselined (Approved)** and fully **Refined**, with linked child requirements baselined.
 
-**Note**: Keep Open while requirement is active; use Custom Field "Status" to track detailed states
+**Note**: Close when the StR-specific gates pass. The stakeholder need can remain active after closure; product satisfaction is evaluated separately.
 
 ### Detailed States (GitHub Projects Custom Field)
 
@@ -106,7 +106,7 @@ Create a **"Status"** custom field with these values:
 | **Analyzed** | Need analyzed for feasibility, criticality, risk | Description complete | Feasibility confirmed, risks assessed |
 | **Validated** | Stakeholders confirm this represents their need | Analysis complete | Stakeholder sign-off obtained |
 | **Baselined** | Formally approved and under configuration control | Validated | Included in approved baseline document |
-| **Refined** | Transformed into system requirements (Phase 02) | Baselined | Child REQ issues created and linked |
+| **Refined** | Transformed into system requirements (Phase 02) | Baselined | Child REQ issues linked and baselined |
 
 ### Status Transitions
 
@@ -159,7 +159,7 @@ Status Options:
 ## Closure (2025-12-15)
 **Status**: Baselined → Refined → Closed
 **Baseline**: Release 1.0 Stakeholder Requirements Baseline (approved 2025-12-12)
-**Refined By**: #45 (REQ-F-AUTH-001), #46 (REQ-NF-SECU-002)
+**Refined By**: #45 (REQ-F-AUTH-001, baselined), #46 (REQ-NF-SECU-002, baselined)
 **Validated By**: Maria Schmidt (EU CSM), Yuki Tanaka (APAC Sales)
 **Configuration Control**: SRB-2025-001
 ```
@@ -180,7 +180,7 @@ Status Options:
 
 **Close only when**: Requirement has been **Approved/Baselined**, **Implemented** (integrated into `master` where applicable), and **Verified** (all applicable acceptance obligations supported by objective evidence). Follow the normative section above.
 
-**Note**: Keep Open while requirement is active in system; use Custom Field for detailed tracking
+**Note**: Keep open until the applicable closure gates pass. A fulfilled requirement remains part of the system baseline and regression scope after issue closure.
 
 ### Detailed States (GitHub Projects Custom Field)
 
@@ -190,8 +190,8 @@ Status Options:
 | **Analyzed** | Checked for ambiguity, consistency, necessity | Specified | Criticality assigned, conflicts resolved |
 | **Traceable** | Linked upward (StR) and downward (ADC) | Analyzed | All traceability links present |
 | **Approved** | Formally approved and baselined | Traceable | Stakeholder/technical approval obtained |
-| **Implemented** | Design and code completed | Approved | PR merged, code references REQ issue |
-| **Verified** | Objective evidence confirms fulfillment | Implemented | All test cases pass (unit/integration/acceptance) |
+| **Implemented** | Design and code completed and integrated where applicable | Approved | Integration into master recorded, code references REQ issue |
+| **Verified** | Objective evidence confirms fulfillment | Implemented | All applicable issue-specific verification obligations satisfied |
 
 ### Status Transitions
 
@@ -201,9 +201,9 @@ stateDiagram-v2
     Specified --> Analyzed: EARS Check Pass
     Analyzed --> Traceable: Criticality Assigned
     Traceable --> Approved: Conflicts Resolved
-    Approved --> Implemented: Baseline Approval
-    Implemented --> Verified: PR Merged
-    Verified --> [*]: Close (all tests pass)
+    Approved --> Implemented: Implementation integrated into master where applicable
+    Implemented --> Verified: Applicable issue-specific verification demonstrated
+    Verified --> [*]: Close (all applicable gates passed)
     
     Specified --> [*]: Close (Duplicate)
     Analyzed --> Specified: Ambiguity Found
@@ -250,7 +250,8 @@ Status Options:
 ```markdown
 ## Verification Complete (2025-12-18)
 **Status**: Verified
-**Test Cases**: #120 (PASS), #121 (PASS), #122 (PASS)
+**Integration**: Master revision `<sha>`
+**Test Cases**: #120 (PASS), #121 (PASS), #122 (PASS); record actual runs/attempts and artifacts for the integrated baseline
 **Coverage**: 94% lines, 89% branches
 **Acceptance Criteria**: All 5 scenarios passed
 **Evidence**: 
@@ -375,7 +376,7 @@ Status Options:
 
 ### When to Close
 
-**Close when**: Component has been **Implemented** (coded), **Integrated**, and **Verified** (unit tested and integration tested)
+**Close when**: Component has been **Implemented**, **Integrated into master**, and **Verified** against its interfaces and allocated requirements.
 
 ### Detailed States (GitHub Projects Custom Field)
 
@@ -383,9 +384,9 @@ Status Options:
 |-------|------------|----------------|---------------|
 | **Specified** | Interfaces and responsibilities defined | Issue created | Interface contracts documented |
 | **Designed** | Internal structure and algorithms defined | Interfaces specified | Detailed design complete (class diagrams, sequence diagrams) |
-| **Implemented** | Code or artifact created | Design approved | PR merged, code references ADC issue |
+| **Implemented** | Code or artifact created | Design approved | Candidate implementation complete, code references ADC issue |
 | **Verified** | Unit tests and inspections passed | Implemented | White-box coverage achieved (>80%) |
-| **Integrated** | Successfully combined with other components | Verified | Integration tests pass, interfaces validated |
+| **Integrated** | Successfully combined with other components in master | Verified | Integrated verification complete, interfaces validated, allocated requirements verified |
 
 ### Status Transitions
 
@@ -393,10 +394,10 @@ Status Options:
 stateDiagram-v2
     [*] --> Specified: Issue Created
     Specified --> Designed: Interfaces Documented
-    Designed --> Implemented: Design Approved
-    Implemented --> Verified: PR Merged
-    Verified --> Integrated: Unit Tests Pass
-    Integrated --> [*]: Close (integration tests pass)
+    Designed --> Implemented: Candidate implementation complete
+    Implemented --> Verified: Component unit tests and inspections passed
+    Verified --> Integrated: Integrated into master and applicable integration verification passed
+    Integrated --> [*]: Close (all applicable gates passed)
     
     Designed --> Specified: Interface Changes
     Verified --> Implemented: Test Failure
@@ -526,8 +527,8 @@ Status Options:
 - Filter: `is:issue is:open label:type:stakeholder-requirement OR label:type:requirement OR label:type:architecture`
 
 **Auto-update Status** (via GitHub Actions - see below):
-- When PR merged → Update status to "Implemented"
-- When tests pass → Update status to "Verified"
+- When PR merged → Record integration into its actual target; master integration is required where applicable
+- When applicable issue-specific verification obligations are satisfied → Update the derived verification status
 - When issue closed → Archive or set final status
 
 ---
@@ -543,7 +544,7 @@ The former illustrative merge/status and test-pass scripts are superseded. Do no
 ✅ Keep GitHub Issue state simple (Open vs. Closed)  
 ✅ Update status in issue comments with rationale and next steps  
 ✅ Maintain traceability links when status changes  
-✅ Close issues only when fully complete and baselined  
+✅ Close issues as completed only when all applicable artifact-specific gates pass  
 ✅ Document evidence for status transitions (test results, approvals)  
 ✅ Use automation to reduce manual status updates  
 

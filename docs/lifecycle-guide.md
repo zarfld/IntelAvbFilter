@@ -73,7 +73,7 @@ Every artifact includes traceability:
 
 1. **Create Issue First** (before any work)
 2. **Link in Code/Tests** (`Implements: #N`, `Verifies: #N`)
-3. **Reference in PR** (`Fixes #N`, `Part of #N`)
+3. **Reference governing issue in PR** (`Implements #N` while closure is pending)
 4. **Validate in CI** (automated traceability check)
 5. **Automatically close when all applicable artifact-specific gates pass** — follow [issue lifecycle guidance](github-issue-status-management.md#normative-issue-closure-and-historical-evidence-2026-11-27); for implementation work use `Implements #N` until master integration and applicable verification are established.
 
@@ -471,7 +471,7 @@ cd 04-design
 
 - `05-implementation/src/` - Source code (with issue references in docstrings)
 - `05-implementation/tests/` - Test suites (with `Verifies: #N` comments)
-- **Pull Requests** with `Implements: #N`, `Fixes #N` links
+- **Pull Requests** with `Implements #N` links while closure is pending
 - `05-implementation/docs/` - Code documentation
 
 **GitHub Issues Workflow (TDD with Traceability)**:
@@ -565,7 +565,7 @@ Implements user login with JWT authentication.
 
 ## Related Issues
 Implements #2 (REQ-F-AUTH-001: User Login)
-Fixes #5 (ADR-SECU-001: JWT)
+Related to #5 (ADR-SECU-001: JWT)
 Part of #1 (StR-001: User Authentication)
 
 ## Traceability

@@ -25,7 +25,7 @@ applyTo: "06-integration/**"
 ### Pull Request Integration Workflow
 
 **Every PR is an integration event**. PRs MUST:
-- Link to implementing issues (`Fixes #N`, `Implements #N`)
+- Link to governing issues for tracked implementation work (`Implements #N` while closure is pending)
 - Pass all CI checks (tests, lint, coverage)
 - Include integration test results
 - Update related TEST issues with results
@@ -34,7 +34,8 @@ applyTo: "06-integration/**"
 ```markdown
 ## Integration PR: Merge User Authentication Service
 
-Fixes #45, #46 (requirements)
+Implements #45 (requirement)
+Implements #46 (requirement)
 Implements #79 (ARC-C-AUTH component)
 Based on #78 (ADR-SECU-001)
 

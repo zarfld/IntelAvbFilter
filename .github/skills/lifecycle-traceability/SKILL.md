@@ -68,17 +68,13 @@ For this operation, **also load and obey `github-issue-integrity`**. Adding a ba
 
 ### Pull requests
 
-Every PR implementing tracked work must use an issue relationship such as:
-
-```markdown
-Fixes #123
-```
-
-or, when closure is not intended:
+Every PR implementing tracked work must link to its governing issue. While any applicable closure gate remains pending, use:
 
 ```markdown
 Implements #123
 ```
+
+Use a closing keyword such as `Fixes #123` only if automatic closure by that event cannot bypass any applicable artifact-specific gate.
 
 Keep PRs/commits linked to the governing issue(s), and pass repository traceability validation before completion.
 
@@ -90,7 +86,7 @@ Keep PRs/commits linked to the governing issue(s), and pass repository traceabil
 - ARC-C must trace to governing ADRs/requirements as required by its phase instructions.
 - TEST must identify the requirements it **verifies** using the TEST template syntax.
 - Tests in source must reference the requirement(s) they verify.
-- PRs must link to implementing issue(s).
+- PRs implementing tracked work must link to their governing issue(s); repository-governance-only changes do not create product requirements.
 - Maintain backward links when repository workflow requires them, but do not rewrite parent bodies opportunistically.
 
 ## Current contract beats stale examples
