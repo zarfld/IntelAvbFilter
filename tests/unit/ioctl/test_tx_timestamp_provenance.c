@@ -53,6 +53,7 @@
 typedef ULONG NDIS_STATUS;
 
 #include "../../../include/avb_ioctl.h"
+#include "test_tx_timestamp_provenance_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* =========================================================================
  * TEST-PROV-L05: Compile-time struct layout and ABI assertions.
@@ -555,9 +556,9 @@ static void test_h01(HANDLE hDev, bool driver_present)
         bool has_1588 = (er.capabilities & INTEL_CAP_BASIC_1588) != 0;
         int sent = 0, ioctl_fail = 0, self_cmp_phc = 0;
 
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < AVB_PARAM_PROV_SENDS_PER_ADAPTER; i++) {
             AVB_TEST_SEND_PTP_REQUEST r = {0};
-            r.sequence_id = (avb_u32)(0xD100 + adp * 20 + i);
+            r.sequence_id = (avb_u32)(0xD100 + adp * AVB_PARAM_PROV_SENDS_PER_ADAPTER + i);
             DWORD sbr = 0;
             BOOL ok = DeviceIoControl(h, IOCTL_AVB_TEST_SEND_PTP,
                                       &r, sizeof(r), &r, sizeof(r), &sbr, NULL);
@@ -592,8 +593,8 @@ static void test_h01(HANDLE hDev, bool driver_present)
             /* ANY unexpected IOCTL error on a capable adapter is a FAIL.
              * The 16/20 threshold from a prior version was arbitrary and has been removed. */
             s_failed++;
-            printf("  [FAIL] %s: %d unexpected IOCTL error(s) out of 20 attempts "
-                   "on BASIC_1588 adapter â€” not tolerable\n", tc_id, ioctl_fail);
+            printf("  [FAIL] %s: %d unexpected IOCTL error(s) out of %d attempts "
+                   "on BASIC_1588 adapter â€” not tolerable\n", tc_id, ioctl_fail, AVB_PARAM_PROV_SENDS_PER_ADAPTER);
         } else if (self_cmp_phc > 0) {
             s_failed++;
             printf("  [FAIL] %s: %d/%d packets had PRE_SEND_PHC self-comparison bug\n",
@@ -601,7 +602,7 @@ static void test_h01(HANDLE hDev, bool driver_present)
         } else {
             s_passed++;
             printf("  [PASS] %s: %d/%d packets, no PRE_SEND_PHC self-comparison\n",
-                   tc_id, sent, 20);
+                   tc_id, sent, AVB_PARAM_PROV_SENDS_PER_ADAPTER);
         }
     }
 
@@ -648,9 +649,9 @@ static void test_h02(HANDLE hDev, bool driver_present)
         bool has_1588 = (er.capabilities & INTEL_CAP_BASIC_1588) != 0;
         int sent = 0, ioctl_fail2 = 0, masquerade = 0;
 
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < AVB_PARAM_PROV_SENDS_PER_ADAPTER; i++) {
             AVB_TEST_SEND_PTP_REQUEST r = {0};
-            r.sequence_id = (avb_u32)(0xD200 + adp * 20 + i);
+            r.sequence_id = (avb_u32)(0xD200 + adp * AVB_PARAM_PROV_SENDS_PER_ADAPTER + i);
             DWORD sbr = 0;
             BOOL ok = DeviceIoControl(h, IOCTL_AVB_TEST_SEND_PTP,
                                       &r, sizeof(r), &r, sizeof(r), &sbr, NULL);

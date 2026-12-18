@@ -5,7 +5,9 @@
 # manifest registration / netcfg -l ... -c s -i MS_IntelAvbFilter).  This mode differs only where unattended
 # operation requires it:
 #   - never prompts, never reboots, never schedules a reboot-time file replacement (PendingFileRenameOperations);
-#   - never deletes DriverStore directories, never restarts the EventLog service;
+#   - never deletes package directories or files, never restarts the EventLog service; the only package removal is
+#     pnputil /delete-driver (no /force) of verified competing own packages after netcfg -u, so that the authorized
+#     package is the only eligible one when netcfg -l installs it (#442, Remove-AvbCompetingDriverPackage);
 #   - administers network adapters ONLY for the #510 quiescing (design A): immediately before netcfg -u it disables the
 #     adapters that are administratively enabled AND have an enabled MS_IntelAvbFilter binding (recorded first; adapters
 #     disabled beforehand are never touched; no name filter, no "all adapters" fallback), and after netcfg -l - or on
@@ -138,6 +140,8 @@ function New-AvbRealSystem {
         # Bounded administrative change of one adapter (#510).
         # @{ Ok; Settled; Status; ExitCode; Pid; Disposition; Detail; ElapsedMs } (ConvertTo-AvbAdapterAdminResult)
         SetAdapterEnabled = { param([string]$Name, [bool]$Enabled, [int]$TimeoutSeconds) Invoke-AvbAdapterAdminChange -Name $Name -Enabled $Enabled -TimeoutSeconds $TimeoutSeconds }
+        # #442 read-only inventory of the eligible packages; $Invoke is this adapter's bounded native call.
+        DriverPackages = { param([scriptblock]$Invoke, [int]$TimeoutSeconds) Get-AvbDriverPackageInventory -Invoke $Invoke -TimeoutSeconds $TimeoutSeconds }
     }
 }
 
@@ -575,18 +579,217 @@ function Invoke-AvbAdapterRestore {
     return $Record.error
 }
 
+# ---------------------------------------------------------------------------------------------------------
+# #442 controlled clean reinstall with a single eligible package (Q 2026-12-17).  netcfg -l does not install the package
+# it is given: it publishes it, and Windows then chooses among EVERY published package that declares MS_IntelAvbFilter
+# (HIL run 50022807289: the imported Release package lost to the earlier Debug package).  The deployment does not predict
+# that choice; it removes every verified competing own package after netcfg -u and verifies, immediately before
+# netcfg -l, that no eligible package other than the authorized one is published.  No ranking, version, date, signer or
+# configuration is compared anywhere: one algorithm for every transition.
+#   eligible  = a published NetService package whose INF declares MS_IntelAvbFilter, or might (Get-AvbInfFilterEligibility
+#               UNCERTAIN: eligible, never owned);
+#   identity  = SHA256 of the INF, the catalog and IntelAvbFilter.sys in the package's store directory, which is the one
+#               directory holding a byte-identical copy of the published INF;
+#   owned     = eligible, original INF name intelavbfilter.inf, store directory unique and complete.
+# An inventory that cannot be taken is UNAVAILABLE (never an empty store); a foreign or ambiguous eligible package is
+# never removed and fails the deployment.
+# ---------------------------------------------------------------------------------------------------------
+$AvbFilterInfName = 'intelavbfilter.inf'
+# A model line (name=section, hardware ids) that lists MS_IntelAvbFilter, quoted or not; comments are not models.
+$AvbFilterModelPattern = '(?im)^[^;\r\n=]*=[^;\r\n]*,\s*"?MS_IntelAvbFilter"?\s*(?:[,;]|$)'
+
+# Whether an INF declares the filter component (PR #567 review CR-02).  INF line continuations ("\" at the end of a line)
+# are joined first, so a model line spread over several lines is recognised.  ELIGIBLE: a model line lists
+# MS_IntelAvbFilter; NOT_ELIGIBLE: the id appears in comment lines only, or not at all; UNCERTAIN: the id appears outside
+# a comment but in no recognised model line - never read as "not eligible" (fails closed).
+function Get-AvbInfFilterEligibility {
+    param([string]$Text)
+    $joined = [regex]::Replace([string]$Text, '\\[ \t]*\r?\n', ' ')
+    if ($joined -match $AvbFilterModelPattern) { return 'ELIGIBLE' }
+    if (@($joined -split '\r?\n' | Where-Object { $_ -notmatch '^\s*;' -and $_ -match '(?i)MS_IntelAvbFilter' }).Count) { return 'UNCERTAIN' }
+    return 'NOT_ELIGIBLE'
+}
+
+# pnputil /enum-drivers /format xml -> @{ drivers = @( @{ publishedName; originalName; providerName; className;
+# classGuid; driverVersion; signerName } ); error }.  Only the documented <PnpUtil><Driver DriverName=...> schema is
+# accepted; anything else is an error, never an empty list.
+function ConvertFrom-AvbPnpUtilDriverXml {
+    param([string]$Text)
+    $o = [ordered]@{ drivers = @(); error = $null }
+    $x = New-Object System.Xml.XmlDocument
+    try { $x.LoadXml(([string]$Text).Trim()) } catch { $o.error = "pnputil output is not XML: $($_.Exception.Message)"; return $o }
+    if ($x.DocumentElement.Name -cne 'PnpUtil') { $o.error = "pnputil output root element '$($x.DocumentElement.Name)' is not PnpUtil (unsupported output schema)"; return $o }
+    # Only Driver elements (and whitespace or comments) under PnpUtil: anything else is an unsupported structure, never an
+    # empty or partial driver list (PR #567 review CR-01).
+    $foreign = @($x.DocumentElement.ChildNodes | Where-Object { -not (($_.NodeType -eq 'Element' -and $_.Name -ceq 'Driver') -or $_.NodeType -in @('Whitespace', 'SignificantWhitespace', 'Comment')) } |
+                 ForEach-Object { if ($_.NodeType -eq 'Element') { "<$($_.Name)>" } else { [string]$_.NodeType } } | Select-Object -Unique)
+    if ($foreign.Count) { $o.error = "pnputil output has unsupported content under PnpUtil: $($foreign -join ', ') (unsupported output schema)"; return $o }
+    $field = { param($n, [string]$e) $s = $n.SelectSingleNode($e); if ($s) { [string]$s.InnerText } else { $null } }
+    foreach ($n in @($x.DocumentElement.SelectNodes('Driver'))) {
+        $pub = [string]$n.GetAttribute('DriverName'); $orig = & $field $n 'OriginalName'
+        if ($pub -notmatch '^(?i)oem\d+\.inf$' -or -not $orig) { $o.error = "pnputil driver entry without a valid published name (DriverName '$pub') or original name '$orig'"; $o.drivers = @(); return $o }
+        $o.drivers += ,([ordered]@{ publishedName = $pub; originalName = $orig; providerName = (& $field $n 'ProviderName'); className = (& $field $n 'ClassName')
+                                    classGuid = (& $field $n 'ClassGuid'); driverVersion = (& $field $n 'DriverVersion'); signerName = (& $field $n 'SignerName') })
+    }
+    return $o
+}
+
+# Content identity of a package directory (the staged package or a store directory).
+# @{ dir; infSha256; catSha256; sysSha256; problems }
+function Get-AvbDriverPackageIdentity {
+    param([string]$Dir)
+    $id = [ordered]@{ dir = $Dir; infSha256 = $null; catSha256 = $null; sysSha256 = $null; problems = @() }
+    try { $files = @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction Stop) } catch { $id.problems += "package directory unreadable: $($_.Exception.Message)"; return $id }
+    foreach ($k in @(@('infSha256', '*.inf'), @('catSha256', '*.cat'), @('sysSha256', 'IntelAvbFilter.sys'))) {
+        $m = @($files | Where-Object { $_.Name -like $k[1] })
+        if ($m.Count -ne 1) { $id.problems += "expected one $($k[1]) in '$Dir', found $($m.Count)"; continue }
+        # A hash that cannot be calculated is a recorded problem, whatever the caller's StrictMode or $ErrorActionPreference
+        # (PR #567 review CR-03: under the installer's default 'Continue' it was a silent $null).
+        $h = $null
+        try { $h = (Get-FileHash -LiteralPath $m[0].FullName -Algorithm SHA256 -ErrorAction Stop).Hash }
+        catch { $id.problems += "cannot hash $($m[0].Name) in '$Dir': $($_.Exception.Message)"; continue }
+        if ([string]$h -notmatch '^[0-9A-F]{64}$') { $id.problems += "no SHA256 for $($m[0].Name) in '$Dir'"; continue }
+        $id[$k[0]] = $h
+    }
+    return $id
+}
+
+# A package identity is complete when it records no problem and carries the three SHA256 values; two identities are the
+# same package only when both are complete and all three values are equal (an incomplete identity never matches).
+function Test-AvbPackageIdentityComplete {
+    param($Identity)
+    if ($null -eq $Identity -or @($Identity.problems).Count -gt 0) { return $false }
+    foreach ($n in 'infSha256', 'catSha256', 'sysSha256') { if ([string]$Identity.$n -notmatch '^[0-9A-F]{64}$') { return $false } }
+    return $true
+}
+function Test-AvbPackageIdentitySame {
+    param($A, $B)
+    if (-not (Test-AvbPackageIdentityComplete $A) -or -not (Test-AvbPackageIdentityComplete $B)) { return $false }
+    return ($A.infSha256 -eq $B.infSha256 -and $A.catSha256 -eq $B.catSha256 -and $A.sysSha256 -eq $B.sysSha256)
+}
+
+# Read-only inventory of the eligible packages.  $Invoke: the bounded native call of the system adapter.
+# @{ status = MEASURED | UNAVAILABLE; error; observedUtc; packages = @( @{ publishedName; originalName; providerName;
+#    driverVersion; storeDir; identity; owned; problems } ); notEligible = @(publishedName) }
+function Get-AvbDriverPackageInventory {
+    param([scriptblock]$Invoke, [int]$TimeoutSeconds, [string]$SystemRoot = $env:SystemRoot)
+    $inv = [ordered]@{ status = 'UNAVAILABLE'; error = $null; observedUtc = [datetime]::UtcNow.ToString('o'); packages = @(); notEligible = @(); native = $null }
+    $r = & $Invoke 'pnputil.exe' @('/enum-drivers', '/class', 'NetService', '/format', 'xml') $TimeoutSeconds ''
+    # The native completion status is kept (PR #567 review CR-05): a pnputil that did not finish is left running, which
+    # makes the deployment an operator case, not a settled failure.  Output only when the call failed.
+    $inv.native = [ordered]@{ completed = [bool]$r.Completed; exitCode = $r.ExitCode; output = $(if ($r.Completed -and $r.ExitCode -eq 0) { $null } else { [string]$r.Output }) }
+    if (-not $r.Completed) { $inv.error = "pnputil /enum-drivers did not finish in ${TimeoutSeconds}s ($($r.Output))"; return $inv }
+    if ($r.ExitCode -ne 0) { $inv.error = "pnputil /enum-drivers returned rc $($r.ExitCode): $($r.Output)"; return $inv }
+    $p = ConvertFrom-AvbPnpUtilDriverXml -Text $r.Output
+    if ($p.error) { $inv.error = $p.error; return $inv }
+    $packages = @(); $notEligible = @()
+    try {
+        $repo = Join-Path $SystemRoot 'System32\DriverStore\FileRepository'
+        $dirs = @(Get-ChildItem -LiteralPath $repo -Directory -Filter "${AvbFilterInfName}_*" -ErrorAction Stop)
+        $dirInf = @{}
+        foreach ($d in $dirs) { $f = Join-Path $d.FullName $AvbFilterInfName; if (Test-Path -LiteralPath $f -PathType Leaf) { $dirInf[$d.FullName] = (Get-FileHash -LiteralPath $f -Algorithm SHA256 -ErrorAction Stop).Hash } }
+        foreach ($d in $p.drivers) {
+            # An unreadable published INF could declare the component: the inventory is then incomplete (throws).
+            $pub = Join-Path $SystemRoot "INF\$($d.publishedName)"
+            $text = [System.IO.File]::ReadAllText($pub)
+            $eligibility = Get-AvbInfFilterEligibility -Text $text
+            if ($eligibility -eq 'NOT_ELIGIBLE') { $notEligible += $d.publishedName; continue }
+            $pubSha = (Get-FileHash -LiteralPath $pub -Algorithm SHA256 -ErrorAction Stop).Hash
+            $e = [ordered]@{ publishedName = $d.publishedName; originalName = $d.originalName; providerName = $d.providerName; driverVersion = $d.driverVersion
+                             storeDir = $null; identity = $null; owned = $false; problems = @() }
+            if ($eligibility -eq 'UNCERTAIN') { $e.problems += "mentions MS_IntelAvbFilter outside a recognised model line: eligibility uncertain (fails closed, never removed)" }
+            elseif ($d.originalName -ine $AvbFilterInfName) { $e.problems += "declares MS_IntelAvbFilter but original INF '$($d.originalName)' is not $AvbFilterInfName (not an own package)" }
+            else {
+                $match = @($dirInf.Keys | Where-Object { $dirInf[$_] -eq $pubSha })
+                if ($match.Count -ne 1) { $e.problems += "store directory not unique: $($match.Count) directories hold this INF" }
+                else {
+                    $e.storeDir = $match[0]; $e.identity = Get-AvbDriverPackageIdentity -Dir $match[0]
+                    $e.problems += @($e.identity.problems)
+                }
+            }
+            $e.owned = (@($e.problems).Count -eq 0)
+            $packages += ,$e
+        }
+    } catch { $inv.error = "package inventory incomplete: $($_.Exception.Message)"; return $inv }
+    $inv.packages = $packages; $inv.notEligible = $notEligible; $inv.status = 'MEASURED'
+    return $inv
+}
+
+# Ownership classification against the authorized package and the single-candidate invariant.
+# @{ ok (every eligible package classified); invariant (ok, no competitor, target at most once); target; competitors; blocking }
+function Get-AvbPackageCandidates {
+    param($Inventory, $Target)
+    $c = [ordered]@{ ok = $false; invariant = $false; target = @(); competitors = @(); blocking = @(); inventoryLeftRunning = $false }
+    # CR-05: whether the inventory's native call did not finish (it is left running).
+    $nat = if ($Inventory -is [System.Collections.IDictionary]) { $Inventory['native'] } elseif ($null -ne $Inventory -and $Inventory.PSObject.Properties['native']) { $Inventory.native } else { $null }
+    $c.inventoryLeftRunning = ($null -ne $nat -and $nat.completed -eq $false)
+    if (-not (Test-AvbPackageIdentityComplete $Target)) { $c.blocking += "authorized package identity incomplete: $(if ($Target) { (@($Target.problems) + 'SHA256 values required') -join '; ' } else { 'no identity' })" }
+    if ($null -eq $Inventory -or $Inventory.status -ne 'MEASURED') { $c.blocking += "package inventory unavailable: $(if ($Inventory) { $Inventory.error } else { 'no inventory' })"; return $c }
+    foreach ($p in @($Inventory.packages)) {
+        if (-not $p.owned) { $c.blocking += "$($p.publishedName): $(@($p.problems) -join '; ')"; continue }
+        if (-not (Test-AvbPackageIdentityComplete $p.identity)) { $c.blocking += "$($p.publishedName): package identity incomplete (SHA256 values required)"; continue }
+        if (Test-AvbPackageIdentitySame $p.identity $Target) { $c.target += $p.publishedName } else { $c.competitors += $p.publishedName }
+    }
+    $c.ok = ($c.blocking.Count -eq 0)
+    $c.invariant = ($c.ok -and $c.competitors.Count -eq 0 -and $c.target.Count -le 1)
+    return $c
+}
+
+# The ONLY package removal of the unattended path (TEST-CIDEPLOY-016c/d): pnputil /delete-driver of one published own
+# package, without /force (refused while a device uses it), /uninstall or /reboot.  @{ Completed; ExitCode; Output }
+function Remove-AvbCompetingDriverPackage {
+    param([hashtable]$Sys, [string]$PublishedName, [int]$TimeoutSeconds)
+    if ($PublishedName -notmatch '^(?i)oem\d+\.inf$') { throw "refusing to remove '$PublishedName': not a published oemN.inf name" }
+    return (& $Sys.Invoke 'pnputil.exe' @('/delete-driver', $PublishedName) $TimeoutSeconds '')
+}
+
+# The deployment record on disk (install.json): written to <Path>.tmp and moved over <Path>, so a reader sees the previous
+# complete record or the new one, never a partial file.  Used for every interim record and for the final one (CR-06).
+function Save-AvbDeploymentRecord {
+    param([string]$Path, $Record)
+    $tmp = "$Path.tmp"
+    ($Record | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding UTF8 -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+}
+
+# The record of a deployment that threw out of Invoke-AvbCiDriverDeployment (CR-06): FAILED, with the exception, keeping
+# every observation of Last - the last record that deployment persisted, held in memory by the caller for this run only
+# (never a file from an earlier run).  Without one, the minimal FAILED record.
+function New-AvbThrownDeploymentRecord {
+    param($Last, [string]$Exception, [string]$Message)
+    $r = [ordered]@{ outcome = 'FAILED'; exitCode = 1; reason = "deployment threw: $Message"; steps = @(); preState = $null; postState = $null; managementRisk = '' }
+    if ($Last -is [System.Collections.IDictionary]) { foreach ($k in @($Last.Keys)) { if ($k -notin @('outcome', 'exitCode', 'reason')) { $r[$k] = $Last[$k] } } }
+    $r['exception'] = if ($r['exception']) { "$($r['exception']); then: $Exception" } else { $Exception }
+    $r.steps = @($r.steps) + ,([ordered]@{ step = 'exception'; ok = $false; detail = $Exception })
+    return $r
+}
+
 function Invoke-AvbCiDriverDeployment {
+    # Persist (CR-06): called with the record after every recorded step and when the outcome is decided, so an
+    # interruption (a killed installer, a lost job) keeps every completed observation; an interim record has outcome
+    # $null.  A failing write never changes the deployment: the first error is kept in persistError.
+    # ExpectedInfSha256 / ExpectedCatSha256 / ExpectedManSha256 (PR #567 review CR-04): the package identity the caller
+    # verified (Invoke-HilDeployment.ps1: Test-AvbDriverPackage against the manifest).  Given, it is the authorized identity
+    # (all three required); not given (other callers), the identity is measured here and only the .sys is caller-pinned.
     param([hashtable]$Sys, [string]$PackageDir, [string]$ExpectedSysSha256, [int]$StepTimeoutSeconds = 180, [int]$CopyAttempts = 10,
-          [int]$AdapterTimeoutSeconds = 60)
+          [int]$AdapterTimeoutSeconds = 60, [scriptblock]$Persist,
+          [string]$ExpectedInfSha256, [string]$ExpectedCatSha256, [string]$ExpectedManSha256)
     # exception: an exception that ended the deployment block (the original error); restoreError: the adapter
     # restoration problem (the cleanup error) - kept apart, never merged into one another.
+    # packages (#442): the authorized package identity and, per phase, the inventory with its classification, and every
+    # removal with its native result.
     $res = [ordered]@{ outcome = $null; exitCode = $null; reason = ''; steps = @(); preState = $null; postState = $null; managementRisk = ''; adapters = $null
-                       exception = $null; restoreError = '' }
+                       exception = $null; restoreError = ''; packages = $null }
     # sent: adapters a disable was sent for (#510), written by Invoke-AvbAdapterQuiesce before each disable; record: its
     # adapter record.  While any is outstanding the post-failure state is taken only after the restoration (deferPost), so
     # machine_ok judges the restored machine.
     $ctx = @{ sent = @(); deferPost = $false; record = $null }
-    $step = { param([string]$Name, [bool]$Ok, [string]$Detail) $res.steps += ,([ordered]@{ step = $Name; ok = $Ok; detail = $Detail }) }
+    $save = {
+        if ($null -eq $Persist) { return }
+        try { $null = & $Persist $res }
+        catch { if (-not $res.Contains('persistError')) { $res.persistError = "deployment record not persisted: $($_.Exception.Message)" } }
+    }
+    $step = { param([string]$Name, [bool]$Ok, [string]$Detail) $res.steps += ,([ordered]@{ step = $Name; ok = $Ok; detail = $Detail }); & $save }
     $finish = { param([string]$Outcome, [string]$Reason)
         $res.outcome = $Outcome; $res.reason = $Reason
         # The state a failure left behind (read-only queries) decides machine_ok.  Not after NEEDS_OPERATOR: netcfg may
@@ -595,6 +798,7 @@ function Invoke-AvbCiDriverDeployment {
             try { $res.postState = Get-AvbDeployState $Sys } catch { $res.postState = [ordered]@{ service = "UNKNOWN:UNRESOLVED (post-state query failed: $($_.Exception.Message))" } }
         }
         $res.exitCode = switch ($Outcome) { 'DEPLOYED' { 0 } 'NEEDS_OPERATOR' { 3 } default { 1 } }
+        & $save
         return $res }
     $drivers = $Sys.DriversDir
     $installedSys = Join-Path $drivers 'IntelAvbFilter.sys'
@@ -607,7 +811,40 @@ function Invoke-AvbCiDriverDeployment {
     foreach ($f in $inf, $pkgSys, $pkgMan) { if (-not (& $Sys.TestPath $f)) { & $step 'package' $false "missing $f"; return (& $finish 'FAILED' "package file missing: $f (installed driver untouched)") } }
     $h = & $Sys.FileHash $pkgSys
     if ($h -ne $want) { & $step 'package' $false "sys $h"; return (& $finish 'FAILED' "package .sys SHA256 $h is not the expected $want (installed driver untouched)") }
-    & $step 'package' $true $pkgSys
+    $tgt = Get-AvbDriverPackageIdentity -Dir $PackageDir
+    $manNow = & $Sys.FileHash $pkgMan
+    $given = @($ExpectedInfSha256, $ExpectedCatSha256, $ExpectedManSha256 | Where-Object { $_ })
+    if ($given.Count -gt 0) {
+        $verified = [ordered]@{ source = 'caller'; infSha256 = ([string]$ExpectedInfSha256).ToUpperInvariant(); catSha256 = ([string]$ExpectedCatSha256).ToUpperInvariant(); sysSha256 = $want; manSha256 = ([string]$ExpectedManSha256).ToUpperInvariant() }
+        $bad = @(foreach ($k in 'infSha256', 'catSha256', 'manSha256') { if ($verified[$k] -notmatch '^[0-9A-F]{64}$') { $k } })
+        if ($bad.Count -gt 0) { & $step 'package' $false "verified identity incomplete: $($bad -join ', ')"; return (& $finish 'FAILED' "verified package identity incomplete (no SHA256 for $($bad -join ', ')): -ExpectedInfSha256, -ExpectedCatSha256 and -ExpectedManSha256 are required together; installed driver untouched") }
+    } else {
+        $verified = [ordered]@{ source = 'measured at deployment start (only the .sys is caller-pinned)'; infSha256 = $tgt.infSha256; catSha256 = $tgt.catSha256; sysSha256 = $want; manSha256 = $manNow }
+    }
+    # The authorized identity: the verified one, compared with what the package holds now.
+    $diff = @(if (-not (Test-AvbPackageIdentityComplete $tgt)) { "identity incomplete: $(@($tgt.problems) -join '; ')" }
+              if ($tgt.infSha256 -ne $verified.infSha256) { ".inf $($tgt.infSha256)" }
+              if ($tgt.catSha256 -ne $verified.catSha256) { ".cat $($tgt.catSha256)" }
+              if ($manNow -ne $verified.manSha256 -or [string]$manNow -notmatch '^[0-9A-F]{64}$') { ".man $manNow" })
+    if ($diff.Count -gt 0) { & $step 'package' $false "differs from the verified identity: $($diff -join ', ')"; return (& $finish 'FAILED' "package in $PackageDir differs from the identity verified before installation ($($diff -join ', ')): installed driver untouched") }
+    & $step 'package' $true "$pkgSys (identity: $($verified.source))"
+    $res.packages = [ordered]@{ verified = $verified; authorized = $tgt; beforeChange = $null; beforeRemoval = $null; removals = @(); beforeInstall = $null; atInstall = $null; afterInstall = $null }
+    # Inventory + classification of one phase (#442), recorded under $res.packages[$Phase].  A probe that throws or is
+    # missing is an unavailable inventory, never an empty store.
+    $probe = {
+        $i = $null
+        try { if ($Sys.ContainsKey('DriverPackages')) { $i = & $Sys.DriverPackages $Sys.Invoke $StepTimeoutSeconds } else { throw 'package inventory probe not available' } }
+        catch { $i = [ordered]@{ status = 'UNAVAILABLE'; error = "package inventory failed: $($_.Exception.Message)"; packages = @(); notEligible = @() } }
+        return [ordered]@{ inventory = $i; candidates = (Get-AvbPackageCandidates -Inventory $i -Target $tgt) } }
+    $take = { param([string]$Phase)
+        $p = & $probe
+        $res.packages[$Phase] = $p
+        return $p.candidates }
+    # PR #567 review CR-05: a package gate whose inventory was left running (pnputil did not finish) is an operator case
+    # like any native call left running here; otherwise it is FAILED as before.
+    $gate = { param($c) if ($c.inventoryLeftRunning) { 'NEEDS_OPERATOR' } else { 'FAILED' } }
+    $leftNote = { param($c) if ($c.inventoryLeftRunning) { '; the package inventory (pnputil /enum-drivers) did not finish and was left running: operator case' } else { '' } }
+    $describe = { param($c) "target=[{0}] competitors=[{1}]{2}" -f (@($c.target) -join ', '), (@($c.competitors) -join ', '), $(if (@($c.blocking).Count) { " blocking: $(@($c.blocking) -join ' | ')" }) }
 
     # 2. Pre-state; refuse what only a reboot or the operator can resolve.
     $res.preState = Get-AvbDeployState $Sys
@@ -617,6 +854,11 @@ function Invoke-AvbCiDriverDeployment {
     if ($res.preState.service -eq 'STOP_PENDING') { & $step 'pre-state' $false 'STOP_PENDING'; return (& $finish 'NEEDS_OPERATOR' 'IntelAvbFilter is STOP_PENDING before deployment: reboot required (never automatic)') }
     if (@($res.preState.pendingRenames).Count -gt 0) { & $step 'pre-state' $false 'pending rename'; return (& $finish 'NEEDS_OPERATOR' "reboot-time file replacement pending for IntelAvbFilter: $(@($res.preState.pendingRenames) -join ' | ')") }
     & $step 'pre-state' $true "service $($res.preState.service)"
+
+    # 2b. #442: every eligible package identified and owned before the first change (A0).
+    $c0 = & $take 'beforeChange'
+    & $step 'package-inventory' $c0.ok (& $describe $c0)
+    if (-not $c0.ok) { return (& $finish (& $gate $c0) "package inventory before deployment: eligible IntelAvbFilter packages not all identified as own packages; none is removed ($(@($c0.blocking) -join ' | ')); installed driver untouched$(& $leftNote $c0)") }
 
     # 3. Remove the current filter component (absent driver = nothing to remove, not a failure).
     if (& $Sys.TestPath $installedMan) {
@@ -649,6 +891,45 @@ function Invoke-AvbCiDriverDeployment {
             & $step 'netcfg-uninstall' $true 'driver absent before deployment (nothing to remove)'
         }
 
+        # 3c. #442 A1 (filter removed): the authorized package - the source of the fresh installation - is still the
+        # verified one; then every verified competing own package is removed, whatever its configuration, date or
+        # version, and the single-candidate invariant is verified immediately before installation.
+        $again = Get-AvbDriverPackageIdentity -Dir $PackageDir
+        $intact = Test-AvbPackageIdentitySame $again $tgt
+        & $step 'recovery-source' $intact "authorized package $PackageDir inf=$($again.infSha256) cat=$($again.catSha256) sys=$($again.sysSha256)"
+        if (-not $intact) { return (& $finish 'FAILED' "authorized package in $PackageDir changed or became unreadable since verification ($(@($again.problems) -join '; ')): no package removed, nothing installed") }
+        $c1 = & $take 'beforeRemoval'
+        & $step 'package-inventory' $c1.ok (& $describe $c1)
+        if (-not $c1.ok) { return (& $finish (& $gate $c1) "package inventory before removal: $(@($c1.blocking) -join ' | '); no package removed, nothing installed$(& $leftNote $c1)") }
+        foreach ($n in @($c1.competitors)) {
+            $e = @($res.packages.beforeRemoval.inventory.packages | Where-Object { $_.publishedName -eq $n }) | Select-Object -First 1
+            # PR #567 review CR-04: revalidated against a fresh inventory immediately before its deletion - still published,
+            # still a competitor and still the content identity inventoried before the removals (Windows re-uses published
+            # names, so the name alone does not identify the package).
+            $rv = & $probe
+            $now = @($rv.inventory.packages | Where-Object { $_.publishedName -eq $n }) | Select-Object -First 1
+            $why = if (-not $rv.candidates.ok) { "inventory not classifiable: $(@($rv.candidates.blocking) -join ' | ')" }
+                   elseif ($null -eq $now) { 'no longer published' }
+                   elseif (-not (Test-AvbPackageIdentitySame $now.identity $e.identity)) { "content identity changed since the inventory before removal (now sys=$($now.identity.sysSha256))" }
+                   elseif (@($rv.candidates.competitors) -notcontains $n) { 'no longer a competitor' }
+                   else { '' }
+            $rec = [ordered]@{ publishedName = $n; storeDir = $e.storeDir; identity = $e.identity; revalidated = (-not $why)
+                             revalidation = [ordered]@{ status = $rv.inventory.status; error = $rv.inventory.error; candidates = $rv.candidates; identity = $(if ($now) { $now.identity } else { $null }) }; completed = $null; exitCode = $null; output = $null }
+            $res.packages.removals += ,$rec
+            & $step 'package-revalidate' (-not $why) "$n $(if ($why) { $why } else { 'unchanged competitor' })"
+            if ($why) { return (& $finish (& $gate $rv.candidates) "competing package $n not removed: $why; nothing installed$(& $leftNote $rv.candidates)") }
+            $d = Remove-AvbCompetingDriverPackage -Sys $Sys -PublishedName $n -TimeoutSeconds $StepTimeoutSeconds
+            $rec.completed = $d.Completed; $rec.exitCode = $d.ExitCode; $rec.output = $d.Output
+            & $step 'package-remove' ($d.Completed -and $d.ExitCode -eq 0) "$n ($($e.storeDir)) completed=$($d.Completed) rc=$($d.ExitCode) $($d.Output)"
+            # (The command text stays inside Remove-AvbCompetingDriverPackage: TEST-CIDEPLOY-016d treats every string that
+            # contains it as a call site.)
+            if (-not $d.Completed) { return (& $finish 'NEEDS_OPERATOR' "removal of competing package $n (Remove-AvbCompetingDriverPackage) did not finish in ${StepTimeoutSeconds}s (left running); nothing installed") }
+            if ($d.ExitCode -ne 0) { return (& $finish 'FAILED' "competing package $n ($($e.storeDir)) not removed: pnputil rc $($d.ExitCode): $($d.Output); nothing installed") }
+        }
+        $c2 = & $take 'beforeInstall'
+        & $step 'single-candidate' $c2.invariant (& $describe $c2)
+        if (-not $c2.invariant) { return (& $finish (& $gate $c2) "the authorized package would not be the only eligible package: $(& $describe $c2); nothing installed$(& $leftNote $c2)") }
+
         # 4. Driver image: bounded retry; a locked image is a reboot case, never a scheduled replacement.
         $copied = $false
         for ($i = 1; $i -le $CopyAttempts; $i++) {
@@ -668,7 +949,19 @@ function Invoke-AvbCiDriverDeployment {
         if (-not $im.Completed) { return (& $finish 'NEEDS_OPERATOR' "wevtutil im did not finish in ${StepTimeoutSeconds}s (left running)") }
         if ($im.ExitCode -ne 0) { return (& $finish 'FAILED' "ETW manifest registration failed (wevtutil im rc $($im.ExitCode)): $($im.Output)") }
 
-        # 6. Install the filter component.
+        # 6. Install the filter component - from the authorized package, verified again immediately before netcfg -l
+        # publishes it (PR #567 review CR-04: the removals, the copy and the ETW steps lie between the recovery-source
+        # check and this point).
+        $atl = Get-AvbDriverPackageIdentity -Dir $PackageDir
+        $atlMan = & $Sys.FileHash $pkgMan
+        $atlOk = (Test-AvbPackageIdentitySame $atl $tgt) -and $atlMan -eq $verified.manSha256
+        & $step 'authorized-package' $atlOk "$PackageDir inf=$($atl.infSha256) cat=$($atl.catSha256) sys=$($atl.sysSha256) man=$atlMan"
+        if (-not $atlOk) { return (& $finish 'FAILED' "authorized package in $PackageDir changed or became unreadable before netcfg -l ($(if (@($atl.problems).Count) { @($atl.problems) -join '; ' } else { 'content differs from the verified identity' })): not installed") }
+        # The single-candidate invariant again, as the last operation before netcfg -l (PR #567 review CR-04): the copy and
+        # the ETW steps since the pre-copy check do not prevent another publication of an eligible package.
+        $c4 = & $take 'atInstall'
+        & $step 'single-candidate-at-install' $c4.invariant (& $describe $c4)
+        if (-not $c4.invariant) { return (& $finish (& $gate $c4) "immediately before netcfg -l the authorized package would not be the only eligible package: $(& $describe $c4); not installed (driver image and ETW manifest already copied)$(& $leftNote $c4)") }
         $l = & $Sys.Invoke 'netcfg.exe' @('-l', 'IntelAvbFilter.inf', '-c', 's', '-i', 'MS_IntelAvbFilter') $StepTimeoutSeconds $PackageDir
         & $step 'netcfg-install' ($l.Completed -and $l.ExitCode -eq 0) "completed=$($l.Completed) rc=$($l.ExitCode) $($l.Output)"
         if (-not $l.Completed) { return (& $finish 'NEEDS_OPERATOR' "netcfg -l did not finish in ${StepTimeoutSeconds}s (left running; #328 hang signature)") }
@@ -702,6 +995,7 @@ function Invoke-AvbCiDriverDeployment {
             try { $res.postState = Get-AvbDeployState $Sys } catch { $res.postState = [ordered]@{ service = "UNKNOWN:UNRESOLVED (post-state query failed: $($_.Exception.Message))" } }
         }
         if ($restoreProblem) { $res.outcome = 'NEEDS_OPERATOR'; $res.exitCode = 3; $res.reason = "$($res.reason); $restoreProblem" }
+        & $save
         return $res
     }
 
@@ -722,10 +1016,17 @@ function Invoke-AvbCiDriverDeployment {
         elseif ($res.postState.serviceImageSha256 -ne $want) { & $step 'service-image' $false "$($res.postState.serviceImagePath) $($res.postState.serviceImageSha256)"; $verdict = @('FAILED', "service ImagePath file $($res.postState.serviceImagePath) SHA256 $($res.postState.serviceImageSha256) is not the staged $want (netcfg -l selected another package from the driver store; the System32 copy is not what the service loads)") }
         else {
             & $step 'service-image' $true "$($res.postState.serviceImagePath) = staged"
+            # #442: the installed package is the authorized one and still the only eligible one.
+            $c3 = & $take 'afterInstall'
+            $single = ($c3.invariant -and @($c3.target).Count -eq 1)
+            & $step 'installed-package' $single (& $describe $c3)
+        }
+        if ($null -eq $verdict -and -not $single) { $verdict = @((& $gate $c3), "after installation the authorized package is not the only eligible package (package inventory: $(& $describe $c3))$(& $leftNote $c3)") }
+        elseif ($null -eq $verdict) {
             $gp = & $Sys.Invoke 'wevtutil.exe' @('gp', 'IntelAvbFilter') $StepTimeoutSeconds ''
             & $step 'etw-provider' ($gp.Completed -and $gp.ExitCode -eq 0) "rc=$($gp.ExitCode)"
             if (-not ($gp.Completed -and $gp.ExitCode -eq 0)) { $verdict = @('FAILED', "ETW provider IntelAvbFilter not registered after installation (wevtutil gp rc $($gp.ExitCode))") }
-            else { $verdict = @('DEPLOYED', "service RUNNING, bound to $($bound.Count) adapter(s), installed .sys = service image = staged $want, ETW provider registered$(if (@($ctx.sent).Count -gt 0) { ", adapters re-enabled: $(@($ctx.sent) -join ', ')" })") }
+            else { $verdict = @('DEPLOYED', "service RUNNING, bound to $($bound.Count) adapter(s), installed .sys = service image = staged $want, only eligible package $(@($c3.target) -join ''), ETW provider registered$(if (@($ctx.sent).Count -gt 0) { ", adapters re-enabled: $(@($ctx.sent) -join ', ')" })") }
         }
     }
     if ($restoreProblem) { return (& $finish 'NEEDS_OPERATOR' "$($verdict[1]); $restoreProblem") }

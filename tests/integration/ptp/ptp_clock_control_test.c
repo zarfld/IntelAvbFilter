@@ -31,6 +31,7 @@
 #include "../../include/avb_ioctl.h"
 #include "../../include/intel_pci_ids.h"   /* INTEL_DEV_* (SSOT) to identify the bound adapter */
 #include "../../common/avb_test_common.h"  /* I210 TIMINCA oracle (datasheet 8.15.11), reject/restore helpers (#343) */
+#include "ptp_clock_control_test_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* DID of the adapter bound in main() for Tests 2/3 (0 until bound). The I210 has a datasheet-defined
  * TIMINCA (INC_TIME = 8 ns +/- Incvalue*2^-32 ns, NOMINAL raw value 0, ISGN bit 31); the old
@@ -546,7 +547,7 @@ static int TestFrequencyTuning(HANDLE h) {
     }
 
     // Take multiple measurements
-    #define NUM_SAMPLES 5
+    #define NUM_SAMPLES AVB_PARAM_CLKCTL_RATE_SAMPLES
     double rates[NUM_SAMPLES];
 
     for (int i = 0; i < NUM_SAMPLES; i++) {
@@ -631,8 +632,8 @@ static int TestClockDrift(HANDLE h) {
     printf("  Initial sync: PTP = Windows = %llu ns\n", winTime1);
 
     // Wait and measure drift
-    printf("\nMeasuring drift over 1 second...\n");
-    Sleep(1000);
+    printf("\nMeasuring drift over %d ms...\n", AVB_PARAM_CLKCTL_DRIFT_WINDOW_MS);
+    Sleep(AVB_PARAM_CLKCTL_DRIFT_WINDOW_MS);
 
     ULONGLONG winTime2 = GetWindowsTimeNs();
     ULONGLONG ptpTime2 = GetPhcNs(h);

@@ -46,6 +46,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_power_management_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ─────────────────────────────────────── */
 #define DEVICE_NAME    "\\\\.\\IntelAvbFilter"
@@ -53,7 +54,7 @@
 /* 30 ms tolerance: SYSTIM increment (TIMINCA) may be uncalibrated, giving
  * 1-3% total error over 200 ms sleep. 30 ms = 15% guard for real hardware. */
 #define CLOCK_TOLERANCE_NS  30000000LL
-#define RAPID_CYCLES   5u       /* TC-003: number of rapid open/close rounds */
+#define RAPID_CYCLES   ((unsigned)AVB_PARAM_PM_RAPID_CYCLES)       /* TC-003: number of rapid open/close rounds */
 
 /* ────────────────────────── test infra ──────────────────────────────────── */
 #define TEST_PASS 0

@@ -44,6 +44,7 @@
 #include <time.h>
 #include <intrin.h>
 #include "avb_ioctl.h"   /* SSOT: IOCTL_AVB_GET_STATISTICS, IOCTL_AVB_GET_CLOCK_CONFIG */
+#include "test_statistics_counters_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Define test result codes
 #define TEST_PASS 0
@@ -313,8 +314,8 @@ static void TestIoctlCounterIncrement(void) {
         return;
     }
     
-    // Issue 10 HW-state IOCTLs (SSOT: output-only, no magic numbers)
-    for (int i = 0; i < 10; i++) {
+    // Issue the HW-state IOCTLs (SSOT: output-only, no magic numbers)
+    for (int i = 0; i < AVB_PARAM_STATS_IOCTL_BURST; i++) {
         AVB_HW_STATE_QUERY hwState = {0};
         DeviceIoControl(hDevice, IOCTL_AVB_GET_HW_STATE, NULL, 0,
                        &hwState, sizeof(hwState), &bytesReturned, NULL);
@@ -337,9 +338,9 @@ static void TestIoctlCounterIncrement(void) {
     // Verify IoctlCount increased (at least 10 PHC queries + 2 GET_STATISTICS calls)
     UINT64 ioctlDelta = statsAfter.IoctlCount - statsBaseline.IoctlCount;
     
-    if (ioctlDelta < 10) {
+    if (ioctlDelta < AVB_PARAM_STATS_IOCTL_BURST) {
         char reason[128];
-        sprintf(reason, "IoctlCount delta too low (%llu, expected >= 10)", ioctlDelta);
+        sprintf(reason, "IoctlCount delta too low (%llu, expected >= %d)", ioctlDelta, AVB_PARAM_STATS_IOCTL_BURST);
         RecordResult(test_name, TEST_FAIL, reason, duration);
         return;
     }
@@ -444,8 +445,8 @@ static void TestQueryPerformance(void) {
         return;
     }
     
-    const int iterations = 100;
-    UINT64 latencies[100];
+    const int iterations = AVB_PARAM_STATS_QUERY_SAMPLES;
+    UINT64 latencies[AVB_PARAM_STATS_QUERY_SAMPLES];
     UINT64 totalLatency = 0;
     
     // Execute 100 queries and measure latency
@@ -524,7 +525,7 @@ static void TestConcurrentQueries(void) {
     }
     
     int successCount = 0;
-    const int iterations = 50;
+    const int iterations = AVB_PARAM_STATS_RAPID_QUERIES;
     
     for (int i = 0; i < iterations; i++) {
         AVB_DRIVER_STATISTICS stats = {0};

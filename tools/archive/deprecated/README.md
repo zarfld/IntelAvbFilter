@@ -19,6 +19,7 @@ All active tooling lives under:
 | `development/` | Retired development helper scripts |
 | `setup/` | Retired install/uninstall scripts |
 | `test/` | Retired test runner scripts |
+| `registry-migration-486/` | Pre-migration copies of scripts whose registration list moved to `tests/Registry.json` (#486) |
 
 Scripts at the root of this folder are one-off ad-hoc scripts that did not fit a category.
 
@@ -36,3 +37,9 @@ being retired. If a script belongs here, open a PR with the rationale.
 | `development/restart-service-elevated.ps1` | `tools/development/` | No caller anywhere; stale one-off ("Build 76 now active", interactive `Read-Host`) |
 
 `tools/test/Lib-AvbLifecycle.ps1` was not retired: it is a dot-sourced library and moved to `tools/lib/`.
+
+## Pre-migration copies (#486, ADR #552)
+
+`registry-migration-486/` holds byte copies of scripts whose internal registration list was replaced by
+`tests/Registry.json`, taken before the first change and verified by SHA-256 (hashes and revisions in its README).
+They are historical evidence only and are never executed.

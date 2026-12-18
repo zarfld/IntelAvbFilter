@@ -24,6 +24,7 @@ VOID AvbIntegrationTests_KmBuildPlaceHolder(void) { /* not built in KM */ }
 #include <algorithm>
 #include <numeric>
 #include "include/avb_ioctl.h"
+#include "AvbIntegrationTests_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 static HANDLE OpenAvb()
 {
@@ -96,8 +97,8 @@ static int TestGptpSetGet()
 
 static int TestTimestampMonotonicity()
 {
-    printf("[Time] Monotonicity under load (GET 10k)... ");
-    const size_t N = 10000;
+    printf("[Time] Monotonicity under load (GET %d)... ", AVB_PARAM_INTSUITE_MONO_SAMPLES);
+    const size_t N = AVB_PARAM_INTSUITE_MONO_SAMPLES;
     std::vector<uint64_t> samples; samples.reserve(N);
     AVB_TIMESTAMP_REQUEST req = {};
     DWORD bytes = 0;
@@ -146,15 +147,15 @@ static int TestCableUnplugScenario()
     // Disable
     wchar_t cmd[512]; wsprintfW(cmd, L"netsh interface set interface \"%ls\" admin=disabled", name);
     if (_wsystem(cmd) != 0) { printf("SKIP (netsh failed)\n"); return 0; }
-    sleep_ms(2000);
+    sleep_ms(AVB_PARAM_INTSUITE_DISABLE_WAIT_MS);
     // Expect IOCTL may fail while down; call and ignore result
     AVB_TIMESTAMP_REQUEST req = {}; DWORD bytes = 0; IoctlInOut(IOCTL_AVB_GET_TIMESTAMP, &req, sizeof(req), &req, sizeof(req), bytes);
     // Enable
     wsprintfW(cmd, L"netsh interface set interface \"%ls\" admin=enabled", name);
     _wsystem(cmd);
-    sleep_ms(3000);
+    sleep_ms(AVB_PARAM_INTSUITE_ENABLE_WAIT_MS);
     // Expect IOCTL to recover and succeed eventually
-    bool ok = false; for (int i = 0; i < 10; ++i) { if (IoctlInOut(IOCTL_AVB_GET_TIMESTAMP, &req, sizeof(req), &req, sizeof(req), bytes)) { ok = true; break; } sleep_ms(500); }
+    bool ok = false; for (int i = 0; i < AVB_PARAM_INTSUITE_RECOVERY_RETRIES; ++i) { if (IoctlInOut(IOCTL_AVB_GET_TIMESTAMP, &req, sizeof(req), &req, sizeof(req), bytes)) { ok = true; break; } sleep_ms(500); }
     printf(ok ? "OK\n" : "FAIL (no recovery)\n");
     return ok ? 0 : 1;
 }

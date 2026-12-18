@@ -1,0 +1,191 @@
+{
+    "description":  "Preservation reference for #486 Increment 3 (AC-01): the selection lists of tools/test/Run-Tests.ps1 before they were replaced by tests/Registry.json through the shared reader - the -Quick program list (as spelled, in order) with each name resolved by that revision\u0027s own Resolve-AvbRunnerEntry against that revision\u0027s tests/Registry.json, the static verification map (id -\u003e script, whether -Configuration was passed), the static ids of -Quick and of the full run, the -HardwareOnly run (suite and entries) and the suite order of the full run.  Generated once from the git blobs; never regenerate from the current tree.  Test data only: no runner reads this file.",
+    "source":  {
+                   "path":  "tools/test/Run-Tests.ps1",
+                   "revision":  "9bf1b03463b97d0d8bec62d5c4b4795025a05b2e",
+                   "gitBlob":  "9ef53c2394e808c676a1d295118c0352d275cd0d",
+                   "sha256Blob":  "8484bf11a7102c9566056fa2e7875eda7ac29b1f2ba868efcd63e08403c2c9ce"
+               },
+    "registrySource":  {
+                           "path":  "tests/Registry.json",
+                           "revision":  "9bf1b03463b97d0d8bec62d5c4b4795025a05b2e",
+                           "gitBlob":  "1486b75663afe14a623f4e21107aec95f7c66922"
+                       },
+    "extraction":  "git cat-file blob \u003cgitBlob\u003e; ParseFile: the $quickPrograms and $suiteOrder assignments, the hashtable in Invoke-AvbStaticVerification, the string arguments of its two calls (first: -Quick, second: full run) and of the Invoke-AvbLocalRun -Label \u0027hardware-only\u0027 call; the quick names resolved by that revision\u0027s ConvertTo-AvbEntryKey, Get-AvbRunnerRegistry and Resolve-AvbRunnerEntry (taken from the same syntax tree) against the registry blob; source order kept.",
+    "quick":  {
+                  "staticIds":  [
+                                    "TEST-SSOT-001"
+                                ],
+                  "programs":  [
+                                   {
+                                       "name":  "test_multidev_adapter_enum.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_multidev_adapter_enum",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_device_register_access.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_device_register_access",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_ndis_send_path.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_ndis_send_path",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_ndis_receive_path.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_ndis_receive_path",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_tx_timestamp_retrieval.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_tx_timestamp_retrieval",
+                                                           "suite":  "HardwareUnit"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_hw_state_machine.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_hw_state_machine",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_lazy_initialization.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_lazy_initialization",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "test_registry_diagnostics.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "test_registry_diagnostics",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "ptp_clock_control_test.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "ptp_clock_control_test",
+                                                           "suite":  "HardwareUnit"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "ptp_clock_control_production_test.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "ptp_clock_control_production",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "avb_capability_validation_test.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "avb_capability_validation",
+                                                           "suite":  "HardwareIntegration"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "avb_diagnostic_test.exe",
+                                       "entries":  [
+                                                       {
+                                                           "entry":  "avb_diagnostic",
+                                                           "suite":  "HardwareUnit"
+                                                       }
+                                                   ],
+                                       "unresolvedEntry":  null
+                                   },
+                                   {
+                                       "name":  "Test-DebugLevelVerbosity.ps1",
+                                       "entries":  [
+
+                                                   ],
+                                       "unresolvedEntry":  "ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1"
+                                   }
+                               ]
+              },
+    "full":  {
+                 "staticIds":  [
+                                   "TEST-SSOT-001",
+                                   "TEST-SSOT-003",
+                                   "TEST-SSOT-004",
+                                   "TEST-REGS-001",
+                                   "TEST-REGS-003"
+                               ]
+             },
+    "staticVerification":  {
+                               "TEST-SSOT-001":  {
+                                                     "path":  "tests/verification/ssot/Test-SSOT-001-NoDuplicates.ps1",
+                                                     "passesConfiguration":  false
+                                                 },
+                               "TEST-SSOT-003":  {
+                                                     "path":  "tests/verification/ssot/Test-SSOT-003-IncludePattern.ps1",
+                                                     "passesConfiguration":  false
+                                                 },
+                               "TEST-SSOT-004":  {
+                                                     "path":  "tests/verification/ssot/Test-SSOT-004-Completeness.ps1",
+                                                     "passesConfiguration":  false
+                                                 },
+                               "TEST-REGS-001":  {
+                                                     "path":  "tests/verification/regs/Test-REGS-001-BuildVerification.ps1",
+                                                     "passesConfiguration":  true
+                                                 },
+                               "TEST-REGS-003":  {
+                                                     "path":  "tests/verification/regs/Test-REGS-003-RegisterConstantVerification.ps1",
+                                                     "passesConfiguration":  true
+                                                 }
+                           },
+    "hardwareOnly":  {
+                         "suite":  "HardwareIntegration",
+                         "entries":  [
+                                         "avb_test_i219"
+                                     ]
+                     },
+    "suiteOrder":  [
+                       "Unit",
+                       "HardwareUnit",
+                       "HardwareIntegration"
+                   ]
+}

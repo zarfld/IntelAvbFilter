@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include "../../../include/avb_ioctl.h"
+#include "test_lazy_initialization_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Test framework macros
 #define TEST_PASS(message) \
@@ -153,7 +154,7 @@ BOOLEAN Test_SubsequentCallFastPath()
     LARGE_INTEGER freq, start, end;
     QueryPerformanceFrequency(&freq);
     
-    const int iterations = 100;
+    const int iterations = AVB_PARAM_LAZY_FASTPATH_CALLS;
     double totalLatencyUs = 0.0;
     
     for (int i = 0; i < iterations; i++) {
@@ -332,9 +333,9 @@ BOOLEAN Test_ConcurrentFirstIoctlThreadSafety()
     // would require driver restart between tests. This verifies thread safety
     // of IOCTL handling in general.
     
-    const int threadCount = 4;
-    HANDLE threads[4];
-    THREAD_CONTEXT contexts[4] = {0};
+    const int threadCount = AVB_PARAM_LAZY_CONCURRENT_THREADS;
+    HANDLE threads[AVB_PARAM_LAZY_CONCURRENT_THREADS];
+    THREAD_CONTEXT contexts[AVB_PARAM_LAZY_CONCURRENT_THREADS] = {0};
     
     // Open device handles for each thread
     for (int i = 0; i < threadCount; i++) {
@@ -372,7 +373,7 @@ BOOLEAN Test_ConcurrentFirstIoctlThreadSafety()
     }
     
     // Wait for all threads to complete
-    WaitForMultipleObjects(threadCount, threads, TRUE, 5000);
+    WaitForMultipleObjects(threadCount, threads, TRUE, AVB_PARAM_LAZY_CONCURRENT_JOIN_MS);
     
     // Verify all threads succeeded
     int successCount = 0;
@@ -502,9 +503,9 @@ BOOLEAN Test_PerformanceComparison()
     QueryPerformanceCounter(&end);
     double firstCallUs = ((double)(end.QuadPart - start.QuadPart) * 1000000.0) / freq.QuadPart;
     
-    // Measure 10 subsequent calls
-    double subsequentUs[10];
-    for (int i = 0; i < 10; i++) {
+    // Measure the subsequent calls
+    double subsequentUs[AVB_PARAM_LAZY_SUBSEQUENT_CALLS];
+    for (int i = 0; i < AVB_PARAM_LAZY_SUBSEQUENT_CALLS; i++) {
         QueryPerformanceCounter(&start);
         DeviceIoControl(hDevice, IOCTL_AVB_GET_HW_STATE,
                         &query, sizeof(query), &query, sizeof(query),
@@ -515,10 +516,10 @@ BOOLEAN Test_PerformanceComparison()
     
     // Calculate average subsequent call latency
     double avgSubsequentUs = 0.0;
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < AVB_PARAM_LAZY_SUBSEQUENT_CALLS; i++) {
         avgSubsequentUs += subsequentUs[i];
     }
-    avgSubsequentUs /= 10.0;
+    avgSubsequentUs /= (double)AVB_PARAM_LAZY_SUBSEQUENT_CALLS;
     
     printf("    First call:       %.2f µs\n", firstCallUs);
     printf("    Subsequent avg:   %.2f µs\n", avgSubsequentUs);

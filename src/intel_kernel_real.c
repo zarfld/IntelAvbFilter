@@ -254,8 +254,16 @@ int intel_write_reg(device_t *dev, ULONG offset, ULONG value)
  * @param curtime Output current PTP time
  * @param system_time Optional system time
  * @return 0 on success, <0 on error
+ * #505 r8: in a Debug driver (AVB_DBG_PHC_HOLD) this body is intel_gettime_reported, which also reports the branch that gave the
+ * value; intel_gettime below calls it with NULL. A Release driver compiles the body unchanged as intel_gettime.
  */
+#if AVB_DBG_PHC_HOLD
+#define AVB_GETTIME_SOURCE(s) do { if (source != NULL) { *source = (s); } } while (0)
+int intel_gettime_reported(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct timespec *system_time, avb_u32 *source)
+#else
+#define AVB_GETTIME_SOURCE(s) ((void)0)
 int intel_gettime(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct timespec *system_time)
+#endif
 {
     PAVB_DEVICE_CONTEXT context;
     intel_device_type_t device_type;
@@ -284,6 +292,7 @@ int intel_gettime(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct ti
                     system_time->tv_nsec = (LONG)((currentTime.QuadPart % 10000000LL) * 100);
                 }
                 DEBUGP(DL_TRACE, "<==intel_gettime: device-specific timestamp=0x%llx\n", *curtime);
+                AVB_GETTIME_SOURCE(AVB_DEBUG_PHC_OP_SRC_DEVICE);
                 return 0;
             }
         }
@@ -299,6 +308,7 @@ int intel_gettime(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct ti
                 system_time->tv_nsec = (LONG)((currentTime.QuadPart % 10000000LL) * 100);
             }
             DEBUGP(DL_TRACE, "<==intel_gettime: platform timestamp=0x%llx\n", *curtime);
+            AVB_GETTIME_SOURCE(AVB_DEBUG_PHC_OP_SRC_PLATFORM);
             return 0;
         }
     }
@@ -313,8 +323,17 @@ int intel_gettime(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct ti
     }
     
     DEBUGP(DL_TRACE, "<==intel_gettime: fallback timestamp=0x%llx\n", *curtime);
+    AVB_GETTIME_SOURCE(AVB_DEBUG_PHC_OP_SRC_SYSTEM_TIME);
     return 0;
 }
+#undef AVB_GETTIME_SOURCE
+
+#if AVB_DBG_PHC_HOLD
+int intel_gettime(device_t *dev, clockid_t clk_id, ULONGLONG *curtime, struct timespec *system_time)
+{
+    return intel_gettime_reported(dev, clk_id, curtime, system_time, NULL);
+}
+#endif
 
 /**
  * @brief Set system time using device-specific implementation  
@@ -362,27 +381,22 @@ int intel_setup_time_aware_shaper(device_t *dev, struct tsn_tas_config *config)
     intel_device_type_t device_type;
     const intel_device_ops_t *ops;
     int result;
-    
-    DEBUGP(DL_TRACE, "==>intel_setup_time_aware_shaper (clean HAL dispatch)\n");
-    
+
+    /* Called with the adapter's TAS register lock held (IOCTL_AVB_SETUP_TAS, #350): no logging here. The caller logs the
+     * result after the release (-ENOTSUP: the device has no setup_tas) */
     if (config == NULL) {
         return -1;
     }
-    
+
     result = get_device_context(dev, &context, &device_type);
     if (result != 0) {
-        DEBUGP(DL_ERROR, "intel_setup_time_aware_shaper: Invalid device context\n");
-        return result;
+        return result;   /* invalid device context */
     }
-    
+
     ops = intel_get_device_ops(device_type);
     if (ops && ops->setup_tas) {
-        result = ops->setup_tas(dev, config);
-        DEBUGP(DL_TRACE, "<==intel_setup_time_aware_shaper: device-specific result=%d\n", result);
-        return result;
+        return ops->setup_tas(dev, config, NULL);   /* the external API reports no write attempt; IOCTL_AVB_SETUP_TAS uses the op */
     }
-    
-    DEBUGP(DL_ERROR, "TAS not supported on device type %d\n", device_type);
     return -ENOTSUP;
 }
 

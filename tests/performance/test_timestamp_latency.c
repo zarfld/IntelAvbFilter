@@ -38,6 +38,7 @@
 #include <math.h>
 #include <process.h>
 #include "../../include/avb_ioctl.h"  // SSOT for IOCTL definitions
+#include "test_timestamp_latency_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 // Aliases for readability (use SSOT definitions)
 #define IOCTL_GET_TX_TIMESTAMP IOCTL_AVB_GET_TX_TIMESTAMP
@@ -59,10 +60,10 @@ typedef struct _RX_TIMESTAMP_QUERY {
 } RX_TIMESTAMP_QUERY;
 
 // Test Configuration
-#define ITERATIONS 10000
-#define WARMUP_ITERATIONS 100
-#define CONCURRENT_THREADS 8
-#define HISTOGRAM_SAMPLES 100000
+#define ITERATIONS AVB_PARAM_TSLAT_ITERATIONS
+#define WARMUP_ITERATIONS AVB_PARAM_TSLAT_WARMUP_ITERATIONS
+#define CONCURRENT_THREADS AVB_PARAM_TSLAT_CONCURRENT_THREADS
+#define HISTOGRAM_SAMPLES AVB_PARAM_TSLAT_HISTOGRAM_SAMPLES
 #define VARIANCE_THRESHOLD 0.70  // 70% max variance between consecutive warm batches.
                                    // Calibrated from 5 test runs (6 adapters each):
                                    //   OS noise worst case = 61.3% (adapter:3, batch spike).
@@ -770,7 +771,7 @@ void TestWarmupEffect(void)
      * both batches consecutively (no internal sleep), so driver paths are still
      * warm when we arrive here.  1-second idle induces L3/TLB eviction so the
      * first 10 IOCTLs hit the driver code path cold. */
-    Sleep(1000);
+    Sleep(AVB_PARAM_TSLAT_COLD_PAUSE_MS);
 
     HANDLE hDevice = OpenAvbDevice();
     if (hDevice == INVALID_HANDLE_VALUE) {
@@ -781,9 +782,9 @@ void TestWarmupEffect(void)
     double cpuFreqGHz = GetCpuFrequencyGHz();
 
     // Measure first 10 queries (cold cache)
-    UINT64 coldLatencies[10];
-    printf("Measuring cold cache latencies (first 10 queries)...\n");
-    for (int i = 0; i < 10; i++) {
+    UINT64 coldLatencies[AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES];
+    printf("Measuring cold cache latencies (first %d queries)...\n", AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES);
+    for (int i = 0; i < AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES; i++) {
         UINT64 start = __rdtsc();
         TX_TIMESTAMP_QUERY query = {0};
         DWORD bytesReturned = 0;
@@ -802,9 +803,9 @@ void TestWarmupEffect(void)
     }
 
     // Measure warm cache latencies
-    UINT64 warmLatencies[10];
+    UINT64 warmLatencies[AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES];
     printf("Measuring warm cache latencies (after %d warmup queries)...\n", WARMUP_ITERATIONS);
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES; i++) {
         UINT64 start = __rdtsc();
         TX_TIMESTAMP_QUERY query = {0};
         DWORD bytesReturned = 0;
@@ -816,12 +817,12 @@ void TestWarmupEffect(void)
 
     // Calculate averages
     UINT64 coldSum = 0, warmSum = 0;
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES; i++) {
         coldSum += coldLatencies[i];
         warmSum += warmLatencies[i];
     }
-    double coldAvgNs = ((double)coldSum / 10.0) / cpuFreqGHz;
-    double warmAvgNs = ((double)warmSum / 10.0) / cpuFreqGHz;
+    double coldAvgNs = ((double)coldSum / (double)AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES) / cpuFreqGHz;
+    double warmAvgNs = ((double)warmSum / (double)AVB_PARAM_TSLAT_WARMUP_EFFECT_QUERIES) / cpuFreqGHz;
 
     printf("Cold cache average: %.0f ns\n", coldAvgNs);
     printf("Warm cache average: %.0f ns\n", warmAvgNs);

@@ -35,9 +35,10 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../include/avb_ioctl.h"
+#include "test_ioctl_xstamp_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ────────────────────────── constants ───────────────────────────────────── */
-#define XSTAMP_SAMPLES          1000u
+#define XSTAMP_SAMPLES          ((unsigned)AVB_PARAM_XSTAMP_SAMPLES)
 #define MAX_BRACKET_NS          5000000LL   /* 5 ms — very conservative for usermode */
 #define P99_PERCENTILE_INDEX    990u        /* index into sorted 1000-entry array */
 #define NSEC_PER_SEC            1000000000ULL

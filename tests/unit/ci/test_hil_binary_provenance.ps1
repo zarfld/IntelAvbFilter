@@ -31,6 +31,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot  = Split-Path (Split-Path (Split-Path $ScriptDir -Parent) -Parent) -Parent
 $RunCIPath = Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'
+$ExecLibPath = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'   # the executor of both runners (#486)
 $BuildPath = Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'
 
 $total = 0; $passed = 0; $failed = 0
@@ -47,44 +48,47 @@ New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 # ---------------------------------------------------------------------------------------------------------
 # Static (real repository)
 # ---------------------------------------------------------------------------------------------------------
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
-function Get-RunnerList([string]$name) {
-    $as = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq $name }, $true) | Select-Object -First 1
-    if ($null -eq $as) { return @() }
-    return @($as.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($ExecLibPath, [ref]$null, [ref]$null)   # the runners' code (#486)
+# Suite entries: tests/Registry.json through the shared reader and its suite selection (#486, ADR #552), per declared
+# suite (a derived suite such as All adds nothing); the documentation-only HardwareDependentTests set from the registry's
+# informationalMemberships, in its order (#486: the runner keeps no copy).
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$SuiteRegistryRead = Read-AvbTestRegistry
+$suiteRegProblems = @(foreach ($k in @($SuiteRegistryRead.Problems.Keys)) { foreach ($m in @($SuiteRegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($suiteRegProblems.Count) { Write-Host "[FAIL] TEST-HILPROV: test registry $($SuiteRegistryRead.Path) is invalid: $($suiteRegProblems -join '; ')" -ForegroundColor Red; exit 1 }
+$hdtRows = @(foreach ($p in @($SuiteRegistryRead.Registry.programs)) { foreach ($v in @($p.invocations)) { foreach ($m in @($v.informationalMemberships)) {
+    if ($null -ne $m -and [string]$m.setId -ceq 'HardwareDependentTests') { [pscustomobject]@{ Order = [long]$m.order; Entry = [string]$v.runnerKey } } } } })
+$suiteLists = [ordered]@{ HardwareDependentTests = @($hdtRows | Sort-Object Order | ForEach-Object { $_.Entry }) }
+foreach ($s in @($SuiteRegistryRead.Registry.suites)) {
+    if ($s.PSObject.Properties['derivedFrom'] -and $null -ne $s.derivedFrom) { continue }
+    $suiteLists[[string]$s.id] = @((Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite ([string]$s.id)).Scheduled)
 }
 $suiteEntries = @{}
-foreach ($n in 'UnitTests', 'HardwareDependentTests', 'IntegrationTests', 'HardwareMandatoryTests', 'HardwareMutationTests', 'HardwareUnitTests', 'HardwareIntegrationTests') {
-    foreach ($e in (Get-RunnerList $n)) {
+foreach ($n in $suiteLists.Keys) {
+    foreach ($e in $suiteLists[$n]) {
         if ($e.StartsWith('ps1:')) { continue }
         $bin = ($e -split '\s+', 2)[0] -replace '\.exe$', ''
         if (-not $suiteEntries.ContainsKey($bin)) { $suiteEntries[$bin] = @() }
         $suiteEntries[$bin] += $n
     }
 }
-$registry = @{}
-$regAst = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                         $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                         $x.Left.VariablePath.UserPath -eq 'HilTestSafety' }, $true) | Select-Object -First 1
-if ($null -ne $regAst) {
-    $ht = $regAst.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-    foreach ($kv in $ht.KeyValuePairs) { $registry[$kv.Item1.Value] = ($kv.Item2.Extent.Text.Trim() -replace "^'|'$", '') }
-}
+# Safety classes: executionPolicy.safetyClass through the shared reader - the table the runner applies (#486).
+$registry = Get-AvbTestPolicyTable -Registry $SuiteRegistryRead.Registry -Table SafetyClass
 
-$buildLines = Get-Content $BuildPath
+# Statically disabled build targets (output name -> build target), from the registry build definitions Build-Tests.ps1
+# builds (#486, ADR #552).
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILPROV: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
 $staticDisabled = @{}
-for ($i = 0; $i -lt $buildLines.Count; $i++) {
-    if ($buildLines[$i] -match '^\s*Name\s*=\s*"([^"]+)"') {
-        $nm = $Matches[1]; $out = $nm; $dis = $false
-        for ($j = $i + 1; $j -lt [Math]::Min($i + 16, $buildLines.Count); $j++) {
-            if ($buildLines[$j] -match '^\s*Name\s*=') { break }
-            if ($buildLines[$j] -match '^\s*Output\s*=\s*"([^"]+)"') { $out = [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
-            if ($buildLines[$j] -match '^\s*Disabled\s*=\s*\$true') { $dis = $true }
-            if ($buildLines[$j] -match '^\s*\},?\s*$') { break }
-        }
-        if ($dis) { $staticDisabled[$out] = $nm }
+foreach ($p in @($RegistryRead.Registry.programs)) {
+    if ([string]$p.kind -cne 'executable') { continue }
+    foreach ($t in @($p.build.targets)) {
+        $bp = $t.properties; $nm = [string]$bp.Name; $out = $nm
+        $o = $bp.PSObject.Properties['Output']; if ($o) { $out = [System.IO.Path]::GetFileNameWithoutExtension([string]$o.Value) }
+        $d = $bp.PSObject.Properties['Disabled']
+        if ($d -and $d.Value -eq $true) { $staticDisabled[$out] = $nm }
     }
 }
 $disabledListed = @($staticDisabled.Keys | Where-Object { $suiteEntries.ContainsKey($_) } | Sort-Object |
@@ -92,16 +96,16 @@ $disabledListed = @($staticDisabled.Keys | Where-Object { $suiteEntries.Contains
 tc_check 'TEST-HILPROV-010-no-suite-entry-resolves-to-a-disabled-build-entry' ($staticDisabled.Count -gt 0 -and $disabledListed.Count -eq 0) `
     ("statically Disabled yet dispatchable: {0}" -f ($disabledListed -join '; '))
 # 011 (lists authoritative, Q 2026-10-22): the listed test_tsn_ioctl_handlers is classified (HILGATE-001) but never again
-# as a runnable class - #328 F23: as ReadOnly its stale binary issued SETUP_TAS/FP/PTM - and it is hazard-held at
-# dispatch; the UM variant stays Mutating.
-$hhLine = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1')), "(?m)^\s*'test_tsn_ioctl_handlers'\s*=\s*\`$Hold328Tsn")
-tc_check 'TEST-HILPROV-011-tsn-placeholder-never-runnable-class-hazard-held-um-variant-stays-mutating' `
-    (($registry.ContainsKey('test_tsn_ioctl_handlers') -and $registry['test_tsn_ioctl_handlers'] -notin @('ReadOnly', 'Init', 'Mutating:Target')) -and $hhLine.Success -and
+# as ReadOnly/Init/Mutating:Target - #328 F23: as ReadOnly its stale binary issued SETUP_TAS/FP/PTM; the UM variant stays
+# Mutating.  No hazard hold (Q 2026-11-22): the runner keeps no hold table, so a listed entry is never held at dispatch.
+$hhLine = [regex]::Match([System.IO.File]::ReadAllText($RunCIPath) + [System.IO.File]::ReadAllText($ExecLibPath), '(?m)^\s*\$(script:)?(HilHazardHolds|Hold\d+\w*)\s*=')
+tc_check 'TEST-HILPROV-011-tsn-placeholder-never-readonly-class-no-hazard-hold-um-variant-stays-mutating' `
+    (($registry.ContainsKey('test_tsn_ioctl_handlers') -and $registry['test_tsn_ioctl_handlers'] -notin @('ReadOnly', 'Init', 'Mutating:Target')) -and -not $hhLine.Success -and
      ($registry['test_tsn_ioctl_handlers_um'] -eq 'Mutating')) `
-    ("registry: test_tsn_ioctl_handlers={0}; test_tsn_ioctl_handlers_um={1}" -f $(if ($registry.ContainsKey('test_tsn_ioctl_handlers')) { $registry['test_tsn_ioctl_handlers'] } else { '<absent>' }), $registry['test_tsn_ioctl_handlers_um'])
+    ("registry: test_tsn_ioctl_handlers={0}; test_tsn_ioctl_handlers_um={1}; hazard-hold table in the runner: {2}" -f $(if ($registry.ContainsKey('test_tsn_ioctl_handlers')) { $registry['test_tsn_ioctl_handlers'] } else { '<absent>' }), $registry['test_tsn_ioctl_handlers_um'], $(if ($hhLine.Success) { "present (line text '$($hhLine.Value.Trim())')" } else { 'absent' }))
 $self = 'ps1:tests/unit/ci/test_hil_binary_provenance.ps1'
-tc_check 'TEST-HILPROV-012-registered-in-hosted-unit-suite' (((Get-RunnerList 'UnitTests') -contains $self) -and (Test-Path -LiteralPath (Join-Path $RepoRoot 'tests\unit\ci\test_hil_binary_provenance.ps1'))) `
-    "$self not listed in `$UnitTests"
+tc_check 'TEST-HILPROV-012-registered-in-hosted-unit-suite' ((@((Get-AvbTestSuiteSelection -Registry $SuiteRegistryRead.Registry -Suite 'Unit').Scheduled) -contains $self) -and (Test-Path -LiteralPath (Join-Path $RepoRoot 'tests\unit\ci\test_hil_binary_provenance.ps1'))) `
+    "$self not scheduled in the Unit suite of tests/Registry.json"
 
 # Informational only (machine state, not a verdict): disabled-entry binaries present in local build output
 foreach ($cfg in 'Debug', 'Release') {
@@ -116,7 +120,9 @@ foreach ($cfg in 'Debug', 'Release') {
 }
 
 # ---------------------------------------------------------------------------------------------------------
-# Unit: real functions extracted by AST (never executes Build-Tests.ps1 or Run-Tests-CI.ps1)
+# Unit: real functions extracted by AST, the runner's provenance functions from their library tools/lib/ArtifactProvenance.ps1
+# (never executes Build-Tests.ps1 or Run-Tests-CI.ps1 of this checkout; the
+# isolated-checkout cases TEST-HILPROV-073..075 run a byte copy of Build-Tests.ps1 in a throw-away repository)
 # ---------------------------------------------------------------------------------------------------------
 function Get-FunctionText([string]$Path, [string[]]$Names) {
     $a = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
@@ -133,9 +139,24 @@ try {
     . ([scriptblock]::Create((Get-FunctionText $BuildPath @('Get-TestBuildArtifactName', 'New-TestBuildManifest', 'Write-TestBuildManifest'))))
     . (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1')   # the runner's exit-code library (used by Get-AvbSourceIdentity)
     . (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') # build-input digest (local pre-commit provenance)
-    . ([scriptblock]::Create((Get-FunctionText $RunCIPath @('Get-AvbManifestProp', 'Read-AvbBuildManifest', 'Get-AvbHilProvenanceDecision', 'Test-AvbHilNeedsProvenance', 'Get-AvbSourceIdentity'))))
+    . (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1')   # the runner's provenance library (#486; was extracted from Run-Tests-CI.ps1)
 } catch { $fnMissing = $_.Exception.Message }
 tc_check 'TEST-HILPROV-019-provenance-functions-present' ($fnMissing -eq '') $fnMissing
+# 078 (#486, ADR #552): one provenance implementation for every entry point - tools/lib/ArtifactProvenance.ps1 defines the
+# five functions; the executor of both runners (tools/lib/AvbTestExecution.ps1) dot-sources that library, and neither it
+# nor Run-Tests-CI.ps1 defines any of them (static: syntax trees).
+$provFns = @('Get-AvbManifestProp', 'Read-AvbBuildManifest', 'Get-AvbHilProvenanceDecision', 'Test-AvbHilNeedsProvenance', 'Get-AvbSourceIdentity')
+$provLib = Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1'
+$provLibDefs = if (Test-Path -LiteralPath $provLib) {
+    @(([System.Management.Automation.Language.Parser]::ParseFile($provLib, [ref]$null, [ref]$null)).FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
+} else { @() }
+$ciRunnerAst = [System.Management.Automation.Language.Parser]::ParseFile($RunCIPath, [ref]$null, [ref]$null)
+$provCiDefs = @(@($ast, $ciRunnerAst) | ForEach-Object { $_.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $provFns -contains $x.Name }, $true) } | ForEach-Object { $_.Name })
+$provCiDot = [regex]::IsMatch([System.IO.File]::ReadAllText($ExecLibPath), "(?m)^\.\s*\(Join-Path \`$PSScriptRoot 'ArtifactProvenance\.ps1'\)")
+$provLibMissing = @($provFns | Where-Object { $provLibDefs -notcontains $_ })
+tc_check 'TEST-HILPROV-078-provenance-functions-live-in-the-shared-library-and-nowhere-in-the-ci-runner' `
+    ($provLibMissing.Count -eq 0 -and $provCiDefs.Count -eq 0 -and $provCiDot) `
+    ("missing in tools/lib/ArtifactProvenance.ps1: [{0}]; defined in the executor or Run-Tests-CI.ps1: [{1}]; executor dot-sources the library: {2}" -f ($provLibMissing -join ','), ($provCiDefs -join ','), $provCiDot)
 
 if ($fnMissing -eq '') {
     $U = Join-Path $Tmp 'unit'; New-Item -ItemType Directory -Path $U -Force | Out-Null
@@ -315,6 +336,41 @@ if ($fnMissing -eq '') {
     $l6 = Get-AvbHilProvenanceDecision -ArtifactPath $exeStaleD -Manifest $rmL -Source $srcLocal
     tc_check 'TEST-HILPROV-047-local-mode-still-requires-same-head-and-a-current-enabled-build-entry' `
         (($l5.Action -eq 'Block') -and ($l5.Reason -match "built from revision 'rev-now'") -and ($l6.Action -eq 'Block')) ("rev: {0} {1} | stale/disabled: {2} {3}" -f $l5.Action, $l5.Reason, $l6.Action, $l6.Reason)
+
+    # 077 (#486, characterization before and after moving the provenance functions into a library): the exact decision
+    # and diagnostic of each manifest state - missing, unreadable, unsupported schema, other configuration, artifact not
+    # recorded, artifact SHA256 different from the manifest, and verified (Run, no reason).  Exact text (-ceq): the
+    # BLOCKED(PROVENANCE) line and the results document carry this reason verbatim.
+    $cU = Join-Path $U 'char077'; New-Item -ItemType Directory -Path $cU -Force | Out-Null
+    $cMissing = Join-Path $cU 'absent\test-build-manifest.json'
+    $cBadJson = Join-Path $cU 'unreadable.json'; Set-Content -LiteralPath $cBadJson -Value '{not json' -Encoding ASCII
+    $cSchema  = Join-Path $cU 'schema2.json';    Set-Content -LiteralPath $cSchema -Value '{"schemaVersion":2,"configuration":"Debug","entries":[]}' -Encoding ASCII
+    $cTamper  = Join-Path $cU 't_built.exe';     Set-Content -LiteralPath $cTamper -Value 'MZ synthetic built, changed after the build' -Encoding ASCII
+    $cUnknown = Join-Path $cU 'zz_unrecorded.exe'; Set-Content -LiteralPath $cUnknown -Value 'MZ never built' -Encoding ASCII
+    $cRows = [ordered]@{}
+    $rMiss = Read-AvbBuildManifest -Path $cMissing -Configuration 'Debug'
+    $cRows['missing']  = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest $rMiss -Source $srcOk)
+                            Want = "test build manifest not found: $cMissing (build with tools/build/Build-Tests.ps1 -Configuration Debug)" }
+    $rBad = Read-AvbBuildManifest -Path $cBadJson -Configuration 'Debug'
+    $cRows['unreadable'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest $rBad -Source $srcOk)
+                              # the parser message ends with the offending input, here including the file's line break
+                              WantRx = '(?s)^' + [regex]::Escape("test build manifest unreadable: $cBadJson (") + '.+\)$' }
+    $cRows['schema']   = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest (Read-AvbBuildManifest -Path $cSchema -Configuration 'Debug') -Source $srcOk)
+                            Want = "test build manifest has an unsupported schema: $cSchema" }
+    $cRows['config']   = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest (Read-AvbBuildManifest -Path $mp -Configuration 'Release') -Source $srcOk)
+                            Want = "test build manifest is for configuration 'Debug' but this run is 'Release': $mp" }
+    $cRows['unrecorded'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $cUnknown -Manifest $rm -Source $srcOk)
+                              Want = "artifact 'zz_unrecorded.exe' is not recorded in the test build manifest (not produced by the current build)" }
+    $cRows['mismatch'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $cTamper -Manifest $rm -Source $srcOk)
+                            Want = ("SHA256 mismatch for 't_built.exe': artifact {0}, manifest {1}" -f (Get-FileHash -LiteralPath $cTamper -Algorithm SHA256).Hash, $rm.ByArtifact['t_built.exe'].sha256) }
+    $cRows['verified'] = @{ D = (Get-AvbHilProvenanceDecision -ArtifactPath $exeBuilt -Manifest $rm -Source $srcOk); Want = ''; Action = 'Run' }
+    $cBad = @(foreach ($k in $cRows.Keys) {
+        $row = $cRows[$k]; $wantAction = if ($row.ContainsKey('Action')) { $row.Action } else { 'Block' }
+        $okReason = if ($row.ContainsKey('WantRx')) { [string]$row.D.Reason -cmatch $row.WantRx } else { [string]$row.D.Reason -ceq $row.Want }
+        if ($row.D.Action -cne $wantAction -or -not $okReason) { "${k}: $($row.D.Action) '$($row.D.Reason)'" }
+    })
+    tc_check 'TEST-HILPROV-077-decision-and-diagnostic-per-manifest-state-missing-unreadable-schema-config-unrecorded-mismatch-verified' `
+        ($cBad.Count -eq 0 -and -not $rMiss.Ok -and -not $rBad.Ok -and $rm.Ok) ($cBad -join ' | ')
     tc_check 'TEST-HILPROV-048-manifest-records-provenance-mode-digest-and-build-time' `
         (($mL.provenanceMode -eq 'local-worktree') -and ($mL.sourceDigest -eq $dg) -and ($mL.sourceDigestFiles -eq 7) -and ($mL.builtUtc -eq '2026-10-21T08:00:00.0000000Z') -and ((Get-Content -LiteralPath $BuildPath -Raw) -match '-BuiltUtc \(\(Get-Date\)\.ToUniversalTime\(\)') -and
          (@($mL.entries | Where-Object { $_.sourceDigest -ne $dg }).Count -eq 0) -and ($m.provenanceMode -eq 'clean-commit') -and ($mN.provenanceMode -eq 'unattributable')) `
@@ -370,6 +426,141 @@ if ($fnMissing -eq '') {
         ("ok={0}/{1}/{2}/{3} cp850==cp65001={4} edited:cp850==cp65001={5} content-edit-changes-digest:cp65001={6} cp850={7} {8}{9}" -f
          $gUtf.Ok, $gUtfEdit.Ok, $gOem.Ok, $gOemEdit.Ok, ($gOem.Digest -eq $gUtf.Digest), ($gOemEdit.Digest -eq $gUtfEdit.Digest),
          ($gUtfEdit.Digest -ne $gUtf.Digest), ($gOemEdit.Digest -ne $gOem.Digest), $gUtf.Error, $gOem.Error)
+
+    # #486: the build-input digest must cover every file that decides what Build-Tests.ps1 compiles.  The build
+    # definitions live in tests/Registry.json and reach the compiler only through the shared reader
+    # tools/lib/AvbTestRegistry.ps1, so a change of either one is a change of the build.
+    # Isolated checkout: a throw-away git repository holding byte copies of the real build entry point, its libraries and
+    # the real compiler wrapper (nested repositories stand in for the two submodules; nothing of this checkout is built or
+    # written).  The real Build-Tests.ps1 builds one tiny target and writes the manifest; the runner's real provenance
+    # path (Get-AvbSourceIdentity in local mode -> Read-AvbBuildManifest -> Get-AvbHilProvenanceDecision) then judges
+    # that artifact after exactly one build-effective input changed.  The executable returns VARIANT, so the rebuild shows
+    # that the change reached the compiled binary.  Build-Tests.ps1 takes the machine lock (tools/lib/HilLock.ps1) for
+    # its build unless an ancestor process (the runner) holds it.
+    $I = Join-Path $U 'iso_checkout'
+    foreach ($rel in 'tools\build\Build-Tests.ps1', 'tools\vs_compile.ps1', 'tools\lib\NativeExit.ps1', 'tools\lib\SourceDigest.ps1',
+                     'tools\lib\AvbTestRegistry.ps1', 'tools\lib\HilLock.ps1') {
+        New-Item -ItemType Directory -Path (Split-Path (Join-Path $I $rel) -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $rel) -Destination (Join-Path $I $rel)
+    }
+    New-Item -ItemType Directory -Path (Join-Path $I 'tests\iso') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $I 'tests\iso\iso_variant.c') -Encoding ASCII -Value @('#ifndef VARIANT', '#define VARIANT 0', '#endif', 'int main(void) { return VARIANT; }')
+    Set-Content -LiteralPath (Join-Path $I '.gitignore') -Encoding ASCII -Value @('build/', '*.obj', '*.pdb', '*.ilk', 'external/', 'intel-ethernet-regs/')
+    $isoRegistryTemplate = @'
+{
+  "schemaVersion": 1,
+  "suites": [ { "id": "Unit", "defaultTimeoutSeconds": 60 } ],
+  "programs": [
+    {
+      "id": "iso_variant", "kind": "executable",
+      "artifact": { "id": "iso_variant", "fileName": "iso_variant.exe", "buildTargetId": "iso_variant", "classification": null },
+      "build": { "targets": [ { "id": "iso_variant", "properties": { "Name": "iso_variant", "Type": "cl", "Source": "tests/iso/iso_variant.c", "Output": "iso_variant.exe", "Includes": "@INCLUDES@", "Description": "TEST-HILPROV-073 isolated build target" } } ] },
+      "invocations": [ { "id": "iso_variant", "runnerKey": "iso_variant", "arguments": [],
+                         "suiteMemberships": [ { "suiteId": "Unit", "disposition": "scheduled", "order": 1 } ],
+                         "executionPolicy": { "safetyClass": null, "fixedTimeoutSeconds": null, "perAdapterTimeout": null },
+                         "informationalMemberships": [], "traceability": { "issueRefs": [ 486 ] } } ]
+    }
+  ]
+}
+'@
+    function Write-IsoRegistry([string]$Includes) { Set-Content -LiteralPath (Join-Path $I 'tests\Registry.json') -Encoding ASCII -Value $isoRegistryTemplate.Replace('@INCLUDES@', $Includes) }
+    function Invoke-IsoGit([string]$Dir, [string[]]$GitArgs) {
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { & git -C $Dir -c user.email=t@t -c user.name=t -c core.autocrlf=false @GitArgs 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+    }
+    Write-IsoRegistry ''
+    foreach ($sm in 'external\intel_avb', 'intel-ethernet-regs') {
+        $smDir = Join-Path $I $sm; New-Item -ItemType Directory -Path $smDir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $smDir 'stand-in.txt') -Encoding ASCII -Value 'submodule stand-in'
+        Invoke-IsoGit $smDir @('init', '-q'); Invoke-IsoGit $smDir @('add', '-A'); Invoke-IsoGit $smDir @('commit', '-q', '-m', 'stand-in')
+    }
+    Invoke-IsoGit $I @('init', '-q'); Invoke-IsoGit $I @('add', '-A'); Invoke-IsoGit $I @('commit', '-q', '-m', 'isolated checkout')
+    $isoOut = Join-Path $I 'build\tools\avb_test\x64\Debug'
+    $isoExe = Join-Path $isoOut 'iso_variant.exe'; $isoMan = Join-Path $isoOut 'test-build-manifest.json'
+    function Invoke-IsoBuild {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            Reset-AvbExitCode
+            $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $I 'tools\build\Build-Tests.ps1') -Configuration Debug -TestName iso_variant 2>&1 | ForEach-Object { [string]$_ })
+            $code = Get-AvbExitCode
+        } finally { $ErrorActionPreference = $prevEap }
+        return @{ Exit = $code; Out = ($out -join "`n"); Seconds = $sw.Elapsed.TotalSeconds }
+    }
+    function Get-IsoExitCode([string]$Exe) { Reset-AvbExitCode; & $Exe | Out-Null; return (Get-AvbExitCode) }
+    function Get-IsoDecision([string]$Exe, [string]$Manifest) {
+        # The runner's identity of the isolated checkout, in local mode (outside GitHub Actions).
+        $saveRoot = $script:repoRoot; $saveSb = $script:IsSandbox; $saveGa = $env:GITHUB_ACTIONS
+        try {
+            $script:repoRoot = $I; $script:IsSandbox = $false; Remove-Item Env:GITHUB_ACTIONS -ErrorAction SilentlyContinue
+            $src = Get-AvbSourceIdentity
+        } finally { $script:repoRoot = $saveRoot; $script:IsSandbox = $saveSb; $env:GITHUB_ACTIONS = $saveGa }
+        return (Get-AvbHilProvenanceDecision -ArtifactPath $Exe -Manifest (Read-AvbBuildManifest -Path $Manifest -Configuration 'Debug') -Source $src)
+    }
+    function Show-D($d) { return ("{0} '{1}'" -f $d.Action, $d.Reason) }
+    $why73 = @(); $why74 = @(); $why75 = @()
+    $b1 = Invoke-IsoBuild
+    if ($b1.Exit -ne 0 -or -not (Test-Path -LiteralPath $isoExe) -or -not (Test-Path -LiteralPath $isoMan)) {
+        $why73 = $why74 = $why75 = @("baseline build in the isolated checkout: exit $($b1.Exit), artifact $(Test-Path -LiteralPath $isoExe), manifest $(Test-Path -LiteralPath $isoMan) | $((($b1.Out -split "`n") | Select-Object -Last 12) -join ' | ')")
+    } else {
+        $old = Join-Path $U 'iso_old_artifact'; New-Item -ItemType Directory -Path $old -Force | Out-Null
+        Copy-Item -LiteralPath $isoExe, $isoMan -Destination $old
+        $oldExe = Join-Path $old 'iso_variant.exe'; $oldMan = Join-Path $old 'test-build-manifest.json'
+        $v0 = Get-IsoExitCode $oldExe
+        $d0 = Get-IsoDecision $oldExe $oldMan
+        # Control: the registry build definition (tests/ digest root).
+        Write-IsoRegistry '/DVARIANT=2'; $dReg = Get-IsoDecision $oldExe $oldMan
+        Write-IsoRegistry '';            $dRegBack = Get-IsoDecision $oldExe $oldMan
+        if ($v0 -ne 0 -or $d0.Action -ne 'Run') { $why73 += "baseline: exit code $v0 (expected 0), decision $(Show-D $d0) (expected Run)" }
+        if ($dReg.Action -ne 'Block' -or $dReg.Reason -notmatch 'build inputs changed after') { $why73 += "registry Includes edited after the build: $(Show-D $dReg) (expected Block: build inputs changed)" }
+        if ($dRegBack.Action -ne 'Run') { $why73 += "registry edit reverted: $(Show-D $dRegBack) (expected Run)" }
+        # The one build-effective change under test: the reader hands the build a different definition.
+        $readerPath = Join-Path $I 'tools\lib\AvbTestRegistry.ps1'
+        $readerText = [System.IO.File]::ReadAllText($readerPath)
+        $anchor = '    $result.Registry = $model'
+        $inject = '; foreach ($p in @($model.programs)) { foreach ($t in @($p.build.targets)) { $t.properties.Includes = ([string]$t.properties.Includes + '' /DVARIANT=1'').Trim() } }   # TEST-HILPROV-074'
+        if ($readerText.IndexOf($anchor) -lt 0 -or $readerText.IndexOf($anchor) -ne $readerText.LastIndexOf($anchor)) {
+            $why74 += "reader anchor '$anchor' not found exactly once in tools/lib/AvbTestRegistry.ps1 (test needs repair)"
+        } else {
+            [System.IO.File]::WriteAllText($readerPath, $readerText.Replace($anchor, $anchor + $inject), (New-Object System.Text.UTF8Encoding($false)))
+            $dReader = Get-IsoDecision $oldExe $oldMan
+            if ($dReader.Action -ne 'Block' -or $dReader.Reason -notmatch 'build inputs changed after') { $why74 += "tools/lib/AvbTestRegistry.ps1 edited after the build: $(Show-D $dReader) (expected Block: build inputs changed)" }
+            $b2 = Invoke-IsoBuild
+            if ($b2.Exit -ne 0 -or -not (Test-Path -LiteralPath $isoExe)) {
+                $why75 += "rebuild after the reader change: exit $($b2.Exit) | $((($b2.Out -split "`n") | Select-Object -Last 12) -join ' | ')"
+            } else {
+                $v1 = Get-IsoExitCode $isoExe
+                $dNew = Get-IsoDecision $isoExe $isoMan
+                $dOld = Get-IsoDecision $oldExe $isoMan
+                if ($v1 -ne 1) { $why75 += "fresh artifact exit code $v1 (expected 1: the reader change reaches the compiled binary)" }
+                if ($dNew.Action -ne 'Run') { $why75 += "fresh artifact: $(Show-D $dNew) (expected Run)" }
+                if ($dOld.Action -ne 'Block' -or $dOld.Reason -notmatch 'SHA256 mismatch') { $why75 += "old artifact against the fresh manifest: $(Show-D $dOld) (expected Block: SHA256 mismatch)" }
+            }
+            Write-Host ("  [INFO] isolated checkout: baseline build {0:N1} s, rebuild {1:N1} s" -f $b1.Seconds, $(if ($b2) { $b2.Seconds } else { 0 })) -ForegroundColor DarkGray
+        }
+    }
+    tc_check 'TEST-HILPROV-073-registry-build-definition-change-after-build-blocks-the-old-artifact' ($why73.Count -eq 0) ($why73 -join '; ')
+    tc_check 'TEST-HILPROV-074-registry-reader-change-after-build-blocks-the-old-artifact' ($why74.Count -eq 0) ($why74 -join '; ')
+    tc_check 'TEST-HILPROV-075-rebuild-after-reader-change-runs-the-fresh-artifact-and-blocks-the-old-one' ($why75.Count -eq 0) ($why75 -join '; ')
+
+    # STATIC (reads tests/Registry.json and tools/lib/SourceDigest.ps1, builds nothing): every file a registry build
+    # definition compiles (Source, ExtraSources, Makefile) lies under a build-input root or a submodule, so editing it
+    # after a build invalidates the artifact (073..075 prove the mechanism for one root).
+    $outside76 = @()
+    $inputRoots = @(@($AvbBuildInputRoots) + @($AvbBuildInputSubmodules) | ForEach-Object { ([string]$_).Replace('\', '/').TrimEnd('/') })
+    foreach ($p in @($RegistryRead.Registry.programs)) {
+        if ([string]$p.kind -cne 'executable') { continue }
+        foreach ($t in @($p.build.targets)) {
+            foreach ($k in 'Source', 'ExtraSources', 'Makefile') {
+                if (-not $t.properties.PSObject.Properties[$k]) { continue }
+                foreach ($f in @(([string]$t.properties.$k) -split '\s+' | Where-Object { $_ })) {
+                    $rel = $f.Replace('\', '/')
+                    if (-not @($inputRoots | Where-Object { $rel -ceq $_ -or $rel.StartsWith($_ + '/') }).Count) { $outside76 += "$($t.id) $k $f" }
+                }
+            }
+        }
+    }
+    tc_check 'TEST-HILPROV-076-static-every-registry-build-source-is-a-build-input' ($outside76.Count -eq 0) ("outside the build-input roots ($($inputRoots -join ', ')): $($outside76 -join '; ')")
 }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -388,8 +579,15 @@ New-Item -ItemType Directory -Path (Join-Path $Tree 'tools\lib') -Force | Out-Nu
 Copy-Item (Join-Path $RepoRoot 'tools\lib\TestVerdict.ps1') (Join-Path $Tree 'tools\lib\TestVerdict.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\NativeExit.ps1') (Join-Path $Tree 'tools\lib\NativeExit.ps1')
 Copy-Item (Join-Path $RepoRoot 'tools\lib\SourceDigest.ps1') (Join-Path $Tree 'tools\lib\SourceDigest.ps1')
+Copy-Item (Join-Path $RepoRoot 'tools\lib\ArtifactProvenance.ps1') (Join-Path $Tree 'tools\lib\ArtifactProvenance.ps1')   # build provenance (Run-Tests-CI dot-sources it, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1') (Join-Path $Tree 'tools\lib\AvbTestExecution.ps1')   # the executor the runner loads (#486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\HilLock.ps1') (Join-Path $Tree 'tools\lib\HilLock.ps1')   # machine safety record (Run-Tests-CI dot-sources it)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\PhcRestoration.ps1') (Join-Path $Tree 'tools\lib\PhcRestoration.ps1')   # PHC evaluator (Run-Tests-CI dot-sources it)
+# Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
+# valid registry, #486)
+Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1')
+New-Item -ItemType Directory -Path (Join-Path $Tree 'tests') -Force | Out-Null
+Copy-Item (Join-Path $RepoRoot 'tests\Registry.json') (Join-Path $Tree 'tests\Registry.json')
 @'
 function Get-AvbLifecycleSnapshot { return $null }
 function Write-LifecycleDiff { param($Before, $After, $Label) return $false }
@@ -504,7 +702,7 @@ function Show-Prov($r, [string]$Name) {
     return ("ran={0}; line={1}" -f (Get-RanCount $r $Name), $(if ($l.Count) { $l[0].Trim() } else { '<none>' }))
 }
 
-if ([System.IO.File]::ReadAllText($TreeRunner) -notmatch '\$env:AVB_TEST_SANDBOX\b') {
+if (([System.IO.File]::ReadAllText($TreeRunner) + [System.IO.File]::ReadAllText((Join-Path $Tree 'tools\lib\AvbTestExecution.ps1'))) -notmatch '\$env:AVB_TEST_SANDBOX\b') {   # runner + its executor (#486)
     tc_fail 'TEST-HILPROV-000-runner-sandbox-available' 'runner has no sandbox mode - behavioral cases NOT executed (they would open the real device)'
     Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total) -ForegroundColor Cyan
@@ -648,7 +846,7 @@ Write-Manifest $diagManifest
 # a sandbox run stays 'sandbox' whatever it requested, and its document records that provenance was not enforced.
 $ecErr = ''; $ec = @{}
 try {
-    . ([scriptblock]::Create((Get-FunctionText $RunCIPath @('Get-AvbEvidenceClass'))))
+    . ([scriptblock]::Create((Get-FunctionText $ExecLibPath @('Get-AvbEvidenceClass'))))
     $srcClean = @{ Mode = 'local'; Dirty = $false }; $srcDirty = @{ Mode = 'local'; Dirty = $true }
     $ec.diagClean = Get-AvbEvidenceClass -UnderGitHubActions $false -IsSandbox $false -LocalDiagnostic $true -Source $srcClean
     $ec.diagDirty = Get-AvbEvidenceClass -UnderGitHubActions $false -IsSandbox $false -LocalDiagnostic $true -Source $srcDirty
@@ -714,11 +912,12 @@ try {
     . ([scriptblock]::Create((Get-FunctionText (Join-Path $RepoRoot 'tools\test\Run-Tests-Elevated.ps1') @('ConvertTo-AvbPsLiteral', 'New-AvbElevatedCommand'))))
     foreach ($rj in '', 'C:\r\x.json') {
         $cmdE = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'test_x' -TestArgs '' -TestExecutable '' -Full $false -LogFile '' `
-                    -Suite 'HardwareUnit' -ResultsJson $rj -LegacyScript 'C:\t\Run-Tests.ps1' -RunCiScript 'C:\t\Run-Tests-CI.ps1'
-        if ($cmdE -notmatch "& 'C:\\t\\Run-Tests-CI\.ps1' [^;]*-LocalDiagnostic") { $sBad += "Run-Tests-Elevated -Suite command lacks -LocalDiagnostic (ResultsJson '$rj'): $cmdE" }
+                    -Suite 'HardwareUnit' -ResultsJson $rj -RunTestsScript 'C:\t\Run-Tests.ps1'
+        # -Suite runs through Run-Tests.ps1 too (#486), whose every run requests LOCAL_DIAGNOSTIC (checked below)
+        if ($cmdE -notmatch "& 'C:\\t\\Run-Tests\.ps1' [^;]*-Suite HardwareUnit" -or $cmdE -match 'Run-Tests-CI') { $sBad += "Run-Tests-Elevated -Suite command does not run Run-Tests.ps1 (ResultsJson '$rj'): $cmdE" }
     }
 } catch { $sBad += "Run-Tests-Elevated functions: $($_.Exception.Message)" }
-if ($rtTxt -notmatch '\$ciArgs = @\{[^}]*LocalDiagnostic = \$true') { $sBad += 'Run-Tests.ps1 Invoke-AvbDispatch does not pass -LocalDiagnostic' }
+if ($rtTxt -notmatch '\$options = @\{[^}]*LocalDiagnostic = \$true') { $sBad += 'Run-Tests.ps1 Invoke-AvbLocalRun does not request LocalDiagnostic' }
 if ($lsTxt -notmatch '& \$RunCI -Suite \$Suite -Configuration \$Configuration -ResultsJson \$json -PriorResultsDir \$ReportDir -LocalDiagnostic') { $sBad += 'LocalSuites does not pass -LocalDiagnostic' }
 foreach ($wf in @(Get-ChildItem (Join-Path $RepoRoot '.github\workflows') -Filter '*.yml')) {
     if ([System.IO.File]::ReadAllText($wf.FullName) -match 'LocalDiagnostic') { $sBad += "workflow $($wf.Name) mentions LocalDiagnostic" }

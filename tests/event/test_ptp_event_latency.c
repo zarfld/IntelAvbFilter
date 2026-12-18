@@ -18,7 +18,8 @@
  * SKIP guards:
  *   Set env var  AVB_TEST_HAS_OSCILLOSCOPE=1   to enable TC-PTP-LAT-001
  *   Set env var  AVB_TEST_HAS_WPR=1            to enable TC-PTP-LAT-003
- *   Set env var  AVB_TEST_QUICK=1              to run TC-PTP-LAT-004 for 10s instead of 60s
+ *   Set env var  AVB_TEST_QUICK=1              to run TC-PTP-LAT-004 for its quick duration instead of the full one
+ *                                              (AVB_PARAM_PTP_LAT004_* from tests/Registry.json, #486 AC-16)
  *
  * @see https://github.com/zarfld/IntelAvbFilter/issues/177
  * @see https://github.com/zarfld/IntelAvbFilter/issues/13
@@ -32,6 +33,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_ptp_event_latency_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -207,7 +209,7 @@ static int TC_PTP_LAT_002_EventDataValid(HANDLE h, const AdapterInfo *a) {
     if (ring_id == 0) {
         return TEST_SKIP;
     }
-    printf("    ring_id=%u; polling ring for 5 s for live 802.1AS events...\n", ring_id);
+    printf("    ring_id=%u; polling ring for %d ms for live 802.1AS events...\n", ring_id, AVB_PARAM_PTP_LAT002_POLL_MS);
 
     /*
      * Map the ring buffer to read events.
@@ -220,7 +222,7 @@ static int TC_PTP_LAT_002_EventDataValid(HANDLE h, const AdapterInfo *a) {
 
     int rm = TryIoctlInplace(h, IOCTL_AVB_TS_RING_MAP, &map, sizeof(map));
 
-    DWORD deadline = GetTickCount() + 5000;
+    DWORD deadline = GetTickCount() + AVB_PARAM_PTP_LAT002_POLL_MS;
     int events_received = 0;
     int validation_errors = 0;
     UINT32 last_seqnum = 0;
@@ -269,7 +271,7 @@ static int TC_PTP_LAT_002_EventDataValid(HANDLE h, const AdapterInfo *a) {
 
     Unsubscribe(h, ring_id);
 
-    printf("    Events observed in 5 s window: %d\n", events_received);
+    printf("    Events observed in %d ms window: %d\n", AVB_PARAM_PTP_LAT002_POLL_MS, events_received);
     printf("    Validation errors: %d\n", validation_errors);
 
     if (validation_errors > 0) {
@@ -322,10 +324,10 @@ static int TC_PTP_LAT_004_StressNoDrop(HANDLE h, const AdapterInfo *a) {
         return TEST_SKIP;
     }
 
-    /* Quick mode: 10 s; full mode: 60 s */
-    DWORD duration_ms = IsQuickRun() ? 10000 : 60000;
-    printf("    Running stress receive for %lu ms (set AVB_TEST_QUICK=1 for 10 s)\n",
-           (unsigned long)duration_ms);
+    /* Full and quick durations: tests/Registry.json (generated header) */
+    DWORD duration_ms = IsQuickRun() ? AVB_PARAM_PTP_LAT004_STRESS_QUICK_MS : AVB_PARAM_PTP_LAT004_STRESS_MS;
+    printf("    Running stress receive for %lu ms (%s)\n",
+           (unsigned long)duration_ms, IsQuickRun() ? "AVB_TEST_QUICK: registry quick value" : "registry default");
 
     AVB_TS_RING_MAP_REQUEST map = {0};
     map.ring_id     = ring_id;
@@ -422,8 +424,8 @@ static int TC_PTP_LAT_005_MultiObserverOrdering(HANDLE h, const AdapterInfo *a) 
         return TEST_SKIP;
     }
 
-    printf("    %d observers subscribed; collecting for 5 s...\n", opened);
-    Sleep(5000);
+    printf("    %d observers subscribed; collecting for %d ms...\n", opened, AVB_PARAM_PTP_LAT005_COLLECT_MS);
+    Sleep(AVB_PARAM_PTP_LAT005_COLLECT_MS);
 
     /* Query each ring for event presence */
     BOOL any_received[MAX_OBSERVERS] = {0};

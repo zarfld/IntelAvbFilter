@@ -112,7 +112,21 @@ function New-FakeSys([hashtable]$S) {
     #     DisableUnsettled / EnableUnsettled (names whose change takes effect but whose helper reports TIMEOUT with
     #     unconfirmed termination: administrative work may still be running), ManifestCopyThrows (the ETW manifest copy
     #     throws).  $S['State'] exposes the fake's own adapter state (an oracle independent of the library's record).
-    $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha }
+    #     #442 package store: Store (@(New-StoreEntry ...), default empty), TargetEntry (published by a successful netcfg -l
+    #     when no entry with its content is present), InventoryFailsAt (1-based inventory calls that report UNAVAILABLE),
+    #     DeleteFails / DeleteHangs / DeleteNoEffect (published names whose pnputil /delete-driver returns rc 5 / does not
+    #     finish / returns 0 but leaves the package), AppearAfterInstall (an entry published concurrently with netcfg -l),
+    #     RepublishAfterInventory (@{ At; Name; Identity }: after inventory call At, published name Name holds other content -
+    #     Windows re-uses published names), TamperPackageOnDelete (a file appended to at the first package removal),
+    #     InventoryHangsAt (1-based inventory calls whose pnputil did not finish: UNAVAILABLE, native.completed = $false),
+    #     InstallProbe (scriptblock run when netcfg -l starts: what an interruption there would leave behind),
+    #     Persist (passed to Invoke-AvbCiDriverDeployment -Persist by Invoke-Deploy),
+    #     ThrowOnEtwQuery (wevtutil gp throws: an exception escaping the deployment after installation),
+    #     Runner (scriptblock ($Sys, $Pkg) run by Invoke-Deploy in place of the direct deployment call),
+    #     ExpectedInfSha256 / ExpectedCatSha256 / ExpectedManSha256 (the caller-verified identity, passed by Invoke-Deploy),
+    #     AppearAtEtwRegister (an entry published while wevtutil im runs: after the pre-copy single-candidate check).
+    $st = @{ Service = $S.Service; Bindings = @($S.Bindings); InstalledSha = $S.InstalledSha; Copies = 0; ImageSha = $S.InstalledSha
+             Store = @($S['Store'] | Where-Object { $null -ne $_ }); Inventories = 0 }
     $S['State'] = $st
     $st.Adapters = @(if ($S['Adapters']) { $S['Adapters'] | ForEach-Object { @{ Name = $_.Name; Guid = $_.Guid; AdminEnabled = [bool]$_.AdminEnabled } } }
                      else { $S.Bindings | ForEach-Object { @{ Name = $_; Guid = "{$_}"; AdminEnabled = $true } } })
@@ -122,8 +136,20 @@ function New-FakeSys([hashtable]$S) {
         Invoke = { param($File, $Arguments, $TimeoutSeconds, $WorkDir)
             $log.Add("$File $($Arguments -join ' ')")
             if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-u') { $r = $S.UninstallResult; if ($r.Completed) { $st.Service = $r.Service; if ($r.ExitCode -eq 0) { $st.Bindings = @() } }; return @{ Completed = $r.Completed; ExitCode = $r.ExitCode; Output = '' } }
-            if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-l') { $r = $S.InstallResult; if ($r.Completed -and $r.ExitCode -eq 0) { $st.Service = $r.Service; $st.Bindings = @('Ethernet I226', 'Ethernet Mgmt'); $st.ImageSha = $(if ($S['SelectedImageSha']) { $S['SelectedImageSha'] } else { $st.InstalledSha }) }; return @{ Completed = $r.Completed; ExitCode = $r.ExitCode; Output = '' } }
+            if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-l' -and $S['InstallProbe']) { & $S['InstallProbe'] }
+            if ($File -eq 'netcfg.exe' -and $Arguments[0] -eq '-l') { $r = $S.InstallResult; if ($r.Completed -and $r.ExitCode -eq 0) { $st.Service = $r.Service; $st.Bindings = @('Ethernet I226', 'Ethernet Mgmt'); $st.ImageSha = $(if ($S['SelectedImageSha']) { $S['SelectedImageSha'] } else { $st.InstalledSha })
+                    $t = $S['TargetEntry']
+                    if ($t -and @($st.Store | Where-Object { $_.identity.infSha256 -eq $t.identity.infSha256 }).Count -eq 0) { $st.Store = @($st.Store) + $t }
+                    if ($S['AppearAfterInstall']) { $st.Store = @($st.Store) + $S['AppearAfterInstall'] } }; return @{ Completed = $r.Completed; ExitCode = $r.ExitCode; Output = '' } }
+            if ($File -eq 'pnputil.exe' -and $Arguments[0] -eq '/delete-driver') { $n = $Arguments[1]
+                if ($S['TamperPackageOnDelete'] -and -not $st['Tampered']) { $st['Tampered'] = $true; Add-Content -LiteralPath $S['TamperPackageOnDelete'] -Value '; changed during the removals (scripted)' }
+                if (@($S['DeleteHangs']) -contains $n) { return @{ Completed = $false; ExitCode = $null; Output = 'still running (scripted)' } }
+                if (@($S['DeleteFails']) -contains $n) { return @{ Completed = $true; ExitCode = 5; Output = 'Failed to delete driver package: Access is denied. (scripted)' } }
+                if (@($S['DeleteNoEffect']) -notcontains $n) { $st.Store = @($st.Store | Where-Object { $_.publishedName -ne $n }) }
+                return @{ Completed = $true; ExitCode = 0; Output = 'Driver package deleted successfully. (scripted)' } }
+            if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'im' -and $S['AppearAtEtwRegister']) { $st.Store = @($st.Store) + $S['AppearAtEtwRegister'] }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'im') { return @{ Completed = $true; ExitCode = $S.ImRc; Output = '' } }
+            if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'gp' -and $S['ThrowOnEtwQuery']) { throw 'wevtutil could not be started (scripted)' }
             if ($File -eq 'wevtutil.exe' -and $Arguments[0] -eq 'gp') { return @{ Completed = $true; ExitCode = $S.GpRc; Output = '' } }
             return @{ Completed = $true; ExitCode = 0; Output = '' } }.GetNewClosure()
         ServiceState = { $st.Service }.GetNewClosure()
@@ -137,6 +163,15 @@ function New-FakeSys([hashtable]$S) {
         TestPath = { param($Path) if ($Path -like '*\drv_*\IntelAvbFilter.man') { $st.Service -ne 'NOT_FOUND' } else { Test-Path -LiteralPath $Path } }.GetNewClosure()
         Sleep = { param($s) }
         AdapterStates = { @($st.Adapters | ForEach-Object { @{ Name = $_.Name; Guid = $_.Guid; AdminEnabled = $_.AdminEnabled } }) }.GetNewClosure()
+        # #442 inventory (Get-AvbDriverPackageInventory shape): the scripted store, or UNAVAILABLE on the scripted calls.
+        DriverPackages = { param($Invoke, $TimeoutSeconds) $st.Inventories++; $log.Add('inventory')
+            if (@($S['InventoryFailsAt']) -contains $st.Inventories) { return [ordered]@{ status = 'UNAVAILABLE'; error = 'pnputil /enum-drivers rc 1 (scripted)'; packages = @(); notEligible = @() } }
+            if (@($S['InventoryHangsAt']) -contains $st.Inventories) { return [ordered]@{ status = 'UNAVAILABLE'; error = 'pnputil /enum-drivers did not finish in 4s (scripted)'; packages = @(); notEligible = @()
+                                                                                   native = [ordered]@{ completed = $false; exitCode = $null; output = 'still running after 4s (PID 4242, left running) (scripted)' } } }
+            $snap = [ordered]@{ status = 'MEASURED'; error = $null; packages = @($st.Store); notEligible = @() }
+            $rp = $S['RepublishAfterInventory']
+            if ($rp -and $rp.At -eq $st.Inventories) { $st.Store = @($st.Store | ForEach-Object { if ($_.publishedName -eq $rp.Name) { New-StoreEntry $rp.Name $rp.Identity } else { $_ } }) }
+            return $snap }.GetNewClosure()
         # Service ImagePath file (#510 identity postcondition): the staged image after netcfg -l, unless SelectedImageSha
         # scripts another store package being selected, or ImageUnobservable makes it unmeasurable.
         ServiceImage = { if ($S['ImageUnobservable']) { return @{ Path = $null; Sha256 = $null; Error = 'ImagePath not readable (scripted)' } }
@@ -156,18 +191,38 @@ function New-FakeSys([hashtable]$S) {
             return @{ Ok = $true; Settled = $true; Status = 'COMPLETED'; ExitCode = 0; Pid = 4242; Disposition = 'exited'; Detail = 'done'; ElapsedMs = 1 } }.GetNewClosure()
     }
 }
+# #442 test oracle, independent of the library: content identity of a package directory (SHA256 of its one .inf, its one
+# .cat and IntelAvbFilter.sys).
+function Get-OracleIdentity([string]$Dir) {
+    $f = @(Get-ChildItem -LiteralPath $Dir -File)
+    $h = { param($pat) (Get-FileHash -LiteralPath (@($f | Where-Object { $_.Name -like $pat })[0]).FullName -Algorithm SHA256).Hash }
+    return [ordered]@{ dir = $Dir; infSha256 = (& $h '*.inf'); catSha256 = (& $h '*.cat'); sysSha256 = (& $h 'IntelAvbFilter.sys'); problems = @() }
+}
+# One inventory entry (Get-AvbDriverPackageInventory shape).  -Identity: content identity; -Problems: ownership not
+# established (foreign, ambiguous or incomplete).
+function New-StoreEntry([string]$Name, $Identity, [string[]]$Problems = @(), [string]$Original = 'intelavbfilter.inf') {
+    return [ordered]@{ publishedName = $Name; originalName = $Original; providerName = 'Intel Corporation'; driverVersion = 'scripted'
+                       storeDir = "C:\fake\store\$Name"; identity = $Identity; owned = ($Problems.Count -eq 0); problems = @($Problems) }
+}
+function New-OtherIdentity([string]$Digit) { return [ordered]@{ dir = 'C:\fake'; infSha256 = ($Digit * 64); catSha256 = ($Digit * 64); sysSha256 = ($Digit * 64); problems = @() } }
 function Invoke-Deploy([hashtable]$Over = @{}, $Pkg = $pOk) {
     $log = [System.Collections.Generic.List[string]]::new()
     $S = @{ Service = 'RUNNING'; Bindings = @('Ethernet I226'); InstalledSha = ('1' * 64); Pending = @(); Mgmt = 'Ethernet Mgmt'
             UninstallResult = @{ Completed = $true; ExitCode = 0; Service = 'NOT_FOUND' }; InstallResult = @{ Completed = $true; ExitCode = 0; Service = 'RUNNING' }
-            LockedCopies = 0; ImRc = 0; GpRc = 0; Log = $log }
+            LockedCopies = 0; ImRc = 0; GpRc = 0; Log = $log
+            Store = @(); TargetEntry = $(if (Test-Path -LiteralPath $Pkg.Dir) { New-StoreEntry 'oem90.inf' (Get-OracleIdentity $Pkg.Dir) } else { $null }) }
     foreach ($k in $Over.Keys) { $S[$k] = $Over[$k] }
     # An exception escaping the deployment is recorded as outcome THREW (so one regression cannot abort the whole file).
-    try { $r = Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 }
+    $extra = @{}; if ($S['Persist']) { $extra.Persist = $S['Persist'] }
+    foreach ($k in 'ExpectedInfSha256', 'ExpectedCatSha256', 'ExpectedManSha256') { if ($S[$k]) { $extra[$k] = $S[$k] } }
+    try { $r = if ($S['Runner']) { & $S['Runner'] (New-FakeSys $S) $Pkg }
+               else { Invoke-AvbCiDriverDeployment -Sys (New-FakeSys $S) -PackageDir $Pkg.Dir -ExpectedSysSha256 $Pkg.Sha -StepTimeoutSeconds 4 -CopyAttempts 3 @extra } }
     catch { $r = [ordered]@{ outcome = 'THREW'; exitCode = $null; reason = "deployment threw: $($_.Exception.Message)"; steps = @(); preState = $null; postState = $null
-                             managementRisk = ''; adapters = [ordered]@{ targets = @(); disable = @(); enable = @(); final = @(); restored = $null; error = '' }; exception = $null; restoreError = $null } }
+                             managementRisk = ''; adapters = [ordered]@{ targets = @(); disable = @(); enable = @(); final = @(); restored = $null; error = '' }; exception = $null; restoreError = $null
+                             packages = $null } }
     $phys = @(if ($S['State']) { $S['State'].Adapters | ForEach-Object { '{0}={1}' -f $_.Name, $(if ($_.AdminEnabled) { 'up' } else { 'down' }) } })
-    return @{ R = $r; Log = @($log); Phys = $phys }
+    $store = @(if ($S['State']) { @($S['State'].Store) | ForEach-Object { $_.publishedName } })
+    return @{ R = $r; Log = @($log); Phys = $phys; Store = $store }
 }
 function Show-D($d) { return ("{0} exit={1} reason={2} | calls: {3}" -f $d.R.outcome, $d.R.exitCode, $d.R.reason, ($d.Log -join ' ; ')) }
 
@@ -434,7 +489,9 @@ $code = ($ddScan -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 # Process termination is checked STRUCTURALLY (Test-AvbTerminationPolicy below): netcfg, installers and unrelated
 # processes are never terminated; the only permitted termination is the read-only query helper that
 # Invoke-AvbBoundedPowerShell itself started (PR #494 review r4641317470, Q 2026-11-20).
-$forbiddenText = [regex]::Matches($code, '(?i)Read-Host|Restart-Computer|shutdown|Disable-NetAdapter|Enable-NetAdapter|DriverStore|Restart-Service|Stop-Service|PendingFileRenameOperations"\s*-Value|Set-ItemProperty') | ForEach-Object { $_.Value }
+# Package-store access (#442): the former bare word "DriverStore" here also rejected the read-only inventory; the store is
+# now checked structurally by Test-AvbPackageStorePolicy (TEST-CIDEPLOY-016c, applied to this file at the end).
+$forbiddenText = [regex]::Matches($code, '(?i)Read-Host|Restart-Computer|shutdown|Disable-NetAdapter|Enable-NetAdapter|Restart-Service|Stop-Service|PendingFileRenameOperations"\s*-Value|Set-ItemProperty') | ForEach-Object { $_.Value }
 $termViol = @(if (Get-Command Test-AvbTerminationPolicy -ErrorAction SilentlyContinue) { Test-AvbTerminationPolicy -Source $dd } else { 'Test-AvbTerminationPolicy missing' })
 tc_check 'TEST-CIDEPLOY-016-unattended-path-never-prompts-reboots-deletes-driverstore-or-restarts-eventlog-and-administers-adapters-only-in-the-510-helper' `
     (@($forbiddenText).Count -eq 0 -and $termViol.Count -eq 0 -and @($adminPol.Violations).Count -eq 0) `
@@ -1362,6 +1419,478 @@ $iInst = $ordSrc.IndexOf('-File $InstallScript'); $iPre = $ordSrc.IndexOf('-File
 tc_check 'TEST-CIDEPLOY-043-order-lock-crash-evidence-package-install-preflight' `
     (($iLock -gt 0) -and ($iCrash -gt $iLock) -and ($iPkg -gt $iCrash) -and ($iInst -gt $iPkg) -and ($iPre -gt $iInst) -and ($ordSrc -match "HIL_REQUIRE_DEPLOYED_SHA = '1'") -and
      ($ordSrc -match '-RequireTrusted:\(-not \$SkipTrustCheck\)')) ("lock@{0} crash@{1} pkg@{2} install@{3} preflight@{4}" -f $iLock, $iCrash, $iPkg, $iInst, $iPre)
+
+# ---------------------------------------------------------------------------------------------------------
+# #442 controlled clean reinstall with a single eligible package (Q 2026-12-17).  netcfg -l lets Windows choose among
+# every published package that declares MS_IntelAvbFilter (HIL run 50022807289: the imported Release package lost to the
+# earlier Debug package).  The deployment removes every verified competing own package and verifies the invariant (no
+# eligible package, or only the authorized one) immediately before installing; nothing here ranks or compares versions.
+# Offline orchestration only: physical removal and installation are hardware-UNVERIFIED until a controlled HIL run.
+# ---------------------------------------------------------------------------------------------------------
+$have442 = [bool](Get-Command Get-AvbDriverPackageInventory -ErrorAction SilentlyContinue) -and [bool](Get-Command ConvertFrom-AvbPnpUtilDriverXml -ErrorAction SilentlyContinue) -and
+           [bool](Get-Command Get-AvbDriverPackageIdentity -ErrorAction SilentlyContinue) -and [bool](Get-Command Get-AvbPackageCandidates -ErrorAction SilentlyContinue)
+$fixtureXml = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'fixtures\pnputil-enum-netservice-20261217.xml'))
+$fixtureOems = @('oem8.inf', 'oem63.inf', 'oem55.inf', 'oem53.inf', 'oem57.inf', 'oem64.inf', 'oem5.inf', 'oem26.inf')
+$ownOems = @('oem63.inf', 'oem55.inf', 'oem53.inf', 'oem57.inf', 'oem64.inf', 'oem5.inf')
+if ($have442) {
+    $px = ConvertFrom-AvbPnpUtilDriverXml -Text $fixtureXml
+    $own = @($px.drivers | Where-Object { $_.originalName -eq 'intelavbfilter.inf' } | ForEach-Object { $_.publishedName })
+    $bad = [ordered]@{ 'not xml' = 'Microsoft PnP Utility: error'; 'other root' = '<?xml version="1.0"?><Other><Driver DriverName="oem1.inf"><OriginalName>a.inf</OriginalName></Driver></Other>'
+                       'entry without published name' = '<?xml version="1.0"?><PnpUtil><Driver><OriginalName>intelavbfilter.inf</OriginalName></Driver></PnpUtil>'
+                       'published name not oemN.inf' = '<?xml version="1.0"?><PnpUtil><Driver DriverName="..\x.inf"><OriginalName>intelavbfilter.inf</OriginalName></Driver></PnpUtil>' }
+    $accepted = @(foreach ($k in $bad.Keys) { if (-not (ConvertFrom-AvbPnpUtilDriverXml -Text $bad[$k]).error) { $k } })
+    tc_preds 'TEST-CIDEPLOY-090-pnputil-xml-inventory-parses-the-recorded-hil-output-and-rejects-malformed-output' ([ordered]@{
+        'fixture parsed without error'      = @((-not $px.error), $px.error)
+        'all 8 published packages in order' = @(((@($px.drivers | ForEach-Object { $_.publishedName }) -join ',') -eq ($fixtureOems -join ',')), (@($px.drivers | ForEach-Object { $_.publishedName }) -join ','))
+        'own original INF on the 6 packages' = @((($own -join ',') -eq ($ownOems -join ',')), ($own -join ','))
+        'malformed output never parses'     = @(($accepted.Count -eq 0), ($accepted -join ', ')) })
+
+    # Synthetic SystemRoot mirroring the fixture: published INF copies under INF\, store directories with the same INF.
+    function New-FakeRoot([string]$Name, [scriptblock]$Mutate = {}) {
+        $root = Join-Path $Tmp "root_$Name"; $inf = Join-Path $root 'INF'; $repo = Join-Path $root 'System32\DriverStore\FileRepository'
+        New-Item -ItemType Directory -Path $inf, $repo -Force | Out-Null
+        foreach ($o in $fixtureOems) {
+            $text = if ($ownOems -contains $o) { "[Version]`r`nDriverVer = 12/17/2026,1.0.0.$($o -replace '\D')`r`n[Intel.NTamd64]`r`n%IntelAvbFilter_Desc%=Install, MS_IntelAvbFilter`r`n; $o" } else { "[Version]`r`n; unrelated $o" }
+            [System.IO.File]::WriteAllText((Join-Path $inf $o), $text)
+            if ($ownOems -contains $o) {
+                $d = Join-Path $repo "intelavbfilter.inf_amd64_$($o -replace '\.inf')"; New-Item -ItemType Directory -Path $d -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $d 'intelavbfilter.inf'), $text)
+                [System.IO.File]::WriteAllText((Join-Path $d 'intelavbfilter.cat'), "cat $o"); [System.IO.File]::WriteAllText((Join-Path $d 'IntelAvbFilter.sys'), "sys $o")
+            }
+        }
+        & $Mutate $root
+        return $root
+    }
+    $okInvoke = { param($File, $Arguments, $TimeoutSeconds, $WorkDir) $script:invCalls += ,("$File $($Arguments -join ' ')"); return @{ Completed = $true; ExitCode = 0; Output = $fixtureXml } }
+    $script:invCalls = @()
+    $iFull = Get-AvbDriverPackageInventory -Invoke $okInvoke -TimeoutSeconds 7 -SystemRoot (New-FakeRoot 'full')
+    $ownedFull = @($iFull.packages | Where-Object { $_.owned } | ForEach-Object { $_.publishedName })
+    $p63 = @($iFull.packages | Where-Object { $_.publishedName -eq 'oem63.inf' }) | Select-Object -First 1
+    $p63Dir = if ($p63) { [string]$p63.storeDir } else { '' }
+    tc_preds 'TEST-CIDEPLOY-091-inventory-identifies-every-eligible-package-by-content-in-its-unique-store-directory' ([ordered]@{
+        'MEASURED'                            = @(($iFull.status -eq 'MEASURED'), "$($iFull.status) $($iFull.error)")
+        'exactly the read-only enum command'  = @((($script:invCalls -join ' | ') -eq 'pnputil.exe /enum-drivers /class NetService /format xml'), ($script:invCalls -join ' | '))
+        'six own packages owned'              = @((($ownedFull -join ',') -eq ($ownOems -join ',')), ($ownedFull -join ','))
+        'two packages not eligible'           = @(((@($iFull.notEligible) -join ',') -eq 'oem8.inf,oem26.inf'), (@($iFull.notEligible) -join ','))
+        'oem63 mapped to its directory'       = @(($p63Dir -like '*\intelavbfilter.inf_amd64_oem63'), $p63Dir)
+        'identity is the store content'       = @(($p63 -and $p63.identity.sysSha256 -eq (Get-FileHash -LiteralPath (Join-Path $p63Dir 'IntelAvbFilter.sys')).Hash), $(if ($p63) { $p63.identity.sysSha256 })) })
+
+    $unavail = [ordered]@{
+        'pnputil rc 1'           = @({ param($F, $A, $T, $W) @{ Completed = $true; ExitCode = 1; Output = 'error' } }, (New-FakeRoot 'rc'))
+        'pnputil left running'   = @({ param($F, $A, $T, $W) @{ Completed = $false; ExitCode = $null; Output = 'still running' } }, (New-FakeRoot 'hang'))
+        'output not xml'         = @({ param($F, $A, $T, $W) @{ Completed = $true; ExitCode = 0; Output = 'Microsoft PnP Utility' } }, (New-FakeRoot 'text'))
+        'published INF missing'  = @($okInvoke, (New-FakeRoot 'noinf' { param($r) Remove-Item -LiteralPath (Join-Path $r 'INF\oem63.inf') }))
+        'store unreadable'       = @($okInvoke, (New-FakeRoot 'norepo' { param($r) Remove-Item -LiteralPath (Join-Path $r 'System32\DriverStore\FileRepository') -Recurse }))
+    }
+    $notUnavail = @(foreach ($k in $unavail.Keys) { $i = Get-AvbDriverPackageInventory -Invoke $unavail[$k][0] -TimeoutSeconds 7 -SystemRoot $unavail[$k][1]
+        if ($i.status -ne 'UNAVAILABLE' -or @($i.packages).Count -ne 0 -or -not $i.error) { "$k -> $($i.status) packages=$(@($i.packages).Count) error=$($i.error)" } })
+    tc_check 'TEST-CIDEPLOY-092-an-inventory-that-cannot-be-taken-is-unavailable-never-an-empty-store' ($notUnavail.Count -eq 0) ($notUnavail -join '; ')
+
+    $rDup = New-FakeRoot 'dup' { param($r) $s = Join-Path $r 'System32\DriverStore\FileRepository\intelavbfilter.inf_amd64_oem53'; Copy-Item -LiteralPath $s -Destination ($s + '_copy') -Recurse }
+    $rNoSys = New-FakeRoot 'nosys' { param($r) Remove-Item -LiteralPath (Join-Path $r 'System32\DriverStore\FileRepository\intelavbfilter.inf_amd64_oem55\IntelAvbFilter.sys') }
+    $rForeign = New-FakeRoot 'foreign' { param($r) [System.IO.File]::WriteAllText((Join-Path $r 'INF\oem26.inf'), "[Version]`r`n[M.NTamd64]`r`n%X%=Install, MS_IntelAvbFilter") }
+    $get = { param($root, $n) $i = Get-AvbDriverPackageInventory -Invoke $okInvoke -TimeoutSeconds 7 -SystemRoot $root; @($i.packages | Where-Object { $_.publishedName -eq $n }) | Select-Object -First 1 }
+    $eDup = & $get $rDup 'oem53.inf'; $eNoSys = & $get $rNoSys 'oem55.inf'; $eFor = & $get $rForeign 'oem26.inf'; $eOther = & $get $rDup 'oem63.inf'
+    tc_preds 'TEST-CIDEPLOY-093-ambiguous-incomplete-or-foreign-eligible-packages-are-never-owned' ([ordered]@{
+        'two store directories: not owned'   = @(($eDup -and -not $eDup.owned -and ((@($eDup.problems) -join ' ') -match 'not unique')), $(if ($eDup) { @($eDup.problems) -join '; ' } else { 'absent' }))
+        'missing sys: not owned'             = @(($eNoSys -and -not $eNoSys.owned -and ((@($eNoSys.problems) -join ' ') -match 'IntelAvbFilter\.sys')), $(if ($eNoSys) { @($eNoSys.problems) -join '; ' } else { 'absent' }))
+        'foreign INF declaring the component: eligible, not owned' = @(($eFor -and -not $eFor.owned -and ((@($eFor.problems) -join ' ') -match 'npcap\.inf')), $(if ($eFor) { @($eFor.problems) -join '; ' } else { 'absent' }))
+        'other packages unaffected'          = @(($eOther -and $eOther.owned), $(if ($eOther) { $eOther.owned } else { 'absent' })) })
+
+    $tId = Get-AvbDriverPackageIdentity -Dir $pOk.Dir
+    $sameSys = [ordered]@{ dir = 'x'; infSha256 = ('E' * 64); catSha256 = $tId.catSha256; sysSha256 = $tId.sysSha256; problems = @() }
+    $inv = [ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem64.inf' $tId), (New-StoreEntry 'oem63.inf' (New-OtherIdentity '7')), (New-StoreEntry 'oem70.inf' $sameSys)) }
+    $cA = Get-AvbPackageCandidates -Inventory $inv -Target $tId
+    $cU = Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'UNAVAILABLE'; error = 'scripted'; packages = @(); notEligible = @() }) -Target $tId
+    $cF = Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem26.inf' (New-OtherIdentity '5') @('foreign') 'npcap.inf')) }) -Target $tId
+    $cE = Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @() }) -Target $tId
+    $cT = Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem64.inf' $tId)) }) -Target $tId
+    tc_preds 'TEST-CIDEPLOY-094-ownership-classification-and-the-single-candidate-invariant-use-package-content-only' ([ordered]@{
+        'target recognised by content'                 = @(((@($cA.target) -join ',') -eq 'oem64.inf'), (@($cA.target) -join ','))
+        'same SYS but other INF is a competitor'       = @(((@($cA.competitors) -join ',') -eq 'oem63.inf,oem70.inf'), (@($cA.competitors) -join ','))
+        'competitors: classified, invariant not held'  = @(($cA.ok -and -not $cA.invariant), "ok=$($cA.ok) invariant=$($cA.invariant)")
+        'unavailable inventory blocks'                 = @(((-not $cU.ok) -and (-not $cU.invariant) -and ((@($cU.blocking) -join ' ') -match 'scripted')), (@($cU.blocking) -join '; '))
+        'foreign package blocks'                       = @(((-not $cF.ok) -and ((@($cF.blocking) -join ' ') -match 'oem26')), (@($cF.blocking) -join '; '))
+        'empty store holds the invariant'              = @(($cE.ok -and $cE.invariant), "ok=$($cE.ok) invariant=$($cE.invariant)")
+        'only the target holds the invariant'          = @(($cT.ok -and $cT.invariant), "ok=$($cT.ok) invariant=$($cT.invariant)") })
+} else {
+    foreach ($n in 'TEST-CIDEPLOY-090-pnputil-xml-inventory-parses-the-recorded-hil-output-and-rejects-malformed-output', 'TEST-CIDEPLOY-091-inventory-identifies-every-eligible-package-by-content-in-its-unique-store-directory',
+                   'TEST-CIDEPLOY-092-an-inventory-that-cannot-be-taken-is-unavailable-never-an-empty-store', 'TEST-CIDEPLOY-093-ambiguous-incomplete-or-foreign-eligible-packages-are-never-owned',
+                   'TEST-CIDEPLOY-094-ownership-classification-and-the-single-candidate-invariant-use-package-content-only') {
+        tc_fail $n 'Get-AvbDriverPackageInventory / ConvertFrom-AvbPnpUtilDriverXml / Get-AvbDriverPackageIdentity / Get-AvbPackageCandidates missing in tools/lib/DriverDeploy.ps1'
+    }
+}
+
+# Deployment sequence.  The scripted store reproduces the RED shape: the authorized package is not yet published, other
+# own packages (any configuration, date or version - the fake carries none) are.
+$tEntry = New-StoreEntry 'oem90.inf' (Get-OracleIdentity $pOk.Dir)
+$redStore = @((New-StoreEntry 'oem63.inf' (New-OtherIdentity '7')), (New-StoreEntry 'oem53.inf' (New-OtherIdentity '8')), (New-StoreEntry 'oem5.inf' (New-OtherIdentity '6')))
+function Get-Deletes($d) { return (@($d.Log | Where-Object { $_ -match '^pnputil\.exe /delete-driver ' } | ForEach-Object { ($_ -split ' ')[2] }) -join ',') }
+$dC = Invoke-Deploy @{ Store = $redStore }
+$iDelFirst = Get-LogIndex $dC '^pnputil\.exe /delete-driver'; $iDelLast = Get-LogLastIndex $dC '^pnputil\.exe /delete-driver'
+tc_preds 'TEST-CIDEPLOY-095-competing-own-packages-are-removed-after-uninstall-and-the-invariant-holds-before-install' ([ordered]@{
+    'DEPLOYED'                                 = @(($dC.R.outcome -eq 'DEPLOYED'), (Show-D $dC))
+    'every competitor removed, nothing else'   = @(((Get-Deletes $dC) -eq 'oem63.inf,oem53.inf,oem5.inf'), (Get-Deletes $dC))
+    'removal after netcfg -u, before netcfg -l' = @((($iDelFirst -gt (Get-LogIndex $dC '^netcfg\.exe -u')) -and ($iDelLast -lt (Get-LogIndex $dC '^netcfg\.exe -l'))), "u@$(Get-LogIndex $dC '^netcfg\.exe -u') del@$iDelFirst..$iDelLast l@$(Get-LogIndex $dC '^netcfg\.exe -l')")
+    'no force, uninstall or reboot option'     = @((@($dC.Log | Where-Object { $_ -match '^pnputil' -and $_ -match '(?i)/(force|uninstall|reboot)\b' }).Count -eq 0), (($dC.Log | Where-Object { $_ -match '^pnputil' }) -join ' ; '))
+    'store holds only the authorized package'  = @((($dC.Store -join ',') -eq 'oem90.inf'), ($dC.Store -join ','))
+    'invariant recorded before install'        = @(($dC.R['packages'] -and $dC.R.packages.beforeInstall.candidates.invariant -eq $true), $(if ($dC.R['packages']) { $dC.R.packages.beforeInstall.candidates | ConvertTo-Json -Compress -Depth 4 } else { 'no packages record' }))
+    'installed package recorded'               = @(($dC.R['packages'] -and (@($dC.R.packages.afterInstall.candidates.target) -join ',') -eq 'oem90.inf'), $(if ($dC.R['packages']) { $dC.R.packages.afterInstall.candidates | ConvertTo-Json -Compress -Depth 4 } else { 'no packages record' }))
+    'recovery source verified before removal'  = @((@($dC.R.steps | Where-Object { $_.step -eq 'recovery-source' -and $_.ok }).Count -eq 1), (($dC.R.steps | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',')) })
+
+$dFirst = Invoke-Deploy @{ Service = 'NOT_FOUND'; Bindings = @(); InstalledSha = $null }
+$dRerun = Invoke-Deploy @{ Store = @($tEntry, (New-StoreEntry 'oem63.inf' (New-OtherIdentity '7'))) }
+$dAbsentC = Invoke-Deploy @{ Service = 'NOT_FOUND'; Bindings = @(); InstalledSha = $null; Store = $redStore }
+$dSameSys = Invoke-Deploy @{ Store = @((New-StoreEntry 'oem70.inf' ([ordered]@{ dir = 'x'; infSha256 = ('E' * 64); catSha256 = $tEntry.identity.catSha256; sysSha256 = $tEntry.identity.sysSha256; problems = @() }))) }
+tc_preds 'TEST-CIDEPLOY-096-one-algorithm-for-every-transition-first-install-rerun-absent-driver-and-identical-sys' ([ordered]@{
+    'first install: nothing removed'           = @((($dFirst.R.outcome -eq 'DEPLOYED') -and (Get-Deletes $dFirst) -eq '' -and ($dFirst.Store -join ',') -eq 'oem90.inf'), (Show-D $dFirst))
+    'rerun: the published target is kept'      = @((($dRerun.R.outcome -eq 'DEPLOYED') -and (Get-Deletes $dRerun) -eq 'oem63.inf' -and ($dRerun.Store -join ',') -eq 'oem90.inf'), (Show-D $dRerun))
+    'absent driver: competitors still removed' = @((($dAbsentC.R.outcome -eq 'DEPLOYED') -and (Get-Deletes $dAbsentC) -eq 'oem63.inf,oem53.inf,oem5.inf' -and (@($dAbsentC.Log | Where-Object { $_ -match '^netcfg\.exe -u' }).Count -eq 0)), (Show-D $dAbsentC))
+    'identical SYS, other package: removed'    = @((($dSameSys.R.outcome -eq 'DEPLOYED') -and (Get-Deletes $dSameSys) -eq 'oem70.inf'), (Show-D $dSameSys)) })
+
+$noMutation = { param($d) @($d.Log | Where-Object { $_ -notmatch '^inventory$' }).Count -eq 0 }
+$dInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @(1) }
+$dFor = Invoke-Deploy @{ Store = @($redStore) + (New-StoreEntry 'oem26.inf' (New-OtherIdentity '5') @("declares MS_IntelAvbFilter but original INF 'npcap.inf' is not intelavbfilter.inf") 'npcap.inf') }
+$dAmb = Invoke-Deploy @{ Store = @((New-StoreEntry 'oem53.inf' (New-OtherIdentity '8') @('store directory not unique: 2 directories hold this INF'))) }
+tc_preds 'TEST-CIDEPLOY-097-unavailable-foreign-or-ambiguous-inventory-fails-before-any-change' ([ordered]@{
+    'unavailable: FAILED, nothing changed'  = @((($dInvU.R.outcome -eq 'FAILED') -and (& $noMutation $dInvU) -and ($dInvU.R.reason -match 'untouched')), (Show-D $dInvU))
+    'foreign: FAILED, nothing changed'      = @((($dFor.R.outcome -eq 'FAILED') -and (& $noMutation $dFor) -and ($dFor.R.reason -match 'oem26')), (Show-D $dFor))
+    'ambiguous: FAILED, nothing changed'    = @((($dAmb.R.outcome -eq 'FAILED') -and (& $noMutation $dAmb) -and ($dAmb.R.reason -match 'not unique')), (Show-D $dAmb))
+    'machine stays usable for the next job' = @(((Get-AvbMachineOk ([pscustomobject]@{ verdict = 'DEPLOY_FAILED'; install = $dInvU.R })).Ok), (Get-AvbMachineOk ([pscustomobject]@{ verdict = 'DEPLOY_FAILED'; install = $dInvU.R })).Reason) })
+
+$dDelF = Invoke-Deploy @{ Store = $redStore; DeleteFails = @('oem53.inf') }
+$dDelH = Invoke-Deploy @{ Store = $redStore; DeleteHangs = @('oem63.inf') }
+$dNoEff = Invoke-Deploy @{ Store = $redStore; DeleteNoEffect = @('oem5.inf') }
+$dReInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @(2) }
+# Inventory calls: 1 before any change, 2 before removal, then one revalidation per competitor (CR-04), then the inventory
+# before installation and the one after it - the scripted failures address those last two by number.
+$invBeforeInstall = 3 + @($redStore).Count; $invAfterInstall = 5 + @($redStore).Count   # after: the final check before netcfg -l (CR-04) precedes it
+$dPostInvU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @($invBeforeInstall) }
+$noInstall = { param($d) @($d.Log | Where-Object { $_ -match '^netcfg\.exe -l|^copy IntelAvbFilter\.sys' }).Count -eq 0 }
+tc_preds 'TEST-CIDEPLOY-098-failed-removal-or-unverified-invariant-never-installs-and-restores-the-adapters' ([ordered]@{
+    'removal rc != 0: FAILED, not installed'      = @((($dDelF.R.outcome -eq 'FAILED') -and (& $noInstall $dDelF) -and ($dDelF.R.reason -match 'oem53') -and ($dDelF.R.adapters.restored -eq $true)), (Show-D $dDelF))
+    'removal left running: NEEDS_OPERATOR'        = @((($dDelH.R.outcome -eq 'NEEDS_OPERATOR') -and (& $noInstall $dDelH) -and ($dDelH.R.reason -match 'left running') -and ((Get-Deletes $dDelH) -eq 'oem63.inf')), (Show-D $dDelH))
+    'package still present: invariant fails'      = @((($dNoEff.R.outcome -eq 'FAILED') -and (& $noInstall $dNoEff) -and ($dNoEff.R.reason -match 'oem5\.inf')), (Show-D $dNoEff))
+    're-enumeration unavailable: nothing removed' = @((($dReInvU.R.outcome -eq 'FAILED') -and (& $noInstall $dReInvU) -and (Get-Deletes $dReInvU) -eq ''), (Show-D $dReInvU))
+    'invariant unverifiable: not installed'       = @((($dPostInvU.R.outcome -eq 'FAILED') -and (& $noInstall $dPostInvU)), (Show-D $dPostInvU)) })
+
+$dAppear = Invoke-Deploy @{ Store = $redStore; AppearAfterInstall = (New-StoreEntry 'oem91.inf' (New-OtherIdentity '4')) }
+$dLastU = Invoke-Deploy @{ Store = $redStore; InventoryFailsAt = @($invAfterInstall) }
+tc_preds 'TEST-CIDEPLOY-099-after-installation-the-authorized-package-must-be-the-only-eligible-package' ([ordered]@{
+    'competitor published concurrently: FAILED' = @((($dAppear.R.outcome -eq 'FAILED') -and ($dAppear.R.reason -match 'oem91')), (Show-D $dAppear))
+    'final inventory unavailable: FAILED'       = @((($dLastU.R.outcome -eq 'FAILED') -and ($dLastU.R.reason -match '(?i)inventory')), (Show-D $dLastU)) })
+
+# PR #567 review CR-01: a pnputil XML structure other than the documented <PnpUtil><Driver DriverName=...> is an error, never
+# an empty or partial driver list (an unrecognised schema would otherwise read as "no competing package").  The documented
+# empty result (a PnpUtil element without Driver entries) still means: no published NetService package.
+$unsupportedXml = [ordered]@{
+    'unknown element instead of Driver' = '<?xml version="1.0"?><PnpUtil Version="1" Command="/enum-drivers"><DriverPackage DriverName="oem63.inf"><OriginalName>intelavbfilter.inf</OriginalName></DriverPackage></PnpUtil>'
+    'unknown element next to Driver'    = '<?xml version="1.0"?><PnpUtil><Driver DriverName="oem63.inf"><OriginalName>intelavbfilter.inf</OriginalName></Driver><Error>Access is denied.</Error></PnpUtil>'
+    'text content under PnpUtil'        = '<?xml version="1.0"?><PnpUtil>Access is denied.</PnpUtil>' }
+$unsupAccepted = @(foreach ($k in $unsupportedXml.Keys) { $u = ConvertFrom-AvbPnpUtilDriverXml -Text $unsupportedXml[$k]; if (-not $u.error) { "$k -> $(@($u.drivers).Count) driver(s)" } })
+$emptyXml = ConvertFrom-AvbPnpUtilDriverXml -Text '<?xml version="1.0"?><PnpUtil Version="1" Command="/enum-drivers" />'
+$unsupInvoke = { param($F, $A, $T, $W) @{ Completed = $true; ExitCode = 0; Output = $unsupportedXml['unknown element instead of Driver'] } }
+$unsupInv = Get-AvbDriverPackageInventory -Invoke $unsupInvoke -TimeoutSeconds 7 -SystemRoot (New-FakeRoot 'unsup')
+tc_preds 'TEST-CIDEPLOY-100-unsupported-pnputil-xml-structure-is-rejected-never-an-empty-store' ([ordered]@{
+    'unsupported structures rejected'          = @(($unsupAccepted.Count -eq 0), ($unsupAccepted -join '; '))
+    'documented empty result still parses'     = @(((-not $emptyXml.error) -and @($emptyXml.drivers).Count -eq 0), "error=$($emptyXml.error)")
+    'inventory of an unsupported structure is UNAVAILABLE' = @((($unsupInv.status -eq 'UNAVAILABLE') -and @($unsupInv.packages).Count -eq 0 -and $unsupInv.error), "$($unsupInv.status) $($unsupInv.error)") })
+
+# PR #567 review CR-02: INF eligibility.  A model line may continue over several lines (INF line continuation "\") or quote
+# the hardware id; both declare MS_IntelAvbFilter.  A non-comment mention outside a recognised model line is uncertain and
+# fails closed (eligible, never owned); a mention in a comment only is not a declaration.
+$setInf = { param([string]$Root, [string]$Oem, [string]$Text, [switch]$Store)
+    [System.IO.File]::WriteAllText((Join-Path $Root "INF\$Oem"), $Text)
+    if ($Store) { [System.IO.File]::WriteAllText((Join-Path $Root "System32\DriverStore\FileRepository\intelavbfilter.inf_amd64_$($Oem -replace '\.inf')\intelavbfilter.inf"), $Text) } }
+$rCont  = New-FakeRoot 'cont'  { param($r) & $setInf $r 'oem26.inf' "[Version]`r`n[M.NTamd64]`r`n%X% = Install, \`r`n    MS_IntelAvbFilter`r`n" }
+$rQuote = New-FakeRoot 'quote' { param($r) & $setInf $r 'oem26.inf' "[Version]`r`n[M.NTamd64]`r`n%X%=Install, `"MS_IntelAvbFilter`"`r`n" }
+$rUnc   = New-FakeRoot 'unc'   { param($r) & $setInf $r 'oem8.inf' "[Version]`r`n[Inst_Ndi]`r`nHKR, Ndi, ComponentId,, MS_IntelAvbFilter`r`n" }
+$rCmt   = New-FakeRoot 'cmt'   { param($r) & $setInf $r 'oem8.inf' "[Version]`r`n; replaces MS_IntelAvbFilter in a later release`r`n" }
+$rOwnC  = New-FakeRoot 'ownc'  { param($r) & $setInf $r 'oem63.inf' "[Version]`r`nDriverVer = 12/17/2026,1.0.0.63`r`n[Intel.NTamd64]`r`n%IntelAvbFilter_Desc%=Install, \`r`n MS_IntelAvbFilter`r`n" -Store }
+$eCont = & $get $rCont 'oem26.inf'; $eQuote = & $get $rQuote 'oem26.inf'; $eUnc = & $get $rUnc 'oem8.inf'; $eOwnC = & $get $rOwnC 'oem63.inf'
+$iCmt = Get-AvbDriverPackageInventory -Invoke $okInvoke -TimeoutSeconds 7 -SystemRoot $rCmt
+$show = { param($e) if ($e) { "owned=$($e.owned) problems=$(@($e.problems) -join '; ')" } else { 'not eligible' } }
+tc_preds 'TEST-CIDEPLOY-101-inf-eligibility-recognises-multiline-and-quoted-models-and-fails-closed-when-uncertain' ([ordered]@{
+    'continued model line: eligible, foreign, not owned' = @(($eCont -and -not $eCont.owned), (& $show $eCont))
+    'quoted hardware id: eligible, foreign, not owned'   = @(($eQuote -and -not $eQuote.owned), (& $show $eQuote))
+    'mention outside a model line: uncertain, not owned' = @(($eUnc -and -not $eUnc.owned -and ((@($eUnc.problems) -join ' ') -match 'uncertain')), (& $show $eUnc))
+    'mention in a comment only: not eligible'            = @(((@($iCmt.notEligible) -contains 'oem8.inf') -and -not @($iCmt.packages | Where-Object { $_.publishedName -eq 'oem8.inf' }).Count), "notEligible=$(@($iCmt.notEligible) -join ',')")
+    'own package with a continued model line: owned'     = @(($eOwnC -and $eOwnC.owned), (& $show $eOwnC)) })
+
+# PR #567 review CR-03: a hash that cannot be calculated is a recorded problem, never a missing value that compares equal.
+# Production execution environment: Invoke-HilDeployment.ps1 starts tools/setup/Install-Driver.ps1 as
+# "powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File", which sets no StrictMode and no
+# $ErrorActionPreference.  An in-process child scope does not reproduce it (measured 2026-12-17: Get-FileHash still threw
+# there, while a separate process returned a silent $null), so sub-cases 1-2 run Get-AvbDriverPackageIdentity in exactly
+# that invocation: a probe script in this test's temporary folder, stdout (JSON after a marker), stderr and the exit code
+# captured separately, bounded, with IntelAvbFilter.sys held open without sharing by this process for the whole child run.
+# A probe that cannot deliver its result is PROBE-INFRA (test infrastructure), not a statement about the library.
+# Sub-cases 3-5 run in-process under this file's StrictMode Latest / 'Stop', each with its own try/catch (an exception is a
+# failed assertion of that case, never an abort); sub-case 5 is the StrictMode caller, where the failure must be handled.
+$pLocked = New-StagedPackage 'pkg_locked'
+$probe102 = Join-Path $Tmp 'probe102.ps1'
+[System.IO.File]::WriteAllText($probe102, @"
+param([string]`$Lib, [string]`$Dir)
+. `$Lib
+try { `$id = Get-AvbDriverPackageIdentity -Dir `$Dir; `$r = [ordered]@{ threw = `$null; identity = `$id } }
+catch { `$r = [ordered]@{ threw = "`$(`$_.Exception.GetType().Name): `$(`$_.Exception.Message)"; identity = `$null } }
+'PROBE102-JSON:' + (ConvertTo-Json -InputObject `$r -Compress -Depth 4)
+exit 0
+"@)
+$runProbe102 = {
+    $o = @{ Infra = $null; Json = $null; Stderr = ''; ExitCode = $null }
+    $fs = [System.IO.File]::Open((Join-Path $pLocked.Dir 'IntelAvbFilter.sys'), 'Open', 'Read', 'None')
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$probe102`" -Lib `"$(Join-Path $RepoRoot 'tools\lib\DriverDeploy.ps1')`" -Dir `"$($pLocked.Dir)`""
+        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $so = $proc.StandardOutput.ReadToEndAsync(); $se = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(60000)) { try { $proc.Kill() } catch { }; $o.Infra = 'probe did not finish in 60 s'; return $o }
+        $o.ExitCode = $proc.ExitCode; $o.Stderr = $se.Result.Trim()
+        $line = @($so.Result -split "`r?`n" | Where-Object { $_ -like 'PROBE102-JSON:*' }) | Select-Object -Last 1
+        if ($o.ExitCode -ne 0) { $o.Infra = "probe exit code $($o.ExitCode)" }
+        elseif (-not $line) { $o.Infra = "probe printed no result (stdout: $($so.Result.Trim()))" }
+        else { try { $o.Json = $line.Substring('PROBE102-JSON:'.Length) | ConvertFrom-Json } catch { $o.Infra = "probe result is not JSON: $($_.Exception.Message)" } }
+    } catch { $o.Infra = "probe could not run: $($_.Exception.Message)" } finally { $fs.Dispose() }
+    return $o }
+$pr102 = & $runProbe102
+$pid102 = if ($pr102.Json) { $pr102.Json.identity } else { $null }
+$infra102 = if ($pr102.Infra) { "PROBE-INFRA: $($pr102.Infra) (stderr: $($pr102.Stderr))" } elseif ($pr102.Json.threw) { "threw in the production environment: $($pr102.Json.threw)" } else { $null }
+$guard102 = { param([scriptblock]$Case) try { @{ Value = (& $Case); Error = $null } } catch { @{ Value = $null; Error = "$($_.Exception.GetType().Name): $($_.Exception.Message)" } } }
+$tOk = Get-AvbDriverPackageIdentity -Dir $pOk.Dir
+$noHash = [ordered]@{ dir = 'x'; infSha256 = $tOk.infSha256; catSha256 = $tOk.catSha256; sysSha256 = $null; problems = @() }   # incomplete, no problem recorded
+$r102c = & $guard102 { Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem64.inf' $noHash)) }) -Target $noHash }
+$r102d = & $guard102 { Get-AvbPackageCandidates -Inventory ([ordered]@{ status = 'MEASURED'; error = $null; notEligible = @(); packages = @((New-StoreEntry 'oem63.inf' $noHash)) }) -Target $tOk }
+$fs102 = [System.IO.File]::Open((Join-Path $pLocked.Dir 'IntelAvbFilter.sys'), 'Open', 'Read', 'None')
+try { $r102e = & $guard102 { Get-AvbDriverPackageIdentity -Dir $pLocked.Dir } } finally { $fs102.Dispose() }
+$cC = $r102c.Value; $cD = $r102d.Value; $idE = $r102e.Value
+$preds102 = [ordered]@{
+    '1 production process: locked sys is a recorded problem' = @(((-not $infra102) -and $pid102 -and ((@($pid102.problems) -join ' ') -match 'IntelAvbFilter\.sys') -and -not $pid102.sysSha256), $(if ($infra102) { $infra102 } else { "sys=[$($pid102.sysSha256)] problems=[$(@($pid102.problems) -join '; ')] exit=$($pr102.ExitCode) stderr=[$($pr102.Stderr -replace '\s+', ' ')]" }))
+    '2 production process: other hashes still calculated'    = @(((-not $infra102) -and $pid102 -and $pid102.infSha256 -match '^[0-9A-F]{64}$' -and $pid102.catSha256 -match '^[0-9A-F]{64}$'), $(if ($infra102) { $infra102 } else { "inf=[$($pid102.infSha256)] cat=[$($pid102.catSha256)]" }))
+    '3 incomplete authorized identity blocks'                = @(((-not $r102c.Error) -and $cC -and (-not $cC.ok) -and (-not $cC.invariant) -and @($cC.target).Count -eq 0), $(if ($r102c.Error) { "threw $($r102c.Error)" } else { "ok=$($cC.ok) invariant=$($cC.invariant) target=[$(@($cC.target) -join ',')] blocking=[$(@($cC.blocking) -join '; ')]" }))
+    '4 incomplete store identity blocks'                     = @(((-not $r102d.Error) -and $cD -and (-not $cD.ok) -and ((@($cD.blocking) -join ' ') -match 'oem63')), $(if ($r102d.Error) { "threw $($r102d.Error)" } else { "ok=$($cD.ok) competitors=[$(@($cD.competitors) -join ',')] blocking=[$(@($cD.blocking) -join '; ')]" }))
+    '5 StrictMode caller: handled, no exception'             = @(((-not $r102e.Error) -and $idE -and ((@($idE.problems) -join ' ') -match 'IntelAvbFilter\.sys')), $(if ($r102e.Error) { "threw $($r102e.Error)" } else { "problems=[$(@($idE.problems) -join '; ')]" })) }
+foreach ($k in $preds102.Keys) { Write-Host ("    [102] {0}: {1} -- {2}" -f $k, $(if ($preds102[$k][0]) { 'holds' } else { 'FAILS' }), $preds102[$k][1]) }
+tc_preds 'TEST-CIDEPLOY-102-a-hash-that-cannot-be-calculated-is-an-incomplete-identity-never-a-match' $preds102
+# PR #567 review CR-04: the authorized identity holds throughout.  Each removal candidate is revalidated against a fresh
+# inventory immediately before its deletion - still published, still a competitor and still the content identity that
+# was inventoried (Windows re-uses published names: on the HIL host oem5.inf named a local build, later the HIL package) -
+# and the authorized package directory is verified again immediately before netcfg -l publishes it.
+$isRevalidated = { param($d) $ix = @(for ($i = 0; $i -lt $d.Log.Count; $i++) { if ($d.Log[$i] -match '^pnputil\.exe /delete-driver ') { $i } })
+    ($ix.Count -gt 0) -and -not @($ix | Where-Object { $_ -lt 1 -or $d.Log[$_ - 1] -ne 'inventory' }).Count }
+$dReuse   = Invoke-Deploy @{ Store = $redStore; RepublishAfterInventory = @{ At = 2; Name = 'oem53.inf'; Identity = $tEntry.identity } }   # the name now holds the authorized content
+$dChanged = Invoke-Deploy @{ Store = $redStore; RepublishAfterInventory = @{ At = 2; Name = 'oem5.inf'; Identity = (New-OtherIdentity '9') } }
+$pLate = New-StagedPackage 'pkg_late_change'
+$dLate = Invoke-Deploy @{ Store = $redStore; TamperPackageOnDelete = (Join-Path $pLate.Dir 'IntelAvbFilter.inf') } $pLate
+tc_preds 'TEST-CIDEPLOY-103-removal-candidates-and-the-authorized-package-are-revalidated-immediately-before-use' ([ordered]@{
+    'each deletion follows a fresh inventory'              = @(((& $isRevalidated $dC) -and $dC.R.outcome -eq 'DEPLOYED'), (($dC.Log | Where-Object { $_ -match '^inventory$|^pnputil' }) -join ' > '))
+    'name now holds the authorized package: not removed'   = @((($dReuse.R.outcome -eq 'FAILED') -and ((Get-Deletes $dReuse) -notmatch 'oem53') -and (& $noInstall $dReuse) -and ($dReuse.R.reason -match 'oem53')), "deletes=$(Get-Deletes $dReuse) | $(Show-D $dReuse)")
+    'content changed since the inventory: not removed'     = @((($dChanged.R.outcome -eq 'FAILED') -and ((Get-Deletes $dChanged) -notmatch 'oem5\.inf') -and (& $noInstall $dChanged) -and ($dChanged.R.reason -match 'oem5\.inf')), "deletes=$(Get-Deletes $dChanged) | $(Show-D $dChanged)")
+    'authorized package changed before netcfg -l: not installed' = @((($dLate.R.outcome -eq 'FAILED') -and (@($dLate.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0) -and ($dLate.R.reason -match '(?i)authorized package')), (Show-D $dLate)) })
+
+# PR #567 review CR-05: an inventory whose pnputil did not finish keeps that native status (the process is left running,
+# as every bounded native call here) and the deployment is an operator case (NEEDS_OPERATOR, exit 3), like a netcfg or
+# wevtutil left running - never FAILED with a "settled" machine that the next configuration may use.  A pnputil that
+# finished with an error stays FAILED and machine-usable (TEST-CIDEPLOY-097).
+$hangInvoke = { param($F, $A, $T, $W) @{ Completed = $false; ExitCode = $null; Output = "still running after ${T}s (PID 4242, left running)" } }
+$iHang = Get-AvbDriverPackageInventory -Invoke $hangInvoke -TimeoutSeconds 7 -SystemRoot (New-FakeRoot 'hang104')
+$nat = if ($iHang.Contains('native')) { $iHang.native } else { $null }
+$dHang0 = Invoke-Deploy @{ Store = $redStore; InventoryHangsAt = @(1) }
+$dHangR = Invoke-Deploy @{ Store = $redStore; InventoryHangsAt = @(3) }                  # the first revalidation
+$dHangA = Invoke-Deploy @{ Store = $redStore; InventoryHangsAt = @($invAfterInstall) }
+$opCase = { param($d) ($d.R.outcome -eq 'NEEDS_OPERATOR') -and ($d.R.exitCode -eq 3) -and ($d.R.reason -match 'left running') -and
+                      -not (Get-AvbMachineOk ([pscustomobject]@{ verdict = 'NEEDS_OPERATOR'; install = $d.R })).Ok }
+tc_preds 'TEST-CIDEPLOY-104-an-inventory-left-running-keeps-its-native-status-and-makes-the-machine-an-operator-case' ([ordered]@{
+    'native status preserved'                 = @((($iHang.status -eq 'UNAVAILABLE') -and $nat -and $nat.completed -eq $false -and ([string]$nat.output -match 'PID 4242')), $(if ($nat) { $nat | ConvertTo-Json -Compress } else { "no native status (keys: $(@($iHang.Keys) -join ','))" }))
+    'before any change: operator case, untouched' = @(((& $opCase $dHang0) -and (& $noMutation $dHang0)), (Show-D $dHang0))
+    'at revalidation: operator case, not installed' = @(((& $opCase $dHangR) -and (& $noInstall $dHangR) -and (Get-Deletes $dHangR) -eq ''), "deletes=$(Get-Deletes $dHangR) | $(Show-D $dHangR)")
+    'after installation: operator case'       = @((& $opCase $dHangA), (Show-D $dHangA)) })
+
+# PR #567 review CR-06: the deployment record is written incrementally, after every recorded step, by the same writer that
+# writes the final install.json (Save-AvbDeploymentRecord), so an interruption keeps every completed observation.  The
+# interruption point is netcfg -l (the #328 hang signature): what is on disk when it starts is what a killed installer
+# leaves behind.  A failing write never changes the deployment; it is recorded.
+$rec105 = Join-Path $Tmp 'install105.json'
+$script:onDisk105 = $null
+$persist105 = { param($r) Save-AvbDeploymentRecord -Path $rec105 -Record $r }
+$probe105 = { $script:onDisk105 = if (Test-Path -LiteralPath $rec105) { try { Get-Content -LiteralPath $rec105 -Raw | ConvertFrom-Json } catch { "unreadable: $($_.Exception.Message)" } } else { $null } }
+$d105 = Invoke-Deploy @{ Store = $redStore; Persist = $persist105; InstallProbe = $probe105 }
+$disk = $script:onDisk105
+$diskSteps = if ($disk -and $disk -isnot [string]) { @($disk.steps | ForEach-Object { $_.step }) } else { @() }
+$d105f = Invoke-Deploy @{ Store = $redStore; Persist = { param($r) throw 'disk full (scripted)' } }
+$finalOnDisk = if (Test-Path -LiteralPath $rec105) { Get-Content -LiteralPath $rec105 -Raw | ConvertFrom-Json } else { $null }
+$instAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\setup\Install-Driver.ps1'), [ref]$null, [ref]$null)
+$deployCall = $instAst.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-AvbCiDriverDeployment' }, $true)
+$saveCalls = @($instAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Save-AvbDeploymentRecord' }, $true))
+tc_preds 'TEST-CIDEPLOY-105-the-deployment-record-is-persisted-incrementally-and-survives-an-interruption' ([ordered]@{
+    'deployed with incremental persistence'          = @(($d105.R.outcome -eq 'DEPLOYED'), (Show-D $d105))
+    'on disk when netcfg -l starts: steps so far'    = @(((@($diskSteps) -contains 'package-revalidate') -and ((@($diskSteps | Select-Object -Last 2) -join ',') -eq 'authorized-package,single-candidate-at-install') -and (@($diskSteps) -notcontains 'netcfg-install')), "steps on disk: $(@($diskSteps) -join ',') $(if ($disk -is [string]) { $disk })")
+    'on disk when netcfg -l starts: package evidence' = @(($disk -and $disk -isnot [string] -and @($disk.packages.removals).Count -eq 3 -and $disk.packages.beforeInstall.candidates.invariant -eq $true -and $disk.packages.removals[0].identity.sysSha256 -match '^[0-9A-F]{64}$'), $(if ($disk -and $disk -isnot [string]) { "removals=$(@($disk.packages.removals).Count) invariant=$($disk.packages.beforeInstall.candidates.invariant)" } else { 'no record on disk' }))
+    'final record = returned record'                 = @(($finalOnDisk -and $finalOnDisk.outcome -eq 'DEPLOYED' -and @($finalOnDisk.steps).Count -eq @($d105.R.steps).Count), $(if ($finalOnDisk) { "outcome=$($finalOnDisk.outcome) steps=$(@($finalOnDisk.steps).Count)/$(@($d105.R.steps).Count)" } else { 'absent' }))
+    'failing write: deployment unchanged, recorded'  = @((($d105f.R.outcome -eq 'DEPLOYED') -and ([string]$d105f.R['persistError'] -match 'disk full')), "$(Show-D $d105f) persistError=$(if ($d105f.R -is [System.Collections.IDictionary] -and $d105f.R.Contains('persistError')) { $d105f.R.persistError } else { '<none>' })")
+    'Install-Driver persists through the same writer' = @(($deployCall -and @($deployCall.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Persist' }).Count -eq 1 -and $saveCalls.Count -ge 2), "Persist on the call: $(if ($deployCall) { $deployCall.Extent.Text -match '-Persist' } else { 'no call' }); Save-AvbDeploymentRecord calls: $($saveCalls.Count)") })
+
+# PR #567 review CR-06 (outer exception): an exception escaping Invoke-AvbCiDriverDeployment is caught by
+# Install-Driver.ps1, whose record then replaces install.json.  That record must keep every observation already persisted
+# (steps, package inventories and removals) and add the exception and the FAILED outcome.  Runs Install-Driver.ps1's own
+# code - from its outer try to its final record write, taken from the file's syntax tree - with production error handling
+# (StrictMode off, $ErrorActionPreference Continue); only the precondition script call (powershell.exe), New-AvbRealSystem
+# (the scripted fake) and console output are replaced.
+$instText = [IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\setup\Install-Driver.ps1'))
+$instAst106 = [System.Management.Automation.Language.Parser]::ParseInput($instText, [ref]$null, [ref]$null)
+$call106 = $instAst106.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-AvbCiDriverDeployment' }, $true)
+$try106 = $call106; while ($try106 -and $try106 -isnot [System.Management.Automation.Language.TryStatementAst]) { $try106 = $try106.Parent }
+$write106 = $instAst106.Find({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$ResultJson' -and $x.Extent.StartOffset -gt $try106.Extent.EndOffset }, $true)
+$rec106 = Join-Path $Tmp 'install106.json'
+$installer106 = [scriptblock]::Create("Set-StrictMode -Off; `$ErrorActionPreference = 'Continue'`n" +
+    "function powershell.exe { `$global:LASTEXITCODE = 0 }`nfunction New-AvbRealSystem { if (`$null -eq `$sys106) { throw 'real system unavailable (scripted)' }; `$sys106 }`n" +
+    "function Write-Host { }`nfunction Write-Info { }`n" +
+    # $PSScriptRoot is empty in a created script block: the installer's own value (tools\setup) is substituted.
+    $instText.Substring($try106.Extent.StartOffset, $write106.Extent.EndOffset - $try106.Extent.StartOffset).Replace('$PSScriptRoot', "'$((Join-Path $RepoRoot 'tools\setup').Replace("'", "''"))'") + "`n`$result")
+$run106 = { param($Sys, $Pkg) $ResultJson = $rec106; $PackageDir = $Pkg.Dir; $ExpectedSysSha256 = $Pkg.Sha; $StepTimeoutSeconds = 4; $sys106 = $Sys
+            if (Test-Path -LiteralPath $rec106) { Remove-Item -LiteralPath $rec106 -Force }
+            & $installer106 }
+$read106 = { if (Test-Path -LiteralPath $rec106) { Get-Content -LiteralPath $rec106 -Raw | ConvertFrom-Json } else { $null } }
+$d106 = Invoke-Deploy @{ Store = $redStore; ThrowOnEtwQuery = $true; Runner = $run106 }
+$j106 = & $read106
+$s106 = if ($j106) { @($j106.steps | ForEach-Object { $_.step }) } else { @() }
+$pk106 = if ($j106 -and $j106.PSObject.Properties['packages']) { $j106.packages } else { $null }
+$noSys106 = { param($Sys, $Pkg) & $run106 $null $Pkg }
+$d106n = Invoke-Deploy @{ Runner = $noSys106 }
+$j106n = & $read106
+tc_preds 'TEST-CIDEPLOY-106-an-outer-installer-exception-keeps-the-persisted-deployment-evidence' ([ordered]@{
+    'installer code located'                  = @(($null -ne $try106 -and $null -ne $write106), "try=$($null -ne $try106) write=$($null -ne $write106)")
+    'FAILED, exit 1, reason names the throw'   = @(($d106.R.outcome -eq 'FAILED' -and $d106.R.exitCode -eq 1 -and [string]$d106.R.reason -match 'deployment threw: .*scripted' -and $j106 -and $j106.outcome -eq 'FAILED' -and $j106.exitCode -eq 1), "$(Show-D $d106) | on disk: $(if ($j106) { "$($j106.outcome) exit=$($j106.exitCode)" } else { 'absent' })")
+    'completed steps kept'                     = @(((@($s106) -contains 'package-revalidate') -and (@($s106) -contains 'netcfg-install') -and (@($s106) -contains 'installed-package')), "steps on disk: $(@($s106) -join ',')")
+    'package evidence kept'                    = @(($pk106 -and @($pk106.removals).Count -eq 3 -and $pk106.afterInstall.candidates.invariant -eq $true), $(if ($pk106) { "removals=$(@($pk106.removals).Count) afterInstall.invariant=$($pk106.afterInstall.candidates.invariant)" } else { 'no package evidence on disk' }))
+    'exception recorded'                       = @(($j106 -and $j106.PSObject.Properties['exception'] -and [string]$j106.exception -match 'scripted'), "exception=$(if ($j106 -and $j106.PSObject.Properties['exception']) { $j106.exception } else { '<none>' })")
+    # Nothing persisted: FAILED with no deployment observation - its only step is the exception (as the deployment records one).
+    'nothing persisted: FAILED, only the exception' = @(($d106n.R.outcome -eq 'FAILED' -and $j106n -and $j106n.outcome -eq 'FAILED' -and [string]$j106n.reason -match 'real system unavailable' -and (@($j106n.steps | ForEach-Object { $_.step }) -join ',') -eq 'exception' -and $j106n.PSObject.Properties['exception'] -and [string]$j106n.exception -match 'real system unavailable'), "$(Show-D $d106n) | on disk: $(if ($j106n) { "$($j106n.outcome) steps=$(@($j106n.steps | ForEach-Object { $_.step }) -join ',') exception=$(if ($j106n.PSObject.Properties['exception']) { $j106n.exception } else { '<none>' })" } else { 'absent' })") })
+
+# PR #567 review CR-04 (identity propagation): the authorized identity is the one Invoke-HilDeployment.ps1 verified
+# (Test-AvbDriverPackage: every package file against the manifest), not one measured later by the installer.  Before:
+# only the .sys SHA256 reached the installer, which measured the .inf/.cat itself at its start, so a package changed
+# after verification became the "authorized" one; the .man was never identity-checked.  Each file of the verified
+# identity is changed after verification; the deployment must refuse before any change.  A change to the .man during
+# the removals must stop the deployment before netcfg -l.  Install-Driver.ps1's own code (TEST-CIDEPLOY-106 harness)
+# must pass the identity through; Invoke-HilDeployment.ps1 must pass the verified values (STATIC: no offline orchestrator
+# scenario reaches the installer - the real signature reader rejects the synthetic package).
+$verified107 = { param($p) $v = Test-Pkg $p; [ordered]@{ ok = $v.Ok; ExpectedInfSha256 = [string]$v.Manifest.files.'IntelAvbFilter.inf'; ExpectedCatSha256 = [string]$v.Manifest.files.'intelavbfilter.cat'; ExpectedManSha256 = [string]$v.Manifest.files.'IntelAvbFilter.man' } }
+$with107 = { param($id, [hashtable]$Over = @{}) $o = @{ ExpectedInfSha256 = $id.ExpectedInfSha256; ExpectedCatSha256 = $id.ExpectedCatSha256; ExpectedManSha256 = $id.ExpectedManSha256 }; foreach ($k in $Over.Keys) { $o[$k] = $Over[$k] }; $o }
+$p107 = New-StagedPackage 'pkg_verified107'; $id107 = & $verified107 $p107
+$changed107 = [ordered]@{}
+foreach ($f in 'IntelAvbFilter.inf', 'intelavbfilter.cat', 'IntelAvbFilter.man') {
+    $pc = New-StagedPackage ("pkg_after107_" + $f.Replace('.', '_')); $idc = & $verified107 $pc
+    Add-Content -LiteralPath (Join-Path $pc.Dir $f) -Value '; changed after verification (scripted)'
+    $changed107[$f] = Invoke-Deploy (& $with107 $idc @{ Store = $redStore }) $pc }
+$dV107 = Invoke-Deploy (& $with107 $id107 @{ Store = $redStore }) $p107
+$dPart107 = Invoke-Deploy @{ ExpectedInfSha256 = $id107.ExpectedInfSha256; Store = $redStore } $p107
+$pMan107 = New-StagedPackage 'pkg_man_late107'; $idMan107 = & $verified107 $pMan107
+$dManLate107 = Invoke-Deploy (& $with107 $idMan107 @{ Store = $redStore; TamperPackageOnDelete = (Join-Path $pMan107.Dir 'IntelAvbFilter.man') }) $pMan107
+$pkgOf107 = { param($d) $pk = $d.R['packages']; if ($pk -is [System.Collections.IDictionary] -and $pk.Contains('verified')) { $pk.verified } else { $null } }
+$refused107 = { param($d) ($d.R.outcome -eq 'FAILED') -and (& $noMutation $d) -and @($d.R.steps | Where-Object { $_.step -eq 'package' -and -not $_.ok }).Count -eq 1 }
+# Install-Driver.ps1's own code with the verified identity in its parameters ($installer106: try/catch/final write).
+$script:exp107 = $null
+$run107 = { param($Sys, $Pkg) $ExpectedInfSha256 = $script:exp107.ExpectedInfSha256; $ExpectedCatSha256 = $script:exp107.ExpectedCatSha256; $ExpectedManSha256 = $script:exp107.ExpectedManSha256; & $run106 $Sys $Pkg }
+$pInst107 = New-StagedPackage 'pkg_inst107'; $script:exp107 = & $verified107 $pInst107
+Add-Content -LiteralPath (Join-Path $pInst107.Dir 'IntelAvbFilter.inf') -Value '; changed after verification (scripted)'
+$dInst107 = Invoke-Deploy @{ Runner = $run107 } $pInst107
+$script:exp107 = $id107
+$dInstOk107 = Invoke-Deploy @{ Runner = $run107 } $p107
+# STATIC: the orchestrator's installer call passes the verified identity of the package verification ($pv).
+$orchAst107 = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\ci\Invoke-HilDeployment.ps1'), [ref]$null, [ref]$null)
+$instCall107 = $orchAst107.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and @($x.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'ExpectedSysSha256' }).Count -eq 1 }, $true)
+$argOf107 = { param([string]$n) if (-not $instCall107) { return $null }; $e = @($instCall107.CommandElements); for ($i = 0; $i -lt $e.Count - 1; $i++) { if ($e[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $e[$i].ParameterName -eq $n) { return $e[$i + 1].Extent.Text } }; return $null }
+$orchArgs107 = [ordered]@{ ExpectedInfSha256 = (& $argOf107 'ExpectedInfSha256'); ExpectedCatSha256 = (& $argOf107 'ExpectedCatSha256'); ExpectedManSha256 = (& $argOf107 'ExpectedManSha256') }
+tc_preds 'TEST-CIDEPLOY-107-the-identity-verified-by-the-orchestrator-is-the-authorized-identity-throughout-installation' ([ordered]@{
+    'verification of the fixtures'               = @(($id107.ok -and $script:exp107.ok), "verified=$($id107.ok)")
+    'verified identity: deployed, recorded'      = @(($dV107.R.outcome -eq 'DEPLOYED' -and (& $pkgOf107 $dV107) -and (& $pkgOf107 $dV107).source -eq 'caller' -and (& $pkgOf107 $dV107).infSha256 -eq $id107.ExpectedInfSha256 -and (& $pkgOf107 $dV107).catSha256 -eq $id107.ExpectedCatSha256 -and (& $pkgOf107 $dV107).manSha256 -eq $id107.ExpectedManSha256), "$(Show-D $dV107) verified=$(if (& $pkgOf107 $dV107) { (& $pkgOf107 $dV107) | ConvertTo-Json -Compress } else { '<none>' })")
+    '.inf changed after verification: refused'   = @((& $refused107 $changed107['IntelAvbFilter.inf']), (Show-D $changed107['IntelAvbFilter.inf']))
+    '.cat changed after verification: refused'   = @((& $refused107 $changed107['intelavbfilter.cat']), (Show-D $changed107['intelavbfilter.cat']))
+    '.man changed after verification: refused'   = @((& $refused107 $changed107['IntelAvbFilter.man']), (Show-D $changed107['IntelAvbFilter.man']))
+    'incomplete verified identity: refused'      = @(((& $refused107 $dPart107) -and [string]$dPart107.R.reason -match 'incomplete'), (Show-D $dPart107))
+    '.man changed during removals: not installed' = @(($dManLate107.R.outcome -eq 'FAILED' -and @($dManLate107.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0 -and [string]$dManLate107.R.reason -match 'before netcfg -l'), (Show-D $dManLate107))
+    'Install-Driver passes it: changed refused'  = @((& $refused107 $dInst107), (Show-D $dInst107))
+    'Install-Driver passes it: verified deploys' = @(($dInstOk107.R.outcome -eq 'DEPLOYED'), (Show-D $dInstOk107))
+    'STATIC orchestrator passes the verified identity' = @((@($orchArgs107.Values | Where-Object { $_ -match '^\$pv\.Manifest\.files\.' }).Count -eq 3), ($orchArgs107 | ConvertTo-Json -Compress)) })
+
+# PR #567 review CR-04 (single-candidate interval): the driver image copy (bounded retries) and the ETW manifest steps
+# (each bounded by StepTimeoutSeconds) lie between the pre-copy single-candidate check and netcfg -l, and nothing there
+# prevents another publication of an eligible package.  The pre-copy check stays (an invariant failure leaves the image
+# uncopied: $noInstall); a final single-candidate check is the last operation before netcfg -l.
+$dOrder108 = Invoke-Deploy @{ Store = $redStore }
+$log108 = @($dOrder108.Log); $iL108 = [array]::IndexOf($log108, ($log108 | Where-Object { $_ -match '^netcfg\.exe -l' } | Select-Object -First 1))
+$st108 = @($dOrder108.R.steps | ForEach-Object { $_.step }); $iN108 = [array]::IndexOf($st108, 'netcfg-install')
+$late108 = New-StoreEntry 'oem77.inf' (New-OtherIdentity '5')
+$dLate108 = Invoke-Deploy @{ Store = $redStore; AppearAtEtwRegister = $late108 }
+$dPre108 = Invoke-Deploy @{ Store = $redStore; DeleteNoEffect = @('oem53.inf') }
+tc_preds 'TEST-CIDEPLOY-108-the-single-candidate-invariant-is-verified-immediately-before-netcfg-l' ([ordered]@{
+    'deployed'                                         = @(($dOrder108.R.outcome -eq 'DEPLOYED'), (Show-D $dOrder108))
+    'inventory is the last call before netcfg -l'      = @(($iL108 -gt 0 -and $log108[$iL108 - 1] -eq 'inventory'), "before netcfg -l: $(if ($iL108 -gt 0) { $log108[$iL108 - 1] } else { '<no netcfg -l>' })")
+    'final check is the last step before netcfg-install' = @(($iN108 -gt 0 -and $st108[$iN108 - 1] -eq 'single-candidate-at-install' -and $dOrder108.R.packages.Contains('atInstall') -and $dOrder108.R.packages.atInstall.candidates.invariant -eq $true), "steps: $($st108 -join ',')")
+    'published during ETW registration: not installed' = @(($dLate108.R.outcome -eq 'FAILED' -and @($dLate108.Log | Where-Object { $_ -match '^netcfg\.exe -l' }).Count -eq 0 -and [string]$dLate108.R.reason -match 'oem77'), (Show-D $dLate108))
+    'pre-copy check kept: image not copied'            = @(($dPre108.R.outcome -ne 'DEPLOYED' -and (& $noInstall $dPre108) -and @($dPre108.R.steps | Where-Object { $_.step -eq 'single-candidate' -and -not $_.ok }).Count -eq 1), (Show-D $dPre108)) })
+
+# TEST-CIDEPLOY-016c: package-store policy (replaces the bare word "DriverStore" of TEST-CIDEPLOY-016, which also
+# rejected the read-only inventory).  Store paths only in the read-only inventory function, which writes nothing;
+# '/delete-driver' exactly once, inside Remove-AvbCompetingDriverPackage; no force/uninstall/reboot option and no other
+# deletion mechanism anywhere.
+function Test-AvbPackageStorePolicy {
+    param([string]$Source)
+    $tok = $null; $perr = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tok, [ref]$perr)
+    if (@($perr).Count -gt 0) { return @("unparseable source: $(@($perr)[0].Message)") }
+    $fnOf = { param($node) $f = $node; while ($null -ne $f -and $f -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $f = $f.Parent }; if ($f) { $f.Name } else { '' } }
+    $fnAt = { param([int]$off) $hit = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | Where-Object { $_.Extent.StartOffset -le $off -and $_.Extent.EndOffset -ge $off } | Sort-Object { $_.Extent.EndOffset - $_.Extent.StartOffset }); if ($hit.Count) { $hit[0].Name } else { '' } }
+    $v = @(); $deletes = 0
+    foreach ($t in @($tok)) {
+        if ($t.Kind -eq 'Comment') { continue }
+        if ($t.Text -match '(?i)DriverStore|FileRepository' -and (& $fnAt $t.Extent.StartOffset) -ne 'Get-AvbDriverPackageInventory') { $v += "line $($t.Extent.StartLineNumber): package store path outside Get-AvbDriverPackageInventory" }
+        if ($t.Text -match '(?i)DiUninstallDriver|SetupUninstallOEMInf|DriverStoreDelete') { $v += "line $($t.Extent.StartLineNumber): package deletion API '$($t.Text)'" }
+        if ($t -is [System.Management.Automation.Language.StringToken]) {
+            if ($t.Value -match '^(?i)[/-](force|f|uninstall|reboot|d)$|^(?i)/(remove|delete)-device$') { $v += "line $($t.Extent.StartLineNumber): forbidden pnputil option '$($t.Value)'" }
+            if ($t.Value -match '(?i)delete-driver') { $deletes++; if ((& $fnAt $t.Extent.StartOffset) -ne 'Remove-AvbCompetingDriverPackage') { $v += "line $($t.Extent.StartLineNumber): '/delete-driver' outside Remove-AvbCompetingDriverPackage" } }
+        }
+    }
+    if ($deletes -gt 1) { $v += "'/delete-driver' appears $deletes times (one call site only)" }
+    foreach ($c in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $n = [string]$c.GetCommandName()
+        if ($n -match '^(?i)(Remove-Item|ri|rm|rmdir|rd|del|erase|Clear-Content|clc)$') { $v += "line $($c.Extent.StartLineNumber): deletion command '$n'" }
+        elseif ((& $fnOf $c) -eq 'Get-AvbDriverPackageInventory' -and $n -match '^(?i)(Copy-Item|cpi|copy|cp|Move-Item|mi|move|mv|Rename-Item|rni|ren|New-Item|ni|Set-Content|sc|Add-Content|ac|Out-File|Set-ItemProperty|sp)$') { $v += "line $($c.Extent.StartLineNumber): write command '$n' in the read-only inventory" }
+    }
+    foreach ($m in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+        $name = if ($m.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { [string]$m.Member.Value } else { '?' }
+        if ($name -match '^(?i)Delete$') { $v += "line $($m.Extent.StartLineNumber): .Delete() call" }
+        elseif ((& $fnOf $m) -eq 'Get-AvbDriverPackageInventory' -and ($name -eq '?' -or $name -match '^(?i)(Move|Copy|Replace|Write\w*|Create\w*|Append\w*|Open\w*|SetAttributes|Encrypt|Decrypt)$')) { $v += "line $($m.Extent.StartLineNumber): .$name() in the read-only inventory" }
+    }
+    return $v
+}
+$storeOk = @'
+function Get-AvbDriverPackageInventory { $repo = Join-Path $r 'System32\DriverStore\FileRepository'; Get-ChildItem -LiteralPath $repo -Directory; [System.IO.File]::ReadAllText($p); Get-FileHash -LiteralPath $p }
+function Remove-AvbCompetingDriverPackage { param($Sys, $n) & $Sys.Invoke 'pnputil.exe' @('/delete-driver', $n) 60 '' }
+'@
+$storeCases = [ordered]@{
+    'store path in another function'     = "$storeOk`nfunction Get-Other { Join-Path `$r 'System32\DriverStore\FileRepository' }"
+    'Remove-Item on the store'           = "$storeOk`nfunction Get-Other { Remove-Item -LiteralPath `$d -Recurse }"
+    'IO Directory Delete'                = "$storeOk`nfunction Get-Other { [System.IO.Directory]::Delete(`$d, `$true) }"
+    'write inside the inventory'         = $storeOk.Replace('Get-FileHash -LiteralPath $p }', 'Get-FileHash -LiteralPath $p; Copy-Item -LiteralPath $a -Destination $repo }')
+    'delete-driver outside the helper'   = "$storeOk`nfunction Get-Other { pnputil.exe '/delete-driver' 'oem5.inf' }"
+    'second delete-driver call site'     = $storeOk.Replace("@('/delete-driver', `$n)", "@('/delete-driver', `$n); & `$Sys.Invoke 'pnputil.exe' @('/delete-driver', `$m) 60 ''")
+    'force option'                       = $storeOk.Replace("@('/delete-driver', `$n)", "@('/delete-driver', `$n, '/force')")
+    'uninstall option'                   = $storeOk.Replace("@('/delete-driver', `$n)", "@('/delete-driver', `$n, '/uninstall')")
+    'legacy -d syntax'                   = "$storeOk`nfunction Get-Other { pnputil.exe '-d' 'oem5.inf' }"
+    'SetupUninstallOEMInf'               = "$storeOk`n`$sig = 'public static extern bool SetupUninstallOEMInf(string f, int g, IntPtr r);'"
+}
+$storeBad = @()
+$okV = @(Test-AvbPackageStorePolicy -Source $storeOk)
+if ($okV.Count -ne 0) { $storeBad += "compliant source rejected: $($okV -join '; ')" }
+if (-not ([regex]::IsMatch(($storeOk -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n", '(?i)DriverStore'))) { $storeBad += 'control: the former word rule would not have rejected the read-only inventory (premise of the refinement)' }
+foreach ($k in $storeCases.Keys) { if (@(Test-AvbPackageStorePolicy -Source $storeCases[$k]).Count -eq 0) { $storeBad += "not rejected: $k" } }
+tc_check 'TEST-CIDEPLOY-016c-package-store-policy-accepts-read-only-inventory-and-one-unforced-delete-driver-site-only' ($storeBad.Count -eq 0) ($storeBad -join '; ')
+$storeViol = @(Test-AvbPackageStorePolicy -Source $dd)
+tc_check 'TEST-CIDEPLOY-016d-unattended-path-accesses-the-package-store-only-through-the-read-only-inventory-and-the-single-removal-site' ($storeViol.Count -eq 0) ("tools/lib/DriverDeploy.ps1: $($storeViol -join '; ')")
 
 Remove-Item Env:FAKE_INSTALL_RC, Env:FAKE_PRE_RC -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue

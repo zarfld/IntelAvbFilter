@@ -77,6 +77,47 @@ $EnumAllRx = '(?s)Get-ChildItem\s+[^\r\n]*-Filter\s+"?\*\.exe"?(?=[\s)]|$).*&\s*
 $DispatchScripts = @('Run-Tests.ps1', 'Run-Tests-Elevated.ps1', 'Run-Tests-CI.ps1')
 # Delegation = a dispatch-script name inside an actual command (invocation, Join-Path, Start-Process, ...),
 # not inside a message (Write-*/Out-*) or a throw statement.  .bat: any non-comment mention.
+# A call of a local message callback is no command of its own (#486): '& $v ...' / '. $v ...' where the file binds $v
+# only by assignments of script block literals whose commands are all Write-*/Out-* (the commands this scan treats as
+# output) and never as a parameter or loop variable.  Its arguments are text for that output.  Any other binding, or a
+# callback body with another command or an invocation operator, keeps the call scanned like every other command.
+$script:CallbackCache = @{}
+function Get-MessageCallbackNames($Ast) {
+    # Keyed by the syntax tree object itself (reference identity; Get-ParsedAst returns one tree per file).
+    if ($script:CallbackCache.ContainsKey($Ast)) { return $script:CallbackCache[$Ast] }
+    $ok = @{}; $bad = @{}
+    $nodes = $Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -or
+                                      $x -is [System.Management.Automation.Language.ParameterAst] -or $x -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)
+    foreach ($x in $nodes) {
+        if ($x -is [System.Management.Automation.Language.ParameterAst]) { $bad[$x.Name.VariablePath.UserPath.ToLowerInvariant()] = $true; continue }
+        if ($x -is [System.Management.Automation.Language.ForEachStatementAst]) { $bad[$x.Variable.VariablePath.UserPath.ToLowerInvariant()] = $true; continue }
+        $left = $x.Left; if ($left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
+        if ($left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+        $n = $left.VariablePath.UserPath.ToLowerInvariant()
+        # The value: a script block literal, written as '$v = { }' (CommandExpressionAst) or inside a one-element pipeline.
+        $r = $x.Right
+        if ($r -is [System.Management.Automation.Language.PipelineAst] -and $r.PipelineElements.Count -eq 1) { $r = $r.PipelineElements[0] }
+        $sb = if ($x.Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and $r -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                  $r.Expression -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $r.Expression.ScriptBlock } else { $null }
+        $pure = ($null -ne $sb)
+        if ($pure) {
+            foreach ($c in @($sb.FindAll({ param($y) $y -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                if ([string]$c.GetCommandName() -notmatch '^(Write-|Out-)') { $pure = $false; break }
+            }
+        }
+        if ($pure) { $ok[$n] = $true } else { $bad[$n] = $true }
+    }
+    $names = @{}; foreach ($n in $ok.Keys) { if (-not $bad.ContainsKey($n)) { $names[$n] = $true } }
+    $script:CallbackCache[$Ast] = $names
+    return $names
+}
+function Test-MessageCallbackCall($Cmd, $Ast) {
+    if ($Cmd.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Ampersand -and
+        $Cmd.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Dot) { return $false }
+    $e0 = $Cmd.CommandElements[0]
+    if ($e0 -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+    return (Get-MessageCallbackNames $Ast).ContainsKey($e0.VariablePath.UserPath.ToLowerInvariant())
+}
 function Get-DelegationTargets([string]$Path) {
     if ($Path -match '\.(bat|cmd)$') {
         $c = Get-CodeText $Path
@@ -84,32 +125,31 @@ function Get-DelegationTargets([string]$Path) {
     }
     $ast = Get-ParsedAst $Path
     $cmds = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)
-    $texts = @($cmds | Where-Object { $_.GetCommandName() -notmatch '^(Write-|Out-)' } | ForEach-Object { $_.Extent.Text })
+    $texts = @($cmds | Where-Object { $_.GetCommandName() -notmatch '^(Write-|Out-)' -and -not (Test-MessageCallbackCall $_ $ast) } | ForEach-Object { $_.Extent.Text })
     return @($DispatchScripts | Where-Object { $n = $_; @($texts | Where-Object { [regex]::IsMatch($_, '(?<![-\w])' + [regex]::Escape($n)) }).Count -gt 0 })
 }
 
 # ---------------------------------------------------------------------------------------------------------
 # Test-program identity (Build-Tests names and outputs; Diagnostic artifacts are not test programs)
 # ---------------------------------------------------------------------------------------------------------
-$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\test\Run-Tests-CI.ps1'), [ref]$null, [ref]$null)
-function Get-RunnerTable([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    $t = [ordered]@{}
-    if ($a) { $h = $a.Right.Find({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true)
-        if ($h) { foreach ($kv in $h.KeyValuePairs) { $v = $kv.Item2.Find({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true); $t[$kv.Item1.Value] = if ($v) { $v.Value } else { '' } } } }
-    return $t
-}
-function Get-RunnerStrings([string]$n) {
-    $a = $runnerAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq "`$$n" }, $true) | Select-Object -First 1
-    if (-not $a) { return @() }
-    return @($a.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
-}
-$cls = Get-RunnerTable 'TestArtifactClassification'
+. (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+$RegistryRead = Read-AvbTestRegistry
+$regProblems = @(foreach ($k in @($RegistryRead.Problems.Keys)) { foreach ($m in @($RegistryRead.Problems[$k])) { "${k}: $m" } })
+if ($regProblems.Count -gt 0) { Write-Host "[FAIL] TEST-HILPATH: test registry $($RegistryRead.Path) is invalid: $($regProblems -join '; ')" -ForegroundColor Red; exit 1 }
+# Artifact classifications: artifact.classification in the registry, through the shared reader (#486, ADR #552; the runner
+# keeps no table of its own), keyed by artifact id.
+$cls = [ordered]@{}
+foreach ($p in @($RegistryRead.Registry.programs)) { $pa = $p.PSObject.Properties['artifact']; if ($null -eq $pa -or $null -eq $pa.Value -or $null -eq $pa.Value.classification) { continue }; $cls[[string]$pa.Value.id] = [string]$pa.Value.classification }
 $Diagnostic = @($cls.Keys | Where-Object { [string]$cls[$_] -match '^Diagnostic:' })
 $TestBins = @()
-foreach ($l in (Get-Content -LiteralPath (Join-Path $RepoRoot 'tools\build\Build-Tests.ps1'))) {
-    if ($l -match '^\s*Name\s*=\s*"([^"]+)"') { $TestBins += $Matches[1] }
-    if ($l -match '^\s*Output\s*=\s*"([^"]+)"') { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]) }
+# Build target names and output names from the registry build definitions Build-Tests.ps1 builds (#486, ADR #552).
+foreach ($p in @($RegistryRead.Registry.programs)) {
+    if ([string]$p.kind -cne 'executable') { continue }
+    foreach ($t in @($p.build.targets)) {
+        $TestBins += [string]$t.properties.Name
+        $o = $t.properties.PSObject.Properties['Output']
+        if ($o) { $TestBins += [System.IO.Path]::GetFileNameWithoutExtension([string]$o.Value) }
+    }
 }
 $TestBins = @($TestBins | Sort-Object -Unique | Where-Object { $Diagnostic -notcontains $_ })
 $BinExeRx  = '(?i)(?<![\w-])(' + (($TestBins | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\.exe\b'
@@ -181,6 +221,7 @@ function Get-PsLaunches([string]$Path) {
     foreach ($c in $cmdNodes) {
         $n = [string]$c.GetCommandName()
         if ($n -match '^(Write-|Out-)') { continue }
+        if (Test-MessageCallbackCall $c $ast) { continue }
         $refs += $c.Extent.Text
         $t = $null
         if ($c.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown) { $t = $c.CommandElements[0].Extent.Text }
@@ -286,6 +327,13 @@ $fixtures = [ordered]@{
     'benign_build.cmd' = @('none', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`nnmake -f tools\avb_test\avb_diagnostic.mak`r`ndir ""build\tools\avb_test\x64\Debug\*.exe""")
     'bat_after_build.bat' = @('direct', "cl avb_test_i219.c /Fe:avb_test_i219.exe`r`navb_test_i219.exe")
     'benign_ci.ps1'    = @('none', '& (Join-Path $PSScriptRoot ''Run-Tests-CI.ps1'') -Suite HardwareUnit -Tests @(''test_ptp_freq'')')
+    # #486: a local message callback handed the wrapper name as text is no delegation; the same name invoked, directly
+    # or through a callback that starts what it is given (or calls anything besides Write-*/Out-*), is one.
+    'callback_msg.ps1'    = @('nodelegation', '$blocked = { param([string]$Why) Write-Host "blocked: $Why" }; & $blocked ''run through tools\test\Run-Tests-Elevated.ps1''')
+    'wrapper_call.ps1'    = @('delegates', '& ''.\tools\test\Run-Tests-Elevated.ps1'' -TestName x')
+    'callback_launch.ps1' = @('delegates', '$run = { param([string]$P) & $P -TestName x }; & $run ''.\tools\test\Run-Tests-Elevated.ps1''')
+    'callback_fn.ps1'     = @('delegates', '$cb = { param([string]$P) Invoke-Thing $P }; & $cb ''.\tools\test\Run-Tests-Elevated.ps1''')
+    'callback_rebound.ps1' = @('delegates', '$cb = { param([string]$M) Write-Host $M }; $cb = { param([string]$P) & $P }; & $cb ''.\tools\test\Run-Tests-Elevated.ps1''')
 }
 $fxBad = @()
 foreach ($k in $fixtures.Keys) {
@@ -297,6 +345,13 @@ foreach ($k in $fixtures.Keys) {
     if ($want -eq 'direct' -and @($f.Direct).Count -eq 0) { $fxBad += "${k}: launch not detected" }
     if ($want -ne 'direct' -and @($f.Direct).Count -gt 0) { $fxBad += "${k}: false launch: $(@($f.Direct) -join ' | ')" }
     if ($want -eq 'delegates' -and @($dl | Where-Object { $_ -ne 'Run-Tests-CI.ps1' }).Count -eq 0) { $fxBad += "${k}: delegation not detected" }
+    if ($want -eq 'delegates' -and @($f.Refs | Where-Object { $_ -match 'Run-Tests(-Elevated)?\.ps1' }).Count -eq 0) { $fxBad += "${k}: delegating command missing from the delegation-graph references" }
+    # Delegation reaches the result through both channels: Get-DelegationTargets and the reference texts of the graph.
+    if ($want -eq 'nodelegation') {
+        if (@($dl).Count -gt 0) { $fxBad += "${k}: false delegation: $(@($dl) -join ',')" }
+        $nameRefs = @($f.Refs | Where-Object { $r = $_; @($DispatchScripts | Where-Object { $r.Contains($_) }).Count -gt 0 })
+        if ($nameRefs.Count -gt 0) { $fxBad += "${k}: false delegation-graph reference: $($nameRefs -join ' | ')" }
+    }
 }
 Remove-Item -LiteralPath $FxDir -Recurse -Force -ErrorAction SilentlyContinue
 tc_check 'TEST-HILPATH-011-launch-detector-recognises-every-fixture-form' ($fxBad.Count -eq 0) ($fxBad -join '; ')
@@ -411,7 +466,7 @@ $Inventory = [ordered]@{
     'tools/archive/deprecated/test/investigation_proc_issue328.ps1'   = 'archived-gated'
     'tools/archive/deprecated/test/issue328_tescase_selections.ps1'   = 'archived-gated'
 }
-$unitEntries = @(Get-RunnerStrings 'UnitTests' | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
+$unitEntries = @((Get-AvbTestSuiteSelection -Registry $RegistryRead.Registry -Suite 'Unit').Scheduled | Where-Object { $_ -match '^ps1:' } | ForEach-Object { $_.Substring(4) })
 foreach ($k in @($Facts.Keys)) {
     if ($Inventory.Contains($k)) { continue }
     if ($k -like 'tests/unit/*' -and (Test-Capable $k)) { $Inventory[$k] = 'offline-test' }
@@ -530,7 +585,7 @@ tc_check 'TEST-HILPATH-018-attended-driver-installation-takes-the-machine-lock' 
 # 019: the Run-Tests.ps1 frontend (Q decision 1 2026-10-29) resolves a typed program to its registered runner entry
 #      and suite, fails closed for anything unregistered, and its full run is Unit + both hardware suites
 #      (HardwareUnit, HardwareIntegration - the only ones, Q 2026-11-03).  Its own functions are loaded from its syntax tree and called offline (nothing executed
-#      besides them; the dispatch itself is Run-Tests-CI.ps1, covered by TEST-HILGATE).
+#      besides them; the dispatch itself is the shared executor tools/lib/AvbTestExecution.ps1 (#486), covered by TEST-HILGATE).
 $feBad = @()
 $fePath = Join-Path $RepoRoot 'tools\test\Run-Tests.ps1'
 $feAst = [System.Management.Automation.Language.Parser]::ParseFile($fePath, [ref]$null, [ref]$null)
@@ -541,30 +596,388 @@ foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRu
 }
 if ($feBad.Count -eq 0) {
     $feReg = Get-AvbRunnerRegistry
-    $cases = @(
-        @('avb_test_i210_um.exe', '', 'avb_test_i210', 'HardwareIntegration'),
-        @('ptp_clock_control_production_test.exe', '', 'ptp_clock_control_production', 'HardwareIntegration'),
-        @('ptp_clock_control_test.exe', '', 'ptp_clock_control_test', 'HardwareUnit'),
-        @('test_ptp_phc_stability.exe', '--case UT-CORR-005', 'test_ptp_phc_stability --case UT-CORR-005', 'HardwareIntegration'),
-        @('test_hot_plug', '', 'test_hot_plug', 'HardwareUnit'),   # listed there (Unsafe, gate-blocked) besides its Integration gap
-        @('test_device_idle_regression', '', 'test_device_idle_regression', 'HardwareIntegration'),   # declared gap only
-        @('test_magic_numbers.exe', '', 'test_magic_numbers', 'Unit'),
-        @('quick_diagnostics.exe', '', 'quick_diagnostics', $null),
-        @('not_a_registered_program.exe', '', 'not_a_registered_program', $null),
-        @('Test-DebugLevelVerbosity.ps1', '', 'ps1:tests/integration/registry_diag/Test-DebugLevelVerbosity.ps1', $null)
-    )
+    # One representative case per resolution rule, selected from the registry model itself (#486 Increment 3; spec
+    # 7447888822: no production test name or suite in this expected catalogue): the first qualifying invocation in
+    # registry order.  Its expected entry and suite follow from the model and the front end's suite preference
+    # HardwareUnit, HardwareIntegration, Unit, Integration (resolution policy of Run-Tests.ps1, not registry data).  A
+    # program is named by its .exe output, as typed (a compile-only .obj artifact is no program name).  A rule
+    # without a qualifying invocation is a finding, never a silent pass.  Unregistered names are synthetic.
+    $pref = @('HardwareUnit', 'HardwareIntegration', 'Unit', 'Integration')
+    $model = $script:AvbTestRegistryRead.Registry
+    $rows = @(foreach ($p in @($model.programs)) { foreach ($v in @($p.invocations)) { if ($null -eq $v) { continue }
+        $ms = @(@($v.suiteMemberships) | Where-Object { $null -ne $_ -and $pref -contains [string]$_.suiteId })
+        [pscustomobject]@{ P = $p; V = $v; Suites = @($ms | ForEach-Object { [string]$_.suiteId } | Select-Object -Unique); Dispositions = @($ms | ForEach-Object { [string]$_.disposition })
+                           Exe = ([string]$p.kind -ceq 'executable' -and $null -ne $p.artifact -and [string]$p.artifact.fileName -like '*.exe'); NoArgs = (@($v.arguments).Count -eq 0) } } })
+    $rules = [ordered]@{
+        'output file name differs from its build target' = { param($r) $r.Exe -and $r.NoArgs -and $r.Suites.Count -and [System.IO.Path]::GetFileNameWithoutExtension([string]$r.P.artifact.fileName) -cne [string]$r.V.runnerKey }
+        'output file name equals its build target'       = { param($r) $r.Exe -and $r.NoArgs -and $r.Suites.Count -and [System.IO.Path]::GetFileNameWithoutExtension([string]$r.P.artifact.fileName) -ceq [string]$r.V.runnerKey }
+        'registered argument variant'                    = { param($r) $r.Exe -and -not $r.NoArgs -and $r.Suites.Count -and -not @(@($r.V.arguments) | Where-Object { $_ -match '[\s"]' }).Count }
+        'entry in two suites (the preferred one)'        = { param($r) ($r.Exe -or [string]$r.P.kind -ceq 'script') -and $r.NoArgs -and $r.Suites.Count -gt 1 }
+        'declared coverage gap only'                     = { param($r) ($r.Exe -or [string]$r.P.kind -ceq 'script') -and $r.NoArgs -and $r.Suites.Count -and -not @($r.Dispositions | Where-Object { $_ -cne 'coverage-gap' }).Count }
+        'Unit entry'                                     = { param($r) ($r.Exe -or [string]$r.P.kind -ceq 'script') -and $r.NoArgs -and $r.Suites.Count -eq 1 -and $r.Suites[0] -ceq 'Unit' }
+        'registered script without a suite'              = { param($r) [string]$r.P.kind -ceq 'script' -and $r.NoArgs -and -not @($r.V.suiteMemberships).Count }
+    }
+    $cases = @()
+    foreach ($n in $rules.Keys) {
+        $r = @($rows | Where-Object { & $rules[$n] $_ })[0]
+        if ($null -eq $r) { $feBad += "no registered invocation for the resolution rule '$n'"; continue }
+        $name = if ([string]$r.P.kind -ceq 'script') { [System.IO.Path]::GetFileName([string]$r.P.script) } else { [string]$r.P.artifact.fileName }
+        $cases += ,@($name, (@($r.V.arguments) -join ' '), (ConvertTo-AvbEntryKey ([string]$r.V.runnerKey)), $(if ($r.Suites.Count) { @($pref | Where-Object { $r.Suites -contains $_ })[0] } else { $null }))
+    }
+    # A classified non-test program (no invocation) resolves to no suite: it is never run.
+    $cl = @(@($model.programs) | Where-Object { [string]$_.kind -ceq 'executable' -and $null -ne $_.artifact -and $_.artifact.classification -and [string]$_.artifact.fileName -like '*.exe' -and -not @($_.invocations).Count })[0]
+    if ($cl) { $cases += ,@([string]$cl.artifact.fileName, '', [string]$cl.artifact.buildTargetId, $null) } else { $feBad += 'no classified program without invocations' }
+    $cases += ,@('not_a_registered_program.exe', '', 'not_a_registered_program', $null)
+    $cases += ,@('not_a_registered_script.ps1', '', 'ps1:not_a_registered_script.ps1', $null)
+    Write-Host "  019 cases: $(@($cases | ForEach-Object { "$($_[0]) $($_[1]) -> $($_[2])/$($_[3])".Trim() }) -join '; ')"
     foreach ($c in $cases) {
         $r = Resolve-AvbRunnerEntry -Name $c[0] -Arguments $c[1] -Registry $feReg
         if ($r.Entry -ne $c[2] -or $r.Suite -ne $c[3]) { $feBad += "$($c[0]) $($c[1]) -> '$($r.Entry)'/'$($r.Suite)', expected '$($c[2])'/'$($c[3])'" }
     }
 }
+# The suite order of the full run is no literal list of this front end (#486 Increment 3, Q 2026-12-15): it is
+# suites[].fullRunOrder of tests/Registry.json; TEST-HILPATH-027 evaluates it against the pre-migration reference.
+$selRef = ConvertFrom-Json ([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\unit\ci\fixtures\run-tests-selection-pre-migration.json'), [System.Text.Encoding]::UTF8))
 $orderAsg = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$suiteOrder' }, $true) | Select-Object -First 1
-$order = if ($orderAsg) { @($orderAsg.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }) } else { @() }
-if (($order -join ',') -ne 'Unit,HardwareUnit,HardwareIntegration') { $feBad += "full-run order [$($order -join ',')]" }
+$orderLit = @()   # assigned in the branch: an empty if-value is $null in Windows PowerShell 5.1
+if ($orderAsg) { $orderLit = @($orderAsg.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | Where-Object { @($selRef.suiteOrder) -ccontains $_.Value } | ForEach-Object { $_.Value }) }
+# Its own finding list: $feBad gates the evaluations of 025/026 (front-end functions present), an order finding must not.
+$feOrderBad = @()
+if (-not $orderAsg) { $feOrderBad += 'no $suiteOrder assignment (full-run order)' }
+elseif ($orderLit.Count) { $feOrderBad += "full-run order is a literal suite list [$($orderLit -join ',')]: $($orderAsg.Right.Extent.Text)" }
 $feText = [System.IO.File]::ReadAllText($fePath)
 if ($feText -notmatch 'PARTIAL / SMOKE') { $feBad += '-Quick not labelled as a partial run' }
 if ($feText -match 'Read-Host') { $feBad += 'interactive prompt still present' }
-tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-closed-and-runs-every-suite' ($feBad.Count -eq 0) ($feBad -join '; ')
+tc_check 'TEST-HILPATH-019-run-tests-frontend-resolves-registered-entries-fails-closed-and-runs-every-suite' (($feBad.Count + $feOrderBad.Count) -eq 0) (@($feBad + $feOrderBad) -join '; ')
+
+# 025 (#473): a program selected without arguments stands for all its registered modes, each once, in every local route
+#      (Run-Tests.ps1 -TestExecutable and -Suite, the target of Run-Tests-Elevated.ps1 with and without -Suite, and the -Tests
+#      selection of the shared executor that Run-Tests.ps1 and Run-Tests-CI.ps1 load, #486);
+#      an explicit argument selects that mode only, an exact bare entry is run once, anything else fails closed.  The real
+#      functions and dispatch statements are taken from the syntax trees; the runner calls are recorded, nothing is executed.
+$mdBad = @()
+# The case selection of 019, 025 and 027 comes from the registry model (#486 Increment 3; spec 7447888822: no production
+# test name in the expected catalogue of this test).  STATIC source check of this file's own text: no string constant
+# between the header comment and the verdict of 019, 025 or 027 names a registered program - a runner key or its program
+# part, an artifact file name with or without .exe, a script path (/ or \) or a script file name.  Independent oracles
+# elsewhere in this file (026: the case table of a test's own header) are outside these three sections.
+$selfLines = [System.IO.File]::ReadAllLines($PSCommandPath)
+$selRegions = @(foreach ($id in '019', '025', '027') {
+    $a = -1; $b = -1
+    for ($i = 0; $i -lt $selfLines.Count; $i++) { if ($a -lt 0) { if ($selfLines[$i].StartsWith("# $id")) { $a = $i + 1 } } elseif ($selfLines[$i].StartsWith("tc_check 'TEST-HILPATH-$id-")) { $b = $i + 1; break } }
+    if ($a -lt 0 -or $b -lt 0) { $mdBad += "case selection of $id not found in this file" } else { ,@($id, $a, $b) } })
+if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:AvbTestRegistryRead.Registry) { $mdBad += 'registry not read: production names cannot be checked' }
+else {
+    $prodNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in @($script:AvbTestRegistryRead.Registry.programs)) {
+        if ($p.PSObject.Properties['script'] -and $p.script) { $sp = [string]$p.script; foreach ($x in $sp, $sp.Replace('/', '\'), [System.IO.Path]::GetFileName($sp)) { [void]$prodNames.Add($x) } }
+        if ($p.PSObject.Properties['artifact'] -and $p.artifact -and $p.artifact.PSObject.Properties['fileName'] -and $p.artifact.fileName) { $fnm = [string]$p.artifact.fileName; [void]$prodNames.Add($fnm); [void]$prodNames.Add([System.IO.Path]::GetFileNameWithoutExtension($fnm)) }
+        if ($p.PSObject.Properties['invocations']) { foreach ($v in @($p.invocations)) { if ($v) { $k = [string]$v.runnerKey; [void]$prodNames.Add($k); [void]$prodNames.Add(($k -split '\s+', 2)[0]) } } }
+    }
+    $selfAst = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$null)
+    foreach ($s in @($selfAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))) {
+        $ln = $s.Extent.StartLineNumber
+        foreach ($r in $selRegions) { if ($ln -ge $r[1] -and $ln -le $r[2] -and $prodNames.Contains([string]$s.Value)) { $mdBad += "$($r[0]) line ${ln}: '$($s.Value)' names a registered program" } }
+    }
+}
+# The selection statements live in the shared executor (#486); its run state is module script scope, so the extracted
+# statements are evaluated with '$script:' removed (local to the recording script block).
+$ciTree = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)
+$mdGroups = { param($r) if ($r.ContainsKey('Groups')) { @(foreach ($s in $r.Groups.Keys) { "$s=$(@($r.Groups[$s]) -join '|')" }) -join ';' } elseif ($r.Suite) { "$($r.Suite)=$($r.Entry)" } else { '' } }
+# The representative records of 025 come from the registry model (#486 Increment 3, spec 7447888822), never from a list
+# kept here: a program with two or more registered modes - all in one suite other than Unit, no bare entry of its own in
+# any suite, built as <program>.exe by its own build target, so that the typed .exe name resolves to it - with the most
+# modes (then ordinal name); two exact bare entries of that suite whose program also has registered modes - the exact
+# entry runs once and never stands for those modes - nearest to the program's name first (longest common prefix, then
+# ordinal: a sibling name must not pick up the program's modes either); and
+# the first script entry of Unit.  A record that cannot be found is a finding (coverage not established), never a pass.
+$sel025 = {
+    param($Reg, $Programs)
+    $o = [pscustomobject]@{ Problems = @(); Head = $null; Suite = $null; Want = @(); Bare = @(); Script = $null }
+    $all = @(foreach ($s in @($Reg.Keys)) { @($Reg[$s]) })
+    $heads = @($all | Where-Object { -not $_.StartsWith('ps1:') } | ForEach-Object { ($_ -split '\s+', 2)[0] } | Sort-Object -Unique -CaseSensitive)
+    $cand = @(foreach ($h in $heads) {
+        if ($all -ccontains $h) { continue }
+        $in = @(foreach ($s in @($Reg.Keys)) { $m = @(@($Reg[$s]) | Where-Object { ($_ -split '\s+', 2)[0] -ceq $h }); if ($m.Count) { [pscustomobject]@{ Suite = $s; Modes = $m } } })
+        if ($in.Count -ne 1 -or $in[0].Suite -ceq 'Unit' -or @($in[0].Modes).Count -lt 2) { continue }
+        $exe = @($Programs | Where-Object { [string]$_.kind -ceq 'executable' -and $_.PSObject.Properties['artifact'] -and $_.artifact -and [string]$_.artifact.fileName -ceq "$h.exe" -and [string]$_.artifact.buildTargetId -ceq $h })
+        if ($exe.Count -ne 1) { continue }
+        [pscustomobject]@{ Head = $h; Suite = $in[0].Suite; Modes = @($in[0].Modes); N = @($in[0].Modes).Count } })
+    $pick = @($cand | Sort-Object -Property @{ Expression = 'N'; Descending = $true }, @{ Expression = 'Head'; Descending = $false } -CaseSensitive) | Select-Object -First 1
+    if (-not $pick) { $o.Problems += 'coverage not established: no registered program with two or more modes in one suite other than Unit, without a bare entry, built as <program>.exe'; return $o }
+    $o.Head = $pick.Head; $o.Suite = $pick.Suite; $o.Want = @($pick.Modes)
+    $lcp = { param($x, $y) $k = 0; while ($k -lt $x.Length -and $k -lt $y.Length -and $x[$k] -ceq $y[$k]) { $k++ }; $k }
+    $bares = @(@($Reg[$pick.Suite]) | Where-Object { $_ -notmatch '\s' -and -not $_.StartsWith('ps1:') -and $_ -cne $pick.Head } | Where-Object { $b = $_; @($all | Where-Object { ($_ -split '\s+', 2)[0] -ceq $b -and $_ -cne $b }).Count -gt 0 } |
+               ForEach-Object { [pscustomobject]@{ Name = $_; P = (& $lcp $_ $pick.Head) } } | Sort-Object -Property @{ Expression = 'P'; Descending = $true }, @{ Expression = 'Name'; Descending = $false } -CaseSensitive | Select-Object -First 2 | ForEach-Object { $_.Name })
+    if ($bares.Count -lt 2) { $o.Problems += "coverage not established: fewer than two exact bare entries with registered modes in suite $($pick.Suite) [$($bares -join ', ')]" }
+    $o.Bare = $bares
+    $o.Script = @(@($Reg['Unit']) | Where-Object { $_.StartsWith('ps1:') } | Sort-Object -CaseSensitive) | Select-Object -First 1
+    if (-not $o.Script) { $o.Problems += 'coverage not established: no script entry in suite Unit' }
+    return $o
+}
+if ($feBad.Count -eq 0) {
+    $c25 = & $sel025 $feReg @($script:AvbTestRegistryRead.Registry.programs)
+    $mdBad += @($c25.Problems)
+    Write-Host "  025 cases: program $($c25.Head) ($(@($c25.Want).Count) modes in $($c25.Suite)), exact bare entries [$(@($c25.Bare) -join ', ')], script entry $($c25.Script)"
+    if (@($c25.Problems).Count -eq 0) {
+    $H = $c25.Head; $S = $c25.Suite; $want = @($c25.Want); $mA = $want[$want.Count - 1]; $mB = $want[0]; $aA = ($mA -split '\s+', 2)[1]; $aB = ($mB -split '\s+', 2)[1]; $bare = @($c25.Bare); $scr = $c25.Script
+    foreach ($nm in $H, "$H.exe") {
+        $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $nm -Arguments '' -Registry $feReg)
+        if ($got -ne "$S=$($want -join '|')") { $mdBad += "$nm -> '$got', expected every registered mode [$($want -join '|')]" }
+    }
+    foreach ($m in $want) { $a = ($m -split '\s+', 2)[1]; $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $H -Arguments $a -Registry $feReg); if ($got -ne "$S=$m") { $mdBad += "explicit $a -> '$got'" } }
+    foreach ($x in $bare) { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $x -Arguments '' -Registry $feReg); if ($got -ne "$S=$x") { $mdBad += "exact bare entry $x -> '$got'" } }
+    $syn = [ordered]@{ HardwareUnit = @('foo --a'); HardwareIntegration = @('foo --a', 'foo --b x', 'foo_extra --c', 'bar', 'bar --z'); Unit = @(); Integration = @() }
+    # The selection fails explicitly when the model lacks a record: the synthetic registry has no program with modes in one
+    # suite only and no built program, no bare entries without modes in pairs and no script entry.
+    $p25 = & $sel025 $syn @()
+    if (@($p25.Problems).Count -eq 0 -or @($p25.Problems)[0] -notmatch '^coverage not established') { $mdBad += "selection on a registry without the required records reported [$(@($p25.Problems) -join '; ')], expected 'coverage not established'" }
+    $synCases = [ordered]@{ 'foo' = 'HardwareUnit=foo --a;HardwareIntegration=foo --b x'; 'foo_extra' = 'HardwareIntegration=foo_extra --c'; 'foo_ext' = ''; 'fo' = ''; 'bar' = 'HardwareIntegration=bar'; 'nothing' = '' }
+    foreach ($k in $synCases.Keys) { $got = & $mdGroups (Resolve-AvbRunnerEntry -Name $k -Arguments '' -Registry $syn); if ($got -ne $synCases[$k]) { $mdBad += "synthetic $k -> '$got', expected '$($synCases[$k])'" } }
+    $got = & $mdGroups (Resolve-AvbRunnerEntry -Name 'foo' -Arguments '--c' -Registry $syn); if ($got -ne '') { $mdBad += "unregistered explicit mode -> '$got'" }
+    # the front end's own dispatch statement
+    # The selection statement: -Suite S [-TestExecutable E], else -TestExecutable E, else -Quick, else the full run (#486).
+    $disp = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Suite' -and
+                                       @($x.Clauses | Where-Object { $_.Item1.Extent.Text -eq '$TestExecutable' }).Count -eq 1 -and $x.Extent.Text -match 'Invoke-AvbLocalRun' }, $true) | Select-Object -First 1
+    if (-not $disp) { $mdBad += 'Run-Tests.ps1: no dispatch statement' }
+    else {
+        $run = [scriptblock]::Create('param($TestExecutable, $TestArgs, $runnerRegistry, $ReportDir, $Suite = '''', $ResultsJson = '''') $rec = New-Object System.Collections.ArrayList; $Quick = $false; $suiteOrder = @()' + "`n" +
+            'function Invoke-AvbLocalRun { param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir, [string]$ResultsDocument) [void]$rec.Add("$Suite=$($Entries -join ''|'')") }' + "`n" +
+            'function Add-AvbUnregistered([string]$Entry) { [void]$rec.Add("UNREGISTERED=$Entry") }' + "`n" + 'function Write-Step { }; function Write-Info { }; function Invoke-AvbStaticVerification { }' + "`n" +
+            $disp.Extent.Text + "`n" + '$rec')
+        $o = @(& $run "$H.exe" '' $feReg 'C:\r') -join ';'
+        if ($o -ne "$S=$($want -join '|')") { $mdBad += "front-end dispatch of the bare program: '$o'" }
+        $o = @(& $run "$H.exe" $aA $feReg 'C:\r') -join ';'
+        if ($o -ne "$S=$mA") { $mdBad += "front-end dispatch of ${aA}: '$o'" }
+        $o = @(& $run 'not_a_registered_program.exe' '' $feReg 'C:\r') -join ';'
+        if ($o -ne 'UNREGISTERED=not_a_registered_program') { $mdBad += "front-end dispatch of an unregistered program: '$o'" }
+        # -Suite: one run of that suite with the entry as given (the executor resolves it against the suite, cases below).
+        $o = @(& $run "$H.exe" '' $feReg 'C:\r' $S) -join ';'
+        if ($o -ne "$S=$H.exe") { $mdBad += "front-end -Suite dispatch of the bare program: '$o'" }
+        $o = @(& $run "$H.exe" $aA $feReg 'C:\r' $S) -join ';'
+        if ($o -ne "$S=$H.exe $aA") { $mdBad += "front-end -Suite dispatch of ${aA}: '$o'" }
+        $o = @(& $run '' '' $feReg 'C:\r' 'HardwareUnit') -join ';'
+        if ($o -ne 'HardwareUnit=') { $mdBad += "front-end -Suite dispatch without an entry: '$o'" }
+    }
+    # The executor's -Tests <program> list resolution with its own tables (Run-Tests.ps1 and Run-Tests-CI.ps1, #486)
+    $tl = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Tests.Count -gt 0' -and $x.Extent.Text -match '\$(script:)?TestList' }, $true) | Select-Object -First 1
+    # The runner selects from tests/Registry.json through the shared reader (#486, ADR #552): that reader, then the runner's
+    # own registry and selection statements and its safety table.
+    $tables = @((". '{0}'" -f (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1').Replace("'", "''"))) + @(foreach ($n in 'RegistryRead', 'SuiteSelection', 'NonHardwareSuiteEntries', 'HilTestSafety') {
+        $a = $ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -in @("`$$n", "`$script:$n") }, $true) | Select-Object -First 1
+        if ($a) { $a.Extent.Text -replace '\$script:', '$' } else { $mdBad += "executor library: table $n missing" } })
+    $fnText = @($ciTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Expand-AvbBareProgram' }, $true) | ForEach-Object { $_.Extent.Text })
+    if (-not $tl) { $mdBad += 'executor library: no -Tests resolution statement' }
+    else {
+        # NamedInvocations: the executor's default @() - no CI run passes one (a local -TestExecutable option, #486).
+        $ciRun = [scriptblock]::Create('param($Suite, [string[]]$Tests, [string[]]$NamedInvocations = @())' + "`n" + (($tables + $fnText + ($tl.Extent.Text -replace '\$script:', '$')) -join "`n") + "`n" + '@($TestList)')
+        $ciCases = @(
+            @($S, @($H), ($want -join '|')),
+            @($S, @("$H.exe"), ($want -join '|')),
+            @($S, @($mA), $mA),
+            @($S, @($mA, $H), ((@($mA) + @($want | Where-Object { $_ -ne $mA })) -join '|')),
+            @($S, @($bare[0]), $bare[0]),
+            @($S, @('not_a_registered_program'), 'not_a_registered_program'),
+            @('Unit', @($H), $H),
+            @('Unit', @($scr), $scr))
+        foreach ($c in $ciCases) { $o = @(& $ciRun $c[0] $c[1]); if ((@($o | Sort-Object) -join '|') -ne (@($c[2] -split '\|' | Sort-Object) -join '|')) { $mdBad += "Run-Tests-CI -Suite $($c[0]) -Tests $($c[1] -join ',') -> [$($o -join '|')], expected [$($c[2])]" } }
+        # PR #518 review: an entry is dispatched once whichever selector supplied it, in both orders; the first mention keeps its place.
+        $onceCases = [ordered]@{
+            'program, then mode'            = @($S, @($H, $mA), ($want -join '|'))
+            'mode, then program'            = @($S, @($mA, $H), ($want -join '|'))
+            'program twice'                 = @($S, @($H, "$H.exe"), ($want -join '|'))
+            'mode between two programs'     = @($S, @($H, $mA, $H), ($want -join '|'))
+            'mode twice, one with .exe'     = @($S, @($mA, "$H.exe $aA"), $mA)
+            'mode with other spacing'       = @($S, @($H, " $H   $aA "), ($want -join '|'))
+            'script entry twice'            = @('Unit', @($scr, $scr), $scr)
+            'different modes stay'          = @($S, @($mA, $mB), "$mA|$mB") }
+        foreach ($k in $onceCases.Keys) { $c = $onceCases[$k]; $o = @(& $ciRun $c[0] $c[1]); if ((@($o | Sort-Object) -join '|') -ne (@($c[2] -split '\|' | Sort-Object) -join '|')) { $mdBad += "once per mode, ${k}: [$($o -join '|')], expected [$($c[2])]" } }
+        $o = @(& $ciRun $S @($mA, $H)); if ($o[0] -ne $mA) { $mdBad += "the first mention does not keep its place: [$($o -join '|')]" }
+        if (@(& $ciRun 'HardwareUnit' @()).Count -lt 10) { $mdBad += 'an empty -Tests no longer selects the suite list' }
+    }
+    }
+}
+tc_check 'TEST-HILPATH-025-a-program-without-arguments-runs-all-its-registered-modes-once' ($mdBad.Count -eq 0) ($mdBad -join '; ')
+
+# 027 (#486 Increment 3, AC-01/AC-04): the -Quick, -HardwareOnly and full runs of Run-Tests.ps1 select from
+#      tests/Registry.json - the informational sets Quick, StaticVerification and HardwareOnly and suites[].fullRunOrder,
+#      through the shared reader - and dispatch exactly as before the migration.  The reference is
+#      tests/unit/ci/fixtures/run-tests-selection-pre-migration.json (Run-Tests.ps1 at 9bf1b03, extracted once from its git
+#      blob), never a list kept here.  The front end's own functions and statements are taken from its syntax tree and
+#      run against the registry; suite runs, static script starts and unregistered reports are recorded, nothing is
+#      executed.  Authorized difference (Q 2026-12-15): a static script that received -Configuration starts with its
+#      registered arguments (none); its configuration is the run context AVB_DRIVER_BUILD (TEST-REGS-CFG-011).
+#      Authorized difference (#486 Increment 4; Q 2026-12-10: "Eine leere Liste von Suite-Mitgliedschaften darf weder
+#      BLOCKED(UNREGISTERED) ausloesen noch den Eintrag still aus der Auswahl entfernen", Q 2026-12-11: DebugLevel keeps
+#      its -Quick position): a reference member reported unregistered that the registry now knows as an invocation
+#      without a membership in the front end's runner suites starts by its exact name (NamedInvocations, the
+#      -TestExecutable mechanism) after the suite runs, in set order - on the hardware path when it declares a safety
+#      class, else on the hardware-independent one.  A member the registry does not know stays reported unregistered.
+$sqBad = @()
+$sqFns = @(foreach ($fn in 'ConvertTo-AvbEntryKey', 'Get-AvbRunnerRegistry', 'Resolve-AvbRunnerEntry', 'Get-AvbRunnerSet', 'Get-AvbRunnerSuiteOrder', 'Invoke-AvbSetRun', 'Invoke-AvbStaticVerification') {
+    $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true)
+    if ($d) { $d.Extent.Text } else { $sqBad += "Run-Tests.ps1: function $fn missing" } })
+$hoStmt = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$HardwareOnly' -and $x.Extent.Text -match 'Invoke-Avb(LocalRun|SetRun)' }, $true) | Select-Object -First 1
+$sqDisp = $feAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -and $x.Clauses[0].Item1.Extent.Text -eq '$Suite' -and
+                                     @($x.Clauses | Where-Object { $_.Item1.Extent.Text -eq '$TestExecutable' }).Count -eq 1 -and $x.Extent.Text -match 'Invoke-AvbLocalRun' }, $true) | Select-Object -First 1
+if (-not $orderAsg) { $sqBad += 'Run-Tests.ps1: no $suiteOrder assignment' }
+if (-not $hoStmt) { $sqBad += 'Run-Tests.ps1: no -HardwareOnly run statement' }
+if (-not $sqDisp) { $sqBad += 'Run-Tests.ps1: no dispatch statement' }
+if ($sqBad.Count -eq 0) {
+    $sqRun = [scriptblock]::Create('param([bool]$Quick, [bool]$HardwareOnly) $TestExecutable = ''''; $TestArgs = ''''; $Suite = ''''; $ResultsJson = ''''; $ReportDir = ''C:\r''' + "`n" +
+        '$rec = New-Object System.Collections.ArrayList; $script:totalTests = 0; $script:passedTests = 0; $script:failedTests = 0; $script:testResults = @(); $logsDir = [System.IO.Path]::GetTempPath()' + "`n" +
+        'function Invoke-AvbLocalRun { param([string]$Label, [string]$Suite, [string[]]$Entries = @(), [string]$ReportDir, [string]$ResultsDocument, [string[]]$NamedInvocations) [void]$rec.Add("RUN=$Label|$Suite|$($Entries -join ''|'')$(if ($NamedInvocations) { ''|NAMED='' + (@($NamedInvocations) -join ''|'') })") }' + "`n" +
+        'function Add-AvbUnregistered([string]$Entry) { [void]$rec.Add("UNREGISTERED=$Entry") }' + "`n" +
+        'function Invoke-AvbStaticScript { param([string]$Label, [string]$Path, [string[]]$Arguments = @(), [string]$LogFile) [void]$rec.Add("STATIC=$Label|$($Path.Substring($repoRoot.Length).TrimStart(''\'', ''/'').Replace(''\'', ''/''))|$($Arguments -join '' '')"); $global:LASTEXITCODE = 0 }' + "`n" +
+        'function Write-Step { }; function Write-Info { }; function Write-Success { }; function Write-Failure { }' + "`n" +
+        ($sqFns -join "`n") + "`n" + '$runnerRegistry = Get-AvbRunnerRegistry' + "`n" + $orderAsg.Extent.Text + "`n" + $hoStmt.Extent.Text + "`n" + $sqDisp.Extent.Text + "`n" + '@($rec)')
+    # The expected dispatch, from the reference only.
+    $stLine = { param($sid) $sv = $selRef.staticVerification.$sid; "STATIC=$sid|$([string]$sv.path)|" }
+    if (-not (Get-Command Get-AvbTestInvocation -ErrorAction SilentlyContinue)) { . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') }
+    if (-not (Get-Variable -Name AvbTestRegistryRead -Scope Script -ErrorAction SilentlyContinue)) { $script:AvbTestRegistryRead = Read-AvbTestRegistry }
+    $runnerSuites = @('HardwareUnit', 'HardwareIntegration', 'Unit', 'Integration')   # the suites Get-AvbRunnerRegistry resolves
+    # the named start of a registered invocation without a runner suite (authorized difference above), or $null
+    $namedLine = { param($Label, $Entry)
+        $iv = Get-AvbTestInvocation -Registry $script:AvbTestRegistryRead.Registry -RunnerKey $Entry
+        if ($null -eq $iv -or @($iv.Suites | Where-Object { $runnerSuites -ccontains $_ }).Count) { return $null }
+        "RUN=$Label|$(if ($null -ne $iv.SafetyClass) { 'HardwareUnit' } else { 'Unit' })|$Entry|NAMED=$Entry" }
+    $wQuickOf = { $un = @(foreach ($q in @($selRef.quick.programs)) { if ($null -ne $q.unresolvedEntry) { [string]$q.unresolvedEntry } })
+        $nm = @(foreach ($u in $un) { & $namedLine 'quick (partial)' $u })
+        @(@($selRef.quick.staticIds | ForEach-Object { & $stLine $_ }) +
+          @(foreach ($u in $un) { if ($null -eq (& $namedLine 'quick (partial)' $u)) { "UNREGISTERED=$u" } }) +
+          @(foreach ($s in @($selRef.suiteOrder)) { $es = @(foreach ($q in @($selRef.quick.programs)) { foreach ($e in @($q.entries)) { if ([string]$e.suite -ceq $s) { [string]$e.entry } } })
+              if ($es.Count) { "RUN=quick (partial)|$s|$($es -join '|')" } }) + $nm) }
+    $wQuick = @(& $wQuickOf)
+    foreach ($w in @($wQuick | Where-Object { $_ -match '\|NAMED=' })) { Write-Host "  AUTHORIZED (#486 Increment 4, Q 2026-12-10/2026-12-11): -Quick starts by its exact name, no longer BLOCKED(UNREGISTERED): $w" }
+    $wFull = @(@($selRef.full.staticIds | ForEach-Object { & $stLine $_ }) + @($selRef.suiteOrder | ForEach-Object { "RUN=full|$_|" }))
+    $wHo = @("RUN=hardware-only|$($selRef.hardwareOnly.suite)|$(@($selRef.hardwareOnly.entries) -join '|')")
+    foreach ($c in @(@('-Quick', $true, $false, $wQuick), @('full run', $false, $false, $wFull), @('-HardwareOnly -Quick', $true, $true, @($wHo + $wQuick)), @('-HardwareOnly (full run)', $false, $true, @($wHo + $wFull)))) {
+        try { $got = @(& $sqRun $c[1] $c[2]) } catch { $sqBad += "$($c[0]): not evaluated: $($_.Exception.Message)"; continue }
+        if (($got -join "`n") -cne (@($c[3]) -join "`n")) { $sqBad += "$($c[0]): dispatched [$($got -join ' ; ')], expected [$(@($c[3]) -join ' ; ')]" }
+    }
+    $auth = @(foreach ($sid in @($selRef.staticVerification.PSObject.Properties.Name)) { if ($selRef.staticVerification.$sid.passesConfiguration) { $sid } })
+    if ($auth.Count) { Write-Host "  AUTHORIZED (Q 2026-12-15): $($auth -join ', ') start with their registered arguments; configuration from AVB_DRIVER_BUILD" }
+    # Quick membership is the only selector of -Quick (#486 Increment 3, Q 2026-12-15): a new registered mode of a Quick
+    # program, scheduled in the same suite, stays out of -Quick - a member never stands for its program's other modes -
+    # until it has its own Quick membership; then it runs once, at its set position.  Probed on a copy of the registry
+    # (written to TEMP, read by the shared reader, which must find it valid) with a synthetic mode added to the first
+    # executable Quick member scheduled in exactly one suite; the original read is restored afterwards.
+    if (-not (Get-Command Read-AvbTestRegistry -ErrorAction SilentlyContinue)) { . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') }
+    $gp = { param($o, $n) if ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } }
+    $qpRead = $script:AvbTestRegistryRead
+    $qpFile = Join-Path ([System.IO.Path]::GetTempPath()) ('hilpath027_quick_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+    try {
+        $qpBase = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\Registry.json'), [System.Text.Encoding]::UTF8)
+        foreach ($variant in 'no-quick', 'quick-member', 'quick-only') {
+            $rj = $qpBase | ConvertFrom-Json
+            $qm = @(foreach ($p in @($rj.programs)) { if ([string](& $gp $p 'kind') -ceq 'executable') { foreach ($v in @(& $gp $p 'invocations')) { if ($v) {
+                      $qo = @(@(& $gp $v 'informationalMemberships') | Where-Object { $_ -and [string]$_.setId -ceq 'Quick' })
+                      $sm = @(@(& $gp $v 'suiteMemberships') | Where-Object { $_ -and [string]$_.disposition -ceq 'scheduled' })
+                      if ($qo.Count -eq 1 -and $sm.Count -eq 1) { [pscustomobject]@{ P = $p; V = $v; QOrder = [long]$qo[0].order; Suite = [string]$sm[0].suiteId } } } } } }) |
+                  Sort-Object -Property QOrder | Select-Object -First 1
+            if (-not $qm) { $sqBad += 'quick membership probe: no executable Quick member scheduled in exactly one suite (coverage not established)'; break }
+            $newKey = (([string]$qm.V.runnerKey -split '\s+', 2)[0]) + $(if ($variant -ceq 'quick-only') { ' --zz-quick-only' } else { ' --zz-quick-probe' })
+            $allInv = @(foreach ($p in @($rj.programs)) { foreach ($v in @(& $gp $p 'invocations')) { if ($v) { $v } } })
+            $maxSuite = [long](@(foreach ($v in $allInv) { foreach ($m in @(& $gp $v 'suiteMemberships')) { if ($m -and [string]$m.suiteId -ceq $qm.Suite) { [long]$m.order } } }) | Measure-Object -Maximum).Maximum
+            $maxQuick = [long](@(foreach ($v in $allInv) { foreach ($m in @(& $gp $v 'informationalMemberships')) { if ($m -and [string]$m.setId -ceq 'Quick') { [long]$m.order } } }) | Measure-Object -Maximum).Maximum
+            $nv = ($qm.V | ConvertTo-Json -Depth 32) | ConvertFrom-Json
+            $nv.id = $newKey; $nv.runnerKey = $newKey; $nv.arguments = @(($newKey -split '\s+', 2)[1])
+            $nv.suiteMemberships = @([pscustomobject]@{ suiteId = $qm.Suite; disposition = 'scheduled'; order = $maxSuite + 1 })
+            if ($variant -ceq 'quick-only') { $nv.suiteMemberships = @() }
+            $nv.informationalMemberships = @()
+            if ($variant -cne 'no-quick') { $nv.informationalMemberships = @([pscustomobject]@{ setId = 'Quick'; order = $maxQuick + 1 }) }
+            $qm.P.invocations = @(@($qm.P.invocations) + $nv)
+            [System.IO.File]::WriteAllText($qpFile, ($rj | ConvertTo-Json -Depth 64), (New-Object System.Text.UTF8Encoding $false))
+            $pr = Read-AvbTestRegistry -Path $qpFile
+            $pp = @(foreach ($k in @($pr.Problems.Keys)) { foreach ($m in @($pr.Problems[$k])) { "${k}: $m" } })
+            if ($pp.Count) { $sqBad += "quick membership probe: the probe registry is invalid: $($pp -join '; ')"; break }
+            $script:AvbTestRegistryRead = $pr
+            $got = @(& $sqRun $true $false)
+            $exp = @(& $wQuickOf); $how = 'new mode without Quick membership'
+            if ($variant -ceq 'quick-member') { $how = 'new mode with its own Quick membership'; $line = "RUN=quick (partial)|$($qm.Suite)|"; $exp = @(foreach ($w in $exp) { if ($w.StartsWith($line) -and $w -notmatch '\|NAMED=') { "$w|$newKey" } else { $w } }) }
+            # a registered variant selected only through Quick (no suite membership) starts by its exact name, with its
+            # argument vector, after the members already named - never BLOCKED(UNREGISTERED), never dropped (Q 2026-12-10)
+            if ($variant -ceq 'quick-only') { $how = 'registered variant with Quick membership and no suite'; $exp = @($exp + "RUN=quick (partial)|$(if ($null -ne $qm.V.executionPolicy.safetyClass) { 'HardwareUnit' } else { 'Unit' })|$newKey|NAMED=$newKey") }
+            if (($got -join "`n") -cne ($exp -join "`n")) { $sqBad += "quick membership probe, ${how} ($newKey): dispatched [$($got -join ' ; ')], expected [$($exp -join ' ; ')]" }
+            else { Write-Host "  027 quick membership probe, ${how}: $newKey ($($qm.Suite)) as expected" }
+        }
+    } catch { $sqBad += "quick membership probe: not evaluated: $($_.Exception.Message)" }
+    finally { $script:AvbTestRegistryRead = $qpRead; if (Test-Path -LiteralPath $qpFile) { Remove-Item -LiteralPath $qpFile -Force -ErrorAction SilentlyContinue } }
+}
+# The real start of a static verification member (no recording stand-in): a synthetic script in TEMP started by the front
+# end's own Invoke-AvbStaticVerification / Invoke-AvbStaticScript receives its registered arguments with their boundaries,
+# its output stays the caller's output and is written to the log, and its exit code decides the result.
+$svFns = @(foreach ($fn in 'Invoke-AvbStaticVerification', 'Invoke-AvbStaticScript') { $d = $feAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true); if ($d) { $d.Extent.Text } else { $sqBad += "Run-Tests.ps1: function $fn missing" } })
+if ($svFns.Count -eq 2) {
+    $svRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("hilpath027_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $svRoot 'tests\fx') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $svRoot 'tests\fx\Test-ZZ-027-Probe.ps1') -Encoding ASCII -Value 'param([string]$Mode, [string]$Text) Write-Output "probe mode=[$Mode] text=[$Text]"; exit 3'
+        $svRun = [scriptblock]::Create('param($Members) $repoRoot = ''' + $svRoot.Replace("'", "''") + '''; $logsDir = Join-Path $repoRoot ''logs''; $script:totalTests = 0; $script:passedTests = 0; $script:failedTests = 0; $script:testResults = @()' + "`n" +
+            'function Write-Success { }; function Write-Failure { }' + "`n" + ($svFns -join "`n") + "`n" + '$out = @(Invoke-AvbStaticVerification -Members $Members 6>$null)' + "`n" + '[pscustomobject]@{ Out = $out; Results = @($script:testResults); Failed = $script:failedTests }')
+        $sv = & $svRun @([pscustomobject]@{ Script = 'tests/fx/Test-ZZ-027-Probe.ps1'; Arguments = [string[]]@('-Mode', 'a', '-Text', 'two words') })
+        $svLog = @(Get-ChildItem -LiteralPath (Join-Path $svRoot 'logs') -Filter 'TEST-ZZ-027_*.log' -ErrorAction SilentlyContinue)
+        $svLine = 'probe mode=[a] text=[two words]'
+        if (@($sv.Out | ForEach-Object { "$_" }) -notcontains $svLine) { $sqBad += "static start: output [$(@($sv.Out) -join ' | ')] lacks '$svLine'" }
+        if ($svLog.Count -ne 1 -or ([System.IO.File]::ReadAllText($svLog[0].FullName) -notmatch [regex]::Escape($svLine))) { $sqBad += "static start: log TEST-ZZ-027_*.log missing or without the output ($($svLog.Count) file(s))" }
+        if (@($sv.Results).Count -ne 1 -or [string]$sv.Results[0].Name -cne 'TEST-ZZ-027' -or [string]$sv.Results[0].Status -cne 'FAILED' -or [string]$sv.Results[0].ExitCode -cne '3' -or $sv.Failed -ne 1) {
+            $sqBad += "static start: result [$(@($sv.Results | ForEach-Object { "$($_.Name) $($_.Status) $($_.ExitCode)" }) -join '; ')], expected TEST-ZZ-027 FAILED 3" }
+    } catch { $sqBad += "static start: not evaluated: $($_.Exception.Message)" }
+    finally { if (Test-Path -LiteralPath $svRoot) { Remove-Item -LiteralPath $svRoot -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+tc_check 'TEST-HILPATH-027-run-tests-quick-hardware-only-and-full-runs-select-from-the-registry-as-before-the-migration' ($sqBad.Count -eq 0) ($sqBad -join '; ')
+
+# 028 (#486 Increment 4; Q 2026-12-11: DebugLevel reachable by name and through the manual suite, absent from the
+#      automatic plans; comment 7349333655): every invocation whose only suite is HardwareManualExecution, selected from
+#      the registry model (no test name here) - (a) resolves by its exact name to the named start of Run-Tests.ps1
+#      (Resolve-AvbRunnerEntry: no runner suite, Named = that invocation), (b) is selected by the shared executor for
+#      -Suite HardwareManualExecution -Tests <its key> (the -Tests resolution of 025, against the suite's own
+#      memberships), and (c) is in no suite of the full run (suites[].fullRunOrder), no derived suite and no runner suite
+#      of the front end.  Coverage needs at least one executable and one script invocation; otherwise a finding.
+$msBad = @()
+try {
+    if (-not (Get-Command Resolve-AvbRunnerEntry -ErrorAction SilentlyContinue) -or $null -eq $feReg) { $msBad += 'front-end functions of 019 not loaded' }
+    elseif (-not (Get-Variable -Name ciRun -ErrorAction SilentlyContinue) -or $null -eq $ciRun) { $msBad += 'executor -Tests resolution of 025 not loaded' }
+    else {
+        $msReg = $script:AvbTestRegistryRead.Registry
+        $msOnly = @(foreach ($p in @($msReg.programs)) { foreach ($v in @($p.invocations)) { if ($null -eq $v) { continue }
+            $sids = @(@($v.suiteMemberships) | Where-Object { $_ } | ForEach-Object { [string]$_.suiteId } | Select-Object -Unique)
+            if ($sids.Count -eq 1 -and $sids[0] -ceq 'HardwareManualExecution') { [pscustomobject]@{ Key = [string]$v.runnerKey; Kind = [string]$p.kind
+                File = $(if ([string]$p.kind -ceq 'executable' -and $p.PSObject.Properties['artifact'] -and $null -ne $p.artifact) { [string]$p.artifact.fileName } else { $null }) } } } })
+        foreach ($kd in 'executable', 'script') { if (-not @($msOnly | Where-Object { $_.Kind -ceq $kd }).Count) { $msBad += "coverage not established: no $kd invocation whose only suite is HardwareManualExecution" } }
+        # (a) by exact name: a program as typed, by its .exe output (019), a script by its registry path
+        foreach ($m in $msOnly) {
+            $nm = if ($m.File) { $m.File } else { ($m.Key -split '\s+', 2)[0] }; $ag = if ($m.Key -match '\s') { ($m.Key -split '\s+', 2)[1] } else { '' }
+            $r = Resolve-AvbRunnerEntry -Name $nm -Arguments $ag -Registry $feReg
+            $rn = $r['Named']
+            if ($r['Suite'] -or $null -eq $rn -or [string]$rn.RunnerKey -cne $m.Key) { $msBad += "(a) '$nm $ag' by name: suite '$($r['Suite'])', named '$(if ($rn) { $rn.RunnerKey })', expected the named start of '$($m.Key)'" }
+        }
+        # (b) through the manual suite
+        $keys = [string[]]@($msOnly | ForEach-Object { $_.Key })
+        $sel = @(& $ciRun 'HardwareManualExecution' $keys)
+        if (($sel -join "`n") -cne ($keys -join "`n")) { $msBad += "(b) -Suite HardwareManualExecution -Tests <keys> selected [$(@($sel | Where-Object { $keys -cnotcontains $_ }) -join ', ')] instead of [$(@($keys | Where-Object { $sel -cnotcontains $_ }) -join ', ')]" }
+        # (c) in no automatic plan
+        $auto = @(@(Get-AvbTestFullRunOrder -Registry $msReg) + @($msReg.suites | Where-Object { $_.PSObject.Properties['derivedFrom'] -and $null -ne $_.derivedFrom } | ForEach-Object { [string]$_.id }) + @($feReg.Keys) | Select-Object -Unique)
+        foreach ($s in $auto) {
+            $ss = Get-AvbTestSuiteSelection -Registry $msReg -Suite $s
+            $in = @(@(@($ss.Scheduled) + @($ss.CoverageGaps.Keys) + @($ss.AttendedOnly.Keys) + @($feReg[$s])) | Where-Object { $keys -ccontains $_ })
+            if ($in.Count) { $msBad += "(c) suite $s selects manual-only invocations [$($in -join ', ')]" }
+        }
+        if (-not $msBad.Count) { Write-Host "  028 manual-only invocations: $($keys.Count) ($(@($msOnly | Where-Object { $_.Kind -ceq 'script' }).Count) script(s)), by name and through -Suite HardwareManualExecution; in none of [$($auto -join ', ')]" }
+    }
+} catch { $msBad += "not evaluated: $($_.Exception.Message)" }
+tc_check 'TEST-HILPATH-028-a-manual-suite-invocation-is-reachable-by-name-and-through-its-suite-and-in-no-automatic-plan' ($msBad.Count -eq 0) ($msBad -join '; ')
+
+# 026 STATIC (#487/#473): the cases contained in test_tas_activate.exe (tests/ioctl/tas_activate_cases.h) and its registered runner
+#      entries are the same set - a mode cannot be added to only one of them.  That the program runs them is TC-MOCK-064 and
+#      the hardware run, not this check.
+$ccBad = @()
+$caseHdr = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests\ioctl\tas_activate_cases.h'))
+$caseTable = [regex]::Match($caseHdr, '(?s)g_tas_act_cases\[\]\s*=\s*\{(.*?)\r?\n\};')
+$caseArgs = @([regex]::Matches($caseTable.Groups[1].Value, '\{\s*"(--[a-z-]+)"\s*,') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+$regArgs = @(@(if ($feBad.Count -eq 0) { $feReg['HardwareIntegration'] | Where-Object { $_ -match '^test_tas_activate\s' } | ForEach-Object { ($_ -split '\s+', 2)[1] } }) | Sort-Object)
+if ($caseArgs.Count -eq 0 -or ($caseArgs -join '|') -ne ($regArgs -join '|')) { $ccBad += "contained [$($caseArgs -join '|')], registered [$($regArgs -join '|')]" }
+tc_check 'TEST-HILPATH-026-STATIC-contained-cases-of-test-tas-activate-equal-its-registered-entries' ($ccBad.Count -eq 0) ($ccBad -join '; ')
 
 # --- #458 (comment 7008463710, Q 2026-11-19): earlier failures never stop later independent tests at any layer ---------
 # Maintainer decision #458 comment 7010425296 (2026-11-19) narrows 7008463710 into two rules, both covered here:

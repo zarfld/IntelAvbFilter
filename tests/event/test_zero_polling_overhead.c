@@ -32,6 +32,7 @@
 
 /* Single Source of Truth for IOCTL definitions */
 #include "../../include/avb_ioctl.h"
+#include "test_zero_polling_overhead_params.h"   /* generated from tests/Registry.json (#486 AC-16) */
 
 /* ─────────────────────────────────────────────────────────────── */
 /*  Test result codes                                              */
@@ -340,8 +341,8 @@ static int TC_ZP_003_RingBufferPassiveDelivery(HANDLE h, const AdapterInfo *a) {
     }
 
     /* Sleep 5 seconds WITHOUT polling — kernel delivers events autonomously */
-    printf("    Sleeping 5 s without polling — waiting for 802.1AS/PTP traffic...\n");
-    Sleep(5000);
+    printf("    Sleeping %d ms without polling — waiting for 802.1AS/PTP traffic...\n", AVB_PARAM_ZP003_PASSIVE_MS);
+    Sleep(AVB_PARAM_ZP003_PASSIVE_MS);
 
     /* After sleep, check ring buffer state via a second MAP call (read head/tail) */
     AVB_TS_RING_MAP_REQUEST map2 = {0};
@@ -402,7 +403,7 @@ static int TC_ZP_004_CpuOverhead(HANDLE h, const AdapterInfo *a) {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&wall_start);
 
-    Sleep(5000);
+    Sleep(AVB_PARAM_ZP004_IDLE_MS);
 
     QueryPerformanceCounter(&wall_end);
     GetProcessTimes(proc, &ft_creation, &ft_exit, &ft_kernel_after, &ft_user_after);
@@ -496,7 +497,7 @@ static int TC_ZP_005_WprCallStack(HANDLE h, const AdapterInfo *a) {
         return TEST_PASS;
     }
 
-    WaitForSingleObject(pi.hProcess, 5000);
+    WaitForSingleObject(pi.hProcess, AVB_PARAM_ZP005_WPR_WAIT_MS);
     DWORD exit_code = 0;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hProcess);
@@ -548,7 +549,7 @@ static int TC_ZP_006_InterruptDrivenConfirmation(HANDLE h, const AdapterInfo *a)
     /* Confirm subscription is synchronous (no OVERLAPPED / pending) */
     printf("    Subscription is synchronous (IOCTL returned immediately)\n");
 
-    Sleep(2000);  /* Brief wait — driver is now autonomously filling ring */
+    Sleep(AVB_PARAM_ZP006_SUBSCRIBED_MS);  /* Brief wait — driver is now autonomously filling ring */
 
     AVB_TS_UNSUBSCRIBE_REQUEST unsub = {0};
     unsub.ring_id = ring_id;
