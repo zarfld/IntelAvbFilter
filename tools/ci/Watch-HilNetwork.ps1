@@ -1,24 +1,44 @@
-# Watch-HilNetwork.ps1 - passive network observer for HIL runs (#561, ADR #563; first increment).
+# Watch-HilNetwork.ps1 - passive network observer of the HIL host (#561, ADR #563; continuous increment #566).
 #
-# While the HIL machine lock (%ProgramData%\IntelAvbFilter-hil.lock, tools/lib/HilLock.ps1) is held by a live owner, samples
-# the IPv4 default routes, IPv4 addresses, adapter status and the filter service every -IntervalSeconds and compares each
-# sample with the BASELINE taken at the start of that lock session.  Anomalies (recorded, not interpreted as proven loss):
-#   route-lost     a default route (interface + next hop) present at baseline is gone
-#   ipv4-lost      an IPv4 address on an interface that carried a baseline default route is gone
-#   adapter-down   an adapter that was Up at baseline is no longer Up
-#   service        the IntelAvbFilter service was Running at baseline and is not now
-# A newly appearing anomaly saves a snapshot (tools/ci/Get-HilNetworkSnapshot.ps1, the same implementation as a manual
-# snapshot) in a background job, so sampling continues meanwhile; one snapshot at a time (an anomaly that appears while one is
-# collected is logged only).  An anomaly that disappears again is recorded as recovered in that snapshot folder.  State that
-# was already missing at baseline is never an anomaly.
+# Samples the local network state for as long as it runs, whether or not the HIL machine lock
+# (%ProgramData%\IntelAvbFilter-hil.lock, tools/lib/HilLock.ps1) is held: every -IntervalSeconds while the lock is held or not
+# verifiably absent, an anomaly is open or a snapshot is collected, otherwise every -IdleSeconds.  The lock supplies context
+# (acquisition, release, replacement, stale, unreadable or indeterminate ownership), never the observer lifetime, the baseline
+# or an incident's identity.
+#
+# BASELINE: the first sample.  It is extended (logged as "BASELINE extended") only by an improvement of an interface that has
+# no open anomaly; a degradation never becomes the baseline.  What was missing, disconnected or disabled at baseline is never
+# an anomaly (permanently disconnected and quiesced controls).  A runtime change is never assumed to be intentional.
+#
+# ANOMALIES (recorded, not interpreted as proven loss).  The key is the stable identity: the interface GUID (if<ifIndex> when
+# the sample has none); ifIndex, name and current status are diagnostic detail.  A detail change of an open anomaly is a
+# TRANSITION (e.g. Disabled -> Disconnected), never a recovery.
+#   route-lost|<if>|<nextHop>  a baseline default route is gone
+#   ipv4-lost|<if>|<ip>        an IPv4 address of an interface that carried a baseline default route is gone
+#   adapter-down|<if>          an adapter that was Up at baseline is not Up (Disabled, Disconnected, absent, ...)
+#   adapter-disabled|<if>      an adapter that was enabled but not Up at baseline is disabled or absent
+#   connectivity-lost|<if>     the interface's IPv4 connectivity (LocalNetwork or Internet at baseline) dropped below baseline
+#   management-lost|host       Internet connectivity at baseline, now no interface has it
+#   service|IntelAvbFilter     the filter service was Running at baseline and is not now
+# Connectivity is the IPv4Connectivity of the connection profiles that Windows NLA/NCSI maintains (passive for the observer).
+# A failed query (unmeasured) or an Up adapter without a profile (inconclusive) neither opens nor closes a connectivity anomaly.
+# An anomaly is RECOVERED only when its own condition is back: link, route or address alone does not close connectivity-lost,
+# and connectivity through another adapter does not close the affected adapter's anomaly.
+#
+# INCIDENTS: the anomalies that appear in one sample form an incident, a folder incidents\<UTC>-<n>\ created at onset with
+# lifecycle.jsonl (onset, observations, transitions, lock changes, sampling gaps, snapshot outcome, recoveries, closed).  Its
+# snapshot (tools/ci/Get-HilNetworkSnapshot.ps1, the same implementation as a manual snapshot) runs in a background job, so
+# sampling continues; one at a time, later incidents wait in a bounded queue.  Retention never removes an open or waiting
+# incident.  RECOVERY CANDIDATE (status.json): a management outage that persisted -CandidateSeconds while the lock was
+# verifiably absent.  Diagnostic only; not authorization to recover (#562).
 #
 # Passive by design: reads the lock file only (never creates, changes or removes it), sends no network traffic, opens no
-# IntelAvbFilter device and changes no adapter, address, route or service.  No automatic recovery (#562 is deferred).
+# IntelAvbFilter device and changes no adapter, address, route or service.  No automatic recovery (#562).
 # Independent of the test executor and of GitHub: everything is written locally under -OutDir.
 #
 # Manual start (elevated PowerShell, so process command lines of all users are visible):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\Watch-HilNetwork.ps1
-# Stop with Ctrl+C.  Output: %ProgramData%\IntelAvbFilter-hil-netmon\observer.log, status.json and incidents\<UTC>\.
+# Stop with Ctrl+C.  Output: %ProgramData%\IntelAvbFilter-hil-netmon\observer.log, status.json and incidents\<UTC>-<n>\.
 #
 # Dot-sourcing the script (". .\Watch-HilNetwork.ps1") defines its functions without starting the loop (offline tests).
 
@@ -26,18 +46,25 @@ param(
     [string]$OutDir = (Join-Path $env:ProgramData 'IntelAvbFilter-hil-netmon'),
     [string]$LockPath = (Join-Path $env:ProgramData 'IntelAvbFilter-hil.lock'),
     [string]$RunnerRoot = 'C:\actions-runner',
-    [int]$IntervalSeconds = 5,       # sampling period while a HIL session is active
-    [int]$IdleSeconds = 15,          # lock poll period while no HIL session is active
+    [int]$IntervalSeconds = 5,       # sampling period while locked / lock not verifiably absent / anomaly open / snapshot running
+    [int]$IdleSeconds = 15,          # sampling period otherwise
     [int]$ProbeTimeoutSeconds = 45,  # bound for all snapshot probes together (they run in parallel)
     [int]$HistorySamples = 60,       # recent samples kept in memory and saved with a snapshot
-    [int]$KeepIncidents = 50,        # newest snapshot folders kept; older ones are deleted
+    [int]$KeepIncidents = 50,        # newest incident folders kept; older closed ones are deleted
+    [int]$MaxQueuedSnapshots = 3,    # incidents waiting for the collector (a snapshot runs 7 probe jobs for 24-36 s on the HIL
+                                     # host); beyond that the snapshot is skipped and recorded - the incident's lifecycle is kept
+    [int]$CandidateSeconds = 60,     # persistence of management outage + verified lock absence before the recovery candidate
+    [int]$GapToleranceSeconds = 10,  # a sample interval longer than the planned wait + this is logged as SAMPLING GAP
     [int]$MaxCycles = 0              # 0 = run until stopped; > 0 = stop after that many cycles (offline tests)
 )
 
 # The one snapshot implementation (sample, probes, Save-HilNetSnapshot); same parameter values, so nothing is overridden.
 . (Join-Path $PSScriptRoot 'Get-HilNetworkSnapshot.ps1') -OutDir $OutDir -LockPath $LockPath -RunnerRoot $RunnerRoot -ProbeTimeoutSeconds $ProbeTimeoutSeconds
 
-# Lock state, read-only.  @{ State = none|active|stale|unreadable; Id; Owner; Why }
+# Lock state, read-only.  @{ State = none|active|stale|unreadable|indeterminate; Id; Owner; Why }
+# Same ownership rules as tools/lib/HilLock.ps1: stale only when the owner's exit (or PID reuse) is confirmed; an ownership
+# query that fails, a lock of another host, or a CI lock without a recorded runner worker whose step process is gone are
+# indeterminate - never proof that no owner exists.
 function Get-HilLockState {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return @{ State = 'none'; Id = ''; Owner = $null; Why = 'no lock file' } }
@@ -48,36 +75,189 @@ function Get-HilLockState {
         $f[$n] = if ($null -ne $o -and $o.PSObject.Properties[$n]) { [string]$o.PSObject.Properties[$n].Value } else { '' } }
     if (-not $f.kind) { return @{ State = 'unreadable'; Id = ''; Owner = $o; Why = 'lock has no owner kind' } }
     $id = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $f.kind, $f.host, $f.pid, $f.runId, $f.runAttempt, $f.job, $f.configuration, $f.acquiredUtc
-    if ($f.host -and $f.host -ne $env:COMPUTERNAME) { return @{ State = 'stale'; Id = $id; Owner = $o; Why = "lock of host $($f.host)" } }
-    # The owning process: the CI job's Runner.Worker (with its start time) or the local owner's PID.
+    $as = { param([string]$State, [string]$Why) @{ State = $State; Id = $id; Owner = $o; Why = $Why } }
+    if ($f.host -and $f.host -ne $env:COMPUTERNAME) { return (& $as 'indeterminate' "lock of host $($f.host): ownership cannot be verified here") }
+    # The owning process: the CI job's Runner.Worker (with its start time) or the owner's PID.
+    $worker = ($f.kind -eq 'ci') -and $f.runnerWorkerPid -and $f.runnerWorkerStartedUtc
     $ownerPid = 0
-    [void][int]::TryParse($(if ($f.kind -eq 'ci' -and $f.runnerWorkerPid) { $f.runnerWorkerPid } else { $f.pid }), [ref]$ownerPid)
-    $p = if ($ownerPid -gt 0) { Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue } else { $null }
-    if ($null -eq $p) { return @{ State = 'stale'; Id = $id; Owner = $o; Why = "owner process '$ownerPid' not running" } }
-    if ($f.kind -eq 'ci' -and $f.runnerWorkerStartedUtc -and
-        ([datetime]$p.CreationDate).ToUniversalTime().ToString('o') -ne $f.runnerWorkerStartedUtc) {
-        return @{ State = 'stale'; Id = $id; Owner = $o; Why = "PID $ownerPid belongs to another process now" }
+    [void][int]::TryParse($(if ($worker) { $f.runnerWorkerPid } else { $f.pid }), [ref]$ownerPid)
+    if ($ownerPid -le 0) { return (& $as 'indeterminate' 'lock names no owner process') }
+    try {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction Stop
+        $pStarted = if ($p) { ([datetime]$p.CreationDate).ToUniversalTime().ToString('o') } else { '' }
+    } catch { return (& $as 'indeterminate' "owner process query failed: $($_.Exception.Message)") }
+    if ($worker) {
+        if ($null -eq $p) { return (& $as 'stale' "recorded runner worker $ownerPid exited") }
+        if ([string]$p.Name -ine 'Runner.Worker.exe' -or $pStarted -cne $f.runnerWorkerStartedUtc) { return (& $as 'stale' "PID $ownerPid belongs to another process now") }
+        return (& $as 'active' '')
     }
-    return @{ State = 'active'; Id = $id; Owner = $o; Why = '' }
+    if ($null -eq $p) {
+        if ($f.kind -eq 'ci') { return (& $as 'indeterminate' "CI lock without recorded runner worker; step process $ownerPid exited, a later step may still own it") }
+        return (& $as 'stale' "owner process '$ownerPid' not running")
+    }
+    return (& $as 'active' '')
 }
 
-# Anomaly keys of $Current against $Baseline (see the header).  Only what existed at baseline can go missing.
+# Optional field of a sample element (a dictionary, or an object from JSON): $null when absent.  An array is returned as
+# one array: an empty connectivity list (no profile at all, e.g. every interface down) must not become $null (unmeasured).
+function Get-HilField {
+    param($Obj, [string]$Name)
+    $v = $null
+    if ($null -eq $Obj) { return $null }
+    if ($Obj -is [System.Collections.IDictionary]) { if ($Obj.Contains($Name)) { $v = $Obj[$Name] } }
+    elseif ($Obj.PSObject.Properties[$Name]) { $v = $Obj.PSObject.Properties[$Name].Value }
+    if ($v -is [array]) { return ,$v }
+    return $v
+}
+
+function Get-HilAdapterId { param($Adapter) $g = [string](Get-HilField $Adapter 'id'); if ($g) { return $g } return "if$($Adapter.ifIndex)" }
+
+# Stable identity of the interface with $IfIndex in $Sample (or, failing that, in $Ref).
+function Get-HilIfId {
+    param($Sample, $Ref, $IfIndex)
+    foreach ($s in $Sample, $Ref) {
+        if ($null -eq $s) { continue }
+        $a = @($s.adapters | Where-Object { $_.ifIndex -eq $IfIndex }) | Select-Object -First 1
+        if ($a) { return (Get-HilAdapterId $a) }
+    }
+    return "if$IfIndex"
+}
+
+# 3 Up, 2 enabled but not Up, 1 administratively disabled, 0 absent / not present.
+function Get-HilAdapterRank {
+    param($Adapter)
+    if ($null -eq $Adapter) { return 0 }
+    $st = [string]$Adapter.status
+    if ($st -eq 'Up') { return 3 }
+    if ($st -eq 'Not Present') { return 0 }
+    if ($st -eq 'Disabled' -or [string](Get-HilField $Adapter 'admin') -eq 'Down') { return 1 }
+    return 2
+}
+
+function Format-HilAdapter {
+    param($Adapter)
+    "ifIndex={0} name='{1}' status={2} admin={3} media={4}" -f $Adapter.ifIndex, $Adapter.name, $Adapter.status, (Get-HilField $Adapter 'admin'), (Get-HilField $Adapter 'media')
+}
+
+$script:HilConnRank = @{ Disconnected = 0; NoTraffic = 1; Subnet = 2; LocalNetwork = 3; Internet = 4 }
+
+# Per-interface IPv4 connectivity of a sample: id -> @{ Rank = 0..4, -1 = inconclusive; Detail }.  $null = not measured.
+function Get-HilNetConnectivity {
+    param($Sample, $Ref)
+    $c = Get-HilField $Sample 'connectivity'
+    if ($null -eq $c) { return $null }
+    $out = @{}
+    foreach ($p in @($c)) {
+        $r = if ($script:HilConnRank.ContainsKey([string]$p.ipv4)) { $script:HilConnRank[[string]$p.ipv4] } else { -1 }
+        $out[(Get-HilIfId $Sample $Ref $p.ifIndex)] = @{ Rank = $r; Detail = "ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
+    }
+    foreach ($a in @($Sample.adapters)) {
+        $id = Get-HilAdapterId $a
+        if ($out.ContainsKey($id)) { continue }
+        $out[$id] = if ([string]$a.status -ne 'Up') { @{ Rank = 0; Detail = "ifIndex=$($a.ifIndex) no connection profile, adapter $($a.status)" } }
+                    else { @{ Rank = -1; Detail = "ifIndex=$($a.ifIndex) adapter Up without a connection profile (inconclusive)" } }
+    }
+    return $out
+}
+
+# Anomalies of $Current against $Baseline (see the header): Anomalies = ordered key -> detail; Unknown = keys whose state
+# cannot be determined from this sample (neither opened nor closed).
+function Get-HilNetAssessment {
+    param($Baseline, $Current)
+    $out = [ordered]@{}; $unknown = @()
+    $curRoutes = @($Current.defaultRoutes | ForEach-Object { "$(Get-HilIfId $Current $Baseline $_.ifIndex)|$($_.nextHop)" })
+    foreach ($r in @($Baseline.defaultRoutes)) {
+        $id = Get-HilIfId $Baseline $null $r.ifIndex
+        if ($curRoutes -notcontains "$id|$($r.nextHop)") { $out["route-lost|$id|$($r.nextHop)"] = "ifIndex=$($r.ifIndex) alias='$($r.ifAlias)' nextHop=$($r.nextHop)" } }
+    $routeIds = @($Baseline.defaultRoutes | ForEach-Object { Get-HilIfId $Baseline $null $_.ifIndex } | Select-Object -Unique)
+    $curIps = @($Current.ipv4 | ForEach-Object { "$(Get-HilIfId $Current $Baseline $_.ifIndex)|$($_.ip)" })
+    foreach ($a in @($Baseline.ipv4)) {
+        $id = Get-HilIfId $Baseline $null $a.ifIndex
+        if ($routeIds -contains $id -and $curIps -notcontains "$id|$($a.ip)") { $out["ipv4-lost|$id|$($a.ip)"] = "ifIndex=$($a.ifIndex) alias='$($a.ifAlias)' ip=$($a.ip)" } }
+    $curById = @{}; foreach ($c in @($Current.adapters)) { $curById[(Get-HilAdapterId $c)] = $c }
+    foreach ($ad in @($Baseline.adapters)) {
+        $id = Get-HilAdapterId $ad; $now = $curById[$id]
+        $b = Get-HilAdapterRank $ad; $c = Get-HilAdapterRank $now
+        $detail = if ($now) { Format-HilAdapter $now } else { "ifIndex=$($ad.ifIndex) name='$($ad.name)' status=absent" }
+        if ($b -eq 3 -and $c -lt 3) { $out["adapter-down|$id"] = $detail }
+        elseif ($b -eq 2 -and $c -lt 2) { $out["adapter-disabled|$id"] = $detail }
+    }
+    $bc = Get-HilNetConnectivity $Baseline $null
+    if ($null -ne $bc) {
+        $cc = Get-HilNetConnectivity $Current $Baseline
+        foreach ($id in @($bc.Keys | Sort-Object)) {
+            if ($bc[$id].Rank -lt 3) { continue }
+            $k = "connectivity-lost|$id"
+            if ($null -eq $cc) { $unknown += $k; continue }
+            $now = if ($cc.ContainsKey($id)) { $cc[$id] } else { @{ Rank = 0; Detail = 'interface absent' } }
+            if ($now.Rank -lt 0) { $unknown += $k } elseif ($now.Rank -lt $bc[$id].Rank) { $out[$k] = $now.Detail }
+        }
+        if (@($bc.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) {
+            $k = 'management-lost|host'
+            if ($null -eq $cc) { $unknown += $k }
+            elseif (@($cc.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) { }
+            elseif (@($cc.Values | Where-Object { $_.Rank -lt 0 }).Count -gt 0) { $unknown += $k }
+            else { $out[$k] = 'no interface with IPv4 Internet connectivity: ' + (@($cc.Keys | Sort-Object | ForEach-Object { $cc[$_].Detail }) -join '; ') }
+        }
+    }
+    if ($Baseline.filterService -eq 'Running' -and $Current.filterService -ne 'Running') { $out['service|IntelAvbFilter'] = "status=$($Current.filterService)" }
+    return @{ Anomalies = $out; Unknown = $unknown }
+}
+
+# Anomaly keys of $Current against $Baseline: ordered key -> detail.
 function Get-HilNetAnomalies {
     param($Baseline, $Current)
-    $out = @()
-    $curRoutes = @($Current.defaultRoutes | ForEach-Object { "$($_.ifIndex)|$($_.nextHop)" })
-    foreach ($r in @($Baseline.defaultRoutes)) {
-        if ($curRoutes -notcontains "$($r.ifIndex)|$($r.nextHop)") { $out += "route-lost|$($r.ifIndex)|$($r.ifAlias)|$($r.nextHop)" } }
-    $routeIfs = @($Baseline.defaultRoutes | ForEach-Object { $_.ifIndex } | Select-Object -Unique)
-    $curIps = @($Current.ipv4 | ForEach-Object { "$($_.ifIndex)|$($_.ip)" })
-    foreach ($a in @($Baseline.ipv4 | Where-Object { $routeIfs -contains $_.ifIndex })) {
-        if ($curIps -notcontains "$($a.ifIndex)|$($a.ip)") { $out += "ipv4-lost|$($a.ifIndex)|$($a.ifAlias)|$($a.ip)" } }
-    foreach ($ad in @($Baseline.adapters | Where-Object { $_.status -eq 'Up' })) {
-        $now = @($Current.adapters | Where-Object { $_.ifIndex -eq $ad.ifIndex }) | Select-Object -First 1
-        $st = if ($now) { $now.status } else { 'absent' }
-        if ($st -ne 'Up') { $out += "adapter-down|$($ad.ifIndex)|$($ad.name)|$st" } }
-    if ($Baseline.filterService -eq 'Running' -and $Current.filterService -ne 'Running') { $out += "service|IntelAvbFilter|$($Current.filterService)" }
-    return ,@($out)
+    return (Get-HilNetAssessment -Baseline $Baseline -Current $Current).Anomalies
+}
+
+# Adopts improvements of interfaces without an open anomaly into a copy of the baseline.  @{ Baseline; Changes }
+function Update-HilNetBaseline {
+    param($Baseline, $Current, [string[]]$OpenKeys)
+    $busy = { param([string]$Id) @($OpenKeys | Where-Object { $_ -like "*|$Id" -or $_ -like "*|$Id|*" }).Count -gt 0 }
+    $nb = [ordered]@{}; foreach ($k in $Baseline.Keys) { $nb[$k] = $Baseline[$k] }
+    $changes = @()
+    $ads = @($Baseline.adapters)
+    foreach ($c in @($Current.adapters)) {
+        $id = Get-HilAdapterId $c
+        $old = @($ads | Where-Object { (Get-HilAdapterId $_) -eq $id }) | Select-Object -First 1
+        $was = if ($old) { Get-HilAdapterRank $old } else { -1 }
+        if ((Get-HilAdapterRank $c) -gt $was -and -not (& $busy $id)) {
+            $ads = @($ads | Where-Object { (Get-HilAdapterId $_) -ne $id }) + @($c); $changes += "adapter $(Format-HilAdapter $c)" }
+    }
+    $nb.adapters = $ads
+    $has = @($Baseline.defaultRoutes | ForEach-Object { "$(Get-HilIfId $Baseline $null $_.ifIndex)|$($_.nextHop)" })
+    $add = @($Current.defaultRoutes | Where-Object { $id = Get-HilIfId $Current $Baseline $_.ifIndex; ($has -notcontains "$id|$($_.nextHop)") -and -not (& $busy $id) })
+    if ($add.Count) { $nb.defaultRoutes = @($Baseline.defaultRoutes) + $add; $changes += @($add | ForEach-Object { "route ifIndex=$($_.ifIndex)" }) }
+    $has = @($Baseline.ipv4 | ForEach-Object { "$(Get-HilIfId $Baseline $null $_.ifIndex)|$($_.ip)" })
+    $add = @($Current.ipv4 | Where-Object { $id = Get-HilIfId $Current $Baseline $_.ifIndex; ($has -notcontains "$id|$($_.ip)") -and -not (& $busy $id) })
+    if ($add.Count) { $nb.ipv4 = @($Baseline.ipv4) + $add; $changes += @($add | ForEach-Object { "ipv4 ifIndex=$($_.ifIndex)" }) }
+    $cc = Get-HilField $Current 'connectivity'
+    if ($null -ne $cc) {
+        $bc = Get-HilNetConnectivity $Baseline $null
+        $bl = Get-HilField $Baseline 'connectivity'
+        $list = @(); if ($null -ne $bc) { $list = @($bl) }
+        foreach ($p in @($cc)) {
+            $id = Get-HilIfId $Current $Baseline $p.ifIndex
+            $r = if ($script:HilConnRank.ContainsKey([string]$p.ipv4)) { $script:HilConnRank[[string]$p.ipv4] } else { -1 }
+            $was = if ($null -ne $bc -and $bc.ContainsKey($id)) { $bc[$id].Rank } else { -1 }
+            if ($r -gt $was -and -not (& $busy $id)) {
+                $list = @($list | Where-Object { $_ -and (Get-HilIfId $Baseline $null $_.ifIndex) -ne $id }) + @($p); $changes += "connectivity ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
+        }
+        $nb.connectivity = $list
+    }
+    if ($Current.filterService -eq 'Running' -and $Baseline.filterService -ne 'Running') { $nb.filterService = 'Running'; $changes += 'service Running' }
+    return @{ Baseline = $(if ($changes.Count) { $nb } else { $Baseline }); Changes = $changes }
+}
+
+function Format-HilNetBaseline {
+    param($B)
+    $by = { param([int]$R) (@($B.adapters | Where-Object { (Get-HilAdapterRank $_) -eq $R } | ForEach-Object { [int]$_.ifIndex } | Sort-Object) -join ',') }
+    $c = Get-HilNetConnectivity $B $null
+    $bl = Get-HilField $B 'connectivity'
+    $cs = if ($null -eq $c) { 'unmeasured' } else { '[' + (@($bl | ForEach-Object { "$($_.ifIndex):$($_.ipv4)" }) -join ',') + ']' }
+    $mg = if ($null -ne $c -and @($c.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) { 'ok' } else { 'unverified' }
+    "BASELINE adaptersUp=[{0}] enabledNotUp=[{1}] disabled=[{2}] defaultRoutes={3} ipv4={4} connectivity={5} management={6} service={7}" -f (& $by 3), (& $by 2), (& $by 1),
+        @($B.defaultRoutes).Count, @($B.ipv4).Count, $cs, $mg, $B.filterService
 }
 
 function Write-HilNetLog {
@@ -91,80 +271,196 @@ function Write-HilNetLog {
     } catch { Write-Host "[observer.log not writable: $($_.Exception.Message)]" }
 }
 
-# Ends a snapshot job: stops it when it ran past its limit (the files written so far stay), logs the outcome, prunes old folders.
+# Appends one event to an incident's lifecycle.jsonl.
+function Add-HilNetLifecycle {
+    param([string]$Dir, [System.Collections.IDictionary]$Record)
+    try { ($Record | ConvertTo-Json -Depth 8 -Compress) | Add-Content -LiteralPath (Join-Path $Dir 'lifecycle.jsonl') -Encoding UTF8 }
+    catch { Write-HilNetLog "[lifecycle.jsonl of $Dir not writable: $($_.Exception.Message)]" }
+}
+
+function Start-HilNetSnapshotJob {
+    param([string]$Script, [hashtable]$Arguments)
+    Start-Job -ScriptBlock { param($Script, $A) . $Script; [void](Save-HilNetSnapshot @A) } -ArgumentList $Script, $Arguments
+}
+
+# Ends a snapshot job: stops it when it ran past its limit (the files written so far stay), logs and records the outcome,
+# prunes old incident folders except -Protect (open or waiting incidents).
 function Complete-HilNetSnapshotJob {
-    param($Job, [string]$Dir, [int]$LimitSeconds, [string]$IncidentsDir)
+    param($Job, [string]$Dir, [int]$LimitSeconds, [string]$IncidentsDir, [string[]]$Protect = @())
     $how = if ($Job.State -eq 'Running') { Stop-Job -Job $Job; "stopped after ${LimitSeconds}s, partial files kept" } else { [string]$Job.State }
     $err = @($Job.ChildJobs | ForEach-Object { $_.Error } | ForEach-Object { "$_" }) -join '; '
     if ($Job.State -eq 'Failed' -and $Job.ChildJobs[0].JobStateInfo.Reason) { $err = "$err $($Job.ChildJobs[0].JobStateInfo.Reason.Message)".Trim() }
     Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
     Write-HilNetLog ("snapshot saved: {0} ({1}{2})" -f $Dir, $how, $(if ($err) { "; errors: $err" } else { '' }))
-    Get-ChildItem $IncidentsDir -Directory | Sort-Object Name | Select-Object -SkipLast $KeepIncidents | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Add-HilNetLifecycle $Dir ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-completed'; outcome = $how; errors = $err })
+    Get-ChildItem $IncidentsDir -Directory | Sort-Object Name | Select-Object -SkipLast $KeepIncidents | Where-Object { $Protect -notcontains $_.Name } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Invoke-HilNetObserver {
     $incidentsDir = Join-Path $OutDir 'incidents'
     $snapshotScript = Join-Path $PSScriptRoot 'Get-HilNetworkSnapshot.ps1'
-    $snapJob = $null; $snapStarted = [datetime]::MinValue; $snapLimit = $ProbeTimeoutSeconds + 60
+    $snapLimit = $ProbeTimeoutSeconds + 60
     New-Item -ItemType Directory -Path $incidentsDir -Force | Out-Null
-    Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s)"
-    $sessionId = ''; $baseline = $null; $history = New-Object System.Collections.Generic.List[object]
-    $open = @(); $lastSnapshot = ''; $lastState = ''; $cycle = 0
-    while ($MaxCycles -le 0 -or $cycle -lt $MaxCycles) {
-        $cycle++
-        $lock = Get-HilLockState -Path $LockPath
-        if ($lock.State -ne $lastState) { Write-HilNetLog "lock $($lock.State) $($lock.Id) $($lock.Why)"; $lastState = $lock.State }
-        $sample = $null
-        if ($lock.State -eq 'active') {
-            $sample = Get-HilNetSample
-            if ($lock.Id -ne $sessionId) {
-                $sessionId = $lock.Id; $baseline = $sample; $history.Clear(); $open = @(); $lastSnapshot = ''
-                Write-HilNetLog ("session {0}: baseline defaultRoutes={1} ipv4={2} adaptersUp={3} service={4}" -f $sessionId, @($sample.defaultRoutes).Count,
-                                 @($sample.ipv4).Count, @($sample.adapters | Where-Object { $_.status -eq 'Up' }).Count, $sample.filterService)
-            }
-            $history.Add($sample); while ($history.Count -gt $HistorySamples) { $history.RemoveAt(0) }
-            $now = Get-HilNetAnomalies -Baseline $baseline -Current $sample
-            $new = @($now | Where-Object { $open -notcontains $_ }); $cleared = @($open | Where-Object { $now -notcontains $_ })
-            if ($new.Count -gt 0 -and $snapJob) {
-                Write-HilNetLog ("ANOMALY {0} - no new snapshot: {1} is still being collected" -f ($new -join '; '), $lastSnapshot)
-            } elseif ($new.Count -gt 0) {
-                Write-HilNetLog ("ANOMALY {0} - saving snapshot" -f ($new -join '; '))
-                $lastSnapshot = Join-Path $incidentsDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'))
-                New-Item -ItemType Directory -Path $lastSnapshot -Force | Out-Null
-                # A background job, so sampling and recovery detection go on while the probes run (a real snapshot took 24-36 s
-                # on the HIL host, 2026-12-17; the observer was blind for that long when it waited for it).
-                $snapArgs = @{ IncidentsDir = $incidentsDir; Dir = $lastSnapshot; Reason = ('anomaly: ' + ($new -join '; ')); LockPath = $LockPath
-                               History = $history.ToArray(); Current = $sample; TimeoutSeconds = $ProbeTimeoutSeconds; RunnerRoot = $RunnerRoot
-                               Context = [ordered]@{ lockId = $lock.Id; lock = $lock.Owner; newAnomalies = $new; allAnomalies = $now; baseline = $baseline } }
-                $snapJob = Start-Job -ScriptBlock { param($Script, $A) . $Script; [void](Save-HilNetSnapshot @A) } -ArgumentList $snapshotScript, $snapArgs
-                $snapStarted = Get-Date
-            }
-            if ($cleared.Count -gt 0) {
-                Write-HilNetLog ("RECOVERED {0}" -f ($cleared -join '; '))
-                if ($lastSnapshot -and (Test-Path -LiteralPath $lastSnapshot)) {
-                    ([ordered]@{ recoveredUtc = (Get-HilUtc); cleared = $cleared; remaining = $now; sample = $sample } | ConvertTo-Json -Depth 6 -Compress) |
-                        Add-Content -LiteralPath (Join-Path $lastSnapshot 'recovery.jsonl') -Encoding UTF8
-                }
-            }
-            $open = $now
-        } elseif ($lock.State -ne 'unreadable') {   # an unreadable lock may be mid-write: keep the session for this cycle
-            if ($sessionId -and $open.Count -gt 0) { Write-HilNetLog ("session ended with open anomalies: {0}" -f ($open -join '; ')) }
-            $sessionId = ''; $open = @()
-        }
-        if ($snapJob -and ($snapJob.State -ne 'Running' -or ((Get-Date) - $snapStarted).TotalSeconds -gt $snapLimit)) {
-            Complete-HilNetSnapshotJob -Job $snapJob -Dir $lastSnapshot -LimitSeconds $snapLimit -IncidentsDir $incidentsDir; $snapJob = $null
-        }
-        try {
-            [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; session = $sessionId; openAnomalies = $open; lastSnapshot = $lastSnapshot
-                        snapshotRunning = [bool]$snapJob } |
-                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir 'status.json') -Encoding UTF8
-        } catch { }
-        Start-Sleep -Seconds $(if ($lock.State -eq 'active' -or $snapJob) { $IntervalSeconds } else { $IdleSeconds })
+    Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s active / ${IdleSeconds}s idle)"
+    $baseline = $null; $history = New-Object System.Collections.Generic.List[object]
+    $open = [ordered]@{}                                        # anomaly key -> @{ incident; onsetUtc; onsetLock; onsetLockId; detail }
+    $incidents = @{}                                            # incident id -> folder
+    $pending = New-Object System.Collections.Generic.List[string]
+    $snap = $null                                               # @{ Job; Incident; Started }
+    $lock = $null; $lastLock = $null; $noneSince = $null; $sample = $null
+    $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''
+    $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
+    $openIncidents = { @($open.Values | ForEach-Object { $_.incident } | Select-Object -Unique) }
+    $toOpen = { param($Ev) foreach ($i in (& $openIncidents)) { Add-HilNetLifecycle $incidents[$i] $Ev } }
+    $startSnap = {   # dot-invoked: uses the loop's variables and sets $snap
+        param([string]$IncId)
+        $mine = [ordered]@{}; foreach ($k in $open.Keys) { if ($open[$k].incident -eq $IncId) { $mine[$k] = $open[$k].detail } }
+        $all = [ordered]@{}; foreach ($k in $open.Keys) { $all[$k] = $open[$k].detail }
+        $sa = @{ IncidentsDir = $incidentsDir; Dir = $incidents[$IncId]; LockPath = $LockPath; History = $history.ToArray(); Current = $sample
+                 TimeoutSeconds = $ProbeTimeoutSeconds; RunnerRoot = $RunnerRoot
+                 Reason = ("incident {0}: {1}" -f $IncId, $(if ($mine.Count) { @($mine.Keys) -join '; ' } else { 'recovered before collection' }))
+                 Context = [ordered]@{ incident = $IncId; lockState = $lock.State; lockId = $lock.Id; lock = $lock.Owner; incidentAnomalies = $mine; allOpenAnomalies = $all; baseline = $baseline } }
+        $snap = @{ Job = (Start-HilNetSnapshotJob -Script $snapshotScript -Arguments $sa); Incident = $IncId; Started = (Get-Date) }
+        Add-HilNetLifecycle $incidents[$IncId] ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-started'; lockState = $lock.State; lockId = $lock.Id })
     }
-    # Only reached with -MaxCycles: let a running snapshot finish within its limit.
-    if ($snapJob) {
-        [void](Wait-Job -Job $snapJob -Timeout ([Math]::Max(1, $snapLimit - [int]((Get-Date) - $snapStarted).TotalSeconds)))
-        Complete-HilNetSnapshotJob -Job $snapJob -Dir $lastSnapshot -LimitSeconds $snapLimit -IncidentsDir $incidentsDir
+    $writeStatus = {
+        try {
+            [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
+                        samples = $samples; lastSampleUtc = $lastSampleUtc; maxSampleGapSeconds = [Math]::Round($maxGap, 1); connectivityMeasured = $connMeasured
+                        openAnomalies = @(foreach ($k in $open.Keys) { $o = $open[$k]
+                            [ordered]@{ key = $k; incident = $o.incident; onsetUtc = $o.onsetUtc; onsetLock = $o.onsetLock; onsetLockId = $o.onsetLockId; detail = $o.detail } })
+                        openIncidents = @(& $openIncidents); snapshotRunning = [bool]$snap; snapshotIncident = $(if ($snap) { $snap.Incident } else { '' })
+                        pendingSnapshots = @($pending)
+                        recoveryCandidate = [ordered]@{ eligible = $candidate; why = $candWhy; note = 'diagnostic only; not authorization to recover (#562)' } } |
+                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutDir 'status.json') -Encoding UTF8
+        } catch { }
+    }
+    try {
+        while ($MaxCycles -le 0 -or $cycle -lt $MaxCycles) {
+            $cycle++
+            # --- Lock context ---------------------------------------------------------------------------------------
+            $lock = Get-HilLockState -Path $LockPath
+            if ($null -eq $lastLock -or $lock.State -ne $lastLock.State -or $lock.Id -ne $lastLock.Id) {
+                $from = if ($lastLock) { $lastLock.State } else { 'start' }
+                Write-HilNetLog ("LOCK {0} -> {1} {2} {3}" -f $from, $lock.State, $lock.Id, $lock.Why)
+                if ($lastLock) { & $toOpen ([ordered]@{ utc = (Get-HilUtc); event = 'lock'; from = $from; to = $lock.State; lockId = $lock.Id; why = $lock.Why }) }
+                $lastLock = $lock
+            }
+            if ($lock.State -eq 'none') { if ($null -eq $noneSince) { $noneSince = (Get-Date).ToUniversalTime() } } else { $noneSince = $null }
+            # --- Sample -----------------------------------------------------------------------------------------------
+            $sample = $null
+            try { $sample = Get-HilNetSample } catch { Write-HilNetLog "SAMPLE failed: $($_.Exception.Message)" }
+            if ($sample) {
+                $t = Get-Date; $samples++; $lastSampleUtc = $sample.utc
+                if ($lastSampleAt) {
+                    $g = ($t - $lastSampleAt).TotalSeconds; if ($g -gt $maxGap) { $maxGap = $g }
+                    if ($g -gt $plannedWait + $GapToleranceSeconds) {
+                        Write-HilNetLog ("SAMPLING GAP {0:N1}s since the previous sample (planned wait {1}s)" -f $g, $plannedWait)
+                        & $toOpen ([ordered]@{ utc = (Get-HilUtc); event = 'gap'; seconds = [Math]::Round($g, 1); plannedWaitSeconds = $plannedWait })
+                    }
+                }
+                $lastSampleAt = $t
+                $history.Add($sample); while ($history.Count -gt $HistorySamples) { $history.RemoveAt(0) }
+                if ($null -eq $baseline) { $baseline = $sample; Write-HilNetLog (Format-HilNetBaseline $baseline) }
+                $cm = $null -ne (Get-HilField $sample 'connectivity')
+                if ($cm -ne $connMeasured) {
+                    $connMeasured = $cm
+                    Write-HilNetLog $(if ($cm) { 'CONNECTIVITY measured again' } else { "CONNECTIVITY unmeasured: $(Get-HilField $sample 'connectivityError')" })
+                }
+                # --- Anomalies: transitions, recoveries, onsets -----------------------------------------------------
+                $a = Get-HilNetAssessment -Baseline $baseline -Current $sample
+                $now = $a.Anomalies
+                $new = @($now.Keys | Where-Object { -not $open.Contains($_) })
+                $cleared = @($open.Keys | Where-Object { -not $now.Contains($_) -and $a.Unknown -notcontains $_ })
+                foreach ($k in @($open.Keys | Where-Object { $now.Contains($_) -and $now[$_] -ne $open[$_].detail })) {
+                    Write-HilNetLog ("TRANSITION {0} ({1}) -> ({2}) incident {3}" -f $k, $open[$k].detail, $now[$k], $open[$k].incident)
+                    Add-HilNetLifecycle $incidents[$open[$k].incident] ([ordered]@{ utc = $sample.utc; event = 'transition'; key = $k; from = $open[$k].detail; to = $now[$k] })
+                    $open[$k].detail = $now[$k]
+                }
+                $touched = @()
+                foreach ($k in $cleared) {
+                    $o = $open[$k]; $open.Remove($k); $touched += $o.incident
+                    Write-HilNetLog ("RECOVERED {0} (was: {1}) incident {2}" -f $k, $o.detail, $o.incident)
+                    Add-HilNetLifecycle $incidents[$o.incident] ([ordered]@{ utc = $sample.utc; event = 'recovered'; key = $k; was = $o.detail; onsetUtc = $o.onsetUtc })
+                }
+                $still = & $openIncidents
+                foreach ($i in @($touched | Select-Object -Unique)) {
+                    if ($still -contains $i) { Write-HilNetLog ("PARTIAL recovery of incident {0}; open: {1}" -f $i, (@($open.Keys | Where-Object { $open[$_].incident -eq $i }) -join '; ')) }
+                    else { Write-HilNetLog "INCIDENT $i closed"; Add-HilNetLifecycle $incidents[$i] ([ordered]@{ utc = $sample.utc; event = 'closed' }) }
+                }
+                if ($new.Count -gt 0) {
+                    $seq++
+                    $incId = '{0}-{1}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'), $seq
+                    $incidents[$incId] = Join-Path $incidentsDir $incId
+                    New-Item -ItemType Directory -Path $incidents[$incId] -Force | Out-Null
+                    foreach ($k in $new) {
+                        $open[$k] = @{ incident = $incId; onsetUtc = $sample.utc; onsetLock = $lock.State; onsetLockId = $lock.Id; detail = $now[$k] }
+                        Write-HilNetLog ("ANOMALY {0} ({1}) incident {2} lock {3} {4}" -f $k, $now[$k], $incId, $lock.State, $lock.Id)
+                        Add-HilNetLifecycle $incidents[$incId] ([ordered]@{ utc = $sample.utc; event = 'onset'; key = $k; detail = $now[$k]; incident = $incId; lock = $lock.State; lockId = $lock.Id })
+                    }
+                    Add-HilNetLifecycle $incidents[$incId] ([ordered]@{ utc = $sample.utc; event = 'observations'; lockState = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
+                                                                       lock = $lock.Owner; baseline = $baseline; sample = $sample })
+                    if (-not $snap) { . $startSnap $incId }
+                    elseif ($pending.Count -lt $MaxQueuedSnapshots) {
+                        $pending.Add($incId)
+                        Write-HilNetLog "snapshot queued: incident $incId (collector busy with incident $($snap.Incident))"
+                        Add-HilNetLifecycle $incidents[$incId] ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-queued'; busyWith = $snap.Incident })
+                    } else {
+                        Write-HilNetLog "snapshot skipped: incident $incId (queue of $MaxQueuedSnapshots full)"
+                        Add-HilNetLifecycle $incidents[$incId] ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-skipped'; why = "queue of $MaxQueuedSnapshots full" })
+                    }
+                }
+                $u = Update-HilNetBaseline -Baseline $baseline -Current $sample -OpenKeys @($open.Keys)
+                if ($u.Changes.Count) { $baseline = $u.Baseline; Write-HilNetLog ("BASELINE extended: {0}" -f ($u.Changes -join '; ')) }
+            }
+            # --- Recovery candidate (observational only) --------------------------------------------------------------
+            $mg = if ($open.Contains('management-lost|host')) { $open['management-lost|host'] } else { $null }
+            if ($mg) { $candIncident = $mg.incident }
+            $why = if (-not $mg) { 'no management outage' }
+                   elseif ($lock.State -ne 'none') { "lock $($lock.State): HIL lock absence not verified" }
+                   else {
+                       $on = [datetime]::Parse($mg.onsetUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                       $since = if ($noneSince -gt $on) { $noneSince } else { $on }
+                       $held = ((Get-Date).ToUniversalTime() - $since).TotalSeconds
+                       if ($held -lt $CandidateSeconds) { "management outage and verified lock absence persisted {0:N0}s < {1}s" -f $held, $CandidateSeconds } else { '' }
+                   }
+            $elig = -not $why
+            if ($elig) { $why = 'observational only: persistent management outage with verified HIL lock absence; no recovery is authorized or performed (#562)' }
+            if ($elig -ne $candidate) {
+                Write-HilNetLog $(if ($elig) { "RECOVERY-CANDIDATE eligible: $why" } elseif (-not $mg) { "RECOVERY-CANDIDATE cleared: $why" } else { "RECOVERY-CANDIDATE invalidated: $why" })
+                if ($candIncident) { Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'candidate'; eligible = $elig; why = $why }) }
+                $candidate = $elig
+            }
+            $candWhy = $why
+            # --- Snapshot collector -------------------------------------------------------------------------------------
+            if ($snap -and ($snap.Job.State -ne 'Running' -or ((Get-Date) - $snap.Started).TotalSeconds -gt $snapLimit)) {
+                $protect = @(& $openIncidents) + @($pending)
+                Complete-HilNetSnapshotJob -Job $snap.Job -Dir $incidents[$snap.Incident] -LimitSeconds $snapLimit -IncidentsDir $incidentsDir -Protect $protect
+                $snap = $null
+            }
+            if (-not $snap -and $pending.Count -gt 0) { $next = $pending[0]; $pending.RemoveAt(0); . $startSnap $next }
+            . $writeStatus
+            $plannedWait = if ($lock.State -ne 'none' -or $open.Count -gt 0 -or $snap -or $pending.Count -gt 0) { $IntervalSeconds } else { $IdleSeconds }
+            Start-Sleep -Seconds $plannedWait
+        }
+        # Only reached with -MaxCycles: let a running snapshot finish within its limit.
+        if ($snap) {
+            [void](Wait-Job -Job $snap.Job -Timeout ([Math]::Max(1, $snapLimit - [int]((Get-Date) - $snap.Started).TotalSeconds)))
+            Complete-HilNetSnapshotJob -Job $snap.Job -Dir $incidents[$snap.Incident] -LimitSeconds $snapLimit -IncidentsDir $incidentsDir -Protect (@(& $openIncidents) + @($pending))
+            $snap = $null
+        }
+    } finally {
+        # Also on Ctrl+C: what was not collected and what is still unresolved is recorded, never dropped.
+        foreach ($i in @($pending)) {
+            Write-HilNetLog "snapshot not collected: incident $i (observer stopped)"
+            Add-HilNetLifecycle $incidents[$i] ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-not-collected'; why = 'observer stopped' })
+        }
+        if ($open.Count -gt 0) {
+            Write-HilNetLog ("observer stopped with unresolved anomalies: {0}" -f (@($open.Keys) -join '; '))
+            & $toOpen ([ordered]@{ utc = (Get-HilUtc); event = 'observer-stopped'; unresolved = @($open.Keys) })
+        } else { Write-HilNetLog 'observer stopped' }
+        if ($lock) { . $writeStatus }
     }
 }
 

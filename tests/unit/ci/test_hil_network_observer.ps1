@@ -16,6 +16,9 @@ function tc_check { param([string]$n, [bool]$ok, [string]$why)
     $script:total++
     if ($ok) { $script:passed++; Write-Host ("  [PASS] {0}" -f $n) -ForegroundColor Green }
     else { $script:failed++; Write-Host ("  [FAIL] {0}: {1}" -f $n, $why) -ForegroundColor Red } }
+# A check whose evaluation throws is a FAIL of that check, never the end of the suite.  $Body returns @{ Ok; Why }.
+function tc_scenario([string]$N, [scriptblock]$Body) {
+    try { $res = & $Body; tc_check $N ([bool]$res.Ok) ([string]$res.Why) } catch { tc_check $N $false ("exception: {0} at {1}" -f $_.Exception.Message, $_.InvocationInfo.PositionMessage) } }
 
 Write-Host ""
 Write-Host "TEST-HILNETMON: passive HIL network observer" -ForegroundColor Cyan
@@ -36,12 +39,28 @@ $before = @{}; foreach ($p in $lkActive, $lkStale, $lkOther, $lkBad) { $before[$
 
 $sNone = Get-HilLockState -Path (Join-Path $Tmp 'absent.lock')
 $sAct = Get-HilLockState -Path $lkActive; $sSt = Get-HilLockState -Path $lkStale; $sOt = Get-HilLockState -Path $lkOther; $sBad = Get-HilLockState -Path $lkBad
+# A lock of another host cannot be verified from here: indeterminate, never stale (#566 R2; HilLock.ps1 Test-AvbHilLockStale).
 tc_check 'TEST-HILNETMON-001-lock-states-none-active-stale-otherhost-unreadable' `
-    (($sNone.State -eq 'none') -and ($sAct.State -eq 'active') -and ($sSt.State -eq 'stale') -and ($sOt.State -eq 'stale') -and ($sBad.State -eq 'unreadable') -and
+    (($sNone.State -eq 'none') -and ($sAct.State -eq 'active') -and ($sSt.State -eq 'stale') -and ($sOt.State -eq 'indeterminate') -and ($sBad.State -eq 'unreadable') -and
      ($sAct.Id -match [regex]::Escape("|$PID|")) -and ($sAct.Id -ne $sSt.Id)) `
     ("none={0} active={1} stale={2} other={3} bad={4}" -f $sNone.State, $sAct.State, $sSt.State, $sOt.State, $sBad.State)
 $changed = @($before.Keys | Where-Object { ('{0}|{1}' -f (Get-FileHash -LiteralPath $_).Hash, (Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks) -ne $before[$_] })
 tc_check 'TEST-HILNETMON-002-lock-files-are-only-read' (($changed.Count -eq 0) -and (@($before.Keys | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0)) ("changed: {0}" -f ($changed -join ', '))
+
+# #566 R2: an unavailable ownership query is not proof that no owner exists.  Confirmed exit or PID reuse is stale; a failed
+# process query, a CI lock without a recorded worker whose step process is gone, and another host are indeterminate.
+$lkCiOld  = New-Lock 'ci-old.lock'  ([ordered]@{ kind = 'ci'; host = $env:COMPUTERNAME; pid = $dead.Id; runId = 'r1'; runAttempt = '1'; job = 'hil'; acquiredUtc = 'a5' })
+$lkCiGone = New-Lock 'ci-gone.lock' ([ordered]@{ kind = 'ci'; host = $env:COMPUTERNAME; pid = $dead.Id; runId = 'r2'; runAttempt = '1'; job = 'hil'; acquiredUtc = 'a6'
+                                                 runnerWorkerPid = $dead.Id; runnerWorkerStartedUtc = '2026-01-01T00:00:00.0000000Z' })
+$lkCiReuse = New-Lock 'ci-reuse.lock' ([ordered]@{ kind = 'ci'; host = $env:COMPUTERNAME; pid = $dead.Id; runId = 'r3'; runAttempt = '1'; job = 'hil'; acquiredUtc = 'a7'
+                                                  runnerWorkerPid = $PID; runnerWorkerStartedUtc = '2026-01-01T00:00:00.0000000Z' })
+$sCiOld = Get-HilLockState -Path $lkCiOld; $sCiGone = Get-HilLockState -Path $lkCiGone; $sCiReuse = Get-HilLockState -Path $lkCiReuse
+function Get-CimInstance { throw 'simulated: WMI unavailable' }
+try { $sQueryFail = Get-HilLockState -Path $lkActive } catch { $sQueryFail = @{ State = 'threw'; Id = ''; Why = $_.Exception.Message } }   # a throw would end the observer loop
+finally { Remove-Item function:Get-CimInstance }
+tc_check 'TEST-HILNETMON-012-unverifiable-lock-ownership-is-indeterminate-not-stale' `
+    (($sQueryFail.State -eq 'indeterminate') -and ($sCiOld.State -eq 'indeterminate') -and ($sCiGone.State -eq 'stale') -and ($sCiReuse.State -eq 'stale') -and ($sQueryFail.Id -eq $sAct.Id)) `
+    ("queryFail={0} ({1}) ciNoWorker={2} ciWorkerGone={3} ciPidReused={4}" -f $sQueryFail.State, $sQueryFail.Why, $sCiOld.State, $sCiGone.State, $sCiReuse.State)
 
 # --- Per-path anomalies against the session baseline ---------------------------------------------------------
 function New-Sample($Routes, $Ips, $Adapters, [string]$Svc = 'Running') { @{ defaultRoutes = @($Routes); ipv4 = @($Ips); adapters = @($Adapters); filterService = $Svc } }
@@ -54,11 +73,17 @@ $oneGone = Get-HilNetAnomalies $base (New-Sample @($r7) @($i7, $i9) @($a7, $a9, 
 $ipGone  = Get-HilNetAnomalies $base (New-Sample @($r7, $r9) @($i7) @($a7, $a9, $a4d))
 $down    = Get-HilNetAnomalies $base (New-Sample @($r7, $r9) @($i7, $i9) @($a7, @{ ifIndex = 9; name = 'Ethernet 3'; status = 'Disconnected' }, $a4d) 'Stopped')
 $noBase  = Get-HilNetAnomalies (New-Sample @() @($i7) @($a7, $a4d)) (New-Sample @() @($i7) @($a7, $a4d))        # no default route at baseline either
-tc_check 'TEST-HILNETMON-003-individual-baseline-route-or-address-loss-is-an-anomaly-even-with-other-routes-and-link-up' `
-    ((@($same).Count -eq 0) -and (($oneGone -join ',') -eq 'route-lost|9|Ethernet 3|10.0.1.1') -and (($ipGone -join ',') -eq 'ipv4-lost|9|Ethernet 3|10.0.1.5') -and (@($noBase).Count -eq 0)) `
-    ("same=[{0}] oneGone=[{1}] ipGone=[{2}] noBase=[{3}]" -f ($same -join ','), ($oneGone -join ','), ($ipGone -join ','), ($noBase -join ','))
-tc_check 'TEST-HILNETMON-004-adapter-down-and-service-change-only-from-a-baseline-up-or-running-state' `
-    ((($down -join ',') -eq 'adapter-down|9|Ethernet 3|Disconnected,service|IntelAvbFilter|Stopped') -and ($down -notmatch 'Ethernet 2')) ("down=[{0}]" -f ($down -join ','))
+# Get-HilNetAnomalies: ordered key -> detail.  The key is the stable identity (#566 R3: no status text; the interface GUID, or
+# if<ifIndex> when the sample has none); ifIndex, name and the current status are diagnostic detail.
+function Format-Anom($A) { @($A.Keys | ForEach-Object { "$_=$($A[$_])" }) -join ',' }
+tc_scenario 'TEST-HILNETMON-003-individual-baseline-route-or-address-loss-is-an-anomaly-even-with-other-routes-and-link-up' {
+    @{ Ok = (@($same.Keys).Count -eq 0) -and ((@($oneGone.Keys) -join ',') -eq 'route-lost|if9|10.0.1.1') -and ($oneGone['route-lost|if9|10.0.1.1'] -match "ifIndex=9 .*Ethernet 3") -and
+            ((@($ipGone.Keys) -join ',') -eq 'ipv4-lost|if9|10.0.1.5') -and ($ipGone['ipv4-lost|if9|10.0.1.5'] -match 'ifIndex=9 ') -and (@($noBase.Keys).Count -eq 0)
+       Why = "same=[{0}] oneGone=[{1}] ipGone=[{2}] noBase=[{3}]" -f (Format-Anom $same), (Format-Anom $oneGone), (Format-Anom $ipGone), (Format-Anom $noBase) } }
+tc_scenario 'TEST-HILNETMON-004-adapter-down-and-service-change-only-from-a-baseline-up-or-running-state' {
+    @{ Ok = ((@($down.Keys) -join ',') -eq 'adapter-down|if9,service|IntelAvbFilter') -and ($down['adapter-down|if9'] -match 'status=Disconnected') -and
+            ($down['service|IntelAvbFilter'] -match 'Stopped') -and ((Format-Anom $down) -notmatch 'Ethernet 2|if4')
+       Why = "down=[{0}]" -f (Format-Anom $down) } }
 
 # --- Snapshot survives failing and hanging probes ------------------------------------------------------------
 $probes = [ordered]@{ 'ok.txt' = { 'probe output ok' }; 'throws.txt' = { throw 'probe exploded' }; 'hangs.txt' = { 'partial before hang'; Start-Sleep -Seconds 120 } }
@@ -101,6 +126,15 @@ tc_check 'TEST-HILNETMON-006-observer-source-is-passive' ($hits.Count -eq 0) ("f
 $real = Get-HilNetSample
 tc_check 'TEST-HILNETMON-007-real-sample-reads-adapters-routes-and-addresses' `
     (($null -ne $real.utc) -and (@($real.adapters).Count -gt 0) -and ($null -ne $real.filterService)) ("adapters={0} routes={1} ipv4={2}" -f @($real.adapters).Count, @($real.defaultRoutes).Count, @($real.ipv4).Count)
+# #566 R3/R4: stable interface identity and passive per-interface connectivity (Get-NetConnectionProfile: the OS's own NLA/NCSI
+# state, no traffic from the observer).  The sample states either the measured profiles or why they could not be measured.
+$realNoId = @($real.adapters | Where-Object { -not $_['id'] })
+$realConnStated = $real.Contains('connectivity') -and $real.Contains('connectivityError') -and
+                  (($null -ne $real['connectivity'] -and -not $real['connectivityError']) -or ($null -eq $real['connectivity'] -and $real['connectivityError']))
+tc_check 'TEST-HILNETMON-029-real-sample-has-stable-interface-ids-and-connectivity-or-its-absence' `
+    (($realNoId.Count -eq 0) -and $realConnStated -and (@($real.adapters | Where-Object { $_.Contains('media') }).Count -eq @($real.adapters).Count)) `
+    ("adapters without id={0} connectivity stated={1} profiles={2} error='{3}'" -f $realNoId.Count, $realConnStated,
+     $(if ($real.Contains('connectivity')) { @($real['connectivity']).Count } else { 'n/a' }), $(if ($real.Contains('connectivityError')) { $real['connectivityError'] } else { 'n/a' }))
 
 # --- Manual snapshot: separate process, no lock file, same implementation -----------------------------------
 $manOut = Join-Path $Tmp 'manual'
@@ -123,13 +157,15 @@ $swL = [System.Diagnostics.Stopwatch]::StartNew(); Invoke-HilNetObserver *> $nul
 $lLog = @(Get-Content -LiteralPath (Join-Path $loopOut 'observer.log'))
 function Get-LogUtc([string]$Pattern) { $l = @($lLog | Where-Object { $_ -match $Pattern }) | Select-Object -First 1
     if ($l -and $l -match '^\[(\S+)\]') { return [datetime]::Parse($Matches[1], $null, [System.Globalization.DateTimeStyles]::RoundtripKind) } return $null }
-$tA = Get-LogUtc 'ANOMALY route-lost\|9\|'; $tR = Get-LogUtc 'RECOVERED route-lost\|9\|'
+$tA = Get-LogUtc 'ANOMALY route-lost\|if9\|'; $tR = Get-LogUtc 'RECOVERED route-lost\|if9\|'
 $gap = if ($tA -and $tR) { ($tR - $tA).TotalSeconds } else { -1 }
 $lDirs = @(Get-ChildItem (Join-Path $loopOut 'incidents') -Directory -ErrorAction SilentlyContinue)
 $lSt = if ($lDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'probes.json'))) { Get-Content -LiteralPath (Join-Path $lDirs[0].FullName 'probes.json') -Raw | ConvertFrom-Json } else { $null }
 $lNotOk = @(if ($lSt) { $lSt.PSObject.Properties | Where-Object { $_.Value -ne 'OK' } | ForEach-Object { "$($_.Name)=$($_.Value)" } } else { 'no probes.json' })
+# The recovery is recorded in the lifecycle of the incident it belongs to (#566 R5).
+$lLife = if ($lDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'lifecycle.jsonl'))) { [string](Get-Content -LiteralPath (Join-Path $lDirs[0].FullName 'lifecycle.jsonl') -Raw) } else { '' }
 tc_check 'TEST-HILNETMON-011-observer-keeps-sampling-and-sees-recovery-while-a-snapshot-is-collected' `
-    (($gap -ge 0) -and ($gap -lt 10) -and ($lDirs.Count -eq 1) -and (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'recovery.jsonl')) -and
+    (($gap -ge 0) -and ($gap -lt 10) -and ($lDirs.Count -eq 1) -and ($lLife -match '"event":"recovered","key":"route-lost\|if9\|') -and
      (Test-Path -LiteralPath (Join-Path $lDirs[0].FullName 'incident.json')) -and ($lNotOk.Count -eq 0) -and (@($lLog | Where-Object { $_ -match 'snapshot saved: .*\(Completed\)' }).Count -eq 1)) `
     ("anomaly->recovered {0:N1}s (limit 10s), snapshot dirs={1}, not OK=[{2}], loop {3:N1}s; log: {4}" -f $gap, $lDirs.Count, ($lNotOk -join ','), $swL.Elapsed.TotalSeconds, ($lLog -join ' | '))
 
@@ -145,6 +181,257 @@ tc_check 'TEST-HILNETMON-008-manual-snapshot-runs-without-a-lock-and-saves-every
 $obsSrc = [System.IO.File]::ReadAllText($Observer)
 tc_check 'TEST-HILNETMON-009-observer-reuses-the-snapshot-script-instead-of-a-copy' `
     (($obsSrc -match "\.\s+\(Join-Path \`$PSScriptRoot 'Get-HilNetworkSnapshot\.ps1'\)") -and ($obsSrc -notmatch 'function (Save-HilNetSnapshot|Get-HilNetSample)\b') -and ($obsSrc -notmatch 'HilNetProbes\s*=')) 'observer defines its own snapshot code'
+
+# ==============================================================================================================
+# Continuous observation and incident lifecycle (#566 QA-SC-HIL-OBS-001; follow-up of #561, recovery boundary #562).
+# Scripted lock states and samples drive Invoke-HilNetObserver for exactly MaxCycles cycles (no sleep between cycles).
+# Snapshot collection is a real background job that the scenario holds open for a given number of cycles, so attribution
+# while a snapshot is collected is deterministic.  The real snapshot path is covered by 005/008/010/011.
+# Fixture identities are synthetic (GUID-<ifIndex>, documentation addresses 192.0.2.x / 198.51.100.x).
+# ==============================================================================================================
+function New-ScAdapter([int]$If, [string]$Status) {
+    [ordered]@{ ifIndex = $If; id = "{GUID-$If}"; name = "Ethernet $If"; status = $Status
+                admin = $(if ($Status -eq 'Disabled') { 'Down' } else { 'Up' }); media = $(if ($Status -eq 'Up') { 'Connected' } else { 'Disconnected' }); speed = '1 Gbps' } }
+# Healthy host: ifIndex 9 and 19 Up with default route, IPv4 address and Internet connectivity; ifIndex 7 Disconnected
+# (no cable).  -St ifIndex->status overrides/adds adapters; a not-Up adapter has no route, address or profile.
+# -Lost: ifIndex whose route and address are gone while the link stays Up.  -Cn ifIndex->IPv4Connectivity ('none' = no
+# profile).  -ConnError: the profile query failed (connectivity unmeasured).
+function New-ScSample {
+    param([hashtable]$St = @{}, [hashtable]$Cn = @{}, [int[]]$Lost = @(), [string]$ConnError = '', [string]$Svc = 'Running')
+    $hop = @{ 9 = '192.0.2.1'; 19 = '198.51.100.1' }; $ip = @{ 9 = '192.0.2.9'; 19 = '198.51.100.19' }
+    $ifs = @(@(7, 9, 19) + @($St.Keys | ForEach-Object { [int]$_ }) | Sort-Object -Unique)
+    $ads = @(foreach ($i in $ifs) { New-ScAdapter $i $(if ($St.ContainsKey($i)) { $St[$i] } elseif ($i -eq 7) { 'Disconnected' } else { 'Up' }) })
+    $up = @($ads | Where-Object { $_.status -eq 'Up' } | ForEach-Object { $_.ifIndex })
+    $routes = @(foreach ($i in 9, 19) { if ($up -contains $i -and $Lost -notcontains $i) { [ordered]@{ ifIndex = $i; ifAlias = "Ethernet $i"; nextHop = $hop[$i]; metric = 25 } } })
+    $ips = @(foreach ($i in 9, 19) { if ($up -contains $i -and $Lost -notcontains $i) { [ordered]@{ ifIndex = $i; ifAlias = "Ethernet $i"; ip = $ip[$i]; origin = 'Dhcp' } } })
+    $conn = @(foreach ($i in $up) { $v = if ($Cn.ContainsKey($i)) { $Cn[$i] } else { 'Internet' }
+                                    if ($v -ne 'none') { [ordered]@{ ifIndex = $i; ifAlias = "Ethernet $i"; ipv4 = $v } } })
+    # Assigned directly: an empty profile list is a measurement ("no profile anywhere") and must stay an empty array.
+    $s = [ordered]@{ utc = ''; defaultRoutes = $routes; ipv4 = $ips; adapters = $ads; connectivity = $conn; connectivityError = $ConnError; filterService = $Svc }
+    if ($ConnError) { $s.connectivity = $null }
+    return $s
+}
+$LkA = @{ State = 'active'; Id = 'ci|HILHOST|101|run-A|1|hil-debug|Debug|tA'; Owner = $null; Why = '' }
+$LkB = @{ State = 'active'; Id = 'ci|HILHOST|202|run-B|1|hil-release|Release|tB'; Owner = $null; Why = '' }
+$LkN = @{ State = 'none'; Id = ''; Owner = $null; Why = 'no lock file' }
+$LkS = @{ State = 'stale'; Id = $LkA.Id; Owner = $null; Why = 'recorded runner worker exited' }
+$LkU = @{ State = 'unreadable'; Id = ''; Owner = $null; Why = 'mid-write' }
+$LkI = @{ State = 'indeterminate'; Id = $LkA.Id; Owner = $null; Why = 'owner process query failed' }
+function Step($Lock, $Sample, [int]$Delay = 0) { @{ Lock = $Lock; Sample = $Sample; Delay = $Delay } }
+
+function Get-HilLockState { param([string]$Path)
+    $script:scCycle++
+    foreach ($x in $script:scJobs) { if (-not $x.Released -and $script:scCycle -ge $x.ReleaseAt) {
+        New-Item -ItemType File -Path $x.Flag -Force | Out-Null; [void](Wait-Job -Job $x.Job -Timeout 15); $x.Released = $true } }
+    return $script:scSteps[[Math]::Min($script:scCycle, $script:scSteps.Count) - 1].Lock }
+function Get-HilNetSample {
+    $script:scCalls++
+    $s = $script:scSteps[[Math]::Min($script:scCycle, $script:scSteps.Count) - 1]
+    if ($s.Delay -gt 0) { Start-Sleep -Seconds $s.Delay }
+    $x = [ordered]@{}; foreach ($k in $s.Sample.Keys) { $x[$k] = $s.Sample[$k] }; $x.utc = (Get-HilUtc); return $x }
+function Start-HilNetSnapshotJob { param([string]$Script, $Arguments)
+    $flag = Join-Path $Tmp ('flag-{0}' -f [guid]::NewGuid().ToString('N'))
+    $j = Start-Job -ScriptBlock { param($f) $n = 0; while (-not (Test-Path -LiteralPath $f) -and $n -lt 200) { Start-Sleep -Milliseconds 50; $n++ } } -ArgumentList $flag
+    # Held for -Hold cycles, released at the latest in the last cycle (a job started in the last cycle is released at once).
+    $rel = [Math]::Min($script:scCycle + [Math]::Max(1, $script:scHold), $script:MaxCycles)
+    if ($rel -le $script:scCycle) { New-Item -ItemType File -Path $flag -Force | Out-Null }
+    $script:scJobs += @(@{ Job = $j; Flag = $flag; ReleaseAt = $rel; Released = ($rel -le $script:scCycle); Dir = [string]$Arguments.Dir })
+    return $j }
+
+function Get-Prop($Obj, [string]$Name) { if ($null -ne $Obj -and $Obj.PSObject.Properties[$Name]) { return $Obj.PSObject.Properties[$Name].Value } return $null }
+function Invoke-Scenario {
+    param([string]$Name, [object[]]$Steps, [int]$Hold = 1, [int]$Candidate = 0, [int]$GapTolerance = 30, [int]$Keep = 50)
+    $script:scSteps = $Steps; $script:scCycle = 0; $script:scCalls = 0; $script:scJobs = @(); $script:scHold = $Hold
+    $script:OutDir = Join-Path $Tmp "sc-$Name"; $script:IntervalSeconds = 0; $script:IdleSeconds = 0; $script:MaxCycles = $Steps.Count
+    $script:CandidateSeconds = $Candidate; $script:GapToleranceSeconds = $GapTolerance; $script:KeepIncidents = $Keep
+    Invoke-HilNetObserver *> $null
+    $r = @{ Name = $Name; Calls = $script:scCalls; Jobs = @($script:scJobs); Status = $null; Dirs = @(); Life = @{}; Log = @() }
+    $lp = Join-Path $script:OutDir 'observer.log'; if (Test-Path -LiteralPath $lp) { $r.Log = @(Get-Content -LiteralPath $lp) }
+    $sp = Join-Path $script:OutDir 'status.json'; if (Test-Path -LiteralPath $sp) { $r.Status = Get-Content -LiteralPath $sp -Raw | ConvertFrom-Json }
+    $r.Dirs = @(Get-ChildItem (Join-Path $script:OutDir 'incidents') -Directory -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.Name })
+    foreach ($d in $r.Dirs) { $f = Join-Path (Join-Path (Join-Path $script:OutDir 'incidents') $d) 'lifecycle.jsonl'
+        $r.Life[$d] = @(if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } }) }
+    return $r
+}
+# The helpers return arrays with ',' so that an empty or one-element result keeps .Count under StrictMode.
+function Lines($R, [string]$Pattern) { return ,@($R.Log | Where-Object { $_ -match $Pattern }) }
+function LineAt($R, [string]$Pattern) { for ($i = 0; $i -lt $R.Log.Count; $i++) { if ($R.Log[$i] -match $Pattern) { return $i } } return -1 }
+function Events($R, [string]$Dir, [string]$Event, [string]$Key = '') {
+    return ,@(if ($Dir -and $R.Life.ContainsKey($Dir)) { $R.Life[$Dir] | Where-Object { (Get-Prop $_ 'event') -eq $Event -and (-not $Key -or (Get-Prop $_ 'key') -eq $Key) } }) }
+function OpenKeys($R) { return ,@(Get-Prop $R.Status 'openAnomalies' | Where-Object { $_ } | ForEach-Object { Get-Prop $_ 'key' }) }
+function OpenRec($R, [string]$Key) { @(Get-Prop $R.Status 'openAnomalies' | Where-Object { $_ -and (Get-Prop $_ 'key') -eq $Key }) | Select-Object -First 1 }
+function Why($R) { "calls={0} dirs=[{1}] status={2}; log: {3}" -f $R.Calls, ($R.Dirs -join ','), $(if ($R.Status) { $R.Status | ConvertTo-Json -Compress -Depth 5 } else { 'none' }), ($R.Log -join ' | ') }
+
+$H = New-ScSample
+$kD9 = 'adapter-down|{GUID-9}'; $kD19 = 'adapter-down|{GUID-19}'; $kC9 = 'connectivity-lost|{GUID-9}'; $kC19 = 'connectivity-lost|{GUID-19}'
+$kR9 = 'route-lost|{GUID-9}|192.0.2.1'; $kI9 = 'ipv4-lost|{GUID-9}|192.0.2.9'; $kR19 = 'route-lost|{GUID-19}|198.51.100.1'; $kM = 'management-lost|host'
+
+tc_scenario 'TEST-HILNETMON-013-healthy-idle-host-is-sampled-every-cycle-without-anomalies' {
+    $r = Invoke-Scenario 'idle' @((Step $LkN $H), (Step $LkN $H), (Step $LkN $H), (Step $LkN $H))
+    @{ Ok = ($r.Calls -eq 4) -and ((Lines $r '\bANOMALY\b').Count -eq 0) -and ($r.Dirs.Count -eq 0) -and ((Get-Prop $r.Status 'lock') -eq 'none') -and
+            ((Get-Prop $r.Status 'samples') -eq 4) -and ((OpenKeys $r).Count -eq 0) -and ((Get-Prop (Get-Prop $r.Status 'recoveryCandidate') 'eligible') -eq $false)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-014-anomaly-starting-while-idle-is-detected-and-attributed-to-no-job' {
+    $r = Invoke-Scenario 'idle-onset' @((Step $LkN $H), (Step $LkN $H), (Step $LkN (New-ScSample -Lost 19)), (Step $LkN (New-ScSample -Lost 19)))
+    $on = OpenRec $r $kR19
+    @{ Ok = ((Lines $r ('ANOMALY ' + [regex]::Escape($kR19))).Count -eq 1) -and ($r.Dirs.Count -eq 1) -and ((Events $r $r.Dirs[0] 'onset' $kR19).Count -eq 1) -and
+            ((Get-Prop (Events $r $r.Dirs[0] 'onset' $kR19)[0] 'lock') -eq 'none') -and ((Get-Prop (Events $r $r.Dirs[0] 'onset' $kR19)[0] 'lockId') -eq '') -and
+            $on -and ((Get-Prop $on 'onsetLock') -eq 'none') -and ((Get-Prop $on 'incident') -eq $r.Dirs[0])
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-015-anomaly-starting-while-locked-survives-unlock-until-verified-recovery' {
+    $d19 = New-ScSample -St @{ 19 = 'Disconnected' }
+    $r = Invoke-Scenario 'survives-unlock' @((Step $LkA $H), (Step $LkA $d19), (Step $LkN $d19), (Step $LkN $d19), (Step $LkN $H))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $iRel = LineAt $r 'LOCK active -> none'; $iRec = LineAt $r ('RECOVERED ' + [regex]::Escape($kD19))
+    @{ Ok = ($r.Dirs.Count -eq 1) -and ($iRel -ge 0) -and ($iRec -gt $iRel) -and ((Lines $r ('RECOVERED ' + [regex]::Escape($kD19))).Count -eq 1) -and
+            ((Lines $r 'session ended').Count -eq 0) -and ((Get-Prop (Events $r $d 'onset' $kD19)[0] 'lockId') -eq $LkA.Id) -and
+            ((Events $r $d 'lock').Count -ge 1) -and ((Get-Prop (Events $r $d 'lock')[0] 'to') -eq 'none') -and ((Events $r $d 'closed').Count -eq 1) -and ((OpenKeys $r).Count -eq 0)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-016-lock-reacquisition-keeps-incident-onset-baseline-and-original-owner' {
+    $d19 = New-ScSample -St @{ 19 = 'Disconnected' }
+    $r = Invoke-Scenario 'reacquire' @((Step $LkA $H), (Step $LkA $d19), (Step $LkN $d19), (Step $LkB $d19), (Step $LkB $d19))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }; $on = OpenRec $r $kD19
+    @{ Ok = ($r.Dirs.Count -eq 1) -and ((Lines $r '\bRECOVERED\b').Count -eq 0) -and ((Lines $r '\] BASELINE adaptersUp=').Count -eq 1) -and $on -and
+            ((Get-Prop $on 'onsetLockId') -eq $LkA.Id) -and ((Get-Prop $on 'incident') -eq $d) -and
+            (@((Events $r $d 'lock') | Where-Object { (Get-Prop $_ 'lockId') -eq $LkB.Id }).Count -eq 1) -and ((Lines $r ('LOCK none -> active ' + [regex]::Escape($LkB.Id))).Count -eq 1)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-017-stale-unreadable-and-indeterminate-ownership-are-recorded-without-losing-the-incident' {
+    $d19 = New-ScSample -St @{ 19 = 'Disconnected' }
+    $r = Invoke-Scenario 'lock-unknown' @((Step $LkA $H), (Step $LkA $d19), (Step $LkS $d19), (Step $LkU $d19), (Step $LkI $d19), (Step $LkN $d19))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $to = @((Events $r $d 'lock') | ForEach-Object { Get-Prop $_ 'to' })
+    @{ Ok = ($r.Dirs.Count -eq 1) -and ((Lines $r '\bRECOVERED\b').Count -eq 0) -and (($to -join ',') -eq 'stale,unreadable,indeterminate,none') -and
+            ((Lines $r 'LOCK active -> stale').Count -eq 1) -and ((Lines $r 'LOCK stale -> unreadable').Count -eq 1) -and ((Lines $r 'LOCK unreadable -> indeterminate').Count -eq 1) -and
+            ((OpenKeys $r) -contains $kD19) -and ($r.Calls -eq 6)
+       Why = Why $r } }
+
+# Regression fixture: the sanitized occurrence of 2026-12-18 (#561 comment 7836840036, #566 comment 7836840591; run 50191867057).
+# 05:32:18 route + IPv4 lost and ifIndex 9 Disabled; 05:32:23 Disconnected (the old observer logged RECOVERED for "Disabled");
+# 05:32:29 Disconnected; 05:32:34 Disabled again, all while one snapshot was collected; 05:33:07 route/IP back; 06:24:13 no
+# lock file, adapters enabled, no network connection.  UNVERIFIED (not measured in the occurrence): the status at 05:33:07
+# (taken as Up) and every connectivity value (LocalNetwork after 05:33:07, both adapters at 06:24:13).
+tc_scenario 'TEST-HILNETMON-018-disabled-disconnected-disabled-keeps-one-anomaly-identity-without-false-recovery' {
+    $r = Invoke-Scenario 'occurrence-20261218' -Hold 3 -Steps @(
+        (Step $LkA $H),
+        (Step $LkA (New-ScSample -St @{ 9 = 'Disabled' })),
+        (Step $LkA (New-ScSample -St @{ 9 = 'Disconnected' })),
+        (Step $LkA (New-ScSample -St @{ 9 = 'Disconnected' })),
+        (Step $LkA (New-ScSample -St @{ 9 = 'Disabled' })),
+        (Step $LkA (New-ScSample -Cn @{ 9 = 'LocalNetwork' })),
+        (Step $LkN (New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' })))
+    $d1 = if ($r.Dirs.Count -ge 1) { $r.Dirs[0] } else { '' }
+    $onset1 = @((Events $r $d1 'onset') | ForEach-Object { Get-Prop $_ 'key' } | Sort-Object)
+    $tr = @((Events $r $d1 'transition' $kD9) | ForEach-Object { '{0}>{1}' -f ((Get-Prop $_ 'from') -replace '.*status=(\S+).*', '$1'), ((Get-Prop $_ 'to') -replace '.*status=(\S+).*', '$1') })
+    $iRecD = LineAt $r ('RECOVERED ' + [regex]::Escape($kD9)); $iTrLast = -1; for ($i = 0; $i -lt $r.Log.Count; $i++) { if ($r.Log[$i] -match ('TRANSITION ' + [regex]::Escape($kD9))) { $iTrLast = $i } }
+    @{ Ok = ((Lines $r ('ANOMALY ' + [regex]::Escape($kD9))).Count -eq 1) -and (($tr -join ',') -eq 'Disabled>Disconnected,Disconnected>Disabled') -and
+            ((Lines $r ('RECOVERED ' + [regex]::Escape($kD9))).Count -eq 1) -and ($iRecD -gt $iTrLast) -and
+            (($onset1 -join ',') -eq (@($kD9, $kC9, $kI9, $kR9) | Sort-Object) -join ',') -and
+            ((Lines $r ('RECOVERED ' + [regex]::Escape($kR9))).Count -eq 1) -and ((Lines $r ('RECOVERED ' + [regex]::Escape($kC9))).Count -eq 0) -and
+            ((OpenKeys $r) -contains $kC9) -and ((OpenKeys $r) -contains $kM) -and ((Get-Prop (OpenRec $r $kC9) 'incident') -eq $d1) -and
+            ((Events $r $d1 'closed').Count -eq 0) -and ($r.Dirs.Count -eq 2) -and ($r.Jobs.Count -eq 2) -and ((Get-Prop (OpenRec $r $kM) 'onsetLock') -eq 'none')
+       Why = "transitions=[$($tr -join ',')] onset1=[$($onset1 -join ',')] " + (Why $r) } }
+
+tc_scenario 'TEST-HILNETMON-019-unexpected-administrative-disablement-is-detected' {
+    $r = Invoke-Scenario 'admin-disable' @((Step $LkA $H), (Step $LkA (New-ScSample -St @{ 7 = 'Disabled' })), (Step $LkA (New-ScSample -St @{ 7 = 'Disabled'; 19 = 'Disabled' })))
+    $dis = Lines $r 'ANOMALY adapter-disabled\|\{GUID-7\}'; $down = Lines $r ('ANOMALY ' + [regex]::Escape($kD19))
+    @{ Ok = ($dis.Count -eq 1) -and ($dis[0] -match 'admin=Down') -and ($down.Count -eq 1) -and ($down[0] -match 'admin=Down') -and ($down[0] -match 'status=Disabled')
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-020-connectivity-loss-with-enabled-up-adapters-and-unchanged-addresses-and-routes' {
+    $r = Invoke-Scenario 'conn-loss' @((Step $LkA $H), (Step $LkA (New-ScSample -Cn @{ 9 = 'LocalNetwork' })), (Step $LkA (New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'NoTraffic' })))
+    @{ Ok = ((Lines $r ('ANOMALY ' + [regex]::Escape($kC9))).Count -eq 1) -and ((Lines $r ('ANOMALY ' + [regex]::Escape($kC19))).Count -eq 1) -and
+            ((Lines $r ('ANOMALY ' + [regex]::Escape($kM))).Count -eq 1) -and ((Lines $r 'ANOMALY (route-lost|ipv4-lost|adapter-down|adapter-disabled)').Count -eq 0) -and
+            ((Lines $r ('ANOMALY ' + [regex]::Escape($kC9)))[0] -match 'ipv4=LocalNetwork')
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-021-partial-adapter-recovery-keeps-the-incident-open' {
+    $both = New-ScSample -St @{ 9 = 'Disconnected'; 19 = 'Disconnected' }; $one = New-ScSample -St @{ 19 = 'Disconnected' }
+    $r = Invoke-Scenario 'partial' @((Step $LkA $H), (Step $LkA $both), (Step $LkA $one), (Step $LkA $one))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    @{ Ok = ($r.Dirs.Count -eq 1) -and ((Events $r $d 'recovered' $kD9).Count -eq 1) -and ((Events $r $d 'recovered' $kC9).Count -eq 1) -and
+            ((Events $r $d 'recovered' $kD19).Count -eq 0) -and ((Events $r $d 'closed').Count -eq 0) -and ((OpenKeys $r) -contains $kD19) -and ((OpenKeys $r) -notcontains $kD9) -and
+            ((Get-Prop (OpenRec $r $kD19) 'incident') -eq $d)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-022-complete-recovery-is-verified-against-the-failed-condition-not-link-route-or-another-adapter' {
+    $r = Invoke-Scenario 'complete' @((Step $LkA $H), (Step $LkA (New-ScSample -St @{ 9 = 'Disconnected' })), (Step $LkA (New-ScSample -Cn @{ 9 = 'LocalNetwork' })),
+                                      (Step $LkA (New-ScSample -Cn @{ 9 = 'LocalNetwork' })), (Step $LkA $H))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $iLink = LineAt $r ('RECOVERED ' + [regex]::Escape($kD9)); $iConn = LineAt $r ('RECOVERED ' + [regex]::Escape($kC9)); $iClosed = LineAt $r ('INCIDENT ' + [regex]::Escape($d) + ' closed')
+    @{ Ok = ($r.Dirs.Count -eq 1) -and ($iLink -ge 0) -and ($iConn -gt $iLink) -and ($iClosed -gt $iConn) -and ((Lines $r 'INCIDENT .* closed').Count -eq 1) -and
+            ((Lines $r ('ANOMALY ' + [regex]::Escape($kM))).Count -eq 0) -and ((Events $r $d 'closed').Count -eq 1) -and ((OpenKeys $r).Count -eq 0) -and
+            ((Events $r $d 'recovered' $kR9).Count -eq 1) -and ((Events $r $d 'recovered' $kC9).Count -eq 1)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-023-recovery-during-snapshot-is-attributed-and-snapshot-completion-does-not-end-tracking' {
+    $both = New-ScSample -St @{ 9 = 'Disconnected' } -Lost 19; $nine = New-ScSample -St @{ 9 = 'Disconnected' }
+    $r = Invoke-Scenario 'during-snapshot' -Hold 4 -Steps @((Step $LkA $H), (Step $LkA $both), (Step $LkA $nine), (Step $LkA $nine), (Step $LkA $nine), (Step $LkA $nine), (Step $LkA $nine), (Step $LkA $H))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $iSaved = LineAt $r 'snapshot saved'; $iR19 = LineAt $r ('RECOVERED ' + [regex]::Escape($kR19)); $iD9 = LineAt $r ('RECOVERED ' + [regex]::Escape($kD9))
+    @{ Ok = ($r.Dirs.Count -eq 1) -and ($iR19 -ge 0) -and ($iSaved -gt $iR19) -and ($iD9 -gt $iSaved) -and ((Events $r $d 'recovered' $kR19).Count -eq 1) -and
+            ((Events $r $d 'recovered' $kD9).Count -eq 1) -and ((Events $r $d 'snapshot-completed').Count -eq 1) -and ((Events $r $d 'closed').Count -eq 1) -and ($r.Jobs.Count -eq 1)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-024-overlapping-anomalies-keep-their-own-incident-snapshot-and-recovery' {
+    $x = New-ScSample -St @{ 19 = 'Disconnected' }; $xy = New-ScSample -St @{ 19 = 'Disconnected'; 9 = 'Disconnected' }
+    $r = Invoke-Scenario 'overlap' -Hold 3 -Steps @((Step $LkA $H), (Step $LkA $x), (Step $LkA $xy), (Step $LkA $x), (Step $LkA $x), (Step $LkA $x), (Step $LkA $H))
+    $dX = if ($r.Dirs.Count -eq 2) { $r.Dirs[0] } else { '' }; $dY = if ($r.Dirs.Count -eq 2) { $r.Dirs[1] } else { '' }
+    $xHas9 = @($r.Life[$dX] | Where-Object { [string](Get-Prop $_ 'key') -match 'GUID-9' }).Count
+    @{ Ok = ($r.Dirs.Count -eq 2) -and ((Events $r $dY 'onset' $kD9).Count -eq 1) -and ((Events $r $dY 'recovered' $kD9).Count -eq 1) -and ($xHas9 -eq 0) -and
+            ((Events $r $dY 'snapshot-queued').Count -eq 1) -and ((Events $r $dY 'snapshot-started').Count -eq 1) -and ((Events $r $dX 'snapshot-started').Count -eq 1) -and
+            ((Events $r $dX 'recovered' $kD19).Count -eq 1) -and ($r.Jobs.Count -eq 2) -and (@($r.Jobs | Where-Object { $_.Dir -match [regex]::Escape($dY) }).Count -eq 1)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-025-missing-or-inconclusive-connectivity-neither-opens-nor-closes-a-connectivity-anomaly' {
+    $r = Invoke-Scenario 'conn-unknown' @((Step $LkA $H), (Step $LkA (New-ScSample -ConnError 'simulated profile query failure')), (Step $LkA (New-ScSample -Cn @{ 9 = 'LocalNetwork' })),
+                                          (Step $LkA (New-ScSample -ConnError 'simulated profile query failure')), (Step $LkA (New-ScSample -Cn @{ 9 = 'none' })), (Step $LkA $H))
+    @{ Ok = ((Lines $r 'CONNECTIVITY unmeasured').Count -ge 1) -and ((Lines $r ('ANOMALY ' + [regex]::Escape($kC9))).Count -eq 1) -and
+            ((Lines $r ('RECOVERED ' + [regex]::Escape($kC9))).Count -eq 1) -and ((LineAt $r ('RECOVERED ' + [regex]::Escape($kC9))) -gt (LineAt $r 'ANOMALY ')) -and
+            ((Lines $r 'ANOMALY (connectivity-lost\|\{GUID-19\}|management-lost)').Count -eq 0) -and ((OpenKeys $r).Count -eq 0) -and
+            ((Get-Prop $r.Status 'connectivityMeasured') -eq $true)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-026-baseline-controls-disconnected-quiesced-and-unverified-management-are-not-false-failures' {
+    $q = New-ScSample -St @{ 5 = 'Disabled' }
+    $r = Invoke-Scenario 'controls' @((Step $LkN $q), (Step $LkA $q), (Step $LkA $q), (Step $LkN $q))
+    $b = Lines $r '\] BASELINE adaptersUp='
+    $ln = New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' }
+    $u = Invoke-Scenario 'unhealthy-baseline' @((Step $LkN $ln), (Step $LkN $ln), (Step $LkN $H), (Step $LkN $ln))
+    $ub = Lines $u '\] BASELINE adaptersUp='
+    @{ Ok = ((Lines $r '\bANOMALY\b').Count -eq 0) -and ($b.Count -eq 1) -and ($b[0] -match 'disabled=\[5\]') -and ($b[0] -match 'enabledNotUp=\[7\]') -and ($b[0] -match 'management=ok') -and
+            ($ub.Count -eq 1) -and ($ub[0] -match 'management=unverified') -and ((Lines $u 'BASELINE extended').Count -ge 1) -and
+            ((Lines $u ('ANOMALY ' + [regex]::Escape($kM))).Count -eq 1) -and ((LineAt $u ('ANOMALY ' + [regex]::Escape($kM))) -gt (LineAt $u 'BASELINE extended'))
+       Why = (Why $r) + ' || ' + (Why $u) } }
+
+tc_scenario 'TEST-HILNETMON-027-recovery-candidate-only-with-persistent-management-outage-and-confirmed-lock-absence' {
+    $ln = New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' }
+    $r = Invoke-Scenario 'candidate' @((Step $LkN $H), (Step $LkN $ln), (Step $LkA $ln), (Step $LkN $ln), (Step $LkS $ln), (Step $LkI $ln), (Step $LkU $ln), (Step $LkN $ln))
+    $p = Invoke-Scenario 'candidate-persist' -Candidate 3600 @((Step $LkN $H), (Step $LkN $ln), (Step $LkN $ln))
+    $dM = Get-Prop (OpenRec $r $kM) 'incident'
+    $rc = Get-Prop $r.Status 'recoveryCandidate'; $pc = Get-Prop $p.Status 'recoveryCandidate'
+    $inv = Lines $r 'RECOVERY-CANDIDATE invalidated'
+    @{ Ok = ((Lines $r 'RECOVERY-CANDIDATE eligible').Count -eq 3) -and ($inv.Count -eq 2) -and ($inv[0] -match 'lock active') -and ($inv[1] -match 'lock stale') -and
+            ((Get-Prop $rc 'eligible') -eq $true) -and ([string](Get-Prop $rc 'why') -match 'observational') -and $dM -and ((Events $r $dM 'candidate').Count -eq 5) -and
+            ((Get-Prop $pc 'eligible') -eq $false) -and ([string](Get-Prop $pc 'why') -match 'persist') -and ((Lines $p 'RECOVERY-CANDIDATE eligible').Count -eq 0)
+       Why = (Why $r) + ' || ' + (Why $p) } }
+
+tc_scenario 'TEST-HILNETMON-028-actual-sampling-gaps-are-recorded-also-in-open-incidents' {
+    $l19 = New-ScSample -Lost 19
+    $r = Invoke-Scenario 'gap' -GapTolerance 1 @((Step $LkN $H), (Step $LkN $l19), (Step $LkN $l19 -Delay 3), (Step $LkN $H))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    @{ Ok = ((Lines $r 'SAMPLING GAP').Count -ge 1) -and ([double](Get-Prop $r.Status 'maxSampleGapSeconds') -ge 2.5) -and ((Events $r $d 'gap').Count -ge 1)
+       Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-030-retention-never-prunes-evidence-of-an-open-incident' {
+    $d19 = New-ScSample -St @{ 19 = 'Disconnected' }; $d19d9 = New-ScSample -St @{ 19 = 'Disconnected'; 9 = 'Disconnected' }
+    $r = Invoke-Scenario 'retention' -Keep 1 @((Step $LkA $H), (Step $LkA (New-ScSample -Lost 19)), (Step $LkA $H), (Step $LkA $d19), (Step $LkA $d19d9), (Step $LkA $d19d9), (Step $LkA $d19d9))
+    $openInc = @(Get-Prop $r.Status 'openAnomalies' | Where-Object { $_ } | ForEach-Object { Get-Prop $_ 'incident' } | Sort-Object -Unique)
+    @{ Ok = ($openInc.Count -eq 2) -and (@($openInc | Where-Object { $r.Dirs -notcontains $_ }).Count -eq 0) -and ($r.Jobs.Count -eq 3)
+       Why = "open incidents=[$($openInc -join ',')] " + (Why $r) } }
 
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
