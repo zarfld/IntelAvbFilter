@@ -259,11 +259,12 @@ function Step($Lock, $Sample, [int]$Delay = 0) { @{ Lock = $Lock; Sample = $Samp
 
 function Get-HilLockState { param([string]$Path)
     $script:scCycle++
+    if ($script:scOnCycle) { & $script:scOnCycle $script:scCycle }   # test hook at the start of each cycle (e.g. a log sink stall)
     foreach ($x in $script:scJobs) { if (-not $x.Released -and $script:scCycle -ge $x.ReleaseAt) {
         New-Item -ItemType File -Path $x.Flag -Force | Out-Null; [void](Wait-Job -Job $x.Job -Timeout 15); $x.Released = $true } }
     return $script:scSteps[[Math]::Min($script:scCycle, $script:scSteps.Count) - 1].Lock }
 function Get-HilNetSample {
-    $script:scCalls++
+    $script:scCalls++; $script:scSampleAt += @([DateTime]::UtcNow)
     $s = $script:scSteps[[Math]::Min($script:scCycle, $script:scSteps.Count) - 1]
     if ($s.Delay -gt 0) { Start-Sleep -Seconds $s.Delay }
     if ($s.Sample -is [string] -and $s.Sample -eq 'THROW') { throw 'simulated: the whole sample failed' }
@@ -279,11 +280,15 @@ function Start-HilNetSnapshotJob { param([string]$Script, $Arguments)
 
 function Get-Prop($Obj, [string]$Name) { if ($null -ne $Obj -and $Obj.PSObject.Properties[$Name]) { return $Obj.PSObject.Properties[$Name].Value } return $null }
 function Invoke-Scenario {
-    param([string]$Name, [object[]]$Steps, [int]$Hold = 1, [int]$Candidate = 0, [int]$GapTolerance = 30, [int]$Keep = 50)
-    $script:scSteps = $Steps; $script:scCycle = 0; $script:scCalls = 0; $script:scJobs = @(); $script:scHold = $Hold
+    param([string]$Name, [object[]]$Steps, [int]$Hold = 1, [int]$Candidate = 0, [int]$GapTolerance = 30, [int]$Keep = 50,
+          [switch]$Console, [int]$LogQueue = 2000, [int]$LogStall = 10, [scriptblock]$OnCycle = $null)
+    $script:scSteps = $Steps; $script:scCycle = 0; $script:scCalls = 0; $script:scJobs = @(); $script:scHold = $Hold; $script:scSampleAt = @()
     $script:OutDir = Join-Path $Tmp "sc-$Name"; $script:IntervalSeconds = 0; $script:IdleSeconds = 0; $script:MaxCycles = $Steps.Count
     $script:CandidateSeconds = $Candidate; $script:GapToleranceSeconds = $GapTolerance; $script:KeepIncidents = $Keep
-    Invoke-HilNetObserver *> $null
+    $script:LogQueueLimit = $LogQueue; $script:LogStallSeconds = $LogStall; $script:scOnCycle = $OnCycle
+    # -Console: the observer's console output is not redirected (a stalled console destination can be simulated).
+    try { if ($Console) { $script:NoConsole = $false; Invoke-HilNetObserver | Out-Null } else { $script:NoConsole = $true; Invoke-HilNetObserver *> $null } }
+    finally { $script:scOnCycle = $null }
     $r = @{ Name = $Name; Calls = $script:scCalls; Jobs = @($script:scJobs); Status = $null; Dirs = @(); Life = @{}; Log = @() }
     $lp = Join-Path $script:OutDir 'observer.log'; if (Test-Path -LiteralPath $lp) { $r.Log = @(Get-Content -LiteralPath $lp) }
     $sp = Join-Path $script:OutDir 'status.json'; if (Test-Path -LiteralPath $sp) { $r.Status = Get-Content -LiteralPath $sp -Raw | ConvertFrom-Json }
@@ -528,6 +533,97 @@ tc_scenario 'TEST-HILNETMON-034-failed-measurements-create-no-false-anomaly-reco
             ((Lines $r '\bRECOVERED\b').Count -eq 3) -and ($iSvcRec -ge 0) -and ($iR19 -ge 0) -and
             ((Lines $r 'BASELINE extended').Count -eq 0) -and ((Lines $r 'UNMEASURED').Count -ge 1) -and ((OpenKeys $r).Count -eq 0)
        Why = "anomalies=[$($an -join ',')] " + (Why $r) } }
+
+# PR #572 CR-03 identity: a sample without adapter inventory resolves interfaces only by ifIndex.  Its observations must not be
+# compared as different interfaces with later GUID-resolved ones, and must not extend the baseline (identity unverified).
+tc_scenario 'TEST-HILNETMON-035-unmeasured-adapter-identity-creates-no-false-incident-or-unverified-baseline' {
+    $kI19 = 'ipv4-lost|{GUID-19}|198.51.100.19'
+    $r = Invoke-Scenario 'identity' @(
+        (Step $LkA (New-ScSample -Fail 'adapters' -Lost 19)),   # 1 baseline without inventory: route/address of 9 only
+        (Step $LkA (New-ScSample -Fail 'adapters')),            # 2 route/address of 19 appear, identity still unmeasured
+        (Step $LkA $H),                                         # 3 identical healthy observations, now with GUIDs
+        (Step $LkA (New-ScSample -Lost 19)),                    # 4 genuine loss on 19
+        (Step $LkA (New-ScSample -Lost 19 -Fail 'adapters')),   # 5 identity unmeasured during the loss: no change
+        (Step $LkA $H))                                         # 6 genuine recovery
+    $an = @((Lines $r '\bANOMALY\b') | ForEach-Object { if ($_ -match 'ANOMALY (\S+) ') { $Matches[1] } })
+    $early = @((Lines $r 'BASELINE extended') | Where-Object { $_ -match '(route|ipv4|connectivity) ifIndex' -and $_ -notmatch 'adapters measured' })
+    @{ Ok = ((@($an | Sort-Object) -join ',') -eq (@($kR19, $kI19) | Sort-Object) -join ',') -and ($r.Dirs.Count -eq 1) -and
+            ((Lines $r '\bRECOVERED\b').Count -eq 2) -and ($early.Count -eq 0) -and ((OpenKeys $r).Count -eq 0)
+       Why = "anomalies=[$($an -join ',')] early-baseline=[$($early -join ' | ')] " + (Why $r) } }
+
+# Logging stall (run 50303596433: the observer stopped for 1674 s inside a log write).  A destination that blocks is
+# simulated: a console writer that waits on a gate, and an observer.log held open exclusively.
+Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Text; using System.Threading;
+public class HilBlockingWriter : TextWriter {
+    public static ManualResetEventSlim Gate = new ManualResetEventSlim(false);
+    public static int Blocked = 0;
+    static Timer t;
+    public static void ReleaseAfter(int ms) { t = new Timer(_ => Gate.Set(), null, ms, -1); }
+    public override Encoding Encoding { get { return Encoding.UTF8; } }
+    public override void Write(char value) { Interlocked.Increment(ref Blocked); Gate.Wait(); }
+    public override void Write(string value) { Interlocked.Increment(ref Blocked); Gate.Wait(); }
+    public override void WriteLine(string value) { Interlocked.Increment(ref Blocked); Gate.Wait(); }
+}
+'@
+function Lock-ScLog([string]$Path) {   # exclusive handle on observer.log (retried while the observer itself appends)
+    for ($i = 0; $i -lt 40; $i++) { try { return [IO.File]::Open($Path, 'OpenOrCreate', 'ReadWrite', 'None') } catch { Start-Sleep -Milliseconds 50 } }
+    throw "could not lock $Path" }
+function LineUtc([string]$Line) { if ($Line -match '^\[([^\]]+)\]') { return [datetime]::Parse($Matches[1], $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } return $null }
+$LnM = New-ScSample -Cn @{ 9 = 'NoTraffic'; 19 = 'NoTraffic' }   # management outage: no interface with Internet
+
+tc_scenario 'TEST-HILNETMON-036-stalled-console-sink-does-not-stop-sampling-or-delay-observation-time' {
+    [HilBlockingWriter]::Gate.Reset(); [HilBlockingWriter]::Blocked = 0
+    $orig = [Console]::Out; $t0 = [DateTime]::UtcNow
+    [Console]::SetOut((New-Object HilBlockingWriter)); [HilBlockingWriter]::ReleaseAfter(4000)
+    try {
+        $r = Invoke-Scenario 'console-stall' -Console @(
+            (Step $LkA $H), (Step $LkA (New-ScSample -Lost 19)), (Step $LkA (New-ScSample -Lost 19)), (Step $LkA $H), (Step $LkA $H), (Step $LkA $H))
+    } finally { [HilBlockingWriter]::Gate.Set(); [Console]::SetOut($orig) }
+    $late = @($script:scSampleAt | Where-Object { ($_ - $t0).TotalSeconds -gt 2 })
+    $an = Lines $r ('ANOMALY ' + [regex]::Escape($kR19)); $rec = Lines $r ('RECOVERED ' + [regex]::Escape($kR19))
+    $lateLine = @(@($an) + @($rec) | Where-Object { ((LineUtc $_) - $t0).TotalSeconds -gt 2 })
+    $d = if ($r.Dirs.Count) { $r.Dirs[0] } else { '' }
+    @{ Ok = ([HilBlockingWriter]::Blocked -gt 0) -and ($script:scSampleAt.Count -eq 6) -and ($late.Count -eq 0) -and ($an.Count -eq 1) -and ($rec.Count -eq 1) -and
+            ($lateLine.Count -eq 0) -and ((Events $r $d 'onset').Count -ge 1) -and ((Events $r $d 'recovered').Count -ge 1)
+       Why = "blocked=$([HilBlockingWriter]::Blocked) samples=$($script:scSampleAt.Count) late=$($late.Count) lateLines=$($lateLine.Count) " + (Why $r) } }
+
+tc_scenario 'TEST-HILNETMON-037-stalled-log-file-loses-no-evidence-keeps-observation-time-and-invalidates-candidate' {
+    $script:scFh = $null
+    $hook = { param($c) $p = Join-Path $script:OutDir 'observer.log'
+        if ($c -eq 2) { $script:scFh = Lock-ScLog $p; $script:scLockedAt = [DateTime]::UtcNow }
+        if ($c -eq 5 -and $script:scFh) { $script:scFh.Dispose(); $script:scFh = $null; $script:scUnlockedAt = [DateTime]::UtcNow } }
+    try {
+        $r = Invoke-Scenario 'file-stall' -Candidate 0 -LogStall 1 -OnCycle $hook @(
+            (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM -Delay 2), (Step $LkN $LnM), (Step $LkN $LnM -Delay 1), (Step $LkN $H))
+    } finally { if ($script:scFh) { $script:scFh.Dispose(); $script:scFh = $null } }
+    $cl = @((Lines $r 'RECOVERY-CANDIDATE') | ForEach-Object { if ($_ -match 'RECOVERY-CANDIDATE (\w+): ') { $Matches[1] } })
+    $inv = Lines $r 'RECOVERY-CANDIDATE invalidated'
+    $mg = Lines $r ('ANOMALY ' + [regex]::Escape($kM)); $pers = Lines $r '\[persisted '
+    $d = if ($r.Dirs.Count) { $r.Dirs[0] } else { '' }
+    $onset = Events $r $d 'onset' $kM
+    $delayed = @($onset | Where-Object { (Get-Prop $_ 'persistedUtc') -and ([datetime](Get-Prop $_ 'persistedUtc') - [datetime](Get-Prop $_ 'utc')).TotalSeconds -ge 1 })
+    @{ Ok = ($script:scSampleAt.Count -eq 6) -and ($mg.Count -eq 1) -and ((LineUtc $mg[0]) -lt $script:scUnlockedAt) -and ($pers.Count -ge 1) -and
+            ($onset.Count -eq 1) -and ($delayed.Count -eq 1) -and (($cl -join ',') -eq 'eligible,invalidated,eligible,cleared') -and
+            ($inv.Count -eq 1) -and ($inv[0] -match 'sink stalled') -and ([int](Get-Prop $r.Status 'logDropped') -eq 0) -and ((Lines $r 'observer stopped').Count -eq 1)
+       Why = "candidate=[$($cl -join ',')] onset=$($onset.Count) delayed=$($delayed.Count) persisted=$($pers.Count) onsetRecords=$(@($onset) | ConvertTo-Json -Compress -Depth 4) " + (Why $r) } }
+
+tc_scenario 'TEST-HILNETMON-038-log-queue-overflow-is-reported-as-incomplete-evidence-and-sampling-continues' {
+    $script:scFh = $null
+    $hook = { param($c) $p = Join-Path $script:OutDir 'observer.log'
+        if ($c -eq 2) { $script:scFh = Lock-ScLog $p }
+        if ($c -eq 6 -and $script:scFh) { $script:scFh.Dispose(); $script:scFh = $null } }
+    try {
+        $r = Invoke-Scenario 'overflow' -Candidate 0 -LogQueue 6 -OnCycle $hook @(
+            (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM -Delay 1), (Step $LkN $LnM), (Step $LkN $H))
+    } finally { if ($script:scFh) { $script:scFh.Dispose(); $script:scFh = $null } }
+    $inc = Lines $r 'EVIDENCE INCOMPLETE'; $dropped = [int](Get-Prop $r.Status 'logDropped')
+    $ev = @(foreach ($x in $r.Dirs) { (Events $r $x 'evidence-incomplete') | ForEach-Object { $_ } })   # the events, not one array per dir
+    # Every dropped record is reported in observer.log: the last report's total equals the final status (also records lost
+    # in the last cycles, which are reported at stop; 'observer stopped' itself may be among them).
+    $lastTotal = if ($inc.Count -and $inc[$inc.Count - 1] -match 'total: (\d+) dropped') { [int]$Matches[1] } else { -1 }
+    @{ Ok = ($script:scSampleAt.Count -eq 8) -and ($dropped -gt 0) -and ($inc.Count -ge 1) -and ($ev.Count -ge 1) -and ($lastTotal -eq $dropped)
+       Why = "dropped=$dropped incomplete=$($inc.Count) lastTotal=$lastTotal events=$($ev.Count) " + (Why $r) } }
 
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue

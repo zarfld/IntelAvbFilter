@@ -55,7 +55,11 @@ param(
                                      # host); beyond that the snapshot is skipped and recorded - the incident's lifecycle is kept
     [int]$CandidateSeconds = 60,     # persistence of management outage + verified lock absence before the recovery candidate
     [int]$GapToleranceSeconds = 10,  # a sample interval longer than the planned wait + this is logged as SAMPLING GAP
-    [int]$MaxCycles = 0              # 0 = run until stopped; > 0 = stop after that many cycles (offline tests)
+    [int]$LogQueueLimit = 2000,      # unwritten log/lifecycle records kept in memory; more are dropped and reported
+    [int]$LogStallSeconds = 10,      # oldest unwritten record older than this = log sink stalled (no recovery candidate)
+    [int]$DrainSeconds = 30,         # on stop: longest wait for the log writers
+    [switch]$NoConsole,              # no console copy of observer.log (offline tests)
+    [int]$MaxCycles = 0             # 0 = run until stopped; > 0 = stop after that many cycles (offline tests)
 )
 
 # The one snapshot implementation (sample, probes, Save-HilNetSnapshot); same parameter values, so nothing is overridden.
@@ -121,6 +125,8 @@ function Get-HilAdapterId { param($Adapter) $g = [string](Get-HilField $Adapter 
 function Get-HilList { param($List) if ($null -eq $List) { return ,@() } return ,@(@($List) | Where-Object { $null -ne $_ }) }
 
 # Stable identity of the interface with $IfIndex in $Sample (or, failing that, in $Ref).
+# Baseline entries keep their ifIndex and are resolved with the baseline's inventory or, if that was unmeasured, the current
+# one; the baseline is never extended while the current inventory is unmeasured (PR #572 CR-03 identity).
 function Get-HilIfId {
     param($Sample, $Ref, $IfIndex)
     foreach ($s in $Sample, $Ref) {
@@ -180,16 +186,16 @@ function Get-HilNetAssessment {
         else {
             $curRoutes = @(foreach ($r in (Get-HilList $Current.defaultRoutes)) { "$(Get-HilIfId $Current $Baseline $r.ifIndex)|$($r.nextHop)" })
             foreach ($r in (Get-HilList $Baseline.defaultRoutes)) {
-                $id = Get-HilIfId $Baseline $null $r.ifIndex
+                $id = Get-HilIfId $Baseline $Current $r.ifIndex
                 if ($curRoutes -notcontains "$id|$($r.nextHop)") { $out["route-lost|$id|$($r.nextHop)"] = "ifIndex=$($r.ifIndex) alias='$($r.ifAlias)' nextHop=$($r.nextHop)" } }
         }
         if ($null -ne $Baseline.ipv4) {
             if ($null -eq $Current.ipv4) { $kinds += 'ipv4-lost' }
             else {
-                $routeIds = @(foreach ($r in (Get-HilList $Baseline.defaultRoutes)) { Get-HilIfId $Baseline $null $r.ifIndex })
+                $routeIds = @(foreach ($r in (Get-HilList $Baseline.defaultRoutes)) { Get-HilIfId $Baseline $Current $r.ifIndex })
                 $curIps = @(foreach ($a in (Get-HilList $Current.ipv4)) { "$(Get-HilIfId $Current $Baseline $a.ifIndex)|$($a.ip)" })
                 foreach ($a in (Get-HilList $Baseline.ipv4)) {
-                    $id = Get-HilIfId $Baseline $null $a.ifIndex
+                    $id = Get-HilIfId $Baseline $Current $a.ifIndex
                     if ($routeIds -contains $id -and $curIps -notcontains "$id|$($a.ip)") { $out["ipv4-lost|$id|$($a.ip)"] = "ifIndex=$($a.ifIndex) alias='$($a.ifAlias)' ip=$($a.ip)" } }
             }
         }
@@ -207,7 +213,7 @@ function Get-HilNetAssessment {
             }
         }
     }
-    $bc = Get-HilNetConnectivity $Baseline $null
+    $bc = Get-HilNetConnectivity $Baseline $Current
     if ($null -ne $bc) {
         $cc = Get-HilNetConnectivity $Current $Baseline
         foreach ($id in @($bc.Keys | Sort-Object)) {
@@ -262,9 +268,9 @@ function Update-HilNetBaseline {
     }
     foreach ($spec in @(@('defaultRoutes', 'nextHop', 'route'), @('ipv4', 'ip', 'ipv4'))) {
         $f = $spec[0]; $v = $spec[1]
-        if ($null -eq $Current[$f]) { continue }
+        if ($null -eq $Current[$f] -or $null -eq $Current.adapters) { continue }   # identity unverified: not adopted
         $base = Get-HilList $Baseline[$f]
-        $has = @(foreach ($e in $base) { "$(Get-HilIfId $Baseline $null $e.ifIndex)|$($e[$v])" })
+        $has = @(foreach ($e in $base) { "$(Get-HilIfId $Baseline $Current $e.ifIndex)|$($e[$v])" })
         $add = @(foreach ($e in (Get-HilList $Current[$f])) { $id = Get-HilIfId $Current $Baseline $e.ifIndex
                      if (($has -notcontains "$id|$($e[$v])") -and -not (& $busy $id)) { $e } })
         if ($add.Count -or $null -eq $Baseline[$f]) {
@@ -272,8 +278,8 @@ function Update-HilNetBaseline {
             $changes += @(foreach ($e in $add) { "$($spec[2]) ifIndex=$($e.ifIndex)" }); if ($null -eq $Baseline[$f]) { $changes += "$f measured" } }
     }
     $cc = Get-HilField $Current 'connectivity'
-    if ($null -ne $cc) {
-        $bc = Get-HilNetConnectivity $Baseline $null
+    if ($null -ne $cc -and $null -ne $Current.adapters) {
+        $bc = Get-HilNetConnectivity $Baseline $Current
         $bl = Get-HilField $Baseline 'connectivity'
         $list = @(); if ($null -ne $bc) { $list = Get-HilList $bl }
         foreach ($p in (Get-HilList $cc)) {
@@ -281,7 +287,7 @@ function Update-HilNetBaseline {
             $r = if ($script:HilConnRank.ContainsKey([string]$p.ipv4)) { $script:HilConnRank[[string]$p.ipv4] } else { -1 }
             $was = if ($null -ne $bc -and $bc.ContainsKey($id)) { $bc[$id].Rank } else { -1 }
             if ($r -gt $was -and -not (& $busy $id)) {
-                $list = @(@($list | Where-Object { (Get-HilIfId $Baseline $null $_.ifIndex) -ne $id }) + @($p)); $changes += "connectivity ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
+                $list = @(@($list | Where-Object { (Get-HilIfId $Baseline $Current $_.ifIndex) -ne $id }) + @($p)); $changes += "connectivity ifIndex=$($p.ifIndex) ipv4=$($p.ipv4)" }
         }
         if ($null -eq $bc) { $changes += 'connectivity measured' }
         $nb.connectivity = $list
@@ -304,9 +310,108 @@ function Format-HilNetBaseline {
     "BASELINE {0} defaultRoutes={1} ipv4={2} connectivity={3} management={4} service={5}" -f $ad, (& $n $B.defaultRoutes), (& $n $B.ipv4), $cs, $mg, $sv
 }
 
+# --- Log sinks (#566; run 50303596433 stopped sampling for 1674 s inside one log write) ------------------------------------
+# While the observer runs, the sampling loop never writes to the console or to a file itself: it queues.  One background
+# runspace writes observer.log, the lifecycle.jsonl files and status.json; another copies log lines to the console.  A
+# blocked console or file delays only its writer.  The queues are bounded: a record that does not fit, or that cannot be
+# written for another reason than a busy file, is counted, reported as EVIDENCE INCOMPLETE and keeps the recovery candidate
+# ineligible.  A log line keeps the time it was observed; a write delayed by 1 s or more appends its persistence time, and
+# a lifecycle record carries persistedUtc next to its observation utc.  Outside the loop the writes stay synchronous.
+$script:HilSink = $null; $script:HilSinkWorkers = @()
+
+$script:HilFileWriter = {
+    param($S)
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    while ($true) {
+        $item = $null
+        if ($S.File.TryPeek([ref]$item)) {
+            $now = [DateTime]::UtcNow
+            try {
+                $text = $item.Text
+                if ($item.Kind -eq 'log') {
+                    $d = ($now - $item.Enq).TotalSeconds
+                    if ($d -ge 1) { $text += (' [persisted {0} +{1:N1}s]' -f $now.ToString('o'), $d) }
+                    if ([IO.File]::Exists($item.Path) -and (New-Object IO.FileInfo $item.Path).Length -gt 5MB) {
+                        if ([IO.File]::Exists("$($item.Path).1")) { [IO.File]::Delete("$($item.Path).1") }; [IO.File]::Move($item.Path, "$($item.Path).1") }
+                } elseif ($item.Kind -eq 'jsonl') { $text = $text.Substring(0, $text.Length - 1) + ',"persistedUtc":"' + $now.ToString('o') + '"}' }
+                [IO.File]::AppendAllText($item.Path, $text + "`r`n", $enc)
+                [void]$S.File.TryDequeue([ref]$item)
+            } catch {
+                $e = $_.Exception; while ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+                $S.LastError = $e.Message
+                if ($e -is [IO.IOException] -and -not ($e -is [IO.DirectoryNotFoundException] -or $e -is [IO.FileNotFoundException] -or $e -is [IO.PathTooLongException])) {
+                    Start-Sleep -Milliseconds 200                                  # busy or locked file: retried, the queue waits
+                } else { [void]$S.File.TryDequeue([ref]$item); $S.Failed++ }       # not writable: counted, reported
+            }
+        } elseif ($S.Status) { $st = $S.Status; $S.Status = $null; try { [IO.File]::WriteAllText($st.Path, $st.Text, $enc) } catch { $S.LastError = $_.Exception.Message } }
+        elseif ($S.Stop) { break }
+        else { Start-Sleep -Milliseconds 50 }
+    }
+}
+$script:HilConsoleWriter = {
+    param($S)
+    while ($true) {
+        $line = $null
+        if ($S.Console.TryDequeue([ref]$line)) { try { [Console]::Out.WriteLine($line) } catch { } }
+        elseif ($S.Stop) { break }
+        else { Start-Sleep -Milliseconds 50 }
+    }
+}
+
+function Start-HilNetSinks {
+    $S = [hashtable]::Synchronized(@{ Stop = $false; Limit = [Math]::Max(1, $LogQueueLimit); Dropped = 0; DroppedLog = 0; DroppedLifecycle = 0
+                                      Failed = 0; ConsoleDropped = 0; LastError = ''; Status = $null })
+    $S.File = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    $S.Console = if ($NoConsole) { $null } else { New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]' }
+    $script:HilSinkWorkers = @(foreach ($w in @($script:HilFileWriter) + @(if (-not $NoConsole) { $script:HilConsoleWriter })) {
+        $ps = [powershell]::Create(); [void]$ps.AddScript($w.ToString()).AddArgument($S); @{ PS = $ps; Async = $ps.BeginInvoke() } })
+    $script:HilSink = $S
+}
+
+# Lets the writers finish within -DrainSeconds; a writer still blocked then is left behind and reported.
+function Stop-HilNetSinks {
+    $S = $script:HilSink; if (-not $S) { return 0 }
+    $S.Stop = $true
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $DrainSeconds)); $blocked = 0
+    foreach ($w in $script:HilSinkWorkers) {
+        if ($w.Async.AsyncWaitHandle.WaitOne([int][Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds))) { try { [void]$w.PS.EndInvoke($w.Async) } catch { }; $w.PS.Dispose() }
+        else { $blocked++; [void]$w.PS.BeginStop($null, $null) }
+    }
+    $script:HilSink = $null; $script:HilSinkWorkers = @()
+    if ($blocked -or $S.File.Count) { Write-Warning ("observer stopped with {0} unwritten log record(s); {1} log writer(s) still blocked; last error: {2}" -f $S.File.Count, $blocked, $S.LastError) }
+    return $blocked
+}
+
+function Add-HilNetSinkRecord {
+    param([string]$Kind, [string]$Path, [string]$Text)
+    $S = $script:HilSink
+    if ($S.File.Count -ge $S.Limit) { $S.Dropped++; if ($Kind -eq 'log') { $S.DroppedLog++ } else { $S.DroppedLifecycle++ }; return }
+    $S.File.Enqueue([pscustomobject]@{ Kind = $Kind; Path = $Path; Text = $Text; Enq = [DateTime]::UtcNow })
+}
+
+# Text of an EVIDENCE INCOMPLETE report: $New records lost since the previous report, with the totals.
+function Format-HilNetLoss {
+    param($S, [int]$New, [string]$When = '')
+    "EVIDENCE INCOMPLETE{0}: {1} log/lifecycle record(s) not persisted since the previous report (total: {2} dropped at the queue limit of {3} - {4} log line(s), {5} lifecycle record(s); {6} not writable; last error: {7})" -f
+        $When, $New, $S.Dropped, $S.Limit, $S.DroppedLog, $S.DroppedLifecycle, $S.Failed, $S.LastError
+}
+
+# Seconds the oldest unwritten record has waited (0 = none).
+function Get-HilNetSinkStall {
+    $S = $script:HilSink; $h = $null
+    if ($S -and $S.File.TryPeek([ref]$h)) { return ([DateTime]::UtcNow - $h.Enq).TotalSeconds }
+    return 0.0
+}
+
 function Write-HilNetLog {
     param([string]$Message)
     $line = '[{0}] {1}' -f (Get-HilUtc), $Message
+    $S = $script:HilSink
+    if ($S) {
+        if ($S.Console) { if ($S.Console.Count -lt $S.Limit) { $S.Console.Enqueue($line) } else { $S.ConsoleDropped++ } }
+        Add-HilNetSinkRecord 'log' (Join-Path $OutDir 'observer.log') $line
+        return
+    }
     Write-Host $line
     try {
         $log = Join-Path $OutDir 'observer.log'
@@ -318,7 +423,9 @@ function Write-HilNetLog {
 # Appends one event to an incident's lifecycle.jsonl.
 function Add-HilNetLifecycle {
     param([string]$Dir, [System.Collections.IDictionary]$Record)
-    try { ($Record | ConvertTo-Json -Depth 8 -Compress) | Add-Content -LiteralPath (Join-Path $Dir 'lifecycle.jsonl') -Encoding UTF8 }
+    $json = $Record | ConvertTo-Json -Depth 8 -Compress
+    if ($script:HilSink) { Add-HilNetSinkRecord 'jsonl' (Join-Path $Dir 'lifecycle.jsonl') $json; return }
+    try { $json | Add-Content -LiteralPath (Join-Path $Dir 'lifecycle.jsonl') -Encoding UTF8 }
     catch { Write-HilNetLog "[lifecycle.jsonl of $Dir not writable: $($_.Exception.Message)]" }
 }
 
@@ -346,6 +453,7 @@ function Invoke-HilNetObserver {
     $snapshotScript = Join-Path $PSScriptRoot 'Get-HilNetworkSnapshot.ps1'
     $snapLimit = $ProbeTimeoutSeconds + 60
     New-Item -ItemType Directory -Path $incidentsDir -Force | Out-Null
+    Start-HilNetSinks
     Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s active / ${IdleSeconds}s idle)"
     $baseline = $null; $history = New-Object System.Collections.Generic.List[object]
     $open = [ordered]@{}                                        # anomaly key -> @{ incident; onsetUtc; onsetLock; onsetLockId; detail }
@@ -354,6 +462,7 @@ function Invoke-HilNetObserver {
     $snap = $null                                               # @{ Job; Incident; Started }
     $lock = $null; $lastLock = $null; $sample = $null; $lastUnmeasured = ''
     $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''; $candSince = $null
+    $lostReported = 0; $lostSeen = 0
     $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
     $openIncidents = { @($open.Values | ForEach-Object { $_.incident } | Select-Object -Unique) }
     $toOpen = { param($Ev) foreach ($i in (& $openIncidents)) { Add-HilNetLifecycle $incidents[$i] $Ev } }
@@ -370,14 +479,19 @@ function Invoke-HilNetObserver {
     }
     $writeStatus = {
         try {
-            [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
+            $st = [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
                         samples = $samples; lastSampleUtc = $lastSampleUtc; maxSampleGapSeconds = [Math]::Round($maxGap, 1); connectivityMeasured = $connMeasured
                         openAnomalies = @(foreach ($k in $open.Keys) { $o = $open[$k]
                             [ordered]@{ key = $k; incident = $o.incident; onsetUtc = $o.onsetUtc; onsetLock = $o.onsetLock; onsetLockId = $o.onsetLockId; detail = $o.detail } })
                         openIncidents = @(& $openIncidents); snapshotRunning = [bool]$snap; snapshotIncident = $(if ($snap) { $snap.Incident } else { '' })
                         pendingSnapshots = @($pending)
-                        recoveryCandidate = [ordered]@{ eligible = $candidate; why = $candWhy; note = 'diagnostic only; not authorization to recover (#562)' } } |
-                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutDir 'status.json') -Encoding UTF8
+                        recoveryCandidate = [ordered]@{ eligible = $candidate; why = $candWhy; note = 'diagnostic only; not authorization to recover (#562)' }
+                        logQueue = $(if ($script:HilSink) { $script:HilSink.File.Count } else { 0 }); logStalledSeconds = [Math]::Round((Get-HilNetSinkStall), 1)
+                        logDropped = $(if ($script:HilSink) { $script:HilSink.Dropped } else { 0 }); logWriteFailures = $(if ($script:HilSink) { $script:HilSink.Failed } else { 0 })
+                        consoleDropped = $(if ($script:HilSink) { $script:HilSink.ConsoleDropped } else { 0 }); logLastError = $(if ($script:HilSink) { $script:HilSink.LastError } else { '' }) } |
+                ConvertTo-Json -Depth 5
+            $statusPath = Join-Path $OutDir 'status.json'
+            if ($script:HilSink) { $script:HilSink.Status = @{ Path = $statusPath; Text = $st } } else { $st | Set-Content -LiteralPath $statusPath -Encoding UTF8 }
         } catch { }
     }
     try {
@@ -473,6 +587,18 @@ function Invoke-HilNetObserver {
             # Only consecutive samples that confirm the management loss while the lock is verifiably absent count (PR #572 CR-01).
             # A failed or inconclusive observation, a sampling gap or a lock that is not verifiably absent makes the candidate
             # ineligible and restarts its persistence window; the open management anomaly itself stays open.
+            # Records the log sink could not keep (queue full, not writable) are reported once room is available again.
+            $lost = 0; $stall = Get-HilNetSinkStall
+            if ($script:HilSink) {
+                $lost = $script:HilSink.Dropped + $script:HilSink.Failed
+                if ($lost -gt $lostReported -and $script:HilSink.File.Count -lt $script:HilSink.Limit) {
+                    $msg = Format-HilNetLoss $script:HilSink ($lost - $lostReported)
+                    $ev = [ordered]@{ utc = (Get-HilUtc); event = 'evidence-incomplete'; notPersisted = ($lost - $lostReported); dropped = $script:HilSink.Dropped; notWritable = $script:HilSink.Failed; lastError = $script:HilSink.LastError }
+                    $lostReported = $lost
+                    Write-HilNetLog $msg
+                    & $toOpen $ev
+                }
+            }
             $mg = if ($open.Contains('management-lost|host')) { $open['management-lost|host'] } else { $null }
             if ($mg) { $candIncident = $mg.incident }
             $persisting = $false
@@ -480,6 +606,8 @@ function Invoke-HilNetObserver {
                    elseif (-not $sample) { 'sample failed: management outage not confirmed' }
                    elseif ($lock.State -ne 'none') { "lock $($lock.State): HIL lock absence not verified" }
                    elseif ($gapNow -gt 0) { "sampling gap {0:N1}s: observation interrupted" -f $gapNow }
+                   elseif ($stall -gt $LogStallSeconds) { "log sink stalled {0:N1}s: evidence not persisted" -f $stall }
+                   elseif ($lost -ne $lostSeen) { "evidence not persisted: {0} log/lifecycle record(s) dropped or not writable" -f ($lost - $lostSeen) }
                    elseif (-not $mgConfirmed) { 'management outage not confirmed in this sample (unmeasured or inconclusive)' }
                    else {
                        $persisting = $true
@@ -488,6 +616,7 @@ function Invoke-HilNetObserver {
                        if ($held -lt $CandidateSeconds) { "confirmed management outage with verified lock absence persisted {0:N0}s < {1}s" -f $held, $CandidateSeconds } else { '' }
                    }
             if (-not $persisting) { $candSince = $null }
+            $lostSeen = $lost
             $elig = -not $why
             if ($elig) { $why = 'observational only: persistent management outage with verified HIL lock absence; no recovery is authorized or performed (#562)' }
             if ($elig -ne $candidate) {
@@ -524,6 +653,15 @@ function Invoke-HilNetObserver {
             & $toOpen ([ordered]@{ utc = (Get-HilUtc); event = 'observer-stopped'; unresolved = @($open.Keys) })
         } else { Write-HilNetLog 'observer stopped' }
         if ($lock) { . $writeStatus }
+        $S = $script:HilSink
+        $blockedWriters = Stop-HilNetSinks
+        # Records lost in the last cycles (queue full at stop) are reported with one direct line once the file writer has
+        # finished; with a writer still blocked the file is not touched and the warning above stands.
+        if ($S -and ($S.Dropped + $S.Failed) -gt $lostReported) {
+            $line = '[{0}] {1}' -f (Get-HilUtc), (Format-HilNetLoss $S (($S.Dropped + $S.Failed) - $lostReported) ' at stop')
+            if ($blockedWriters -eq 0) { try { [IO.File]::AppendAllText((Join-Path $OutDir 'observer.log'), $line + "`r`n", (New-Object System.Text.UTF8Encoding($false))) } catch { Write-Warning $line } }
+            else { Write-Warning $line }
+        }
     }
 }
 
