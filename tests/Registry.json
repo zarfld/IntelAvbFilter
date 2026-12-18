@@ -7355,6 +7355,56 @@
       ]
     },
     {
+      "id": "test_portability_restoration_eval",
+      "kind": "executable",
+      "artifact": {
+        "id": "test_portability_restoration_eval",
+        "fileName": "test_portability_restoration_eval.exe",
+        "buildTargetId": "test_portability_restoration_eval",
+        "classification": null
+      },
+      "build": {
+        "targets": [
+          {
+            "id": "test_portability_restoration_eval",
+            "properties": {
+              "Name": "test_portability_restoration_eval",
+              "Type": "cl",
+              "Source": "tests\\unit\\test_portability_restoration_eval.c",
+              "Output": "test_portability_restoration_eval.exe",
+              "Includes": "-I include",
+              "Description": "Offline: avb_test_portability cleanup outcome per state (TAS/FP/PTM/HW timestamping) and next-adapter gate; Verifies #499"
+            }
+          }
+        ]
+      },
+      "invocations": [
+        {
+          "id": "test_portability_restoration_eval",
+          "runnerKey": "test_portability_restoration_eval",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "Unit",
+              "disposition": "scheduled",
+              "order": 46
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": null,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              499
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "test_ioctl_tas",
       "kind": "executable",
       "artifact": {
