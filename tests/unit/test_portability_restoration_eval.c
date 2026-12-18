@@ -5,7 +5,7 @@
  * Defect: avb_test_portability sends SETUP_TAS, SETUP_FP, SETUP_PTM and SET_HW_TIMESTAMPING
  * to every adapter and restores none of them.  HIL run 50022807289 (artifact 17114432635)
  * showed TX stalled with the link up after SETUP_TAS on I226-V (0x125C); see
- * investigations/hil-connectivity-loss-20261218.md on branch docs/566-hil-connectivity-rca.
+ * investigations/hil-connectivity-loss-20261218.md (#566).
  *
  * These cases check test logic only.  They are not HIL evidence of restoration.
  *

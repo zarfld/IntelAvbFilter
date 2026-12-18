@@ -1,8 +1,8 @@
 /*
  * portability_restoration_eval.h - cleanup outcome of the states avb_test_portability changes.
  *
- * Pure logic, no IOCTL, no hardware.  Shared by avb_test_portability.c and its offline
- * contract cases in tests/unit/test_portability_restoration_eval.c.
+ * Pure logic, no IOCTL, no hardware.  No runtime consumer yet: avb_test_portability.c does not use it.
+ * Its contract cases are in tests/unit/test_portability_restoration_eval.c.
  *
  * The cleanup outcome is kept apart from the functional verdict of a testcase
  * (docs/testing/test-verdict-contract.md): a functional PASS never implies a restored adapter.
