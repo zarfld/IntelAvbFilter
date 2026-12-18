@@ -59,6 +59,20 @@ static TAS_RESTORATION_EVIDENCE tas_ok(void)
     return e;
 }
 
+/* Gate evidence: management probe ok, nothing else mutated, or SETUP_TAS restored with every item satisfied. */
+static PORT_GATE_EVIDENCE gate_base(BOOL tas_issued)
+{
+    PORT_GATE_EVIDENCE g;
+    memset(&g, 0, sizeof(g));
+    g.tas_setup_issued = tas_issued;
+    if (tas_issued) {
+        g.tas = tas_ok();
+    }
+    g.hwts = PORT_STATE_NOT_MUTATED; g.fp = PORT_STATE_NOT_MUTATED; g.ptm = PORT_STATE_NOT_MUTATED;
+    g.mgmt_probe_ran = TRUE; g.mgmt_probe_ok = TRUE;
+    return g;
+}
+
 static PORT_ADAPTER_CLEANUP all(PORT_STATE_OUTCOME o)
 {
     PORT_ADAPTER_CLEANUP c;
@@ -71,6 +85,7 @@ int main(void)
     PORT_REG_EVIDENCE r;
     TAS_RESTORATION_EVIDENCE t;
     PORT_ADAPTER_CLEANUP c;
+    PORT_GATE_EVIDENCE g;
 
     printf("=== avb_test_portability cleanup outcome (offline, #499) ===\n");
 
@@ -124,13 +139,54 @@ int main(void)
     c = all(PORT_STATE_NOT_MUTATED); c.hwts = PORT_STATE_CLEANUP_FAILED;
     CHECK_O("timestamping not restored", port_adapter_cleanup(&c), PORT_STATE_CLEANUP_FAILED);
 
-    printf("\n[TC-MOCK-PORT-008] next adapter only after verified cleanup and a reachable management path\n");
-    CHECK_B("VERIFIED + probe ok", port_may_mutate_next(PORT_STATE_VERIFIED, TRUE, TRUE), TRUE);
-    CHECK_B("NOT_MUTATED + probe ok", port_may_mutate_next(PORT_STATE_NOT_MUTATED, TRUE, TRUE), TRUE);
-    CHECK_B("VERIFIED + probe not run (link state is not a probe)", port_may_mutate_next(PORT_STATE_VERIFIED, FALSE, TRUE), FALSE);
-    CHECK_B("VERIFIED + probe failed", port_may_mutate_next(PORT_STATE_VERIFIED, TRUE, FALSE), FALSE);
-    CHECK_B("INCONCLUSIVE + probe ok", port_may_mutate_next(PORT_STATE_INCONCLUSIVE, TRUE, TRUE), FALSE);
-    CHECK_B("CLEANUP_FAILED + probe ok", port_may_mutate_next(PORT_STATE_CLEANUP_FAILED, TRUE, TRUE), FALSE);
+    /* Q decision 2026-12-18: the gate depends on registers, TX progress and the management probe only.
+     * A PHC reset by the owned NIC cycle stays CLEANUP_FAILED in the cleanup outcome but does not block. */
+    printf("\n[TC-MOCK-PORT-008] gate: nothing mutated => management probe decides\n");
+    g = gate_base(FALSE);
+    CHECK_B("nothing mutated, probe ok", port_may_mutate_next(&g), TRUE);
+    g = gate_base(FALSE); g.mgmt_probe_ran = FALSE;
+    CHECK_B("probe not run (link state is not a probe)", port_may_mutate_next(&g), FALSE);
+    g = gate_base(FALSE); g.mgmt_probe_ok = FALSE;
+    CHECK_B("probe failed", port_may_mutate_next(&g), FALSE);
+
+    printf("\n[TC-MOCK-PORT-009] gate after SETUP_TAS: registers, return and TX decide; PHC does not\n");
+    g = gate_base(TRUE);
+    CHECK_B("restored, TX healthy, probe ok", port_may_mutate_next(&g), TRUE);
+    g = gate_base(TRUE); g.tas.phc_continuous = FALSE;
+    CHECK_B("PHC reset by the owned cycle (cleanup stays CLEANUP_FAILED)", port_may_mutate_next(&g), TRUE);
+    CHECK_O("  ...and its cleanup outcome", port_tas_outcome(TRUE, &g.tas), PORT_STATE_CLEANUP_FAILED);
+    g = gate_base(TRUE); g.tas.regs_changed = 1;
+    CHECK_B("a TAS register differs from the baseline", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.tsn_mode_clear = FALSE;
+    CHECK_B("TSN mode still set", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.regs_unreadable = 1;
+    CHECK_B("a TAS register unreadable", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.regs_compared = 0;
+    CHECK_B("no TAS register compared", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.cycle_completed = FALSE;
+    CHECK_B("NIC cycle not completed", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.adapter_returned = FALSE;
+    CHECK_B("adapter did not return", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.tx_probed = FALSE;
+    CHECK_B("TX not probed", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.tas.tx_healthy = FALSE;
+    CHECK_B("TX stalled", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.mgmt_probe_ok = FALSE;
+    CHECK_B("restored, but management probe failed", port_may_mutate_next(&g), FALSE);
+
+    printf("\n[TC-MOCK-PORT-010] gate: register-backed states\n");
+    g = gate_base(FALSE); g.hwts = PORT_STATE_VERIFIED;
+    CHECK_B("timestamping restored", port_may_mutate_next(&g), TRUE);
+    g = gate_base(FALSE); g.hwts = PORT_STATE_CLEANUP_FAILED;
+    CHECK_B("timestamping differs from the baseline", port_may_mutate_next(&g), FALSE);
+    g = gate_base(TRUE); g.fp = PORT_STATE_INCONCLUSIVE; g.ptm = PORT_STATE_INCONCLUSIVE;
+    CHECK_B("FP/PTM unmeasurable, TAS restored, TX healthy", port_may_mutate_next(&g), TRUE);
+    g = gate_base(FALSE); g.fp = PORT_STATE_INCONCLUSIVE;
+    CHECK_B("FP unmeasurable, no TX probe", port_may_mutate_next(&g), FALSE);
+    g = gate_base(FALSE); g.fp = PORT_STATE_INCONCLUSIVE; g.tx_probed = TRUE; g.tx_healthy = TRUE;
+    CHECK_B("FP unmeasurable, TX probe healthy", port_may_mutate_next(&g), TRUE);
+    g = gate_base(FALSE); g.ptm = PORT_STATE_INCONCLUSIVE; g.tx_probed = TRUE; g.tx_healthy = FALSE;
+    CHECK_B("PTM unmeasurable, TX stalled", port_may_mutate_next(&g), FALSE);
 
     printf("\n PASS: %d / %d\n FAIL: %d / %d\n", g_run - g_fail, g_run, g_fail, g_run);
     if (g_fail) { printf("[RESULT] FAILURE\n"); return 1; }

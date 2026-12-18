@@ -87,12 +87,46 @@ static __inline PORT_STATE_OUTCOME port_adapter_cleanup(const PORT_ADAPTER_CLEAN
     return worst;
 }
 
-/* Gate before mutating the next adapter: this adapter's cleanup verified (or nothing was changed), and a
- * reachability probe over the management path succeeded.  Link state alone is not a probe. */
-static __inline BOOL port_may_mutate_next(PORT_STATE_OUTCOME adapter_cleanup, BOOL mgmt_probe_ran, BOOL mgmt_probe_ok)
+/* Evidence for the gate before the next adapter is mutated. */
+typedef struct {
+    BOOL tas_setup_issued;           /* SETUP_TAS was sent to this adapter */
+    TAS_RESTORATION_EVIDENCE tas;    /* its restoration evidence (meaningful only when sent) */
+    PORT_STATE_OUTCOME hwts, fp, ptm;
+    BOOL tx_probed;                  /* TX probe without SETUP_TAS (with SETUP_TAS: tas.tx_probed) */
+    BOOL tx_healthy;
+    BOOL mgmt_probe_ran;             /* reachability probe over the management path; link state is not a probe */
+    BOOL mgmt_probe_ok;
+} PORT_GATE_EVIDENCE;
+
+/* Gate before the next adapter is mutated (decision of 2026-12-18): registers, TX progress and the management
+ * probe decide.  A PHC reset by the owned NIC cycle is reported by the cleanup outcome, not used here.
+ * A demonstrated register difference blocks; so does a register-backed state that cannot be measured unless a
+ * TX probe shows the adapter still transmits. */
+static __inline BOOL port_may_mutate_next(const PORT_GATE_EVIDENCE *g)
 {
-    if (adapter_cleanup != PORT_STATE_VERIFIED && adapter_cleanup != PORT_STATE_NOT_MUTATED) {
+    const PORT_STATE_OUTCOME regs[3] = { g->hwts, g->fp, g->ptm };
+    BOOL unmeasured = FALSE;
+    BOOL tx_ok = g->tx_probed && g->tx_healthy;
+    int i;
+
+    if (!g->mgmt_probe_ran || !g->mgmt_probe_ok) {
         return FALSE;
     }
-    return mgmt_probe_ran && mgmt_probe_ok;
+    for (i = 0; i < 3; i++) {
+        if (regs[i] == PORT_STATE_INCONCLUSIVE) {
+            unmeasured = TRUE;
+        } else if (regs[i] != PORT_STATE_NOT_MUTATED && regs[i] != PORT_STATE_VERIFIED) {
+            return FALSE;   /* CLEANUP_FAILED and any unknown value */
+        }
+    }
+    if (g->tas_setup_issued) {
+        const TAS_RESTORATION_EVIDENCE *t = &g->tas;
+        if (!t->cycle_completed || !t->adapter_returned || !t->tsn_mode_clear ||
+            t->regs_compared == 0 || t->regs_unreadable != 0 || t->regs_changed != 0) {
+            return FALSE;
+        }
+        tx_ok = t->tx_probed && t->tx_healthy;
+        return tx_ok;
+    }
+    return unmeasured ? tx_ok : TRUE;
 }
