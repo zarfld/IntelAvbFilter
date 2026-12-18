@@ -1008,7 +1008,7 @@ Quality Gate Threshold (SRPP Section 4.2): < [X] defects/KLOC
 ✅ Coding standards compliance verified  
 ✅ No critical bugs  
 ✅ Documentation updated  
-✅ Code integrated into main branch  
+✅ Code integrated into `master`  
 ✅ Traceability established (code → design)  
 ✅ **Reliability exit criteria**:  
   ✅ Operational Profile complete (MCUM with states/transitions/probabilities)  

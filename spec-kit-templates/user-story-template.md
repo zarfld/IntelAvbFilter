@@ -139,7 +139,7 @@ And I should see a button "Request New Reset Link"
 - [ ] **Tests Passing**: All tests green
 - [ ] **Code Reviewed**: Peer review completed (pair programming or formal review)
 - [ ] **Refactored**: Code is clean, no duplication, follows standards
-- [ ] **Integrated**: Merged into main branch
+- [ ] **Integrated**: Merged into `master` via PR
 - [ ] **Deployed**: Deployed to staging environment
 - [ ] **Documented**: User-facing documentation updated
 - [ ] **Accepted**: Product Owner acceptance obtained

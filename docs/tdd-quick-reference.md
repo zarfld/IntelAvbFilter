@@ -58,12 +58,15 @@ changeEmail(newEmail: Email): void {
 
 ```bash
 # Example: Can we integrate with legacy API?
-git checkout -b spike/legacy-api-poc
+git fetch origin
+# Start in a clean worktree; use the current integration baseline
+git switch -c spike/legacy-api-poc origin/master
 # Set timer for 4 hours max
 # Try integration, document findings
-# DELETE spike branch
-git checkout main
-git branch -D spike/legacy-api-poc
+# Preserve findings and any needed work; retire the spike only after
+# explicit authorization to discard unmerged work (see branching policy).
+git switch master
+# Do not force-delete an unmerged branch by default.
 # Implement properly with TDD using knowledge gained
 ```
 
@@ -157,7 +160,7 @@ private assertAccountDebited(originalBalance: Money, amount: Money): void {
 
 **Morning** (Start of Day):
 ```bash
-- [ ] Pull latest code: git pull origin main
+- [ ] Fetch current `master`: git fetch origin; synchronize the working branch as permitted by the branching policy
 - [ ] Run full test suite: npm test
 - [ ] Check CI status (all green?)
 - [ ] Review failed builds from overnight

@@ -39,6 +39,7 @@ For the full preserved rationale and examples, use the `engineering-governance` 
 
 GitHub Issues are the **source of truth** for stakeholder requirements (StR), functional/non-functional requirements (REQ-F/REQ-NF), architecture decisions/components/scenarios (ADR/ARC-C/QA-SC), and TEST lifecycle state.
 
+- Follow the [single-branch integration policy](../docs/branching-policy.md): `master` is the sole permanent integration branch; use short-lived work-item branches and PRs to `master` with existing applicable gates.
 - Before implementation, design, or testing work, identify/create/link the governing issue.
 - Query GitHub Issues for current lifecycle state; do not treat generated Markdown reports as authoritative state when they disagree with Issues.
 - Maintain bidirectional traceability and use the repository's exact relationship syntax. For any issue/PR/test traceability work, load the `lifecycle-traceability` skill.

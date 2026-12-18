@@ -567,11 +567,11 @@ Impact     |  Critical  |  RISK-001  RISK-005  |
 
 **Hotfix Procedure**:
 1. **Identify and reproduce** defect
-2. **Develop fix** in hotfix branch
+2. **Develop fix** on a short-lived, issue-specific hotfix branch from current `master`
 3. **Test fix** (regression tests + specific test for defect)
 4. **Code review** (expedited, but mandatory)
-5. **Deploy to staging** and verify
-6. **Deploy to production** with monitoring
+5. **Deploy to staging** and verify; integrate the hotfix by PR into `master` only after all applicable gates pass
+6. **Deploy to production** from the authorized integrated `master` revision with monitoring
 7. **Post-deployment verification**
 8. **Post-mortem analysis** within 48 hours
 

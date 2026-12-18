@@ -382,9 +382,10 @@ name: Test Validation & Traceability
 
 on:
   pull_request:
+    branches: [master]
     types: [opened, synchronize]
   push:
-    branches: [main, master]
+    branches: [master]
   schedule:
     - cron: '0 2 * * *'  # Daily at 2 AM
 

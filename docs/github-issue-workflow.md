@@ -220,7 +220,7 @@ name: Setup Status Labels
 on:
   workflow_dispatch:  # Manual trigger
   push:
-    branches: [master, main]
+    branches: [master]
     paths:
       - '.github/workflows/setup-labels.yml'
 
@@ -278,7 +278,7 @@ Copilot can suggest or perform status updates when:
 
 1. **User assigns themselves to an issue** → Suggest moving to `status:in-progress`
 2. **User creates a PR** → Suggest moving linked issues to `status:review`
-3. **PR is merged into master** → Record integration and pending issue-specific verification; other target branches remain candidate work.
+3. **PR is merged into master** → Record integration and pending issue-specific verification; historical non-master merges remain candidate work; new PRs target `master` under the [branching policy](branching-policy.md).
 4. **All applicable issue-specific gates passed** → Automatically close as completed, recording evidence; do not close based on overall CI success alone.
 5. **User mentions a blocker** → Suggest marking as `status:blocked`
 

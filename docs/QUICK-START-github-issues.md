@@ -396,13 +396,15 @@ Submit → Assigned **#200**
 #### 5. Implement (Create PR)
 
 ```bash
-git checkout -b feature/user-login
+# Start in a clean worktree
+git fetch origin
+git switch -c feature/user-login origin/master
 # Implement code with issue references in docstrings
 git commit -m "feat: Implement user login endpoint (Implements #145)"
 git push origin feature/user-login
 ```
 
-**PR Description**:
+**PR Description** (target `master`):
 ```markdown
 ## Description
 Implement user login functionality with JWT authentication.

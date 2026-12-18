@@ -26,7 +26,7 @@ This template repository includes generic documentation generation workflows tha
 - Warning detection
 
 **Customization Points** (marked with `# TEMPLATE:`):
-- Branch names (main/master/develop)
+- Integration branch (`master` here; adapt only when reusing the template in another repository)
 - File paths for triggering builds
 - Output directories
 - Project name/description
@@ -72,7 +72,7 @@ STRIP_FROM_PATH        = include src             # Line 40 (for clean paths)
 on:
   push:
     branches:
-      - main  # Your default branch
+      - master  # IntelAvbFilter's sole permanent integration branch
     paths:
       - "include/**"  # Your header files
       - "src/**"      # Your source files
@@ -110,7 +110,7 @@ name: Sphinx Documentation
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths:
       - "src/**/*.py"
       - "docs/**"
@@ -152,7 +152,7 @@ name: JSDoc Documentation
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths:
       - "src/**/*.js"
       - "src/**/*.ts"
@@ -191,7 +191,7 @@ name: MkDocs Documentation
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths:
       - "docs/**/*.md"
       - "mkdocs.yml"
@@ -219,7 +219,7 @@ jobs:
 
 ### Workflow File (`.github/workflows/documentation.yml`)
 
-- [ ] Update branch names (main/master)
+- [ ] Use `master` in IntelAvbFilter; adapt the integration branch only for another repository
 - [ ] Customize trigger paths for your source structure
 - [ ] Change project name in redirect page (line 109)
 - [ ] Adjust output directories if needed
