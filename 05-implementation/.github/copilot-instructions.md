@@ -564,7 +564,7 @@ duplications:
 ✅ Coding standards compliance verified  
 ✅ No critical bugs  
 ✅ Documentation updated  
-✅ Code integrated into main branch  
+✅ Code integrated into `master`  
 ✅ Traceability established (code → design)  
 
 ## 🔗 Traceability

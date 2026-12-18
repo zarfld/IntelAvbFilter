@@ -717,9 +717,10 @@ name: Validate Traceability
 
 on:
   pull_request:
+    branches: [master]
     types: [opened, synchronize]
   push:
-    branches: [main]
+    branches: [master]
 
 jobs:
   validate:

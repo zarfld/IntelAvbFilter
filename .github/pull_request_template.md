@@ -50,6 +50,7 @@
 <!-- attach if UI or reports -->
 
 ### Checklist (Automatic will verify but confirm before merge)
+- [ ] Short-lived work-item branch; PR targets `master` (see `docs/branching-policy.md`)
 - [ ] CI green
 - [ ] No orphan requirements introduced
 - [ ] All new requirements have placeholder tests

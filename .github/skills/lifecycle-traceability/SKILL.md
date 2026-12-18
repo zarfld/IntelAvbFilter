@@ -68,6 +68,8 @@ For this operation, **also load and obey `github-issue-integrity`**. Adding a ba
 
 ### Pull requests
 
+Follow the [single-branch integration policy](../../../docs/branching-policy.md); use short-lived work-item branches and target `master` for integration without bypassing applicable gates.
+
 Every PR implementing tracked work must link to its governing issue. While any applicable closure gate remains pending, use:
 
 ```markdown

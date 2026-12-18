@@ -52,7 +52,7 @@ Based on #78 (ADR-SECU-001)
 - [x] API Gateway ↔ UserService endpoints
 
 ## Deployment
-Merged into `master` for formal implementation-related issue closure (development/integration branches are candidate baselines).
+Merged into `master` for formal implementation-related issue closure (temporary working branches provide candidate evidence; see `docs/branching-policy.md`).
 Deployed to staging environment
 ```
 
@@ -165,19 +165,21 @@ Phase 3: UI Components
 
 ## 2. Integration Environment
 
+Illustrative environment model; `master` is the sole permanent integration branch. Development and staging use temporary candidates; production delivery uses an authorized integrated `master` revision. Actual repository workflows and applicable gates remain authoritative.
+
 ### Development Integration
-- **Trigger**: Every commit to feature branch
+- **Trigger**: Every commit to the temporary work-item branch (PR CI for candidate changes)
 - **Tests**: Unit + Integration tests
 - **Deployment**: None
 
 ### Staging Integration
-- **Trigger**: Merge to `develop` branch
+- **Trigger**: Authorized candidate for a PR targeting `master`
 - **Tests**: Full test suite
 - **Deployment**: Staging environment
 - **Data**: Anonymized production data
 
 ### Production Integration
-- **Trigger**: Merge to `main` branch
+- **Trigger**: Explicitly authorized delivery from an integrated `master` revision
 - **Tests**: Smoke tests
 - **Deployment**: Production (blue-green)
 - **Rollback**: Automated on failure
@@ -306,14 +308,17 @@ For recurring integration issues:
 ### 2. CI/CD Pipeline Configuration
 **Location**: `ci-config/github-actions.yml`
 
+Illustrative configuration only; do not activate or substitute it for `.github/workflows/`. The deployment environments require appropriate authorization and protection; staging is for trusted PR candidates, and production requires an explicit delivery decision. No branch-policy example changes current CI/HIL or release gates.
+
 ```yaml
 name: CI/CD Pipeline
 
 on:
   push:
-    branches: [main, develop, 'feature/**']
+    branches: [master, 'feature/**']
   pull_request:
-    branches: [main, develop]
+    branches: [master]
+  workflow_dispatch:  # Explicitly authorized delivery
 
 env:
   NODE_VERSION: '18'
@@ -469,7 +474,7 @@ jobs:
     name: Deploy to Staging
     runs-on: ubuntu-latest
     needs: build
-    if: github.ref == 'refs/heads/develop'
+    if: github.event_name == 'pull_request' && github.base_ref == 'master' && github.event.pull_request.head.repo.full_name == github.repository
     environment:
       name: staging
       url: https://staging.example.com
@@ -496,7 +501,7 @@ jobs:
     name: Deploy to Production
     runs-on: ubuntu-latest
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     environment:
       name: production
       url: https://example.com

@@ -7,6 +7,7 @@ This file contains the **small cross-agent contract** that should remain effecti
 - Follow applicable IEEE/ISO/IEC lifecycle, requirements, architecture, design, and V&V standards together with the repository's XP/TDD methodology.
 - Apply the four core principles: **Slow is Fast**, **No Excuses**, **No Shortcuts**, and **Clarify First — Never Code on Guesses**.
 - Prefer simple, explicit, small, reviewable changes; use evidence and rapid feedback; reuse before reinventing; maintain one source of truth; curate rather than accumulate.
+- Follow the [single-branch integration policy](docs/branching-policy.md): `master` is the sole permanent integration branch; use short-lived work-item branches and PRs to `master` with existing applicable gates.
 - GitHub Issues are the lifecycle SSOT for StR, REQ-F/REQ-NF, ADR/ARC-C/QA-SC, and TEST state. Query Issues rather than reconstructing current state from derived Markdown.
 - Do not start implementation/design/testing without the governing issue and required traceability.
 - For implementation/behavior changes, use TDD: failing test first, minimal passing implementation, refactor while green, then verify before completion.
