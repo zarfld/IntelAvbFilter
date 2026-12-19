@@ -521,7 +521,7 @@ tc_scenario 'TEST-HILNETREC-068-recovery-lock-cannot-be-reclaimed-merely-because
     @{ Ok = -not $s.Stale; Why = "stale=$($s.Stale) reason=$($s.Why)" } }
 
 # Native boundary uses the same selected GUID for both mutations; no host adapter is accessed in these tests.
-foreach ($case in 'success','ambiguous','enable-fails') {
+foreach ($case in 'success','ambiguous','enable-fails','hidden-after-disable','ownership-expired') {
     tc_scenario "TEST-HILNETREC-native-$case" {
         $worker = Join-Path $RepoRoot 'tools\ci\Invoke-HilNetRecoveryCycle.ps1'
         if (-not (Test-Path -LiteralPath $worker)) { return @{ Ok = $false; Why = 'native cycle worker missing' } }
@@ -529,6 +529,7 @@ foreach ($case in 'success','ambiguous','enable-fails') {
         $script:nativeCalls = @(); $script:nativeAdmin = 'Up'
         function Get-NetAdapter {
             param($ErrorAction)
+            if ($case -eq 'hidden-after-disable' -and $script:nativeAdmin -eq 'Down') { return }
             $ad = [pscustomobject]@{ InterfaceGuid = $G9; AdminStatus = $script:nativeAdmin; Status = 'Up'; MediaConnectionState = 'Connected' }
             $ad
             if ($case -eq 'ambiguous') { $ad }
@@ -544,16 +545,101 @@ foreach ($case in 'success','ambiguous','enable-fails') {
             if ($case -eq 'enable-fails') { throw 'simulated enable failure' }
             $script:nativeAdmin = 'Up'
         }
-        $r = Invoke-HilRecNativeCycle -TargetId $G9
+        $guard = { if ($case -eq 'ownership-expired') { throw 'authorization expired during enumeration' } }
+        $r = Invoke-HilRecNativeCycle -TargetId $G9 -BeforeDisable $guard
         $calls = $script:nativeCalls -join ','
         $ok = switch ($case) {
             'success' { $r.Ok -and $r.Settled -and $r.Disabled -and $r.Enabled -and $calls -eq "disable:$G9,enable:$G9" }
+            'hidden-after-disable' { $r.Ok -and $r.Settled -and $r.Disabled -and $r.Enabled -and $calls -eq "disable:$G9,enable:$G9" }
+            'ownership-expired' { -not $r.Ok -and $r.Settled -and $script:nativeCalls.Count -eq 0 }
             'ambiguous' { -not $r.Ok -and $r.Settled -and $script:nativeCalls.Count -eq 0 }
             'enable-fails' { -not $r.Ok -and -not $r.Settled -and $calls -eq "disable:$G9,enable:$G9" }
         }
         @{ Ok = $ok; Why = "result=$($r | ConvertTo-Json -Compress) calls=$calls" }
     }
 }
+
+# Verifies: #562. These are isolated fixtures for the real runner format and the legacy lock reader.
+tc_scenario 'TEST-HILNETREC-069-legacy-lock-does-not-reclaim-exited-controller' {
+    $f = New-Fixture
+    $e = & $script:HilRecEnterLockDefault 'netrec incident' $f.Lock
+    $o = Read-AvbHilLock $f.Lock
+    # 4089f5b (queued master jobs) reclaims any non-ci owner with a truthy pid once that process exits.
+    $legacyReclaimsAfterExit = $o.kind -ne 'ci' -and [bool]$o.pid
+    $changed = Read-AvbHilLock $f.Lock
+    $changed | Add-Member NoteProperty controllerPid ($PID + 1) -Force
+    $wrong = Test-AvbHilLockHeld $changed $f.Lock
+    $release = Exit-AvbHilLock $e.Owner $f.Lock
+    @{ Ok = $e.Ok -and -not $legacyReclaimsAfterExit -and $o.controllerPid -eq $PID -and -not $wrong.Ok -and $release.Ok
+       Why = "legacy reclaim=$legacyReclaimsAfterExit wrong owner accepted=$($wrong.Ok)" } }
+
+tc_scenario 'TEST-HILNETREC-070-delayed-renewal-and-timing' {
+    $f = New-Fixture
+    $script:probes = 0
+    $probe = { param($Since)
+        $script:probes++
+        @{ reachable = $true; runnerReconnected = ($script:probes -ge 2); jobOutcome = 'unknown'; runnerEvidence = @()
+           runnerUtc = $script:vt.ToString('o') } }
+    $action = { $script:recCycles += 1; $script:vt = $script:vt.AddSeconds(3)
+        $script:HilRecIndependentProbe = $probe
+        @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action
+    $v = $r.Record.verification
+    @{ Ok = $r.Decision -eq 'RECOVERED' -and $script:recCycles.Count -eq 1 -and $script:probes -eq 2 -and
+            $v.detectionToReconnectionSeconds -eq ($r.Record.detectionToInterventionSeconds + 8) -and $v.jobOutcome -eq 'unknown'
+       Why = "decision=$($r.Decision) '$($r.Why)' probes=$script:probes" } }
+
+tc_scenario 'TEST-HILNETREC-071-late-independent-result-is-not-success' {
+    $f = New-Fixture
+    $action = { $script:HilRecIndependentProbe = { $script:vt = $script:vt.AddSeconds(21)
+            @{ reachable = $true; runnerReconnected = $true; runnerUtc = $script:vt.ToString('o'); jobOutcome = 'unknown' } }
+        @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Record.verification.timedOut -and $r.Record.lockRelease.Ok
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-072-real-log-renewal-and-original-job-disposition' {
+    $RunnerRoot = (New-Fixture).Dir
+    $diag = [IO.Directory]::CreateDirectory((Join-Path $RunnerRoot '_diag'))
+    $log = Join-Path $diag.FullName 'Runner_fixture.log'
+    $since = ConvertFrom-HilRecUtc '2026-12-19T10:54:01Z'
+    $lines = @("[2026-12-19 10:53:28Z INFO JobDispatcher] Successfully renew job $($G9.Trim('{}')), job is valid till 19/12/2026 11:03:28",
+               '[2026-12-19 10:55:01Z INFO Terminal] Retry after session created failure')
+    [IO.File]::WriteAllLines($log, [string[]]$lines)
+    $before = Get-HilRecRunnerEvidence $since (ConvertFrom-HilRecUtc '2026-12-19T10:54:00Z')
+    $lines += "[2026-12-19 10:55:28Z INFO JobDispatcher] Successfully renew job $($G9.Trim('{}')), job is valid till 19/12/2026 11:05:28"
+    $lines += "[2026-12-19 10:55:29Z INFO JobDispatcher] finish job request for job $($G14.Trim('{}')) with result: Succeeded"
+    [IO.File]::WriteAllLines($log, [string[]]$lines)
+    $after = Get-HilRecRunnerEvidence $since (ConvertFrom-HilRecUtc '2026-12-19T10:54:00Z')
+    $lines += "[2026-12-19 10:55:30Z INFO JobDispatcher] finish job request for job $($G9.Trim('{}')) with result: Abandoned"
+    [IO.File]::WriteAllLines($log, [string[]]$lines)
+    $end = Get-HilRecRunnerEvidence $since (ConvertFrom-HilRecUtc '2026-12-19T10:54:00Z')
+    @{ Ok = -not $before.runnerReconnected -and $after.runnerReconnected -and $after.jobOutcome -eq 'continued' -and
+            $end.jobOutcome -eq 'Abandoned' -and (ConvertFrom-HilRecUtc $end.runnerUtc) -eq $since.AddSeconds(87)
+       Why = "after=$($after | ConvertTo-Json -Compress) end=$($end | ConvertTo-Json -Compress)" } }
+
+tc_scenario 'TEST-HILNETREC-073-incident-must-still-match-at-worker-boundary' {
+    $f = New-Fixture
+    $action = { param($Target, $Owner, $LockPath, $Marker)
+        $other = New-Fixture -Inc '20261218T182953316Z-99'
+        [IO.File]::Copy($other.Status, $f.Status, $true)
+        $script:HilRecSample = { $Outage }
+        $script:workerCheck = Test-HilRecWorkerConditions $f.Dir $LockPath (Get-AttemptRecord $f)
+        @{ Ok = $false; Settled = $true; Why = 'refused' } }
+    $script:workerCheck = $null
+    $r = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $action
+    @{ Ok = $script:workerCheck -and -not $script:workerCheck.Ok -and $script:workerCheck.Why -match 'incident' -and $r.Record.lockRelease.Ok
+       Why = "$($r.Why) worker=$($script:workerCheck | ConvertTo-Json -Compress)" } }
+
+tc_scenario 'TEST-HILNETREC-074-bounded-read-only-sample' {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $errorText = ''
+    try { Invoke-HilRecBoundedSample -Query { Start-Sleep -Seconds 20 } -TimeoutMilliseconds 200 }
+    catch { $errorText = $_.Exception.Message }
+    $elapsed = $clock.Elapsed.TotalSeconds
+    $sample = Invoke-HilRecBoundedSample -Query { @{ adapters = @('fixture') } } -TimeoutMilliseconds 5000
+    @{ Ok = $errorText -match 'deadline' -and $elapsed -lt 5 -and $sample.adapters[0] -eq 'fixture'
+       Why = "elapsed=$elapsed error=$errorText" } }
 
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)

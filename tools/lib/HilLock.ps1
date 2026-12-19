@@ -74,12 +74,19 @@ function Test-AvbHilCiWorkerActive {
 function New-AvbHilLockOwner {
     param([string]$Kind, [string]$Label)
     $worker = if ($Kind -eq 'ci') { Get-AvbHilCiWorkerIdentity } else { $null }
-    return [ordered]@{ kind = $Kind; label = $Label; host = $env:COMPUTERNAME; pid = $PID
+    $owner = [ordered]@{ kind = $Kind; label = $Label; host = $env:COMPUTERNAME; pid = $PID
                        runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB
                        configuration = $(if ($Kind -eq 'ci') { $env:HIL_CONFIGURATION } else { '' })
                        runnerWorkerPid = $(if ($worker) { $worker.pid } else { $null })
                        runnerWorkerStartedUtc = $(if ($worker) { $worker.startedUtc } else { $null })
                        acquiredUtc = (Get-Date).ToUniversalTime().ToString('o') }
+    if ($Kind -eq 'recovery') {
+        # Queued pre-#562 HIL jobs reclaim non-CI locks on a truthy, dead pid.
+        # Exclusion belongs to the operation, not to the controller process.
+        $owner.pid = $null
+        $owner.controllerPid = $PID
+    }
+    return $owner
 }
 
 function Read-AvbHilLock {
@@ -160,6 +167,7 @@ function Enter-AvbHilLock {
                 try {
                     $b = [System.Text.Encoding]::UTF8.GetBytes($json)
                     $fs.Write($b, 0, $b.Length)
+                    if ($Kind -eq 'recovery') { $fs.Flush($true) }
                 } finally { $fs.Dispose() }
                 return @{ Ok = $true; Owner = $me; PreviousOwner = $previous; Why = ''; Waited = $waited }
             } catch [System.IO.IOException] {
@@ -197,6 +205,10 @@ function Test-AvbHilLockHeld {
     if ($null -eq $cur) { return @{ Ok = $false; Why = 'lock already absent' } }
     $same = ($cur.kind -eq $Owner.kind -and [string]$cur.pid -eq [string]$Owner.pid -and [string]$cur.runId -eq [string]$Owner.runId -and
              [string]$cur.runAttempt -eq [string]$Owner.runAttempt -and [string]$cur.job -eq [string]$Owner.job -and $cur.acquiredUtc -eq $Owner.acquiredUtc)
+    if ($same -and $Owner.kind -eq 'recovery') {
+        $same = $cur.host -eq $env:COMPUTERNAME -and $cur.host -eq $Owner.host -and
+                $cur.label -ceq $Owner.label -and $cur.controllerPid -gt 0 -and $cur.controllerPid -eq $Owner.controllerPid
+    }
     # CI release uses the originally persisted owner JSON, including acquiredUtc and PID.
     # Matrix legs have the same GITHUB_JOB: matching run/attempt/job alone would let one release another's lock.
     if ($same -and $Owner.kind -eq 'ci') {

@@ -83,6 +83,10 @@ function Get-HilLockState {
     $f = @{}; foreach ($n in 'kind', 'host', 'pid', 'runId', 'runAttempt', 'job', 'configuration', 'acquiredUtc', 'runnerWorkerPid', 'runnerWorkerStartedUtc') {
         $f[$n] = if ($null -ne $o -and $o.PSObject.Properties[$n]) { [string]$o.PSObject.Properties[$n].Value } else { '' } }
     if (-not $f.kind) { return @{ State = 'unreadable'; Id = ''; Owner = $o; Why = 'lock has no owner kind' } }
+    if ($f.kind -eq 'recovery' -and $o.PSObject.Properties['controllerPid']) {
+        # The operation lock deliberately has no reclaimable pid. Observe its controller for diagnostics only.
+        $f.pid = [string]$o.controllerPid
+    }
     $id = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $f.kind, $f.host, $f.pid, $f.runId, $f.runAttempt, $f.job, $f.configuration, $f.acquiredUtc
     $as = { param([string]$State, [string]$Why) @{ State = $State; Id = $id; Owner = $o; Why = $Why } }
     if ($f.host -and $f.host -ne $env:COMPUTERNAME) { return (& $as 'indeterminate' "lock of host $($f.host): ownership cannot be verified here") }
@@ -527,8 +531,8 @@ function Invoke-HilNetObserver {
                 ConvertTo-Json -Depth 5
             $statusPath = Join-Path $OutDir 'status.json'
             if ($script:HilSink) {
-                $ready = if ($candidate -and $candIncident -and $completedSnapshots[$candIncident] -and
-                    $script:HilSink.File.Count -eq 0 -and $script:HilSink.Dropped -eq 0 -and $script:HilSink.Failed -eq 0) { $candIncident } else { '' }
+                # The file writer decides readiness after draining the records for this sample.
+                $ready = if ($candidate -and $candIncident -and $completedSnapshots[$candIncident]) { $candIncident } else { '' }
                 $script:HilSink.Status = @{ Path = $statusPath; Text = $st; ReadyIncident = $ready }
             } else { $st | Set-Content -LiteralPath $statusPath -Encoding UTF8 }
         } catch { }
@@ -651,7 +655,8 @@ function Invoke-HilNetObserver {
                    else {
                        $persisting = $true
                        if ($null -eq $candSince) { $candSince = $t }
-                       $held = ((Get-Date) - $candSince).TotalSeconds
+                       # Collector startup after this sample is not another confirmed outage observation.
+                       $held = ($t - $candSince).TotalSeconds
                        if ($held -lt $CandidateSeconds) { "confirmed management outage with verified lock absence persisted {0:N0}s < {1}s" -f $held, $CandidateSeconds } else { '' }
                    }
             if (-not $persisting) { $candSince = $null }

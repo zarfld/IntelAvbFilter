@@ -1,6 +1,6 @@
 # test_hil_network_observer.ps1
 # TEST-HILNETMON-*: offline checks of the passive HIL network observer tools/ci/Watch-HilNetwork.ps1 (#561, ADR #563;
-# first increment; #562 automatic dry-run dispatch).  The script is dot-sourced (its loop does not start).  Lock files live in a temporary directory; the
+# first increment; #562 authorized automatic dispatch).  The script is dot-sourced (its loop does not start).  Lock files live in a temporary directory; the
 # real machine lock is never read or written.  The only real-system calls are read-only network queries
 # (Get-HilNetSample) - no traffic, no adapter/route/service change, no IntelAvbFilter handle.
 # Not HIL evidence: physical behaviour during a real HIL session is verified separately.
@@ -46,6 +46,14 @@ tc_check 'TEST-HILNETMON-001-lock-states-none-active-stale-otherhost-unreadable'
     ("none={0} active={1} stale={2} other={3} bad={4}" -f $sNone.State, $sAct.State, $sSt.State, $sOt.State, $sBad.State)
 $changed = @($before.Keys | Where-Object { ('{0}|{1}' -f (Get-FileHash -LiteralPath $_).Hash, (Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks) -ne $before[$_] })
 tc_check 'TEST-HILNETMON-002-lock-files-are-only-read' (($changed.Count -eq 0) -and (@($before.Keys | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0)) ("changed: {0}" -f ($changed -join ', '))
+
+tc_scenario 'TEST-HILNETMON-045-recovery-controller-exit-does-not-end-ownership' {
+    $record = @{ kind = 'recovery'; host = $env:COMPUTERNAME; pid = $null; controllerPid = $PID; acquiredUtc = 'a4' }
+    $live = Get-HilLockState (New-Lock 'recovery-live.lock' $record)
+    $record.controllerPid = $dead.Id
+    $gone = Get-HilLockState (New-Lock 'recovery-gone.lock' $record)
+    @{ Ok = $live.State -eq 'active' -and $gone.State -eq 'indeterminate' -and $live.Id -ne $gone.Id
+       Why = "live=$($live.State) gone=$($gone.State)" } }
 
 # #566 R2: an unavailable ownership query is not proof that no owner exists.  Confirmed exit or PID reuse is stale; a failed
 # process query, a CI lock without a recorded worker whose step process is gone, and another host are indeterminate.
@@ -544,6 +552,17 @@ tc_scenario 'TEST-HILNETMON-031-recovery-candidate-needs-consecutive-confirmed-o
             ((LineAt $r ('RECOVERED ' + [regex]::Escape($kM))) -gt (LineAt $r 'RECOVERY-CANDIDATE invalidated: lock active'))
        Why = "candidate=[$($cl -join ',')] " + (Why $r) } }
 
+tc_scenario 'TEST-HILNETMON-046-collector-start-time-is-not-outage-persistence' {
+    $fixtureStart = (Get-Command Start-HilNetSnapshotJob).ScriptBlock
+    function Start-HilNetSnapshotJob {
+        param($Script, $Arguments)
+        Start-Sleep -Milliseconds 1200
+        & $fixtureStart $Script $Arguments
+    }
+    $r = Invoke-Scenario 'slow-start' -Candidate 1 @((Step $LkN $H), (Step $LkN (New-ScSample -Cn @{9='NoTraffic';19='NoTraffic'})), (Step $LkN $H))
+    @{ Ok = (Lines $r 'RECOVERY-CANDIDATE eligible').Count -eq 0 -and $r.Jobs.Count -eq 1
+       Why = Why $r } }
+
 tc_scenario 'TEST-HILNETMON-031b-an-excessive-sampling-gap-invalidates-the-recovery-candidate' {
     $ln = New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' }
     $r = Invoke-Scenario 'candidate-gap' -Candidate 0 -GapTolerance 1 @((Step $LkN $H), (Step $LkN $ln), (Step $LkN $ln), (Step $LkN $ln -Delay 3), (Step $LkN $ln))
@@ -660,7 +679,7 @@ tc_scenario 'TEST-HILNETMON-038-log-queue-overflow-is-reported-as-incomplete-evi
     @{ Ok = ($script:scSampleAt.Count -eq 8) -and ($dropped -gt 0) -and ($inc.Count -ge 1) -and ($ev.Count -ge 1) -and ($lastTotal -eq $dropped)
        Why = "dropped=$dropped incomplete=$($inc.Count) lastTotal=$lastTotal events=$($ev.Count) " + (Why $r) } }
 
-# #562 automatic dry-run dispatch. Delays allow the existing asynchronous evidence writer to drain.
+# #562 authorized automatic dispatch. Delays allow the existing asynchronous evidence writer to drain.
 tc_scenario 'TEST-HILNETMON-040-eligible-incident-dispatches-physical-mode-once-after-snapshot-and-unlock' {
     $hook = { param($c) Start-Sleep -Milliseconds 350
         if ($script:scEvaluation -and $c -ge 7) { $script:scEvaluation.HasExited = $true } }
@@ -691,6 +710,21 @@ tc_scenario 'TEST-HILNETMON-042-autoevaluation-launch-failure-is-recorded-withou
     @{ Ok = ($r.Calls -eq 6) -and ($r.Evaluations.Count -eq 1) -and ($ev.Count -eq 1) -and
             ((Get-Prop $ev[0] 'why') -match 'simulated evaluator launch failure')
        Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
+
+# Snapshot completion itself enqueues lifecycle records. A successful publication after draining
+# those records must suffice for dispatch on the very next qualifying sample.
+tc_scenario 'TEST-HILNETMON-044-drained-snapshot-does-not-need-another-idle-publication' {
+    $script:heldLog = $null
+    $hook = { param($c)
+        if ($c -eq 3) { $script:heldLog = Lock-ScLog (Join-Path $script:OutDir 'observer.log') }
+        if ($c -eq 4) { $script:heldLog.Dispose() }
+        Start-Sleep -Milliseconds 500 }
+    try {
+        $r = Invoke-Scenario 'drained-snapshot' -Candidate 0 -Hold 1 -EnableRecovery -OnCycle $hook -Steps @(
+            (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM))
+    } finally { if ($script:heldLog) { $script:heldLog.Dispose() } }
+    @{ Ok = ($r.Evaluations.Count -eq 1) -and $r.Evaluations[0].Cycle -eq 4 -and $r.Status.recoveryEnabled
+       Why = Why $r } }
 
 # #562: the persisted status must describe persistence at publication, not records already drained.
 tc_scenario 'TEST-HILNETMON-043-published-final-status-reports-drained-log-queue' {
