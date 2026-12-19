@@ -649,7 +649,7 @@ function Invoke-HilNetObserver {
             if (-not $persisting) { $candSince = $null }
             $lostSeen = $lost
             $elig = -not $why
-            if ($elig) { $why = 'persistent management outage with verified HIL lock absence; separate evaluator must revalidate (#562)' }
+            if ($elig) { $why = 'observational candidate: persistent management outage with verified HIL lock absence; separate evaluator must revalidate (#562)' }
             if ($elig -ne $candidate) {
                 Write-HilNetLog $(if ($elig) { "RECOVERY-CANDIDATE eligible: $why" } elseif (-not $mg) { "RECOVERY-CANDIDATE cleared: $why" } else { "RECOVERY-CANDIDATE invalidated: $why" })
                 if ($candIncident) { Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'candidate'; eligible = $elig; why = $why }) }
