@@ -104,7 +104,7 @@ function New-LockFile([string]$Path, $Owner) { ($Owner | ConvertTo-Json -Compres
 $script:vt = [datetime]::new(2026, 12, 18, 18, 40, 0, [DateTimeKind]::Utc)
 function Invoke-Rec {
     param($F, [object[]]$Samples, [switch]$Simulate, [switch]$Execute, [scriptblock]$OnSample = $null, [scriptblock]$Cycle = $null, [scriptblock]$EnterLock = $null,
-          [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20)
+          [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20, [string]$ExpectedIncident = '')
     $script:recSamples = @($Samples); $script:recIdx = 0; $script:recCycles = @(); $script:recFx = $F; $script:recOnSample = $OnSample
     $script:HilRecClock = { $script:vt }
     $script:HilRecSleep = { param([double]$s) $script:vt = $script:vt.AddSeconds($s) }
@@ -120,7 +120,9 @@ function Invoke-Rec {
     }
     if (-not $Simulate) { $Cycle = $null }
     if ($EnterLock) { $script:HilRecEnterLock = $EnterLock } else { $script:HilRecEnterLock = $script:HilRecEnterLockDefault }
-    return (Invoke-HilNetRecovery -OutDir $F.Dir -LockPath $F.Lock -PersistSeconds $Persist -IntervalSeconds $Interval -VerifySeconds $Verify -Execute:$Execute -SimulateCycle $Cycle)
+    $pin = @{}
+    if ($ExpectedIncident) { $pin.ExpectedIncident = $ExpectedIncident }
+    return (Invoke-HilNetRecovery -OutDir $F.Dir -LockPath $F.Lock -PersistSeconds $Persist -IntervalSeconds $Interval -VerifySeconds $Verify -Execute:$Execute -SimulateCycle $Cycle @pin)
 }
 function Get-AttemptRecord($F) { $p = Join-Path $F.IncDir 'recovery-attempt.json'; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } else { $null } }
 function Get-DecisionRecords($F) { @(Get-ChildItem -LiteralPath (Join-Path $F.Dir 'recovery') -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json }) }
@@ -459,6 +461,16 @@ tc_scenario 'TEST-HILNETREC-057-delayed-locked-sample-invalidates-window' {
     $f = New-Fixture
     $r = Invoke-Rec $f @($Outage) -Simulate -OnSample { param($n) if ($n -eq 6) { $script:vt = $script:vt.AddSeconds(20) } }
     Test-Refused $r $f 'under the lock.*gap' }
+
+# #562: a dispatched evaluator must not silently evaluate a different incident after a scheduling race.
+tc_scenario 'TEST-HILNETREC-064-autodispatch-refuses-a-different-incident-before-starting-the-persistence-window' {
+    if (-not (Get-Command Invoke-HilNetRecovery).Parameters.ContainsKey('ExpectedIncident')) {
+        return @{ Ok = $false; Why = 'expected incident pin is missing' }
+    }
+    $f = New-Fixture
+    $q = Invoke-Rec $f @($Outage) -ExpectedIncident '20261218T182953316Z-99'
+    $t = Test-Refused $q $f 'incident'
+    @{ Ok = $t.Ok -and ($script:recIdx -eq 1); Why = $t.Why } }
 
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)
