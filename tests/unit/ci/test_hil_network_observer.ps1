@@ -1,6 +1,6 @@
 # test_hil_network_observer.ps1
 # TEST-HILNETMON-*: offline checks of the passive HIL network observer tools/ci/Watch-HilNetwork.ps1 (#561, ADR #563;
-# first increment).  The script is dot-sourced (its loop does not start).  Lock files live in a temporary directory; the
+# first increment; #562 automatic dry-run dispatch).  The script is dot-sourced (its loop does not start).  Lock files live in a temporary directory; the
 # real machine lock is never read or written.  The only real-system calls are read-only network queries
 # (Get-HilNetSample) - no traffic, no adapter/route/service change, no IntelAvbFilter handle.
 # Not HIL evidence: physical behaviour during a real HIL session is verified separately.
@@ -277,6 +277,37 @@ function Start-HilNetSnapshotJob { param([string]$Script, $Arguments)
     if ($rel -le $script:scCycle) { New-Item -ItemType File -Path $flag -Force | Out-Null }
     $script:scJobs += @(@{ Job = $j; Flag = $flag; ReleaseAt = $rel; Released = ($rel -le $script:scCycle); Dir = [string]$Arguments.Dir })
     return $j }
+
+# #562: intercept only the boundary that starts another process. The real observer loop decides if/when to launch.
+# Exercise the real launcher separately, without starting an external process or touching the host.
+tc_scenario 'TEST-HILNETMON-039-launcher-pins-incident-and-starts-only-dry-run-without-waiting' {
+    if (-not (Get-Command Start-HilNetRecoveryEvaluation -ErrorAction SilentlyContinue)) {
+        return @{ Ok = $false; Why = 'automatic dry-run launcher is missing' }
+    }
+    $script:launchArgs = $null
+    function Start-Process {
+        param($FilePath, $ArgumentList, [switch]$PassThru, $WindowStyle, $ErrorAction, [switch]$Wait)
+        $script:launchArgs = @{ File = $FilePath; Args = ($ArgumentList -join ' '); PassThru = $PassThru.IsPresent; Wait = $Wait.IsPresent }
+        [pscustomobject]@{ Id = 123; HasExited = $false }
+    }
+    $incident = '20261218T182953316Z-1'
+    $p = Start-HilNetRecoveryEvaluation -Incident $incident -OutDir (Join-Path $Tmp 'output with spaces') -LockPath (Join-Path $Tmp 'lock with spaces')
+    $a = $script:launchArgs
+    @{ Ok = ($null -ne $a) -and ($p.Id -eq 123) -and $a.PassThru -and -not $a.Wait -and
+            ($a.File -match 'powershell\.exe$') -and ($a.Args -match 'Invoke-HilNetRecovery\.ps1') -and
+            ($a.Args -match '-ExpectedIncident\s+"?20261218T182953316Z-1') -and
+            ($a.Args -match '-OutDir\s+"[^"]*output with spaces"') -and ($a.Args -match '-LockPath\s+"[^"]*lock with spaces"') -and
+            ($a.Args -notmatch '(?i)-Execute|-Wait')
+       Why = "launch=$($a | ConvertTo-Json -Compress)" } }
+
+function Start-HilNetRecoveryEvaluation {
+    param([string]$Incident, [string]$OutDir, [string]$LockPath)
+    $script:scEvaluations += @(@{ Incident = $Incident; Cycle = $script:scCycle; OutDir = $OutDir; LockPath = $LockPath })
+    if ($script:scFailEvaluation) { throw 'simulated evaluator launch failure' }
+    $script:scEvaluation = [pscustomobject]@{ Id = 123; HasExited = $false; ExitCode = 3 }
+    $script:scEvaluation | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+    return $script:scEvaluation
+}
 
 function Get-Prop($Obj, [string]$Name) { if ($null -ne $Obj -and $Obj.PSObject.Properties[$Name]) { return $Obj.PSObject.Properties[$Name].Value } return $null }
 function Invoke-Scenario {
@@ -624,6 +655,38 @@ tc_scenario 'TEST-HILNETMON-038-log-queue-overflow-is-reported-as-incomplete-evi
     $lastTotal = if ($inc.Count -and $inc[$inc.Count - 1] -match 'total: (\d+) dropped') { [int]$Matches[1] } else { -1 }
     @{ Ok = ($script:scSampleAt.Count -eq 8) -and ($dropped -gt 0) -and ($inc.Count -ge 1) -and ($ev.Count -ge 1) -and ($lastTotal -eq $dropped)
        Why = "dropped=$dropped incomplete=$($inc.Count) lastTotal=$lastTotal events=$($ev.Count) " + (Why $r) } }
+
+# #562 automatic dry-run dispatch. Delays allow the existing asynchronous evidence writer to drain.
+tc_scenario 'TEST-HILNETMON-040-eligible-incident-dispatched-once-after-snapshot-and-unlock-while-sampling-continues' {
+    $hook = { param($c) Start-Sleep -Milliseconds 350
+        if ($script:scEvaluation -and $c -ge 7) { $script:scEvaluation.HasExited = $true } }
+    $r = Invoke-Scenario 'autoeval' -Candidate 0 -Hold 2 -OnCycle $hook @(
+        (Step $LkA $H), (Step $LkA $LnM), (Step $LkN $LnM), (Step $LkN $LnM),
+        (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkA $LnM), (Step $LkN $LnM), (Step $LkN $LnM))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $launch = if ($r.Evaluations.Count -eq 1) { $r.Evaluations[0] } else { $null }
+    @{ Ok = ($r.Calls -eq 9) -and $launch -and ($launch.Incident -eq $d) -and ($launch.Cycle -ge 5) -and ($launch.Cycle -le 6) -and
+            ($launch.OutDir -eq $script:OutDir) -and ($launch.LockPath -eq $script:LockPath) -and
+            ((Events $r $d 'recovery-evaluation-started').Count -eq 1) -and
+            ((Events $r $d 'recovery-evaluation-completed').Count -eq 1) -and
+            ((Get-Prop (Events $r $d 'recovery-evaluation-completed')[0] 'exitCode') -eq 3)
+       Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
+
+tc_scenario 'TEST-HILNETMON-041-no-autoevaluation-while-lock-is-unconfirmed-or-management-is-unmeasured' {
+    $r = Invoke-Scenario 'autoeval-refuse' -Candidate 0 -OnCycle { param($c) Start-Sleep -Milliseconds 350 } @(
+        (Step $LkN $H), (Step $LkA $LnM), (Step $LkU $LnM), (Step $LkI $LnM), (Step $LkS $LnM),
+        (Step $LkN (New-ScSample -ConnError 'simulated query failure')), (Step $LkN $H))
+    @{ Ok = ($r.Calls -eq 7) -and ($r.Evaluations.Count -eq 0); Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-042-autoevaluation-launch-failure-is-recorded-without-retry' {
+    $r = Invoke-Scenario 'autoeval-launch-error' -Candidate 0 -FailEvaluation -OnCycle { param($c) Start-Sleep -Milliseconds 350 } @(
+        (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM),
+        (Step $LkN $LnM), (Step $LkN $LnM))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $ev = Events $r $d 'recovery-evaluation-launch-failed'
+    @{ Ok = ($r.Calls -eq 6) -and ($r.Evaluations.Count -eq 1) -and ($ev.Count -eq 1) -and
+            ((Get-Prop $ev[0] 'why') -match 'simulated evaluator launch failure')
+       Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
 
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
