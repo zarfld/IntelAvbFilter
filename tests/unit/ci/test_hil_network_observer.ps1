@@ -692,6 +692,13 @@ tc_scenario 'TEST-HILNETMON-042-autoevaluation-launch-failure-is-recorded-withou
             ((Get-Prop $ev[0] 'why') -match 'simulated evaluator launch failure')
        Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
 
+# #562: the persisted status must describe persistence at publication, not records already drained.
+tc_scenario 'TEST-HILNETMON-043-published-final-status-reports-drained-log-queue' {
+    $r = Invoke-Scenario 'published-queue' -Steps @((Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM))
+    @{ Ok = ([int](Get-Prop $r.Status 'logQueue') -eq 0) -and ([int](Get-Prop $r.Status 'logDropped') -eq 0) -and
+            ((Lines $r 'observer stopped').Count -eq 1)
+       Why = Why $r } }
+
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ""
