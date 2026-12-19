@@ -104,7 +104,7 @@ function New-LockFile([string]$Path, $Owner) { ($Owner | ConvertTo-Json -Compres
 $script:vt = [datetime]::new(2026, 12, 18, 18, 40, 0, [DateTimeKind]::Utc)
 function Invoke-Rec {
     param($F, [object[]]$Samples, [switch]$Simulate, [switch]$Execute, [scriptblock]$OnSample = $null, [scriptblock]$Cycle = $null, [scriptblock]$EnterLock = $null,
-          [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20, [string]$ExpectedIncident = '')
+          [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20, [string]$ExpectedIncident = '', [scriptblock]$PhysicalCycle = $null)
     $script:recSamples = @($Samples); $script:recIdx = 0; $script:recCycles = @(); $script:recFx = $F; $script:recOnSample = $OnSample
     $script:HilRecClock = { $script:vt }
     $script:HilRecSleep = { param([double]$s) $script:vt = $script:vt.AddSeconds($s) }
@@ -115,6 +115,7 @@ function Invoke-Rec {
         # Copy the sample before stamping it. Nested measurements are read-only.
         $s = @{} + $script:recSamples[$i]
         $s.utc = $script:vt.ToString('o'); return $s }
+    $script:HilRecPhysicalCycle = if ($PhysicalCycle) { $PhysicalCycle } else { { throw 'physical action prohibited in the unit fixture' } }
     if (-not $Cycle) {
         $Cycle = { param($Target) $script:recCycles += $Target.id; @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
     }
@@ -424,12 +425,12 @@ tc_scenario 'TEST-HILNETREC-022-unverifiable-lock-release-is-reported-to-the-ope
        Why = "decision={0} why='{1}'" -f $r.Decision, $r.Why } }
 
 # CR-04: no executable adapter path until Windows operation settlement can be proved.
-tc_scenario 'TEST-HILNETREC-023-execute-hard-disabled-before-lock-or-action' {
+tc_scenario 'TEST-HILNETREC-023-execute-and-simulation-cannot-be-combined' {
     $f = New-Fixture
     $script:lockRequested = $false
     $enter = { param($Label, $Path) $script:lockRequested = $true; & $script:HilRecEnterLockDefault $Label $Path }
     $r = Invoke-Rec $f @($Outage) -Execute -Simulate -EnterLock $enter
-    $t = Test-Refused $r $f 'disabled'
+    $t = Test-Refused $r $f 'disabled|simulation|combine'
     @{ Ok = $t.Ok -and -not $script:lockRequested -and $script:recIdx -eq 0; Why = "$($t.Why) lockRequested=$script:lockRequested" } }
 
 tc_scenario 'TEST-HILNETREC-054-unsettled-timeout-keeps-exclusion' {
@@ -471,6 +472,52 @@ tc_scenario 'TEST-HILNETREC-064-autodispatch-refuses-a-different-incident-before
     $q = Invoke-Rec $f @($Outage) -ExpectedIncident '20261218T182953316Z-99'
     $t = Test-Refused $q $f 'incident'
     @{ Ok = $t.Ok -and ($script:recIdx -eq 1); Why = $t.Why } }
+
+# #562 operational increment: call the production -Execute decision/lock/action path with a fake adapter boundary.
+# No live adapter access is permitted in Unit, including on failure.
+tc_scenario 'TEST-HILNETREC-065-authorized-execution-invokes-one-target-under-exclusive-ownership' {
+    $f = New-Fixture
+    $script:physicalOwner = $null; $script:physicalIntent = $null
+    $action = { param($Target, $Owner, $LockPath, $Marker)
+        $script:recCycles += $Target.id
+        $script:physicalOwner = Read-AvbHilLock -Path $LockPath
+        $script:physicalIntent = Get-Content -LiteralPath $Marker -Raw | ConvertFrom-Json
+        @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action -ExpectedIncident $f.Incident
+    $a = Get-AttemptRecord $f
+    @{ Ok = ($script:recCycles.Count -eq 1) -and ($script:recCycles[0] -eq $G9) -and
+            ($null -ne $script:physicalOwner) -and ($script:physicalOwner.kind -eq 'recovery') -and
+            ($script:physicalIntent.decision -eq 'ATTEMPTING') -and ($script:physicalIntent.target.id -eq $G9) -and
+            ($r.Record.mode -eq 'execute') -and ($a.action.Ok) -and $r.Record.verification.adapterRestored -and
+            $r.Record.lockRelease.Ok -and -not (Test-Path -LiteralPath $f.Lock)
+       Why = "decision=$($r.Decision) '$($r.Why)' actions=$($script:recCycles.Count) owner=$($script:physicalOwner | ConvertTo-Json -Compress)" } }
+
+tc_scenario 'TEST-HILNETREC-066-execution-refuses-active-lock-with-no-action' {
+    $f = New-Fixture
+    New-LockFile $f.Lock ([ordered]@{ kind = 'local'; host = $env:COMPUTERNAME; pid = $PID; label = 'another task'; acquiredUtc = 't' })
+    $hit = { throw 'unexpected physical action' }
+    $r = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $hit
+    @{ Ok = ($r.Decision -eq 'REFUSED') -and ($r.Why -match 'HIL lock') -and
+            ($null -eq (Get-AttemptRecord $f)) -and (Test-Path -LiteralPath $f.Lock)
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-067-execution-timeout-retains-nonreclaimable-lock-even-after-owner-exit' {
+    $f = New-Fixture
+    $action = { param($Target, $Owner, $LockPath, $Marker)
+        $script:recCycles += $Target.id
+        @{ Ok = $false; Settled = $false; Why = 'TIMEOUT'; Disabled = $null; Enabled = $null } }
+    $r = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $action
+    $owner = Read-AvbHilLock -Path $f.Lock
+    $stale = if ($owner) { Test-AvbHilLockStale -Owner $owner -Me @{ host = $env:COMPUTERNAME } -IsProcessAlive { $false } } else { @{ Stale = $true } }
+    @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'TIMEOUT') -and
+            ($script:recCycles.Count -eq 1) -and -not $r.Record.lockRelease.Ok -and -not $stale.Stale -and
+            ((Get-AttemptRecord $f).decision -eq 'ESCALATED')
+       Why = "decision=$($r.Decision) '$($r.Why)' owner=$($owner | ConvertTo-Json -Compress) reclaimable=$($stale.Stale)" } }
+
+tc_scenario 'TEST-HILNETREC-068-recovery-lock-cannot-be-reclaimed-merely-because-owner-exited' {
+    $owner = [pscustomobject]@{ kind = 'recovery'; host = $env:COMPUTERNAME; pid = 123; label = 'netrec incident'; acquiredUtc = 't' }
+    $s = Test-AvbHilLockStale -Owner $owner -Me @{ host = $env:COMPUTERNAME } -IsProcessAlive { $false }
+    @{ Ok = -not $s.Stale; Why = "stale=$($s.Stale) reason=$($s.Why)" } }
 
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)
