@@ -1,4 +1,4 @@
-# Watch-HilNetwork.ps1 - passive network observer of the HIL host (#561, ADR #563; continuous increment #566).
+# Watch-HilNetwork.ps1 - continuous HIL monitoring and automatic controlled recovery (#561, #562, #563, #566).
 #
 # Samples the local network state for as long as it runs, whether or not the HIL machine lock
 # (%ProgramData%\IntelAvbFilter-hil.lock, tools/lib/HilLock.ps1) is held: every -IntervalSeconds while the lock is held or not
@@ -30,14 +30,17 @@
 # snapshot (tools/ci/Get-HilNetworkSnapshot.ps1, the same implementation as a manual snapshot) runs in a background job, so
 # sampling continues; one at a time, later incidents wait in a bounded queue.  Retention never removes an open or waiting
 # incident.  RECOVERY CANDIDATE (status.json): a management outage that persisted -CandidateSeconds while the lock was
-# verifiably absent.  Diagnostic candidate; -EnableRecovery authorizes separate controlled recovery (#562).
+# verifiably absent. The observer automatically dispatches the recovery tool once per qualifying
+# incident after successful snapshot collection and evidence publication. No opt-in is required.
 #
-# Passive by design: reads the lock file only (never creates, changes or removes it), sends no network traffic, opens no
-# IntelAvbFilter device and changes no adapter, address, route or service.  With -EnableRecovery the observer dispatches the separate controlled recovery tool.
-# Independent of the test executor and of GitHub: everything is written locally under -OutDir.
+# Sampling is passive. Only the separate recovery tool can cycle one eligible adapter, after
+# independent confirmation and revalidation under the exclusive HIL lock. Runner presence is irrelevant.
+# Dispatch and refusal reasons are recorded in observer.log and the incident lifecycle. A completed
+# evaluation also records recovery-evaluation.json in the incident folder and a full decision under recovery.
 #
-# Manual start (elevated PowerShell, so process command lines of all users are visible):
+# Standard start from the integrated repository root in elevated Windows PowerShell:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\Watch-HilNetwork.ps1
+# Verify the new observerPid, fresh lastSampleUtc and recoveryEnabled=true in status.json.
 # Stop with Ctrl+C.  Output: %ProgramData%\IntelAvbFilter-hil-netmon\observer.log, status.json and incidents\<UTC>-<n>\.
 #
 # Dot-sourcing the script (". .\Watch-HilNetwork.ps1") defines its functions without starting the loop (offline tests).
@@ -58,7 +61,6 @@ param(
     [int]$LogQueueLimit = 2000,      # unwritten log/lifecycle records kept in memory; more are dropped and reported
     [int]$LogStallSeconds = 10,      # oldest unwritten record older than this = log sink stalled (no recovery candidate)
     [int]$DrainSeconds = 30,         # on stop: longest wait for the log writers
-    [switch]$EnableRecovery,      # operator enables unattended one-adapter recovery (#562)
     [switch]$NoConsole,              # no console copy of observer.log (offline tests)
     [int]$MaxCycles = 0             # 0 = run until stopped; > 0 = stop after that many cycles (offline tests)
 )
@@ -491,7 +493,7 @@ function Invoke-HilNetObserver {
     $snapLimit = $ProbeTimeoutSeconds + 60
     New-Item -ItemType Directory -Path $incidentsDir -Force | Out-Null
     Start-HilNetSinks
-    Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s active / ${IdleSeconds}s idle, recovery enabled=$([bool]$EnableRecovery))"
+    Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s active / ${IdleSeconds}s idle, recovery enabled=True)"
     $baseline = $null; $history = New-Object System.Collections.Generic.List[object]
     $open = [ordered]@{}                                        # anomaly key -> @{ incident; onsetUtc; onsetLock; onsetLockId; detail }
     $incidents = @{}                                            # incident id -> folder
@@ -499,7 +501,7 @@ function Invoke-HilNetObserver {
     $snap = $null                                               # @{ Job; Incident; Started }
     $lock = $null; $lastLock = $null; $sample = $null; $lastUnmeasured = ''
     $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''; $candSince = $null
-    $completedSnapshots = @{}; $dispatched = @{}; $evaluation = $null
+    $completedSnapshots = @{}; $dispatched = @{}; $evaluation = $null; $lastRefusal = ''
     $lostReported = 0; $lostSeen = 0
     $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
     $openIncidents = { @($open.Values | ForEach-Object { $_.incident } | Select-Object -Unique) }
@@ -524,7 +526,7 @@ function Invoke-HilNetObserver {
                         openIncidents = @(& $openIncidents); snapshotRunning = [bool]$snap; snapshotIncident = $(if ($snap) { $snap.Incident } else { '' })
                         pendingSnapshots = @($pending)
                         recoveryCandidate = [ordered]@{ eligible = $candidate; why = $candWhy; note = 'eligibility is independently revalidated (#562)' }
-                        recoveryEnabled = [bool]$EnableRecovery; recoveryEvaluationIncident = $(if ($evaluation) { $evaluation.Incident } else { '' })
+                        recoveryEnabled = $true; recoveryEvaluationIncident = $(if ($evaluation) { $evaluation.Incident } else { '' })
                         logQueue = $(if ($script:HilSink) { $script:HilSink.File.Count } else { 0 }); logStalledSeconds = [Math]::Round((Get-HilNetSinkStall), 1)
                         logDropped = $(if ($script:HilSink) { $script:HilSink.Dropped } else { 0 }); logWriteFailures = $(if ($script:HilSink) { $script:HilSink.Failed } else { 0 })
                         consoleDropped = $(if ($script:HilSink) { $script:HilSink.ConsoleDropped } else { 0 }); logLastError = $(if ($script:HilSink) { $script:HilSink.LastError } else { '' }) } |
@@ -679,19 +681,40 @@ function Invoke-HilNetObserver {
             # Dispatch only from successfully published, clean evidence for the same incident; never wait.
             if ($evaluation -and $evaluation.Process.HasExited) {
                 $code = $evaluation.Process.ExitCode
-                Write-HilNetLog "RECOVERY-EVALUATION completed: incident $($evaluation.Incident), exit $code"
-                Add-HilNetLifecycle $incidents[$evaluation.Incident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-completed'; exitCode = $code })
+                $dir = $incidents[$evaluation.Incident]
+                try {
+                    $result = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $dir 'recovery-evaluation.json'))) -ErrorAction Stop
+                    if ($result.incident -cne $evaluation.Incident -or $result.pid -ne $evaluation.Process.Id -or
+                        -not $result.decision -or -not $result.why) { throw 'unmatched or incomplete evaluation record' }
+                    $outcome = "$($result.decision) - $($result.why)"
+                } catch { $outcome = "evaluation result unavailable: $($_.Exception.Message)" }
+                Write-HilNetLog "RECOVERY-EVALUATION completed: incident $($evaluation.Incident), exit $code, $outcome"
+                Add-HilNetLifecycle $dir ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-completed'; exitCode = $code; why = $outcome })
                 $evaluation.Process.Dispose(); $evaluation = $null
             }
-            if ($EnableRecovery -and -not $evaluation -and $candidate -and $candIncident -and -not $dispatched.ContainsKey($candIncident) -and
-                $completedSnapshots[$candIncident] -and $script:HilSink.ReadyIncident -eq $candIncident -and
-                $script:HilSink.File.Count -eq 0 -and $script:HilSink.Dropped -eq 0 -and $script:HilSink.Failed -eq 0) {
+            # Record each change of refusal reason once. Repeating an unchanged refusal every
+            # sample would keep adding work to the very evidence queue we need to drain.
+            $refusal = if (-not $mg -or $dispatched.ContainsKey($candIncident)) { '' }
+                       elseif (-not $candidate) { $candWhy }
+                       elseif ($evaluation) { "evaluation still running for incident $($evaluation.Incident)" }
+                       elseif (-not $completedSnapshots[$candIncident]) { 'successful snapshot not confirmed' }
+                       elseif ($script:HilSink.Dropped -or $script:HilSink.Failed) {
+                           "evidence incomplete: dropped=$($script:HilSink.Dropped) writeFailures=$($script:HilSink.Failed)" }
+                       elseif ($script:HilSink.ReadyIncident -ne $candIncident -or $script:HilSink.File.Count -ne 0) {
+                           'waiting for persisted evidence and matching status publication' }
+                       else { '' }
+            if ($refusal -and $lastRefusal -ne "$candIncident|$refusal") {
+                Write-HilNetLog "RECOVERY-EVALUATION refused: incident $candIncident, $refusal"
+                Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-refused'; why = $refusal })
+            }
+            $lastRefusal = "$candIncident|$refusal"
+            if ($mg -and $candidate -and -not $refusal -and -not $evaluation -and -not $dispatched.ContainsKey($candIncident)) {
                 $dispatched[$candIncident] = $true
                 try {
                     $p = Start-HilNetRecoveryEvaluation -Incident $candIncident -OutDir $OutDir -LockPath $LockPath -Execute
                     $evaluation = @{ Process = $p; Incident = $candIncident }
-                    Write-HilNetLog "RECOVERY-EVALUATION started: incident $candIncident, pid $($p.Id), execution enabled"
-                    Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-started'; pid = $p.Id })
+                    Write-HilNetLog "RECOVERY-EVALUATION started: incident $candIncident, pid $($p.Id), execution enabled, $candWhy"
+                    Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-started'; pid = $p.Id; why = $candWhy })
                 } catch {
                     Write-HilNetLog "RECOVERY-EVALUATION launch failed: incident $candIncident, $($_.Exception.Message)"
                     Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-launch-failed'; why = $_.Exception.Message })
