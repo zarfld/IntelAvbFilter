@@ -1,0 +1,16 @@
+name: 562 focused Windows verification
+on:
+  push:
+    branches: [fix/562-auto-dry-run-trigger]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Registered offline recovery tests
+        shell: powershell
+        run: |
+          .\tools\test\Run-Tests-CI.ps1 -Suite Unit -Configuration Debug -Tests @('ps1:tests/unit/ci/test_hil_network_observer.ps1','ps1:tests/unit/ci/test_hil_network_recovery.ps1')
