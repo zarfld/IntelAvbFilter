@@ -1,4 +1,5 @@
 # test_hil_network_recovery.ps1
+# Verifies: #562 (P1, offline Unit, AC1-4 decision and refusal logic only)
 # TEST-HILNETREC-*: offline checks of the controlled management-connectivity recovery tool tools/ci/Invoke-HilNetRecovery.ps1
 # (#562 Policy A; observer #566).  The script is dot-sourced (nothing runs).  Every input is a fixture in a temporary
 # directory: observer status.json, incident folders, lock file (temporary path - the real machine lock is never read or
@@ -50,23 +51,38 @@ function New-NetSample {
                 filterService = 'Running'; measurementErrors = @{} }
 }
 $Healthy = New-NetSample
+$Healthy.utc = '2026-12-18T18:28:00Z'
 $Outage = New-NetSample -Conn @{ 9 = 'NoTraffic'; 14 = 'NoTraffic' }
+$Outage.utc = '2026-12-18T18:29:53Z'
 
-# One fixture: OutDir with status.json, incidents\<id>\ (incident.json with baseline, lifecycle.jsonl), lock path (absent).
+# Exercise the real lock file protocol with a private mutex, isolated from the active runner.
+function Enter-AvbHilMutationMutex { return [Threading.Mutex]::new($true) }
+
+# Each fixture owns its files. Reuse only the serialized, immutable test inputs.
+$historyJson = ConvertTo-Json -InputObject @($Healthy, $Outage) -Depth 6
+$manifest = @{}
+foreach ($name in $script:HilNetProbes.Keys) { $manifest[$name] = 'OK' }
+$manifestJson = $manifest | ConvertTo-Json
 function New-Fixture {
     param([switch]$NoSnapshot, [switch]$NoBaseline, [switch]$NoManagement, [switch]$Attempted, [int]$LogDropped = 0, [int]$LogStalled = 0,
-          [switch]$NoStatus, [switch]$BadStatus, [int]$StatusAge = 0)
-    $d = Join-Path $Tmp ("fx_{0}" -f (Get-Random)); $inc = 'INC-1'
-    $id = Join-Path $d "incidents\$inc"; New-Item -ItemType Directory -Path $id -Force | Out-Null
-    $ctx = [ordered]@{ incident = $inc; baseline = $(if ($NoBaseline) { $null } else { $Healthy }) }
-    ([ordered]@{ schema = 'avb-hil-netmon-incident/1'; host = $env:COMPUTERNAME; reason = "incident $inc"; context = $ctx; current = $Outage } | ConvertTo-Json -Depth 8) |
-        Set-Content -LiteralPath (Join-Path $id 'incident.json') -Encoding UTF8
-    $lc = @('{"utc":"2026-12-18T18:29:53Z","event":"onset","key":"management-lost|host","incident":"INC-1"}', '{"utc":"2026-12-18T18:29:53Z","event":"snapshot-started"}')
+          [switch]$NoStatus, [switch]$BadStatus, [int]$StatusAge = 0, [string]$Inc = '20261218T182953316Z-1')
+    $d = Join-Path $Tmp ("fx_{0}" -f (Get-Random))
+    $id = Join-Path $d "incidents\$inc"; [void][IO.Directory]::CreateDirectory($id)
+    $ctx = [ordered]@{ incident = $inc; incidentAnomalies = @{ 'management-lost|host' = 'outage' }; baseline = $(if ($NoBaseline) { $null } else { $Healthy }) }
+    $incident = [ordered]@{ schema = 'avb-hil-netmon-incident/1'; host = $env:COMPUTERNAME; detectedUtc = '2026-12-18T18:29:54Z'
+                            reason = "incident $inc"; context = $ctx; current = $Outage }
+    [IO.File]::WriteAllText((Join-Path $id 'incident.json'), ($incident | ConvertTo-Json -Depth 8))
+    $lc = @((@{ utc = $Outage.utc; event = 'onset'; key = 'management-lost|host'; incident = $inc } | ConvertTo-Json -Compress), '{"utc":"2026-12-18T18:29:53Z","event":"snapshot-started"}')
     if (-not $NoSnapshot) { $lc += '{"utc":"2026-12-18T18:30:05Z","event":"snapshot-completed","outcome":"Completed","errors":""}' }
-    $lc | Set-Content -LiteralPath (Join-Path $id 'lifecycle.jsonl') -Encoding UTF8
+    [IO.File]::WriteAllLines((Join-Path $id 'lifecycle.jsonl'), [string[]]$lc)
+    [IO.File]::WriteAllText((Join-Path $id 'history.json'), $historyJson)
+    [IO.File]::WriteAllText((Join-Path $id 'probes.json'), $manifestJson)
+    foreach ($name in $script:HilNetProbes.Keys) {
+        [IO.File]::WriteAllText([IO.Path]::Combine($id, $name), "fixture $name")
+    }
     if ($Attempted) { '{"decision":"RECOVERED"}' | Set-Content -LiteralPath (Join-Path $id 'recovery-attempt.json') -Encoding UTF8 }
     $f = [pscustomobject]@{ Dir = $d; Incident = $inc; IncDir = $id; Lock = (Join-Path $d 'hil.lock'); Status = (Join-Path $d 'status.json')
-                            NoManagement = [bool]$NoManagement; LogDropped = $LogDropped; LogStalled = $LogStalled; NoStatus = [bool]$NoStatus; BadStatus = [bool]$BadStatus; StatusAge = $StatusAge }
+                            LogQueue = 0; NoManagement = [bool]$NoManagement; LogDropped = $LogDropped; LogStalled = $LogStalled; NoStatus = [bool]$NoStatus; BadStatus = [bool]$BadStatus; StatusAge = $StatusAge }
     Set-FixtureStatus $f $script:vt
     return $f
 }
@@ -77,17 +93,17 @@ function Set-FixtureStatus($F, [datetime]$Utc) {
     $Utc = $Utc.AddSeconds(-$F.StatusAge)
     $open = @([ordered]@{ key = "connectivity-lost|$G9"; incident = $F.Incident; onsetUtc = '2026-12-18T18:29:53Z' })
     if (-not $F.NoManagement) { $open += [ordered]@{ key = 'management-lost|host'; incident = $F.Incident; onsetUtc = '2026-12-18T18:29:53Z' } }
-    ([ordered]@{ observerPid = 1; utc = $Utc.ToString('o'); lastSampleUtc = $Utc.ToString('o'); lock = 'none'; connectivityMeasured = $true
+    $status = [ordered]@{ observerPid = 1; utc = $Utc.ToString('o'); lastSampleUtc = $Utc.ToString('o'); lock = 'none'; connectivityMeasured = $true
                  openAnomalies = $open; openIncidents = @($F.Incident); recoveryCandidate = [ordered]@{ eligible = $true; why = 'fixture' }
-                 logQueue = 0; logStalledSeconds = $F.LogStalled; logDropped = $F.LogDropped; logWriteFailures = 0 } | ConvertTo-Json -Depth 6) |
-        Set-Content -LiteralPath $F.Status -Encoding UTF8
+                 logQueue = $F.LogQueue; logStalledSeconds = $F.LogStalled; logDropped = $F.LogDropped; logWriteFailures = 0 }
+    [IO.File]::WriteAllText($F.Status, ($status | ConvertTo-Json -Depth 6))
 }
 function New-LockFile([string]$Path, $Owner) { ($Owner | ConvertTo-Json -Compress) | Set-Content -LiteralPath $Path -Encoding UTF8 }
 
 # Injected environment.  Virtual clock; scripted samples (the last repeats); per-sample hook; recorded adapter cycles.
 $script:vt = [datetime]::new(2026, 12, 18, 18, 40, 0, [DateTimeKind]::Utc)
 function Invoke-Rec {
-    param($F, [object[]]$Samples, [switch]$Execute, [scriptblock]$OnSample = $null, [scriptblock]$Cycle = $null, [scriptblock]$EnterLock = $null,
+    param($F, [object[]]$Samples, [switch]$Simulate, [switch]$Execute, [scriptblock]$OnSample = $null, [scriptblock]$Cycle = $null, [scriptblock]$EnterLock = $null,
           [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20)
     $script:recSamples = @($Samples); $script:recIdx = 0; $script:recCycles = @(); $script:recFx = $F; $script:recOnSample = $OnSample
     $script:HilRecClock = { $script:vt }
@@ -96,11 +112,15 @@ function Invoke-Rec {
         $i = [Math]::Min($script:recIdx, $script:recSamples.Count - 1); $script:recIdx++
         if ($script:recOnSample) { & $script:recOnSample $script:recIdx }
         Set-FixtureStatus $script:recFx $script:vt
-        $s = $script:recSamples[$i] | ConvertTo-Json -Depth 6 | ConvertFrom-Json   # an independent copy, as from a real query
+        # Copy the sample before stamping it. Nested measurements are read-only.
+        $s = @{} + $script:recSamples[$i]
         $s.utc = $script:vt.ToString('o'); return $s }
-    $script:HilRecCycle = if ($Cycle) { $Cycle } else { { param($Target) $script:recCycles += $Target.id; @{ Ok = $true; Why = ''; Disabled = $true; Enabled = $true } } }
+    if (-not $Cycle) {
+        $Cycle = { param($Target) $script:recCycles += $Target.id; @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
+    }
+    if (-not $Simulate) { $Cycle = $null }
     if ($EnterLock) { $script:HilRecEnterLock = $EnterLock } else { $script:HilRecEnterLock = $script:HilRecEnterLockDefault }
-    return (Invoke-HilNetRecovery -OutDir $F.Dir -LockPath $F.Lock -PersistSeconds $Persist -IntervalSeconds $Interval -VerifySeconds $Verify -Execute:$Execute)
+    return (Invoke-HilNetRecovery -OutDir $F.Dir -LockPath $F.Lock -PersistSeconds $Persist -IntervalSeconds $Interval -VerifySeconds $Verify -Execute:$Execute -SimulateCycle $Cycle)
 }
 function Get-AttemptRecord($F) { $p = Join-Path $F.IncDir 'recovery-attempt.json'; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } else { $null } }
 function Get-DecisionRecords($F) { @(Get-ChildItem -LiteralPath (Join-Path $F.Dir 'recovery') -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json }) }
@@ -112,32 +132,131 @@ function Test-Refused($R, $F, [string]$Pattern) {
 }
 $script:lockPreexisting = $false
 
+# CR-02: perturb one part of an otherwise complete observer capture per case.
+foreach ($case in @(
+    @('028-failed-collector', 'lifecycle.jsonl', 'Completed', 'Failed'),
+    @('029-timeout', 'lifecycle.jsonl', 'Completed', 'stopped after 105s, partial files kept'),
+    @('030-collector-errors', 'lifecycle.jsonl', '"errors":""', '"errors":"write failed"'),
+    @('031-malformed-lifecycle', 'lifecycle.jsonl', '"outcome":', '"outcome"'),
+    @('032-wrong-onset', 'lifecycle.jsonl', '182953316Z-1', '182953316Z-7'),
+    @('033-wrong-incident', 'incident.json', '182953316Z-1', '182953316Z-7'),
+    @('034-other-host', 'incident.json', $env:COMPUTERNAME, 'different-host'),
+    @('035-future-snapshot', 'incident.json', '2026-12-18T18:29:54', '2027-12-18T18:29:54'),
+    @('036-missing-manifest', 'probes.json'),
+    @('037-malformed-manifest', 'probes.json', '{', '{bad'),
+    @('038-incomplete-manifest', 'probes.json', 'service.txt', 'wrong.txt'),
+    @('039-failed-probe', 'probes.json', 'OK', 'FAILED: provider'),
+    @('040-partial-probe', 'probes.json', 'OK', 'TIMEOUT after 45s (partial output kept)'),
+    @('041-not-started', 'probes.json', 'OK', 'NOT_STARTED: job failed'),
+    @('042-missing-output', 'routes.txt'),
+    @('043-empty-output', 'service.txt', 'fixture service.txt', ' '),
+    @('044-missing-history', 'history.json'),
+    @('045-malformed-history', 'history.json', '[', '[bad'),
+    @('046-invalid-baseline-identity', 'incident.json', $G9, 'if9'),
+    @('047-future-completion', 'lifecycle.jsonl', '2026-12-18T18:30:05', '2027-12-18T18:30:05'),
+    @('058-history-does-not-cover-capture', 'history.json', '18:29:53Z', '18:29:52Z'),
+    @('059-future-baseline', 'incident.json', '2026-12-18T18:28:00Z', '2027-12-18T18:28:00Z'),
+    @('060-truncated-sample', 'incident.json', '"ipv4"', '"omitted"'),
+    @('061-malformed-history-sample', 'history.json', '"utc"', '"omitted"')
+)) {
+    tc_scenario "TEST-HILNETREC-$($case[0])" {
+        $f = New-Fixture
+        $path = Join-Path $f.IncDir $case[1]
+        if ($case.Count -eq 2) { Remove-Item -LiteralPath $path }
+        else {
+            $raw = [IO.File]::ReadAllText($path)
+            if (-not $raw.Contains($case[2])) { throw 'fixture field not found' }
+            [IO.File]::WriteAllText($path, $raw.Replace($case[2], $case[3]))
+        }
+        $r = Invoke-Rec $f @($Outage)
+        Test-Refused $r $f 'evidence|snapshot|identity' }
+}
+tc_scenario 'TEST-HILNETREC-048-future-observer-status' {
+    $f = New-Fixture -StatusAge -1
+    Test-Refused (Invoke-Rec $f @($Outage)) $f 'future' }
+
+tc_scenario 'TEST-HILNETREC-049-unwritten-queue' {
+    $f = New-Fixture; $f.LogQueue = 1
+    Test-Refused (Invoke-Rec $f @($Outage)) $f 'evidence' }
+
+tc_scenario 'TEST-HILNETREC-050-probe-unreadable-at-locked-revalidation' {
+    $f = New-Fixture
+    $script:heldFile = $null
+    try {
+        $r = Invoke-Rec $f @($Outage) -Simulate -OnSample { param($n)
+            if ($n -eq 6) { $script:heldFile = [IO.File]::Open((Join-Path $script:recFx.IncDir 'routes.txt'), 'Open', 'Read', 'None') } }
+        Test-Refused $r $f 'under the lock.*snapshot'
+    } finally { if ($script:heldFile) { $script:heldFile.Dispose() } } }
+
+tc_scenario 'TEST-HILNETREC-062-observer-sampling-gap-during-confirmation' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n)
+        if ($n -eq 3) {
+            @{ event = 'gap'; utc = $script:vt.ToString('o'); seconds = 30 } | ConvertTo-Json -Compress |
+                Add-Content -LiteralPath (Join-Path $script:recFx.IncDir 'lifecycle.jsonl') -Encoding UTF8
+        } }
+    Test-Refused $r $f 'gap' }
+
+tc_scenario 'TEST-HILNETREC-063-interrupted-query-under-default-preferences' {
+    $f = New-Fixture
+    Set-StrictMode -Off
+    $ErrorActionPreference = 'Continue'
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n) if ($n -eq 2) { Write-Error 'query failed' } } 2>$null
+    Test-Refused $r $f 'query failed' }
+
+# CR-01: every confirming sample must belong to one uninterrupted window.
+tc_scenario 'TEST-HILNETREC-024-replacement-incident-cannot-inherit-persistence' {
+    $f = New-Fixture
+    $first = $f.Incident
+    $second = New-Fixture -Inc '20261218T182953316Z-2'
+    Copy-Item -LiteralPath $second.IncDir -Destination (Join-Path $f.Dir 'incidents') -Recurse
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n) if ($n -eq 3) { $script:recFx.Incident = $second.Incident } }
+    $t = Test-Refused $r $f 'incident changed'
+    @{ Ok = $t.Ok -and $r.Incident -eq $first -and $script:recIdx -eq 3; Why = "$($t.Why) pinned=$($r.Incident)" } }
+
+tc_scenario 'TEST-HILNETREC-025-slow-first-sample-does-not-count-toward-persistence' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n) if ($n -eq 1) { $script:vt = $script:vt.AddSeconds(25) } }
+    $w = $r.Record.window
+    @{ Ok = $r.Decision -eq 'WOULD_RECOVER' -and $w.samples -eq 5 -and (([datetime]$w.lastUtc - [datetime]$w.firstUtc).TotalSeconds -eq 20)
+       Why = "decision=$($r.Decision) samples=$($w.samples) first=$($w.firstUtc) last=$($w.lastUtc)" } }
+
+tc_scenario 'TEST-HILNETREC-026-clock-regression-refuses' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n) if ($n -eq 2) { $script:vt = $script:vt.AddSeconds(-6) } }
+    Test-Refused $r $f 'clock' }
+
+tc_scenario 'TEST-HILNETREC-027-interrupted-sample-refuses' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n) if ($n -eq 2) { throw 'sample interrupted' } }
+    Test-Refused $r $f 'sample interrupted' }
+
 # --- Refusal conditions: observer evidence --------------------------------------------------------------------
 tc_scenario 'TEST-HILNETREC-001-missing-or-unreadable-observer-status-refuses' {
-    $a = New-Fixture -NoStatus; $ra = Invoke-Rec $a @($Outage) -Execute; $ta = Test-Refused $ra $a 'observer status'
-    $b = New-Fixture -BadStatus; $rb = Invoke-Rec $b @($Outage) -Execute; $tb = Test-Refused $rb $b 'observer status'
+    $a = New-Fixture -NoStatus; $ra = Invoke-Rec $a @($Outage) -Simulate; $ta = Test-Refused $ra $a 'observer status'
+    $b = New-Fixture -BadStatus; $rb = Invoke-Rec $b @($Outage) -Simulate; $tb = Test-Refused $rb $b 'observer status'
     @{ Ok = $ta.Ok -and $tb.Ok; Why = "missing: $($ta.Why) | unreadable: $($tb.Why)" } }
 
 tc_scenario 'TEST-HILNETREC-002-stale-observer-status-refuses' {
     $f = New-Fixture -StatusAge 300     # the observer's latest sample is 5 minutes old: it is not observing now
-    $r = Invoke-Rec $f @($Outage) -Execute
+    $r = Invoke-Rec $f @($Outage) -Simulate
     Test-Refused $r $f 'observer status .*old' }
 
 tc_scenario 'TEST-HILNETREC-003-unpersisted-or-dropped-observer-evidence-refuses' {
-    $a = New-Fixture -LogDropped 3; $ra = Invoke-Rec $a @($Outage) -Execute; $ta = Test-Refused $ra $a 'evidence'
-    $b = New-Fixture -LogStalled 12; $rb = Invoke-Rec $b @($Outage) -Execute; $tb = Test-Refused $rb $b 'evidence'
+    $a = New-Fixture -LogDropped 3; $ra = Invoke-Rec $a @($Outage) -Simulate; $ta = Test-Refused $ra $a 'evidence'
+    $b = New-Fixture -LogStalled 12; $rb = Invoke-Rec $b @($Outage) -Simulate; $tb = Test-Refused $rb $b 'evidence'
     @{ Ok = $ta.Ok -and $tb.Ok; Why = "dropped: $($ta.Why) | stalled: $($tb.Why)" } }
 
 tc_scenario 'TEST-HILNETREC-004-no-open-management-outage-in-observer-refuses' {
-    $f = New-Fixture -NoManagement; $r = Invoke-Rec $f @($Outage) -Execute; Test-Refused $r $f 'no open management' }
+    $f = New-Fixture -NoManagement; $r = Invoke-Rec $f @($Outage) -Simulate; Test-Refused $r $f 'no open management' }
 
 tc_scenario 'TEST-HILNETREC-005-incident-without-completed-snapshot-or-baseline-refuses' {
-    $a = New-Fixture -NoSnapshot; $ra = Invoke-Rec $a @($Outage) -Execute; $ta = Test-Refused $ra $a 'snapshot'
-    $b = New-Fixture -NoBaseline; $rb = Invoke-Rec $b @($Outage) -Execute; $tb = Test-Refused $rb $b 'baseline'
+    $a = New-Fixture -NoSnapshot; $ra = Invoke-Rec $a @($Outage) -Simulate; $ta = Test-Refused $ra $a 'snapshot'
+    $b = New-Fixture -NoBaseline; $rb = Invoke-Rec $b @($Outage) -Simulate; $tb = Test-Refused $rb $b 'baseline'
     @{ Ok = $ta.Ok -and $tb.Ok; Why = "no snapshot: $($ta.Why) | no baseline: $($tb.Why)" } }
 
 tc_scenario 'TEST-HILNETREC-006-an-incident-is-never-recovered-twice' {
-    $f = New-Fixture -Attempted; $r = Invoke-Rec $f @($Outage) -Execute
+    $f = New-Fixture -Attempted; $r = Invoke-Rec $f @($Outage) -Simulate
     $recs = @(Get-DecisionRecords $f)
     @{ Ok = ($r.Decision -eq 'REFUSED') -and ($r.Why -match 'already attempted') -and (@($script:recCycles).Count -eq 0) -and ((Get-AttemptRecord $f).decision -eq 'RECOVERED') -and ($recs.Count -eq 1)
        Why = "decision={0} why='{1}' cycles={2}" -f $r.Decision, $r.Why, @($script:recCycles).Count } }
@@ -155,7 +274,7 @@ tc_scenario 'TEST-HILNETREC-007-active-stale-unreadable-or-indeterminate-lock-re
         if ($null -eq $case.o) { Set-Content -LiteralPath $f.Lock -Value '{ not json' -Encoding UTF8 } else { New-LockFile $f.Lock $case.o }
         $h = (Get-FileHash -LiteralPath $f.Lock).Hash
         $script:lockPreexisting = $true
-        $r = Invoke-Rec $f @($Outage) -Execute
+        $r = Invoke-Rec $f @($Outage) -Simulate
         $t = Test-Refused $r $f "lock .*$($case.n)"
         $script:lockPreexisting = $false
         $res += @{ n = $case.n; ok = $t.Ok -and (Test-Path -LiteralPath $f.Lock) -and ((Get-FileHash -LiteralPath $f.Lock).Hash -eq $h); why = $t.Why }
@@ -164,35 +283,35 @@ tc_scenario 'TEST-HILNETREC-007-active-stale-unreadable-or-indeterminate-lock-re
 
 # --- Refusal conditions: own measurement and persistence --------------------------------------------------------
 tc_scenario 'TEST-HILNETREC-008-own-measurement-must-confirm-the-outage-not-the-observer-candidate' {
-    $f = New-Fixture; $r = Invoke-Rec $f @($Healthy) -Execute     # the observer still reports eligible; the tool measures Internet
+    $f = New-Fixture; $r = Invoke-Rec $f @($Healthy) -Simulate     # the observer still reports eligible; the tool measures Internet
     Test-Refused $r $f 'not confirmed' }
 
 tc_scenario 'TEST-HILNETREC-009-unmeasured-or-inconclusive-connectivity-refuses' {
-    $a = New-Fixture; $ra = Invoke-Rec $a @((New-NetSample -ConnUnmeasured)) -Execute; $ta = Test-Refused $ra $a 'not confirmed'
-    $b = New-Fixture; $rb = Invoke-Rec $b @((New-NetSample -Conn @{ 9 = 'NoTraffic' })) -Execute    # G14 Up without a profile: inconclusive
+    $a = New-Fixture; $ra = Invoke-Rec $a @((New-NetSample -ConnUnmeasured)) -Simulate; $ta = Test-Refused $ra $a 'not confirmed'
+    $b = New-Fixture; $rb = Invoke-Rec $b @((New-NetSample -Conn @{ 9 = 'NoTraffic' })) -Simulate    # G14 Up without a profile: inconclusive
     $tb = Test-Refused $rb $b 'not confirmed'
     @{ Ok = $ta.Ok -and $tb.Ok; Why = "unmeasured: $($ta.Why) | inconclusive: $($tb.Why)" } }
 
 tc_scenario 'TEST-HILNETREC-010-outage-must-persist-through-the-whole-window' {
-    $f = New-Fixture; $r = Invoke-Rec $f @($Outage, $Outage, $Healthy, $Outage) -Execute
+    $f = New-Fixture; $r = Invoke-Rec $f @($Outage, $Outage, $Healthy, $Outage) -Simulate
     $t = Test-Refused $r $f 'not confirmed'
     @{ Ok = $t.Ok -and ($script:recIdx -eq 3); Why = "$($t.Why) samplesTaken=$($script:recIdx)" } }
 
 tc_scenario 'TEST-HILNETREC-011-lock-acquired-by-a-job-during-the-window-refuses' {
     $f = New-Fixture
-    $r = Invoke-Rec $f @($Outage) -Execute -OnSample { param($n) if ($n -eq 3) { New-LockFile $script:recFx.Lock ([ordered]@{ kind = 'local'; label = 'job'; host = $env:COMPUTERNAME; pid = $PID; acquiredUtc = 'j1' }) } }
+    $r = Invoke-Rec $f @($Outage) -Simulate -OnSample { param($n) if ($n -eq 3) { New-LockFile $script:recFx.Lock ([ordered]@{ kind = 'local'; label = 'job'; host = $env:COMPUTERNAME; pid = $PID; acquiredUtc = 'j1' }) } }
     $script:lockPreexisting = $true; $t = Test-Refused $r $f 'lock .*active'; $script:lockPreexisting = $false
     @{ Ok = $t.Ok -and (Test-Path -LiteralPath $f.Lock) -and ((Get-Content -LiteralPath $f.Lock -Raw) -match '"label":"job"'); Why = $t.Why } }
 
 tc_scenario 'TEST-HILNETREC-012-sampling-gap-in-the-window-refuses' {
     $f = New-Fixture
-    $r = Invoke-Rec $f @($Outage) -Execute -OnSample { param($n) if ($n -eq 2) { $script:vt = $script:vt.AddSeconds(40) } }
+    $r = Invoke-Rec $f @($Outage) -Simulate -OnSample { param($n) if ($n -eq 2) { $script:vt = $script:vt.AddSeconds(40) } }
     Test-Refused $r $f 'gap' }
 
 tc_scenario 'TEST-HILNETREC-013-no-capability-eligible-target-refuses' {
     # Both management ports disconnected (media) or administratively disabled: cycling cannot help, no target.
     $ads = @((New-Ad 9 $G9 'Disconnected' 'Up' 'Disconnected'), (New-Ad 14 $G14 'Disabled' 'Down' 'Unknown'), (New-Ad 7 $G7 'Disconnected' 'Up' 'Disconnected'))
-    $f = New-Fixture; $r = Invoke-Rec $f @((New-NetSample -Conn @{} -Adapters $ads)) -Execute
+    $f = New-Fixture; $r = Invoke-Rec $f @((New-NetSample -Conn @{} -Adapters $ads)) -Simulate
     Test-Refused $r $f 'no eligible target' }
 
 # --- Exclusive ownership and revalidation under the lock ----------------------------------------------------------
@@ -201,13 +320,13 @@ tc_scenario 'TEST-HILNETREC-014-lock-not-acquirable-refuses-without-action' {
     $enter = { param([string]$Label, [string]$Path)
                New-LockFile $Path ([ordered]@{ kind = 'local'; label = 'raced'; host = $env:COMPUTERNAME; pid = $PID; acquiredUtc = 'r1' })   # a job wins the race
                & $script:HilRecEnterLockDefault $Label $Path }
-    $r = Invoke-Rec $f @($Outage) -Execute -EnterLock $enter
+    $r = Invoke-Rec $f @($Outage) -Simulate -EnterLock $enter
     $script:lockPreexisting = $true; $t = Test-Refused $r $f 'lock'; $script:lockPreexisting = $false
     @{ Ok = $t.Ok -and ((Get-Content -LiteralPath $f.Lock -Raw) -match '"label":"raced"'); Why = $t.Why } }
 
 tc_scenario 'TEST-HILNETREC-015-revalidation-under-the-lock-refuses-and-releases-the-lock' {
     $f = New-Fixture; $n = 5   # 20 s window at 5 s = 5 samples; the 6th is taken under the lock
-    $r = Invoke-Rec $f @($Outage, $Outage, $Outage, $Outage, $Outage, $Healthy) -Execute
+    $r = Invoke-Rec $f @($Outage, $Outage, $Outage, $Outage, $Outage, $Healthy) -Simulate
     $t = Test-Refused $r $f 'under the lock.*not confirmed'
     @{ Ok = $t.Ok -and ($script:recIdx -eq ($n + 1)) -and -not (Test-Path -LiteralPath $f.Lock); Why = "$($t.Why) samples=$($script:recIdx) lockLeft=$(Test-Path -LiteralPath $f.Lock)" } }
 
@@ -219,30 +338,67 @@ tc_scenario 'TEST-HILNETREC-016-dry-run-decides-without-lock-marker-or-adapter-c
             ($null -eq (Get-AttemptRecord $f)) -and ($recs.Count -eq 1) -and ($recs[0].decision -eq 'WOULD_RECOVER') -and ($recs[0].target.id -eq $G9) -and ($recs[0].incident -eq $f.Incident)
        Why = "decision={0} why='{1}' target={2} cycles={3} records={4}" -f $r.Decision, $r.Why, $(if ($r.Target) { $r.Target.id }), @($script:recCycles).Count, $recs.Count } }
 
-tc_scenario 'TEST-HILNETREC-017-execute-cycles-one-target-once-verifies-connectivity-and-releases-the-lock' {
+# CR-03: match CLI preferences. A successful return alone is no proof of persistence.
+foreach ($fault in '051-nonterminating-error', '052-silent-partial-write') {
+    tc_scenario "TEST-HILNETREC-$fault" {
+        $f = New-Fixture
+        $writer = (Get-Command Save-HilRecJson).ScriptBlock
+        $script:injected = $false
+        function Save-HilRecJson($Path, $Record) {
+            if ($Record.decision -ne 'ATTEMPTING') { & $writer $Path $Record; return }
+            $script:injected = $true
+            if ($fault -like '051*') { Write-Error 'injected nonterminating storage failure' }
+            else { [IO.File]::WriteAllText($Path, '{"decision":"ATTEMPTING"}') }
+        }
+        Set-StrictMode -Off
+        $ErrorActionPreference = 'Continue'
+        $r = Invoke-Rec $f @($Outage) -Simulate 2>$null
+        $cycles = $script:recCycles.Count
+        $marker = Join-Path $f.IncDir 'recovery-attempt.json'
+        $again = Invoke-Rec $f @($Outage) -Simulate 2>$null
+        @{ Ok = $script:injected -and $cycles -eq 0 -and $r.Decision -eq 'ESCALATED' -and $r.Why -match 'record' -and
+                (Test-Path -LiteralPath $marker) -and $again.Why -match 'already attempted' -and $script:recCycles.Count -eq 0 -and
+                $r.Record.lockRelease.Ok -and -not (Test-Path -LiteralPath $f.Lock)
+           Why = "injected=$script:injected cycles=$cycles first=$($r.Decision) '$($r.Why)' second=$($again.Decision)" }
+    }
+}
+
+tc_scenario 'TEST-HILNETREC-053-unwritable-decision-cannot-report-eligibility' {
+    $f = New-Fixture
+    Set-Content -LiteralPath (Join-Path $f.Dir 'recovery') -Value 'directory obstructed'
+    $ErrorActionPreference = 'Continue'
+    $r = Invoke-Rec $f @($Outage) 2>$null
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Why -match 'record' -and $script:recCycles.Count -eq 0
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-017-one-target-verified-record-and-independent-outcomes' {
     $f = New-Fixture; $n = 5
     $script:lockSeenDuringCycle = $false
-    $cycle = { param($Target) $script:recCycles += $Target.id; $script:lockSeenDuringCycle = (Get-Content -LiteralPath $script:recFx.Lock -Raw) -match 'netrec'
-               @{ Ok = $true; Why = ''; Disabled = $true; Enabled = $true } }
+    $cycle = { param($Target) $script:recCycles += $Target.id; $script:preAction = Get-AttemptRecord $script:recFx
+               $script:lockSeenDuringCycle = (Get-Content -LiteralPath $script:recFx.Lock -Raw) -match 'netrec'
+               @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
     $samples = @(@($Outage) * ($n + 1)) + @($Outage, $Healthy)        # window, under-lock check, then verification
-    $r = Invoke-Rec $f $samples -Execute -Cycle $cycle
+    $r = Invoke-Rec $f $samples -Simulate -Cycle $cycle
     $a = Get-AttemptRecord $f
-    @{ Ok = ($r.Decision -eq 'RECOVERED') -and ((@($script:recCycles) -join ',') -eq $G9) -and $script:lockSeenDuringCycle -and -not (Test-Path -LiteralPath $f.Lock) -and
-            ($a.decision -eq 'RECOVERED') -and ($a.target.id -eq $G9) -and ($a.lockOwner.label -match 'netrec INC-1') -and $a.action.Ok -and $a.verification.connected
+    @{ Ok = ($r.Decision -eq 'ESCALATED') -and ((@($script:recCycles) -join ',') -eq $G9) -and $script:lockSeenDuringCycle -and -not (Test-Path -LiteralPath $f.Lock) -and
+            ($a.decision -eq 'ESCALATED') -and ($a.target.id -eq $G9) -and ($a.lockOwner.label -eq "netrec $($f.Incident)") -and $a.action.Ok -and $a.verification.windowsInternet -and
+            $script:preAction.decision -eq 'ATTEMPTING' -and $script:preAction.target.id -eq $G9 -and $script:preAction.lockOwner.label -eq $a.lockOwner.label -and
+            $a.verification.adapterRestored -and $a.lockRelease.Ok -and $null -eq $a.verification.managementReachable -and
+            $null -eq $a.verification.runnerReconnected -and $a.verification.jobOutcome -eq 'unknown'
        Why = "decision={0} why='{1}' cycles={2} lockDuring={3} attempt={4}" -f $r.Decision, $r.Why, (@($script:recCycles) -join ','), $script:lockSeenDuringCycle, ($a | ConvertTo-Json -Depth 4 -Compress) } }
 
 tc_scenario 'TEST-HILNETREC-018-failed-verification-escalates-without-a-second-attempt' {
-    $f = New-Fixture; $r = Invoke-Rec $f @($Outage) -Execute -Verify 20
+    $f = New-Fixture; $r = Invoke-Rec $f @($Outage) -Simulate -Verify 20
     $a = Get-AttemptRecord $f
-    $again = Invoke-Rec $f @($Outage) -Execute
-    @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'operator') -and ($a.decision -eq 'ESCALATED') -and -not $a.verification.connected -and
+    $again = Invoke-Rec $f @($Outage) -Simulate
+    @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'operator') -and ($a.decision -eq 'ESCALATED') -and -not $a.verification.windowsInternet -and
             ($again.Decision -eq 'REFUSED') -and ($again.Why -match 'already attempted') -and -not (Test-Path -LiteralPath $f.Lock)
        Why = "first={0} '{1}' second={2} '{3}' attempt={4}" -f $r.Decision, $r.Why, $again.Decision, $again.Why, ($a | ConvertTo-Json -Depth 4 -Compress) } }
 
 tc_scenario 'TEST-HILNETREC-019-failed-adapter-action-escalates-and-releases-the-lock' {
     $f = New-Fixture
-    $cycle = { param($Target) $script:recCycles += $Target.id; @{ Ok = $false; Why = 'Enable-NetAdapter: simulated failure'; Disabled = $true; Enabled = $false } }
-    $r = Invoke-Rec $f @($Outage) -Execute -Cycle $cycle
+    $cycle = { param($Target) $script:recCycles += $Target.id; @{ Ok = $false; Settled = $true; Why = 'Enable-NetAdapter: simulated failure'; Disabled = $true; Enabled = $false } }
+    $r = Invoke-Rec $f @($Outage) -Simulate -Cycle $cycle
     $a = Get-AttemptRecord $f
     @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'simulated failure') -and (@($script:recCycles).Count -eq 1) -and ($a.decision -eq 'ESCALATED') -and -not (Test-Path -LiteralPath $f.Lock)
        Why = "decision={0} why='{1}' cycles={2}" -f $r.Decision, $r.Why, @($script:recCycles).Count } }
@@ -260,29 +416,51 @@ tc_scenario 'TEST-HILNETREC-020-target-is-a-baseline-internet-port-still-up-with
 tc_scenario 'TEST-HILNETREC-022-unverifiable-lock-release-is-reported-to-the-operator' {
     $f = New-Fixture
     $cycle = { param($Target) $script:recCycles += $Target.id; Remove-Item -LiteralPath $script:recFx.Lock -Force   # lock removed behind its owner
-               @{ Ok = $true; Why = ''; Disabled = $true; Enabled = $true } }
-    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -Cycle $cycle
-    @{ Ok = ($r.Decision -eq 'RECOVERED') -and ($r.Why -match 'NOT released') -and ($r.Why -match 'operator') -and -not $r.Record.lockRelease.Ok
+               @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Simulate -Cycle $cycle
+    @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'NOT released') -and ($r.Why -match 'operator') -and -not $r.Record.lockRelease.Ok -and $r.Record.verification.windowsInternet
        Why = "decision={0} why='{1}'" -f $r.Decision, $r.Why } }
 
-# The real adapter cycle (identity-scoped, one disable + one enable) against stand-ins of the NetAdapter cmdlets: no adapter is touched.
-tc_scenario 'TEST-HILNETREC-023-adapter-cycle-addresses-one-identity-and-always-restores-enablement' {
-    $script:calls = @(); $script:failDisable = $false
-    function Get-NetAdapter { [CmdletBinding()] param() @([pscustomobject]@{ InterfaceGuid = $G9; Name = 'Ethernet 9' }, [pscustomobject]@{ InterfaceGuid = $G14; Name = 'Ethernet 14' }) }
-    function Disable-NetAdapter { [CmdletBinding(SupportsShouldProcess)] param($InputObject) $script:calls += "disable $($InputObject.InterfaceGuid)"; if ($script:failDisable) { throw 'simulated disable failure' } }
-    function Enable-NetAdapter { [CmdletBinding(SupportsShouldProcess)] param($InputObject) $script:calls += "enable $($InputObject.InterfaceGuid)" }
-    function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) }
-    try {
-        $missing = & $script:HilRecCycleDefault ([pscustomobject]@{ id = '{not-present}' }); $cMissing = @($script:calls)
-        $script:calls = @(); $ok = & $script:HilRecCycleDefault ([pscustomobject]@{ id = $G14 }); $cOk = @($script:calls)
-        $script:calls = @(); $script:failDisable = $true; $bad = & $script:HilRecCycleDefault ([pscustomobject]@{ id = $G14 }); $cBad = @($script:calls)
-    } finally { Remove-Item function:Get-NetAdapter, function:Disable-NetAdapter, function:Enable-NetAdapter, function:Start-Sleep }
-    @{ Ok = (-not $missing.Ok) -and ($cMissing.Count -eq 0) -and ($missing.Why -match 'nothing changed') -and
-            $ok.Ok -and (($cOk -join ',') -eq "disable $G14,enable $G14") -and
-            (-not $bad.Ok) -and (($cBad -join ',') -eq "disable $G14,enable $G14") -and $bad.Enabled -and ($bad.Why -match 'simulated disable failure')
-       Why = "missing=[{0}] '{1}' ok=[{2}] bad=[{3}] '{4}'" -f ($cMissing -join ','), $missing.Why, ($cOk -join ','), ($cBad -join ','), $bad.Why } }
+# CR-04: no executable adapter path until Windows operation settlement can be proved.
+tc_scenario 'TEST-HILNETREC-023-execute-hard-disabled-before-lock-or-action' {
+    $f = New-Fixture
+    $script:lockRequested = $false
+    $enter = { param($Label, $Path) $script:lockRequested = $true; & $script:HilRecEnterLockDefault $Label $Path }
+    $r = Invoke-Rec $f @($Outage) -Execute -Simulate -EnterLock $enter
+    $t = Test-Refused $r $f 'disabled'
+    @{ Ok = $t.Ok -and -not $script:lockRequested -and $script:recIdx -eq 0; Why = "$($t.Why) lockRequested=$script:lockRequested" } }
 
-# --- Source review: one bounded adapter action, no register/driver/blanket operations ------------------------------
+tc_scenario 'TEST-HILNETREC-054-unsettled-timeout-keeps-exclusion' {
+    $f = New-Fixture
+    $cycle = { param($Target) $script:recCycles += $Target.id
+               @{ Ok = $false; Settled = $false; Why = 'TIMEOUT'; Disabled = $true; Enabled = $false } }
+    $r = Invoke-Rec $f @($Outage) -Simulate -Cycle $cycle
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Why -match 'TIMEOUT' -and $script:recCycles.Count -eq 1 -and
+            (Test-Path -LiteralPath $f.Lock) -and -not $r.Record.lockRelease.Ok -and (Get-AttemptRecord $f).decision -eq 'ESCALATED'
+       Why = "decision=$($r.Decision) '$($r.Why)' lockLeft=$(Test-Path -LiteralPath $f.Lock)" } }
+
+tc_scenario 'TEST-HILNETREC-055-late-verification-cannot-meet-deadline' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Simulate -OnSample {
+        param($n) if ($n -eq 7) { $script:vt = $script:vt.AddSeconds(21) } }
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Why -match 'deadline' -and $r.Record.lockRelease.Ok -and
+            $r.Record.verification.windowsInternet -and $r.Record.verification.timedOut
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-056-other-interface-internet-does-not-prove-target-restoration' {
+    $f = New-Fixture
+    $partial = New-NetSample -Conn @{14='Internet'} -Adapters @((New-Ad 9 $G9 'Disabled' 'Down'), (New-Ad 14 $G14))
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($partial)) -Simulate
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Record.verification.windowsInternet -and
+            $r.Record.verification.adapterRestored -eq $false -and $r.Record.lockRelease.Ok
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-057-delayed-locked-sample-invalidates-window' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f @($Outage) -Simulate -OnSample { param($n) if ($n -eq 6) { $script:vt = $script:vt.AddSeconds(20) } }
+    Test-Refused $r $f 'under the lock.*gap' }
+
+# Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)
 $code = ($src -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 $forbidden = @('(?i)READ_REGISTER|WRITE_REGISTER|DeviceIoControl|\\\\\.\\IntelAvbFilter', '(?i)\bRestart-NetAdapter\b', '(?i)\b(Restart|Stop|Start|Set)-Service\b',
@@ -290,8 +468,8 @@ $forbidden = @('(?i)READ_REGISTER|WRITE_REGISTER|DeviceIoControl|\\\\\.\\IntelAv
                '(?i)(Disable|Enable)-NetAdapter\s+-Name', '(?i)I2\d\d|I350|82574|0x15F3|0x125B')
 $hits = @($forbidden | Where-Object { $code -match $_ })
 $dis = ([regex]::Matches($code, '(?i)\bDisable-NetAdapter\b')).Count; $en = ([regex]::Matches($code, '(?i)\bEnable-NetAdapter\b')).Count
-tc_check 'TEST-HILNETREC-021-source-has-one-identity-scoped-adapter-cycle-and-no-register-driver-or-model-specific-code' `
-    (($hits.Count -eq 0) -and ($dis -eq 1) -and ($en -eq 1)) ("forbidden: {0}; Disable-NetAdapter={1} Enable-NetAdapter={2}" -f ($hits -join ', '), $dis, $en)
+tc_check 'TEST-HILNETREC-021-source-has-no-adapter-cycle-and-no-register-driver-or-model-specific-code' `
+    (($hits.Count -eq 0) -and ($dis -eq 0) -and ($en -eq 0)) ("forbidden: {0}; Disable-NetAdapter={1} Enable-NetAdapter={2}" -f ($hits -join ', '), $dis, $en)
 
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total)
