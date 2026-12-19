@@ -63,4 +63,14 @@ Use the most specific repository guidance instead of expanding this file:
 - detailed working-principle rationale/examples → `engineering-governance`
 - cross-phase standards/lifecycle advice → `.github/agents/standards-compliance-advisor.agent.md`
 
+### Operational Objective Preservation
+
+Intermediate deliverables, passing tests, successful reviews and merged pull requests are not substitutes for the requested operational outcome.
+
+Agents must preserve accepted requirements throughout the entire task lifecycle.
+
+Any reduction in functionality, change in acceptance criteria or deferral of required behavior requires explicit operator approval.
+
+At every integration and handover checkpoint, verify objective alignment and distinguish implementation completeness, operational readiness and verified acceptance. 
+
 The concise repository-wide rules in `.github/copilot-instructions.md` are normative for Copilot and complement this cross-agent contract. Do not treat guidance moved into a skill/agent as deleted or optional; load it when the task matches its scope.
