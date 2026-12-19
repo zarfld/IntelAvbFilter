@@ -349,10 +349,18 @@ $script:HilFileWriter = {
             $st = $S.Status; $S.Status = $null; $S.ReadyIncident = ''
             try {
                 $tmp = "$($st.Path).$([guid]::NewGuid()).tmp"
-                [IO.File]::WriteAllText($tmp, $st.Text, $enc)
+                # Status is published only after draining prior records. Report the actual queue at
+                # publication, not the earlier sample's count (which would incorrectly refuse recovery).
+                $published = ConvertFrom-Json -InputObject $st.Text -ErrorAction Stop
+                $published.logQueue = $S.File.Count
+                $published.logDropped = $S.Dropped; $published.logWriteFailures = $S.Failed
+                $published.consoleDropped = $S.ConsoleDropped; $published.logLastError = $S.LastError
+                $head = $null
+                $published.logStalledSeconds = if ($S.File.TryPeek([ref]$head)) { [Math]::Round(([DateTime]::UtcNow - $head.Enq).TotalSeconds, 1) } else { 0 }
+                [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $published -Depth 5), $enc)
                 if ([IO.File]::Exists($st.Path)) { [IO.File]::Replace($tmp, $st.Path, [NullString]::Value) }
                 else { [IO.File]::Move($tmp, $st.Path) }
-                $S.ReadyIncident = $st.ReadyIncident
+                $S.ReadyIncident = if ($published.logQueue -eq 0 -and $published.logDropped -eq 0 -and $published.logWriteFailures -eq 0) { $st.ReadyIncident } else { '' }
             } catch { $S.LastError = $_.Exception.Message }
         }
         elseif ($S.Stop) { break }
