@@ -1,5 +1,5 @@
 # Invoke-HilNetRecovery.ps1 - controlled management recovery (#562, #566).
-# Default dry run; -Execute or observer -EnableRecovery authorizes a single bounded adapter cycle.
+# The observer automatically invokes -Execute. Standalone diagnostic evaluation defaults to dry run.
 # Native worker is not killed on timeout; unsettled recovery retains non-reclaimable exclusion.
 # No driver changes, runner termination or repeat attempts. Physical acceptance pending.
 #
@@ -322,6 +322,15 @@ function Complete-HilRecovery {
         $Rec.decision = $Decision = 'ESCALATED'
         $Rec.why = $Why = "$Why; decision record not written: $($_.Exception.Message); operator action required"
     }
+    # The observer reads only its own child's summary. Keep the full decision above,
+    # including early refusals before a first qualifying sample or lock acquisition.
+    if ($Rec.mode -eq 'execute' -and $Rec.dispatchIncident -cmatch '^\d{8}T\d{9}Z-\d+\z') {
+        try {
+            $folder = Join-Path (Join-Path $OutDir 'incidents') $Rec.dispatchIncident
+            Save-HilRecJson (Join-Path $folder 'recovery-evaluation.json') ([ordered]@{
+                incident = $Rec.dispatchIncident; pid = $PID; decision = $Decision; why = $Why; endedUtc = $Rec.endedUtc })
+        } catch { Write-Warning "observer summary unavailable: $($_.Exception.Message)" }
+    }
     return @{ Decision = $Decision; Why = $Why; Incident = $Rec.incident; Target = $Rec.target; Record = $Rec }
 }
 
@@ -445,7 +454,7 @@ function Invoke-HilNetRecovery {
           [int]$StatusMaxAgeSeconds = 60, [int]$LogStallToleranceSeconds = 5, [int]$VerifySeconds = 120, [switch]$Execute, [scriptblock]$SimulateCycle, [string]$ExpectedIncident = '')
     $t0 = Get-HilRecNow
     $rec = [ordered]@{ schema = 'avb-hil-netrec-decision/1'; host = $env:COMPUTERNAME; mode = $(if ($Execute) { 'execute' } elseif ($SimulateCycle) { 'simulation' } else { 'dry-run' })
-                       startedUtc = $t0.ToString('o'); endedUtc = ''; decision = ''; why = ''; incident = ''; target = $null; candidates = @()
+                       startedUtc = $t0.ToString('o'); endedUtc = ''; decision = ''; why = ''; incident = ''; dispatchIncident = $ExpectedIncident; target = $null; candidates = @()
                        window = [ordered]@{ persistSeconds = $PersistSeconds; intervalSeconds = $IntervalSeconds; gapToleranceSeconds = $GapToleranceSeconds
                                              statusMaxAgeSeconds = $StatusMaxAgeSeconds; logStallToleranceSeconds = $LogStallToleranceSeconds
                                              samples = 0; firstUtc = ''; lastUtc = '' }

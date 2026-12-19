@@ -641,6 +641,15 @@ tc_scenario 'TEST-HILNETREC-074-bounded-read-only-sample' {
     @{ Ok = $errorText -match 'deadline' -and $elapsed -lt 5 -and $sample.adapters[0] -eq 'fixture'
        Why = "elapsed=$elapsed error=$errorText" } }
 
+tc_scenario 'TEST-HILNETREC-075-early-automatic-refusal-retains-dispatch-identity-and-reason' {
+    $f = New-Fixture -NoStatus
+    $r = Invoke-Rec $f @($Outage) -Execute -ExpectedIncident $f.Incident
+    $result = Get-Content -LiteralPath (Join-Path $f.IncDir 'recovery-evaluation.json') -Raw | ConvertFrom-Json
+    @{ Ok = $r.Decision -eq 'REFUSED' -and $result.decision -eq $r.Decision -and $result.why -eq $r.Why -and
+            $result.why -match 'observer status unavailable' -and $result.incident -eq $f.Incident -and
+            $result.pid -eq $PID -and -not (Test-Path -LiteralPath $f.Lock) -and $script:recCycles.Count -eq 0
+       Why = "refusal=$($r.Decision) '$($r.Why)'" } }
+
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)
 $code = ($src -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
