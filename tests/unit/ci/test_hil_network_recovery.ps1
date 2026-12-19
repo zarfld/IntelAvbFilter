@@ -115,6 +115,7 @@ function Invoke-Rec {
         # Copy the sample before stamping it. Nested measurements are read-only.
         $s = @{} + $script:recSamples[$i]
         $s.utc = $script:vt.ToString('o'); return $s }
+    $script:HilRecIndependentProbe = { param($Since) @{ reachable = $true; runnerReconnected = $null; jobOutcome = 'unknown'; runnerEvidence = @() } }
     $script:HilRecPhysicalCycle = if ($PhysicalCycle) { $PhysicalCycle } else { { throw 'physical action prohibited in the unit fixture' } }
     if (-not $Cycle) {
         $Cycle = { param($Target) $script:recCycles += $Target.id; @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
@@ -488,7 +489,7 @@ tc_scenario 'TEST-HILNETREC-065-authorized-execution-invokes-one-target-under-ex
     @{ Ok = ($script:recCycles.Count -eq 1) -and ($script:recCycles[0] -eq $G9) -and
             ($null -ne $script:physicalOwner) -and ($script:physicalOwner.kind -eq 'recovery') -and
             ($script:physicalIntent.decision -eq 'ATTEMPTING') -and ($script:physicalIntent.target.id -eq $G9) -and
-            ($r.Record.mode -eq 'execute') -and ($a.action.Ok) -and $r.Record.verification.adapterRestored -and
+            ($r.Record.mode -eq 'execute') -and ($a.action.Ok) -and $r.Record.verification.adapterRestored -and $r.Record.verification.managementReachable -and
             $r.Record.lockRelease.Ok -and -not (Test-Path -LiteralPath $f.Lock)
        Why = "decision=$($r.Decision) '$($r.Why)' actions=$($script:recCycles.Count) owner=$($script:physicalOwner | ConvertTo-Json -Compress)" } }
 

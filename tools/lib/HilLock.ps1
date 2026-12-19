@@ -95,6 +95,8 @@ function Test-AvbHilLockStale {
     if ($null -eq $Owner) { return @{ Stale = $true; Why = 'no owner' } }
     if ($Owner.kind -eq 'unreadable') { return @{ Stale = $false; Why = $Owner.label } }   # never guess: operator decides
     if ($Owner.host -and $Owner.host -ne $Me.host) { return @{ Stale = $false; Why = "owned by another host $($Owner.host)" } }
+    # A provider operation can outlive its owner. Never reclaim recovery exclusion on PID exit (#562).
+    if ($Owner.kind -eq 'recovery') { return @{ Stale = $false; Why = 'recovery exclusion retained until verified settlement and explicit release' } }
     if ($Owner.kind -eq 'ci') {
         if (& $IsCiJobActive $Owner) {
             return @{ Stale = $false; Why = "CI job run $($Owner.runId) attempt $($Owner.runAttempt) job $($Owner.job) configuration $((Get-AvbHilLockField $Owner 'configuration')) may still own this runner" }

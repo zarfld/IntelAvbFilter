@@ -1,8 +1,7 @@
-# Invoke-HilNetRecovery.ps1 - operator-launched dry-run evaluation (#562, #566).
-# The passive observer never calls this tool. -Execute is hard-disabled (#562 AC1).
-# DriverDeploy.ps1's bounded helper cannot establish settlement of Windows provider
-# work on timeout. Killing the helper cannot justify releasing the HIL lock.
-# No adapter operation, driver change or scheduling. Physical verification pending.
+# Invoke-HilNetRecovery.ps1 - controlled management recovery (#562, #566).
+# Default dry run; -Execute or observer -EnableRecovery authorizes a single bounded adapter cycle.
+# Native worker is not killed on timeout; unsettled recovery retains non-reclaimable exclusion.
+# No driver changes, runner termination or repeat attempts. Physical acceptance pending.
 #
 # Conditions - all of them, each from a successful query; any failure, doubt or change REFUSES (operator decides):
 #   1. Observer status (%ProgramData%\IntelAvbFilter-hil-netmon\status.json) readable and fresh (-StatusMaxAgeSeconds), its
@@ -22,7 +21,7 @@
 #   7. Conditions 1-6 hold in every sample for -PersistSeconds, sampled every -IntervalSeconds without a sampling gap.
 # Output: recovery\<UTC>-<decision>-<nonce>.json under -OutDir.
 # WOULD_RECOVER (0) means a diagnostic candidate only. ESCALATED (2) requires operator attention.
-# REFUSED (3) includes every -Execute request. No CLI path acquires the lock or consumes an attempt.
+# REFUSED (3) means no authorized intervention; RECOVERED (0) requires independently verified management and runner communication.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\Invoke-HilNetRecovery.ps1            # dry run
 # Dot-sourcing defines the functions without running (offline tests).
@@ -36,6 +35,7 @@ param(
     [int]$StatusMaxAgeSeconds = 60,      # the observer samples every 5-15 s; older status = the observer is not observing
     [int]$LogStallToleranceSeconds = 5,  # observer log sink stall above this = evidence not persisted
     [int]$VerifySeconds = 120,
+    [string]$ExpectedIncident = '',
     [switch]$Execute
 )
 
@@ -49,8 +49,10 @@ $script:HilRecSleep = { param([double]$s) Start-Sleep -Milliseconds ([int]($s * 
 $script:HilRecSample = { Get-HilNetSample }
 $script:HilRecEnterLockDefault = { param([string]$Label, [string]$Path)
     # Non-blocking; every existing owner counts as alive: this tool never takes over or removes another owner's lock.
-    Enter-AvbHilLock -Kind 'local' -Label $Label -Path $Path -WaitSeconds 0 -IsProcessAlive { param([int]$Id) $true } -IsCiJobActive { param($o) $true } -Sleep { param([int]$s) } }
+    Enter-AvbHilLock -Kind 'recovery' -Label $Label -Path $Path -WaitSeconds 0 -IsProcessAlive { param([int]$Id) $true } -IsCiJobActive { param($o) $true } -Sleep { param([int]$s) } }
 $script:HilRecEnterLock = $script:HilRecEnterLockDefault
+$script:HilRecPhysicalCycle = { param($Target, $Owner, $LockPath, $Marker) Invoke-HilRecPhysicalCycle $Target $Owner $LockPath $Marker }
+$script:HilRecIndependentProbe = { param($Since) Get-HilRecIndependentEvidence $Since }
 
 function Get-HilRecNow { return [datetime](& $script:HilRecClock) }
 
@@ -277,7 +279,7 @@ function Complete-HilRecovery {
     return @{ Decision = $Decision; Why = $Why; Incident = $Rec.incident; Target = $Rec.target; Record = $Rec }
 }
 
-# Only the offline, injected cycle reaches this assessment. A deadline check
+# Separate restoration and connectivity classification from independent verification. A deadline check
 # rejects a late observation but cannot interrupt a blocked Windows provider.
 function Get-HilRecVerification($Target, $VerifySeconds, $IntervalSeconds) {
     $start = Get-HilRecNow
@@ -302,15 +304,64 @@ function Get-HilRecVerification($Target, $VerifySeconds, $IntervalSeconds) {
     return $v
 }
 
+# Independent HTTPS reachability and explicit post-action runner log evidence. Windows Internet classification alone is not success.
+function Get-HilRecIndependentEvidence([datetime]$Since) {
+    $v = [ordered]@{ reachable = $null; runnerReconnected = $null; jobOutcome = 'unknown'; runnerEvidence = @(); probeError = '' }
+    $client = $null; $request = $null; $reply = $null
+    try {
+        Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [TimeSpan]::FromSeconds(5)
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Head, [uri]'https://github.com/')
+        $task = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+        if ($task.Wait(6000)) { $reply = $task.Result; $v.reachable = [bool]$reply.IsSuccessStatusCode }
+        else { $v.reachable = $false; $v.probeError = 'HTTPS deadline exceeded' }
+    } catch { $v.reachable = $false; $v.probeError = $_.Exception.Message }
+    finally { if ($reply) { $reply.Dispose() }; if ($request) { $request.Dispose() }; if ($client) { $client.Dispose() } }
+    try {
+        $files = @(Get-ChildItem (Join-Path $RunnerRoot '_diag') -Filter 'Runner_*.log' -File -ErrorAction Stop | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 2)
+        foreach ($file in $files) {
+            foreach ($line in (Get-Content -LiteralPath $file.FullName -Tail 160 -ErrorAction Stop)) {
+                if ($line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)Z\s+INFO\s+[^\]]+\]') {
+                    $at = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).ToUniversalTime()
+                    if ($at -ge $Since -and $line -match '(?i)\b(session created|successfully renew(?:ed)? job request)\b') {
+                        $v.runnerReconnected = $true; $v.runnerEvidence += $line
+                    }
+                }
+            }
+        }
+    } catch { $v.runnerEvidence += "runner log unavailable: $($_.Exception.Message)" }
+    return $v
+}
+
+# Timeout never authorizes release. The independent worker may still finish enabling the adapter.
+function Invoke-HilRecPhysicalCycle($Target, $Owner, [string]$LockPath, [string]$Marker) {
+    $result = Join-Path (Split-Path -Parent $Marker) 'recovery-cycle.json'
+    $tool = Join-Path $PSScriptRoot 'Invoke-HilNetRecoveryCycle.ps1'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $process = $null
+    try {
+        $args = @('-NoProfile', '-NonInteractive', '-File', ('"{0}"' -f $tool), '-LockPath', ('"{0}"' -f ([IO.Path]::GetFullPath($LockPath))),
+                  '-Marker', ('"{0}"' -f $Marker), '-ExpectedOwnerPid', ([string]$Owner.pid))
+        $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $args -PassThru -WindowStyle Hidden -ErrorAction Stop
+        if (-not $process.WaitForExit(120000)) { throw 'TIMEOUT: native worker left running to complete restoration; operator verification required' }
+        $act = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($result)) -ErrorAction Stop
+        if ($act.targetId -cne $Target.id -or $act.ownerPid -ne $Owner.pid -or $act.Settled -isnot [bool] -or
+            $act.Ok -isnot [bool] -or ($act.Ok -and ($process.ExitCode -ne 0 -or -not $act.Settled -or -not $act.Disabled -or -not $act.Enabled))) { throw 'invalid native cycle result' }
+        return $act
+    } catch { return [ordered]@{ Ok = $false; Settled = $false; Why = $_.Exception.Message; Disabled = $null; Enabled = $null; seconds = $clock.Elapsed.TotalSeconds } }
+    finally { if ($process) { $process.Dispose() } }
+}
+
 function Invoke-HilNetRecovery {
     param([string]$OutDir, [string]$LockPath, [int]$PersistSeconds = 120, [int]$IntervalSeconds = 5, [int]$GapToleranceSeconds = 10,
-          [int]$StatusMaxAgeSeconds = 60, [int]$LogStallToleranceSeconds = 5, [int]$VerifySeconds = 120, [switch]$Execute, [scriptblock]$SimulateCycle)
+          [int]$StatusMaxAgeSeconds = 60, [int]$LogStallToleranceSeconds = 5, [int]$VerifySeconds = 120, [switch]$Execute, [scriptblock]$SimulateCycle, [string]$ExpectedIncident = '')
     $t0 = Get-HilRecNow
-    $rec = [ordered]@{ schema = 'avb-hil-netrec-decision/1'; host = $env:COMPUTERNAME; mode = $(if ($Execute) { 'execute-disabled' } elseif ($SimulateCycle) { 'simulation' } else { 'dry-run' })
+    $rec = [ordered]@{ schema = 'avb-hil-netrec-decision/1'; host = $env:COMPUTERNAME; mode = $(if ($Execute) { 'execute' } elseif ($SimulateCycle) { 'simulation' } else { 'dry-run' })
                        startedUtc = $t0.ToString('o'); endedUtc = ''; decision = ''; why = ''; incident = ''; target = $null; candidates = @()
                        window = [ordered]@{ persistSeconds = $PersistSeconds; intervalSeconds = $IntervalSeconds; samples = 0; firstUtc = ''; lastUtc = '' }
                        lockOwner = $null; underLock = $null; action = $null; verification = $null; lockRelease = $null }
-    if ($Execute) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' 'execution disabled: bounded adapter operation and settlement unverified; operator action required') }
+    if ($Execute -and $SimulateCycle) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' 'cannot combine execution and simulation') }
     $ck = @{ OutDir = $OutDir; LockPath = $LockPath; StatusMaxAgeSeconds = $StatusMaxAgeSeconds; LogStallToleranceSeconds = $LogStallToleranceSeconds }
     # 7. persistence window
     if ($PersistSeconds -le 0 -or $IntervalSeconds -le 0 -or $GapToleranceSeconds -lt 0) {
@@ -324,6 +375,7 @@ function Invoke-HilNetRecovery {
         $rec.window.samples++
         $rec.window.lastUtc = $chk.Utc.ToString('o')
         if (-not $chk.Ok) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' $chk.Why) }
+        if ($ExpectedIncident -and $chk.Incident -cne $ExpectedIncident) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' 'dispatched incident no longer matches current outage') }
         if ($null -eq $first) {
             $first = $chk.Utc; $rec.window.firstUtc = $first.ToString('o')
             $ck.WindowStart = $first
@@ -339,9 +391,9 @@ function Invoke-HilNetRecovery {
         if (($prev - $first).TotalSeconds -ge $PersistSeconds) { break }
     }
     $rec.target = $chk.Target; $rec.candidates = @($chk.Candidates)
-    if (-not $SimulateCycle) {
-        return (Complete-HilRecovery $rec $OutDir 'WOULD_RECOVER' "dry-run candidate after $PersistSeconds seconds; no lock acquired, execution disabled") }
-    # Dot-sourced fixture simulation only. There is no physical cycle implementation.
+    if (-not $SimulateCycle -and -not $Execute) {
+        return (Complete-HilRecovery $rec $OutDir 'WOULD_RECOVER' "dry-run candidate after $PersistSeconds seconds; no lock acquired") }
+    # Real operation uses the same durable attempt record and exclusive ownership as simulation.
     $settled = $true
     $e = & $script:HilRecEnterLock "netrec $($rec.incident)" $LockPath
     if (-not $e.Ok) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' "HIL lock could not be acquired exclusively: $($e.Why)") }
@@ -366,7 +418,8 @@ function Invoke-HilNetRecovery {
                 try { Write-HilRecAttempt $marker $rec }
                 catch { throw "pre-action record not verified: $($_.Exception.Message)" }
                 $settled = $false
-                $act = & $SimulateCycle $rec.target
+                $actionStarted = Get-HilRecNow
+                $act = if ($Execute) { & $script:HilRecPhysicalCycle $rec.target $owner $LockPath $marker } else { & $SimulateCycle $rec.target }
                 $rec.action = $act
                 $settled = $act.Settled -is [bool] -and $act.Settled
                 $decision = 'ESCALATED'
@@ -375,6 +428,16 @@ function Invoke-HilNetRecovery {
                 } else {
                     $rec.verification = Get-HilRecVerification $rec.target $VerifySeconds $IntervalSeconds
                     $why = 'management reachability, runner reconnection and job outcome unverified; operator action required (no second attempt)'
+                    if ($Execute) {
+                        $ind = & $script:HilRecIndependentProbe $actionStarted
+                        $rec.verification.managementReachable = $ind.reachable
+                        $rec.verification.runnerReconnected = $ind.runnerReconnected
+                        $rec.verification.jobOutcome = $ind.jobOutcome
+                        $rec.verification.independentEvidence = $ind
+                        if ($rec.verification.adapterRestored -and -not $rec.verification.timedOut -and $ind.reachable -eq $true -and $ind.runnerReconnected -eq $true) {
+                            $decision = 'RECOVERED'; $why = 'adapter restored, independent HTTPS and runner communication verified; original job outcome unchanged'
+                        }
+                    }
                     if ($rec.verification.timedOut) { $why = "verification deadline exceeded; $why" }
                 }
             }
@@ -400,7 +463,7 @@ function Invoke-HilNetRecovery {
 
 if ($MyInvocation.InvocationName -ne '.') {
     $r = Invoke-HilNetRecovery -OutDir $OutDir -LockPath $LockPath -PersistSeconds $PersistSeconds -IntervalSeconds $IntervalSeconds -GapToleranceSeconds $GapToleranceSeconds `
-                               -StatusMaxAgeSeconds $StatusMaxAgeSeconds -LogStallToleranceSeconds $LogStallToleranceSeconds -VerifySeconds $VerifySeconds -Execute:$Execute
+                               -StatusMaxAgeSeconds $StatusMaxAgeSeconds -LogStallToleranceSeconds $LogStallToleranceSeconds -VerifySeconds $VerifySeconds -Execute:$Execute -ExpectedIncident $ExpectedIncident
     Write-Host ("[{0}] {1}: {2}" -f [DateTime]::UtcNow.ToString('o'), $r.Decision, $r.Why)
-    exit $(switch ($r.Decision) { 'WOULD_RECOVER' { 0 } 'ESCALATED' { 2 } default { 3 } })
+    exit $(switch ($r.Decision) { 'WOULD_RECOVER' { 0 } 'RECOVERED' { 0 } 'ESCALATED' { 2 } default { 3 } })
 }
