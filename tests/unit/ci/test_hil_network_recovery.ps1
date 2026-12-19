@@ -519,6 +519,41 @@ tc_scenario 'TEST-HILNETREC-068-recovery-lock-cannot-be-reclaimed-merely-because
     $s = Test-AvbHilLockStale -Owner $owner -Me @{ host = $env:COMPUTERNAME } -IsProcessAlive { $false }
     @{ Ok = -not $s.Stale; Why = "stale=$($s.Stale) reason=$($s.Why)" } }
 
+# Native boundary uses the same selected GUID for both mutations; no host adapter is accessed in these tests.
+foreach ($case in 'success','ambiguous','enable-fails') {
+    tc_scenario "TEST-HILNETREC-native-$case" {
+        $worker = Join-Path $RepoRoot 'tools\ci\Invoke-HilNetRecoveryCycle.ps1'
+        if (-not (Test-Path -LiteralPath $worker)) { return @{ Ok = $false; Why = 'native cycle worker missing' } }
+        . $worker
+        $script:nativeCalls = @(); $script:nativeAdmin = 'Up'
+        function Get-NetAdapter {
+            param($ErrorAction)
+            $ad = [pscustomobject]@{ InterfaceGuid = $G9; AdminStatus = $script:nativeAdmin; Status = 'Up'; MediaConnectionState = 'Connected' }
+            $ad
+            if ($case -eq 'ambiguous') { $ad }
+            [pscustomobject]@{ InterfaceGuid = $G14; AdminStatus = 'Up'; Status = 'Up'; MediaConnectionState = 'Connected' }
+        }
+        function Disable-NetAdapter {
+            param($InputObject, [switch]$Confirm, $ErrorAction)
+            $script:nativeCalls += "disable:$($InputObject.InterfaceGuid)"; $script:nativeAdmin = 'Down'
+        }
+        function Enable-NetAdapter {
+            param($InputObject, [switch]$Confirm, $ErrorAction)
+            $script:nativeCalls += "enable:$($InputObject.InterfaceGuid)"
+            if ($case -eq 'enable-fails') { throw 'simulated enable failure' }
+            $script:nativeAdmin = 'Up'
+        }
+        $r = Invoke-HilRecNativeCycle -TargetId $G9
+        $calls = $script:nativeCalls -join ','
+        $ok = switch ($case) {
+            'success' { $r.Ok -and $r.Settled -and $r.Disabled -and $r.Enabled -and $calls -eq "disable:$G9,enable:$G9" }
+            'ambiguous' { -not $r.Ok -and $r.Settled -and $script:nativeCalls.Count -eq 0 }
+            'enable-fails' { -not $r.Ok -and -not $r.Settled -and $calls -eq "disable:$G9,enable:$G9" }
+        }
+        @{ Ok = $ok; Why = "result=$($r | ConvertTo-Json -Compress) calls=$calls" }
+    }
+}
+
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)
 $code = ($src -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
