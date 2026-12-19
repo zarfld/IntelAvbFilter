@@ -1,6 +1,6 @@
 # test_hil_network_observer.ps1
 # TEST-HILNETMON-*: offline checks of the passive HIL network observer tools/ci/Watch-HilNetwork.ps1 (#561, ADR #563;
-# first increment).  The script is dot-sourced (its loop does not start).  Lock files live in a temporary directory; the
+# first increment; #562 authorized automatic dispatch).  The script is dot-sourced (its loop does not start).  Lock files live in a temporary directory; the
 # real machine lock is never read or written.  The only real-system calls are read-only network queries
 # (Get-HilNetSample) - no traffic, no adapter/route/service change, no IntelAvbFilter handle.
 # Not HIL evidence: physical behaviour during a real HIL session is verified separately.
@@ -46,6 +46,14 @@ tc_check 'TEST-HILNETMON-001-lock-states-none-active-stale-otherhost-unreadable'
     ("none={0} active={1} stale={2} other={3} bad={4}" -f $sNone.State, $sAct.State, $sSt.State, $sOt.State, $sBad.State)
 $changed = @($before.Keys | Where-Object { ('{0}|{1}' -f (Get-FileHash -LiteralPath $_).Hash, (Get-Item -LiteralPath $_).LastWriteTimeUtc.Ticks) -ne $before[$_] })
 tc_check 'TEST-HILNETMON-002-lock-files-are-only-read' (($changed.Count -eq 0) -and (@($before.Keys | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0)) ("changed: {0}" -f ($changed -join ', '))
+
+tc_scenario 'TEST-HILNETMON-045-recovery-controller-exit-does-not-end-ownership' {
+    $record = @{ kind = 'recovery'; host = $env:COMPUTERNAME; pid = $null; controllerPid = $PID; acquiredUtc = 'a4' }
+    $live = Get-HilLockState (New-Lock 'recovery-live.lock' $record)
+    $record.controllerPid = $dead.Id
+    $gone = Get-HilLockState (New-Lock 'recovery-gone.lock' $record)
+    @{ Ok = $live.State -eq 'active' -and $gone.State -eq 'indeterminate' -and $live.Id -ne $gone.Id
+       Why = "live=$($live.State) gone=$($gone.State)" } }
 
 # #566 R2: an unavailable ownership query is not proof that no owner exists.  Confirmed exit or PID reuse is stale; a failed
 # process query, a CI lock without a recorded worker whose step process is gone, and another host are indeterminate.
@@ -278,18 +286,53 @@ function Start-HilNetSnapshotJob { param([string]$Script, $Arguments)
     $script:scJobs += @(@{ Job = $j; Flag = $flag; ReleaseAt = $rel; Released = ($rel -le $script:scCycle); Dir = [string]$Arguments.Dir })
     return $j }
 
+# #562: intercept only the boundary that starts another process. The real observer loop decides if/when to launch.
+# Exercise the real launcher separately, without starting an external process or touching the host.
+tc_scenario 'TEST-HILNETMON-039-launcher-pins-incident-and-starts-explicit-physical-mode-without-waiting' {
+    if (-not (Get-Command Start-HilNetRecoveryEvaluation -ErrorAction SilentlyContinue)) {
+        return @{ Ok = $false; Why = 'automatic recovery launcher is missing' }
+    }
+    $script:launchArgs = $null
+    function Start-Process {
+        param($FilePath, $ArgumentList, [switch]$PassThru, $WindowStyle, $ErrorAction, [switch]$Wait)
+        $script:launchArgs = @{ File = $FilePath; Args = ($ArgumentList -join ' '); PassThru = $PassThru.IsPresent; Wait = $Wait.IsPresent }
+        [pscustomobject]@{ Id = 123; HasExited = $false }
+    }
+    $incident = '20261218T182953316Z-1'
+    $p = Start-HilNetRecoveryEvaluation -Incident $incident -OutDir (Join-Path $Tmp 'output with spaces') -LockPath (Join-Path $Tmp 'lock with spaces')
+    $a = $script:launchArgs
+    $null = Start-HilNetRecoveryEvaluation -Incident $incident -OutDir (Join-Path $Tmp 'output with spaces') -LockPath (Join-Path $Tmp 'lock with spaces') -Execute
+    $physical = $script:launchArgs
+    @{ Ok = ($physical.Args -match '(?i)(^|\s)-Execute(\s|$)') -and -not $physical.Wait -and ($null -ne $a) -and ($p.Id -eq 123) -and $a.PassThru -and -not $a.Wait -and
+            ($a.File -match 'powershell\.exe$') -and ($a.Args -match 'Invoke-HilNetRecovery\.ps1') -and
+            ($a.Args -match '-ExpectedIncident\s+"?20261218T182953316Z-1') -and
+            ($a.Args -match '-OutDir\s+"[^"]*output with spaces"') -and ($a.Args -match '-LockPath\s+"[^"]*lock with spaces"') -and
+            ($a.Args -notmatch '(?i)-Execute|-Wait')
+       Why = "launch=$($a | ConvertTo-Json -Compress)" } }
+
+function Start-HilNetRecoveryEvaluation {
+    param([string]$Incident, [string]$OutDir, [string]$LockPath, [switch]$Execute)
+    $script:scEvaluations += @(@{ Incident = $Incident; Cycle = $script:scCycle; OutDir = $OutDir; LockPath = $LockPath; Execute = $Execute.IsPresent })
+    if ($script:scFailEvaluation) { throw 'simulated evaluator launch failure' }
+    $script:scEvaluation = [pscustomobject]@{ Id = 123; HasExited = $false; ExitCode = 3 }
+    $script:scEvaluation | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+    return $script:scEvaluation
+}
+
 function Get-Prop($Obj, [string]$Name) { if ($null -ne $Obj -and $Obj.PSObject.Properties[$Name]) { return $Obj.PSObject.Properties[$Name].Value } return $null }
 function Invoke-Scenario {
     param([string]$Name, [object[]]$Steps, [int]$Hold = 1, [int]$Candidate = 0, [int]$GapTolerance = 30, [int]$Keep = 50,
-          [switch]$Console, [int]$LogQueue = 2000, [int]$LogStall = 10, [scriptblock]$OnCycle = $null)
+          [switch]$Console, [switch]$FailEvaluation, [switch]$EnableRecovery, [int]$LogQueue = 2000, [int]$LogStall = 10, [scriptblock]$OnCycle = $null)
     $script:scSteps = $Steps; $script:scCycle = 0; $script:scCalls = 0; $script:scJobs = @(); $script:scHold = $Hold; $script:scSampleAt = @()
+    $script:scEvaluations = @(); $script:scEvaluation = $null; $script:scFailEvaluation = $FailEvaluation.IsPresent
+    $script:EnableRecovery = $EnableRecovery.IsPresent
     $script:OutDir = Join-Path $Tmp "sc-$Name"; $script:IntervalSeconds = 0; $script:IdleSeconds = 0; $script:MaxCycles = $Steps.Count
     $script:CandidateSeconds = $Candidate; $script:GapToleranceSeconds = $GapTolerance; $script:KeepIncidents = $Keep
     $script:LogQueueLimit = $LogQueue; $script:LogStallSeconds = $LogStall; $script:scOnCycle = $OnCycle
     # -Console: the observer's console output is not redirected (a stalled console destination can be simulated).
     try { if ($Console) { $script:NoConsole = $false; Invoke-HilNetObserver | Out-Null } else { $script:NoConsole = $true; Invoke-HilNetObserver *> $null } }
     finally { $script:scOnCycle = $null }
-    $r = @{ Name = $Name; Calls = $script:scCalls; Jobs = @($script:scJobs); Status = $null; Dirs = @(); Life = @{}; Log = @() }
+    $r = @{ Name = $Name; Calls = $script:scCalls; Evaluations = @($script:scEvaluations); Jobs = @($script:scJobs); Status = $null; Dirs = @(); Life = @{}; Log = @() }
     $lp = Join-Path $script:OutDir 'observer.log'; if (Test-Path -LiteralPath $lp) { $r.Log = @(Get-Content -LiteralPath $lp) }
     $sp = Join-Path $script:OutDir 'status.json'; if (Test-Path -LiteralPath $sp) { $r.Status = Get-Content -LiteralPath $sp -Raw | ConvertFrom-Json }
     $r.Dirs = @(Get-ChildItem (Join-Path $script:OutDir 'incidents') -Directory -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.Name })
@@ -509,6 +552,17 @@ tc_scenario 'TEST-HILNETMON-031-recovery-candidate-needs-consecutive-confirmed-o
             ((LineAt $r ('RECOVERED ' + [regex]::Escape($kM))) -gt (LineAt $r 'RECOVERY-CANDIDATE invalidated: lock active'))
        Why = "candidate=[$($cl -join ',')] " + (Why $r) } }
 
+tc_scenario 'TEST-HILNETMON-046-collector-start-time-is-not-outage-persistence' {
+    $fixtureStart = (Get-Command Start-HilNetSnapshotJob).ScriptBlock
+    function Start-HilNetSnapshotJob {
+        param($Script, $Arguments)
+        Start-Sleep -Milliseconds 1200
+        & $fixtureStart $Script $Arguments
+    }
+    $r = Invoke-Scenario 'slow-start' -Candidate 1 @((Step $LkN $H), (Step $LkN (New-ScSample -Cn @{9='NoTraffic';19='NoTraffic'})), (Step $LkN $H))
+    @{ Ok = (Lines $r 'RECOVERY-CANDIDATE eligible').Count -eq 0 -and $r.Jobs.Count -eq 1
+       Why = Why $r } }
+
 tc_scenario 'TEST-HILNETMON-031b-an-excessive-sampling-gap-invalidates-the-recovery-candidate' {
     $ln = New-ScSample -Cn @{ 9 = 'LocalNetwork'; 19 = 'LocalNetwork' }
     $r = Invoke-Scenario 'candidate-gap' -Candidate 0 -GapTolerance 1 @((Step $LkN $H), (Step $LkN $ln), (Step $LkN $ln), (Step $LkN $ln -Delay 3), (Step $LkN $ln))
@@ -624,6 +678,60 @@ tc_scenario 'TEST-HILNETMON-038-log-queue-overflow-is-reported-as-incomplete-evi
     $lastTotal = if ($inc.Count -and $inc[$inc.Count - 1] -match 'total: (\d+) dropped') { [int]$Matches[1] } else { -1 }
     @{ Ok = ($script:scSampleAt.Count -eq 8) -and ($dropped -gt 0) -and ($inc.Count -ge 1) -and ($ev.Count -ge 1) -and ($lastTotal -eq $dropped)
        Why = "dropped=$dropped incomplete=$($inc.Count) lastTotal=$lastTotal events=$($ev.Count) " + (Why $r) } }
+
+# #562 authorized automatic dispatch. Delays allow the existing asynchronous evidence writer to drain.
+tc_scenario 'TEST-HILNETMON-040-eligible-incident-dispatches-physical-mode-once-after-snapshot-and-unlock' {
+    $hook = { param($c) Start-Sleep -Milliseconds 350
+        if ($script:scEvaluation -and $c -ge 7) { $script:scEvaluation.HasExited = $true } }
+    $r = Invoke-Scenario 'autoeval' -Candidate 0 -Hold 2 -EnableRecovery -OnCycle $hook -Steps @(
+        (Step $LkA $H), (Step $LkA $LnM), (Step $LkN $LnM), (Step $LkN $LnM),
+        (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkA $LnM), (Step $LkN $LnM), (Step $LkN $LnM))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $launch = if ($r.Evaluations.Count -eq 1) { $r.Evaluations[0] } else { $null }
+    @{ Ok = ($r.Calls -eq 9) -and $launch -and ($launch.Incident -eq $d) -and ($launch.Cycle -ge 5) -and ($launch.Cycle -le 6) -and
+            ($launch.OutDir -eq $script:OutDir) -and ($launch.LockPath -eq $script:LockPath) -and $launch.Execute -and
+            ((Events $r $d 'recovery-evaluation-started').Count -eq 1) -and
+            ((Events $r $d 'recovery-evaluation-completed').Count -eq 1) -and
+            ((Get-Prop (Events $r $d 'recovery-evaluation-completed')[0] 'exitCode') -eq 3)
+       Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
+
+tc_scenario 'TEST-HILNETMON-041-no-autoevaluation-while-lock-is-unconfirmed-or-management-is-unmeasured' {
+    $r = Invoke-Scenario 'autoeval-refuse' -Candidate 0 -EnableRecovery -OnCycle { param($c) Start-Sleep -Milliseconds 350 } -Steps @(
+        (Step $LkN $H), (Step $LkA $LnM), (Step $LkU $LnM), (Step $LkI $LnM), (Step $LkS $LnM),
+        (Step $LkN (New-ScSample -ConnError 'simulated query failure')), (Step $LkN $H))
+    @{ Ok = ($r.Calls -eq 7) -and ($r.Evaluations.Count -eq 0); Why = Why $r } }
+
+tc_scenario 'TEST-HILNETMON-042-autoevaluation-launch-failure-is-recorded-without-retry' {
+    $r = Invoke-Scenario 'autoeval-launch-error' -Candidate 0 -EnableRecovery -FailEvaluation -OnCycle { param($c) Start-Sleep -Milliseconds 350 } -Steps @(
+        (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM),
+        (Step $LkN $LnM), (Step $LkN $LnM))
+    $d = if ($r.Dirs.Count -eq 1) { $r.Dirs[0] } else { '' }
+    $ev = Events $r $d 'recovery-evaluation-launch-failed'
+    @{ Ok = ($r.Calls -eq 6) -and ($r.Evaluations.Count -eq 1) -and ($ev.Count -eq 1) -and
+            ((Get-Prop $ev[0] 'why') -match 'simulated evaluator launch failure')
+       Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
+
+# Snapshot completion itself enqueues lifecycle records. A successful publication after draining
+# those records must suffice for dispatch on the very next qualifying sample.
+tc_scenario 'TEST-HILNETMON-044-drained-snapshot-does-not-need-another-idle-publication' {
+    $script:heldLog = $null
+    $hook = { param($c)
+        if ($c -eq 3) { $script:heldLog = Lock-ScLog (Join-Path $script:OutDir 'observer.log') }
+        if ($c -eq 4) { $script:heldLog.Dispose() }
+        Start-Sleep -Milliseconds 500 }
+    try {
+        $r = Invoke-Scenario 'drained-snapshot' -Candidate 0 -Hold 1 -EnableRecovery -OnCycle $hook -Steps @(
+            (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM))
+    } finally { if ($script:heldLog) { $script:heldLog.Dispose() } }
+    @{ Ok = ($r.Evaluations.Count -eq 1) -and $r.Evaluations[0].Cycle -eq 4 -and $r.Status.recoveryEnabled
+       Why = Why $r } }
+
+# #562: the persisted status must describe persistence at publication, not records already drained.
+tc_scenario 'TEST-HILNETMON-043-published-final-status-reports-drained-log-queue' {
+    $r = Invoke-Scenario 'published-queue' -Steps @((Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM))
+    @{ Ok = ([int](Get-Prop $r.Status 'logQueue') -eq 0) -and ([int](Get-Prop $r.Status 'logDropped') -eq 0) -and
+            ((Lines $r 'observer stopped').Count -eq 1)
+       Why = Why $r } }
 
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue

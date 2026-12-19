@@ -104,7 +104,7 @@ function New-LockFile([string]$Path, $Owner) { ($Owner | ConvertTo-Json -Compres
 $script:vt = [datetime]::new(2026, 12, 18, 18, 40, 0, [DateTimeKind]::Utc)
 function Invoke-Rec {
     param($F, [object[]]$Samples, [switch]$Simulate, [switch]$Execute, [scriptblock]$OnSample = $null, [scriptblock]$Cycle = $null, [scriptblock]$EnterLock = $null,
-          [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20)
+          [int]$Persist = 20, [int]$Interval = 5, [int]$Verify = 20, [string]$ExpectedIncident = '', [scriptblock]$PhysicalCycle = $null)
     $script:recSamples = @($Samples); $script:recIdx = 0; $script:recCycles = @(); $script:recFx = $F; $script:recOnSample = $OnSample
     $script:HilRecClock = { $script:vt }
     $script:HilRecSleep = { param([double]$s) $script:vt = $script:vt.AddSeconds($s) }
@@ -115,12 +115,16 @@ function Invoke-Rec {
         # Copy the sample before stamping it. Nested measurements are read-only.
         $s = @{} + $script:recSamples[$i]
         $s.utc = $script:vt.ToString('o'); return $s }
+    $script:HilRecIndependentProbe = { param($Since) @{ reachable = $true; runnerReconnected = $null; jobOutcome = 'unknown'; runnerEvidence = @() } }
+    $script:HilRecPhysicalCycle = if ($PhysicalCycle) { $PhysicalCycle } else { { throw 'physical action prohibited in the unit fixture' } }
     if (-not $Cycle) {
         $Cycle = { param($Target) $script:recCycles += $Target.id; @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
     }
     if (-not $Simulate) { $Cycle = $null }
     if ($EnterLock) { $script:HilRecEnterLock = $EnterLock } else { $script:HilRecEnterLock = $script:HilRecEnterLockDefault }
-    return (Invoke-HilNetRecovery -OutDir $F.Dir -LockPath $F.Lock -PersistSeconds $Persist -IntervalSeconds $Interval -VerifySeconds $Verify -Execute:$Execute -SimulateCycle $Cycle)
+    $pin = @{}
+    if ($ExpectedIncident) { $pin.ExpectedIncident = $ExpectedIncident }
+    return (Invoke-HilNetRecovery -OutDir $F.Dir -LockPath $F.Lock -PersistSeconds $Persist -IntervalSeconds $Interval -VerifySeconds $Verify -Execute:$Execute -SimulateCycle $Cycle @pin)
 }
 function Get-AttemptRecord($F) { $p = Join-Path $F.IncDir 'recovery-attempt.json'; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } else { $null } }
 function Get-DecisionRecords($F) { @(Get-ChildItem -LiteralPath (Join-Path $F.Dir 'recovery') -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json }) }
@@ -422,12 +426,12 @@ tc_scenario 'TEST-HILNETREC-022-unverifiable-lock-release-is-reported-to-the-ope
        Why = "decision={0} why='{1}'" -f $r.Decision, $r.Why } }
 
 # CR-04: no executable adapter path until Windows operation settlement can be proved.
-tc_scenario 'TEST-HILNETREC-023-execute-hard-disabled-before-lock-or-action' {
+tc_scenario 'TEST-HILNETREC-023-execute-and-simulation-cannot-be-combined' {
     $f = New-Fixture
     $script:lockRequested = $false
     $enter = { param($Label, $Path) $script:lockRequested = $true; & $script:HilRecEnterLockDefault $Label $Path }
     $r = Invoke-Rec $f @($Outage) -Execute -Simulate -EnterLock $enter
-    $t = Test-Refused $r $f 'disabled'
+    $t = Test-Refused $r $f 'disabled|simulation|combine'
     @{ Ok = $t.Ok -and -not $script:lockRequested -and $script:recIdx -eq 0; Why = "$($t.Why) lockRequested=$script:lockRequested" } }
 
 tc_scenario 'TEST-HILNETREC-054-unsettled-timeout-keeps-exclusion' {
@@ -459,6 +463,183 @@ tc_scenario 'TEST-HILNETREC-057-delayed-locked-sample-invalidates-window' {
     $f = New-Fixture
     $r = Invoke-Rec $f @($Outage) -Simulate -OnSample { param($n) if ($n -eq 6) { $script:vt = $script:vt.AddSeconds(20) } }
     Test-Refused $r $f 'under the lock.*gap' }
+
+# #562: a dispatched evaluator must not silently evaluate a different incident after a scheduling race.
+tc_scenario 'TEST-HILNETREC-064-autodispatch-refuses-a-different-incident-before-starting-the-persistence-window' {
+    if (-not (Get-Command Invoke-HilNetRecovery).Parameters.ContainsKey('ExpectedIncident')) {
+        return @{ Ok = $false; Why = 'expected incident pin is missing' }
+    }
+    $f = New-Fixture
+    $q = Invoke-Rec $f @($Outage) -ExpectedIncident '20261218T182953316Z-99'
+    $t = Test-Refused $q $f 'incident'
+    @{ Ok = $t.Ok -and ($script:recIdx -eq 1); Why = $t.Why } }
+
+# #562 operational increment: call the production -Execute decision/lock/action path with a fake adapter boundary.
+# No live adapter access is permitted in Unit, including on failure.
+tc_scenario 'TEST-HILNETREC-065-authorized-execution-invokes-one-target-under-exclusive-ownership' {
+    $f = New-Fixture
+    $script:physicalOwner = $null; $script:physicalIntent = $null
+    $action = { param($Target, $Owner, $LockPath, $Marker)
+        $script:recCycles += $Target.id
+        $script:physicalOwner = Read-AvbHilLock -Path $LockPath
+        $script:physicalIntent = Get-Content -LiteralPath $Marker -Raw | ConvertFrom-Json
+        @{ Ok = $true; Settled = $true; Why = ''; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action -ExpectedIncident $f.Incident
+    $a = Get-AttemptRecord $f
+    @{ Ok = ($script:recCycles.Count -eq 1) -and ($script:recCycles[0] -eq $G9) -and
+            ($null -ne $script:physicalOwner) -and ($script:physicalOwner.kind -eq 'recovery') -and
+            ($script:physicalIntent.decision -eq 'ATTEMPTING') -and ($script:physicalIntent.target.id -eq $G9) -and
+            ($r.Record.mode -eq 'execute') -and ($a.action.Ok) -and $r.Record.verification.adapterRestored -and $r.Record.verification.managementReachable -and
+            $r.Record.lockRelease.Ok -and -not (Test-Path -LiteralPath $f.Lock)
+       Why = "decision=$($r.Decision) '$($r.Why)' actions=$($script:recCycles.Count) owner=$($script:physicalOwner | ConvertTo-Json -Compress)" } }
+
+tc_scenario 'TEST-HILNETREC-066-execution-refuses-active-lock-with-no-action' {
+    $f = New-Fixture
+    New-LockFile $f.Lock ([ordered]@{ kind = 'local'; host = $env:COMPUTERNAME; pid = $PID; label = 'another task'; acquiredUtc = 't' })
+    $hit = { throw 'unexpected physical action' }
+    $r = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $hit
+    @{ Ok = ($r.Decision -eq 'REFUSED') -and ($r.Why -match 'HIL lock') -and
+            ($null -eq (Get-AttemptRecord $f)) -and (Test-Path -LiteralPath $f.Lock)
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-067-execution-timeout-retains-nonreclaimable-lock-even-after-owner-exit' {
+    $f = New-Fixture
+    $action = { param($Target, $Owner, $LockPath, $Marker)
+        $script:recCycles += $Target.id
+        @{ Ok = $false; Settled = $false; Why = 'TIMEOUT'; Disabled = $null; Enabled = $null } }
+    $r = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $action
+    $owner = Read-AvbHilLock -Path $f.Lock
+    $stale = if ($owner) { Test-AvbHilLockStale -Owner $owner -Me @{ host = $env:COMPUTERNAME } -IsProcessAlive { $false } } else { @{ Stale = $true } }
+    @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'TIMEOUT') -and
+            ($script:recCycles.Count -eq 1) -and -not $r.Record.lockRelease.Ok -and -not $stale.Stale -and
+            ((Get-AttemptRecord $f).decision -eq 'ESCALATED')
+       Why = "decision=$($r.Decision) '$($r.Why)' owner=$($owner | ConvertTo-Json -Compress) reclaimable=$($stale.Stale)" } }
+
+tc_scenario 'TEST-HILNETREC-068-recovery-lock-cannot-be-reclaimed-merely-because-owner-exited' {
+    $owner = [pscustomobject]@{ kind = 'recovery'; host = $env:COMPUTERNAME; pid = 123; label = 'netrec incident'; acquiredUtc = 't' }
+    $s = Test-AvbHilLockStale -Owner $owner -Me @{ host = $env:COMPUTERNAME } -IsProcessAlive { $false }
+    @{ Ok = -not $s.Stale; Why = "stale=$($s.Stale) reason=$($s.Why)" } }
+
+# Native boundary uses the same selected GUID for both mutations; no host adapter is accessed in these tests.
+foreach ($case in 'success','ambiguous','enable-fails','hidden-after-disable','ownership-expired') {
+    tc_scenario "TEST-HILNETREC-native-$case" {
+        $worker = Join-Path $RepoRoot 'tools\ci\Invoke-HilNetRecoveryCycle.ps1'
+        if (-not (Test-Path -LiteralPath $worker)) { return @{ Ok = $false; Why = 'native cycle worker missing' } }
+        . $worker
+        $script:nativeCalls = @(); $script:nativeAdmin = 'Up'
+        function Get-NetAdapter {
+            param($ErrorAction)
+            if ($case -eq 'hidden-after-disable' -and $script:nativeAdmin -eq 'Down') { return }
+            $ad = [pscustomobject]@{ InterfaceGuid = $G9; AdminStatus = $script:nativeAdmin; Status = 'Up'; MediaConnectionState = 'Connected' }
+            $ad
+            if ($case -eq 'ambiguous') { $ad }
+            [pscustomobject]@{ InterfaceGuid = $G14; AdminStatus = 'Up'; Status = 'Up'; MediaConnectionState = 'Connected' }
+        }
+        function Disable-NetAdapter {
+            param($InputObject, [switch]$Confirm, $ErrorAction)
+            $script:nativeCalls += "disable:$($InputObject.InterfaceGuid)"; $script:nativeAdmin = 'Down'
+        }
+        function Enable-NetAdapter {
+            param($InputObject, [switch]$Confirm, $ErrorAction)
+            $script:nativeCalls += "enable:$($InputObject.InterfaceGuid)"
+            if ($case -eq 'enable-fails') { throw 'simulated enable failure' }
+            $script:nativeAdmin = 'Up'
+        }
+        $guard = { if ($case -eq 'ownership-expired') { throw 'authorization expired during enumeration' } }
+        $r = Invoke-HilRecNativeCycle -TargetId $G9 -BeforeDisable $guard
+        $calls = $script:nativeCalls -join ','
+        $ok = switch ($case) {
+            'success' { $r.Ok -and $r.Settled -and $r.Disabled -and $r.Enabled -and $calls -eq "disable:$G9,enable:$G9" }
+            'hidden-after-disable' { $r.Ok -and $r.Settled -and $r.Disabled -and $r.Enabled -and $calls -eq "disable:$G9,enable:$G9" }
+            'ownership-expired' { -not $r.Ok -and $r.Settled -and $script:nativeCalls.Count -eq 0 }
+            'ambiguous' { -not $r.Ok -and $r.Settled -and $script:nativeCalls.Count -eq 0 }
+            'enable-fails' { -not $r.Ok -and -not $r.Settled -and $calls -eq "disable:$G9,enable:$G9" }
+        }
+        @{ Ok = $ok; Why = "result=$($r | ConvertTo-Json -Compress) calls=$calls" }
+    }
+}
+
+# Verifies: #562. These are isolated fixtures for the real runner format and the legacy lock reader.
+tc_scenario 'TEST-HILNETREC-069-legacy-lock-does-not-reclaim-exited-controller' {
+    $f = New-Fixture
+    $e = & $script:HilRecEnterLockDefault 'netrec incident' $f.Lock
+    $o = Read-AvbHilLock $f.Lock
+    # 4089f5b (queued master jobs) reclaims any non-ci owner with a truthy pid once that process exits.
+    $legacyReclaimsAfterExit = $o.kind -ne 'ci' -and [bool]$o.pid
+    $changed = Read-AvbHilLock $f.Lock
+    $changed | Add-Member NoteProperty controllerPid ($PID + 1) -Force
+    $wrong = Test-AvbHilLockHeld $changed $f.Lock
+    $release = Exit-AvbHilLock $e.Owner $f.Lock
+    @{ Ok = $e.Ok -and -not $legacyReclaimsAfterExit -and $o.controllerPid -eq $PID -and -not $wrong.Ok -and $release.Ok
+       Why = "legacy reclaim=$legacyReclaimsAfterExit wrong owner accepted=$($wrong.Ok)" } }
+
+tc_scenario 'TEST-HILNETREC-070-delayed-renewal-and-timing' {
+    $f = New-Fixture
+    $script:probes = 0
+    $probe = { param($Since)
+        $script:probes++
+        @{ reachable = $true; runnerReconnected = ($script:probes -ge 2); jobOutcome = 'unknown'; runnerEvidence = @()
+           runnerUtc = $script:vt.ToString('o') } }
+    $action = { $script:recCycles += 1; $script:vt = $script:vt.AddSeconds(3)
+        $script:HilRecIndependentProbe = $probe
+        @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action
+    $v = $r.Record.verification
+    @{ Ok = $r.Decision -eq 'RECOVERED' -and $script:recCycles.Count -eq 1 -and $script:probes -eq 2 -and
+            $v.detectionToReconnectionSeconds -eq ($r.Record.detectionToInterventionSeconds + 8) -and $v.jobOutcome -eq 'unknown'
+       Why = "decision=$($r.Decision) '$($r.Why)' probes=$script:probes" } }
+
+tc_scenario 'TEST-HILNETREC-071-late-independent-result-is-not-success' {
+    $f = New-Fixture
+    $action = { $script:HilRecIndependentProbe = { $script:vt = $script:vt.AddSeconds(21)
+            @{ reachable = $true; runnerReconnected = $true; runnerUtc = $script:vt.ToString('o'); jobOutcome = 'unknown' } }
+        @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+    $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Record.verification.timedOut -and $r.Record.lockRelease.Ok
+       Why = "decision=$($r.Decision) '$($r.Why)'" } }
+
+tc_scenario 'TEST-HILNETREC-072-real-log-renewal-and-original-job-disposition' {
+    $RunnerRoot = (New-Fixture).Dir
+    $diag = [IO.Directory]::CreateDirectory((Join-Path $RunnerRoot '_diag'))
+    $log = Join-Path $diag.FullName 'Runner_fixture.log'
+    $since = ConvertFrom-HilRecUtc '2026-12-19T10:54:01Z'
+    $lines = @("[2026-12-19 10:53:28Z INFO JobDispatcher] Successfully renew job $($G9.Trim('{}')), job is valid till 19/12/2026 11:03:28",
+               '[2026-12-19 10:55:01Z INFO Terminal] Retry after session created failure')
+    [IO.File]::WriteAllLines($log, [string[]]$lines)
+    $before = Get-HilRecRunnerEvidence $since (ConvertFrom-HilRecUtc '2026-12-19T10:54:00Z')
+    $lines += "[2026-12-19 10:55:28Z INFO JobDispatcher] Successfully renew job $($G9.Trim('{}')), job is valid till 19/12/2026 11:05:28"
+    $lines += "[2026-12-19 10:55:29Z INFO JobDispatcher] finish job request for job $($G14.Trim('{}')) with result: Succeeded"
+    [IO.File]::WriteAllLines($log, [string[]]$lines)
+    $after = Get-HilRecRunnerEvidence $since (ConvertFrom-HilRecUtc '2026-12-19T10:54:00Z')
+    $lines += "[2026-12-19 10:55:30Z INFO JobDispatcher] finish job request for job $($G9.Trim('{}')) with result: Abandoned"
+    [IO.File]::WriteAllLines($log, [string[]]$lines)
+    $end = Get-HilRecRunnerEvidence $since (ConvertFrom-HilRecUtc '2026-12-19T10:54:00Z')
+    @{ Ok = -not $before.runnerReconnected -and $after.runnerReconnected -and $after.jobOutcome -eq 'continued' -and
+            $end.jobOutcome -eq 'Abandoned' -and (ConvertFrom-HilRecUtc $end.runnerUtc) -eq $since.AddSeconds(87)
+       Why = "after=$($after | ConvertTo-Json -Compress) end=$($end | ConvertTo-Json -Compress)" } }
+
+tc_scenario 'TEST-HILNETREC-073-incident-must-still-match-at-worker-boundary' {
+    $f = New-Fixture
+    $action = { param($Target, $Owner, $LockPath, $Marker)
+        $other = New-Fixture -Inc '20261218T182953316Z-99'
+        [IO.File]::Copy($other.Status, $f.Status, $true)
+        $script:HilRecSample = { $Outage }
+        $script:workerCheck = Test-HilRecWorkerConditions $f.Dir $LockPath (Get-AttemptRecord $f)
+        @{ Ok = $false; Settled = $true; Why = 'refused' } }
+    $script:workerCheck = $null
+    $r = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $action
+    @{ Ok = $script:workerCheck -and -not $script:workerCheck.Ok -and $script:workerCheck.Why -match 'incident' -and $r.Record.lockRelease.Ok
+       Why = "$($r.Why) worker=$($script:workerCheck | ConvertTo-Json -Compress)" } }
+
+tc_scenario 'TEST-HILNETREC-074-bounded-read-only-sample' {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $errorText = ''
+    try { Invoke-HilRecBoundedSample -Query { Start-Sleep -Seconds 20 } -TimeoutMilliseconds 200 }
+    catch { $errorText = $_.Exception.Message }
+    $elapsed = $clock.Elapsed.TotalSeconds
+    $sample = Invoke-HilRecBoundedSample -Query { @{ adapters = @('fixture') } } -TimeoutMilliseconds 5000
+    @{ Ok = $errorText -match 'deadline' -and $elapsed -lt 5 -and $sample.adapters[0] -eq 'fixture'
+       Why = "elapsed=$elapsed error=$errorText" } }
 
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)

@@ -516,3 +516,13 @@ Hardware-dependent development MUST use evidence-driven TDD.
 Enforce these rules through repository guidance, TDD-HIL skills, test review and CI traceability. Report violations explicitly.
 
 Do not introduce redundant testing infrastructure or weaken existing safety gates.
+
+### Operational Objective Preservation
+
+Intermediate deliverables, passing tests, successful reviews and merged pull requests are not substitutes for the requested operational outcome.
+
+Agents must preserve accepted requirements throughout the entire task lifecycle.
+
+Any reduction in functionality, change in acceptance criteria or deferral of required behavior requires explicit operator approval.
+
+At every integration and handover checkpoint, verify objective alignment and distinguish implementation completeness, operational readiness and verified acceptance.
