@@ -726,6 +726,26 @@ tc_scenario 'TEST-HILNETREC-080-lock-acquired-during-status-retry-refuses' {
            Why = $r.Why }
     } finally { $script:busy.Dispose() } }
 
+# File.Replace can briefly remove the directory entry on Windows even with Delete sharing.
+tc_scenario 'TEST-HILNETREC-081-publication-gap-reopens-current-status-only' {
+    $f = New-Fixture -NoStatus
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n)
+        if ($n -eq 1) {
+            $script:HilRecSleep = { param($s)
+                $script:vt = $script:vt.AddSeconds($s)
+                if ($s -lt 1) {
+                    $script:recFx.NoStatus = $false
+                    Set-FixtureStatus $script:recFx $script:vt
+                }
+            }
+        }
+    }
+    $absent = New-Fixture -NoStatus
+    $missing = Invoke-Rec $absent @($Outage) -Execute -ExpectedIncident $absent.Incident
+    @{ Ok = $r.Decision -eq 'WOULD_RECOVER' -and $missing.Decision -eq 'REFUSED' -and
+            $missing.Record.phase -eq 'SAFETY_REFUSAL' -and -not (Get-AttemptRecord $absent)
+       Why = "gap=$($r.Decision) $($r.Why) missing=$($missing.Decision)" } }
+
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)
 $code = ($src -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"

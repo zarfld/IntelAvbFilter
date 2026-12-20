@@ -221,7 +221,8 @@ function Test-HilRecConditions {
     # 1. observer status
     $sp = Join-Path $OutDir 'status.json'
     # Five opens at most, 200 ms total backoff. Never reuse a previous sample.
-    # Only Win32 ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION qualify.
+    # File.Replace can momentarily hide the path. Only sharing or lock
+    # violations (Win32 32/33) qualify for reevaluation after local retries.
     for ($read = 1; $read -le 5; $read++) {
         try {
             $reader = Open-HilRecStatus $sp
@@ -230,7 +231,10 @@ function Test-HilRecConditions {
         } catch {
             $err = $_.Exception.GetBaseException()
             $busy = $err -is [IO.IOException] -and $err.HResult -in 0x80070020, 0x80070021
-            if ($busy -and $read -lt 5) { & $script:HilRecSleep 0.05; continue }
+            if (($busy -or $err -is [IO.FileNotFoundException]) -and $read -lt 5) {
+                & $script:HilRecSleep 0.05
+                continue
+            }
             $res.StatusBusy = $busy
             $res.Why = "observer status unavailable after $read read(s): $($err.Message)"
             return $res
