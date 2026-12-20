@@ -104,6 +104,27 @@ A Windows NDIS 6.30 lightweight filter driver that provides AVB (Audio/Video Bri
 >
 > See [HIL workflow](.github/workflows/hil.yml) and [HIL deployment and provenance — #442](https://github.com/zarfld/IntelAvbFilter/issues/442).
 
+#### Unattended HIL network recovery
+
+Start one observer in elevated Windows PowerShell from a stable, integrated checkout outside the runner workspace. Automatic recovery is always active while this observer runs. Keep the console open and the checkout at the verified revision. To update, let any snapshot finish, stop only the observer with Ctrl+C, and restart it from the updated revision.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\Watch-HilNetwork.ps1
+```
+
+In another console, check the PID, advancing sample time, healthy baseline in the log, and `recoveryEnabled = true`.
+
+```powershell
+$root = Join-Path $env:ProgramData 'IntelAvbFilter-hil-netmon'
+Get-Content (Join-Path $root 'status.json') -Raw | ConvertFrom-Json |
+    Select-Object observerPid, lastSampleUtc, recoveryEnabled, lock, recoveryCandidate, logQueue, logDropped, logWriteFailures
+Get-Content (Join-Path $root 'observer.log') -Tail 20
+```
+
+The observer waits for persistent management loss, confirmed lock absence and saved incident evidence. The recovery process rechecks the incident and target independently, acquires exclusive ownership and revalidates before one adapter cycle. It requires no operator or runner shutdown. A live or uncertain HIL lock prevents intervention. Never remove an unsettled recovery lock or repeat a cycle to clear an escalation.
+
+For [#562](https://github.com/zarfld/IntelAvbFilter/issues/562), correlate dispatch and refusal reasons in `observer.log` and `incidents\<id>\lifecycle.jsonl` with the incident's `recovery-evaluation.json` and full records under `recovery`. At the next natural outage, verify the adapter, independent HTTPS reachability, runner renewal, actual job disposition, intervention and reconnection times, and lock release or escalation. Preserve the original HIL and testcase verdicts.
+
 <details>
 <summary>📸 Historical Test Snapshot — April 2026 (click to expand)</summary>
 
