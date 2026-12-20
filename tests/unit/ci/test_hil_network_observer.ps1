@@ -664,6 +664,20 @@ tc_scenario 'TEST-HILNETMON-037-stalled-log-file-loses-no-evidence-keeps-observa
             ($inv.Count -eq 1) -and ($inv[0] -match 'sink stalled') -and ([int](Get-Prop $r.Status 'logDropped') -eq 0) -and ((Lines $r 'observer stopped').Count -eq 1)
        Why = "candidate=[$($cl -join ',')] onset=$($onset.Count) delayed=$($delayed.Count) persisted=$($pers.Count) onsetRecords=$(@($onset) | ConvertTo-Json -Compress -Depth 4) " + (Why $r) } }
 
+function Get-OverflowReports($Result) {
+    return ,(Lines $Result '^\[[^\]]+\] EVIDENCE INCOMPLETE(?: at stop)?:')
+}
+
+# #562: the refusal can follow the last overflow report (CI job 155858651315).
+tc_scenario 'TEST-HILNETMON-049-refusals-do-not-count-as-overflow-reports' {
+    $normal = '[2026-12-19T17:18:39.7884429Z] EVIDENCE INCOMPLETE: 10 log/lifecycle record(s) not persisted'
+    $stop = '[2026-12-19T17:18:39.9105861Z] EVIDENCE INCOMPLETE at stop: 1 log/lifecycle record(s) not persisted'
+    $refusal = '[2026-12-19T17:18:39.8463041Z] RECOVERY-EVALUATION refused: incident example, evidence incomplete: dropped=10 writeFailures=0'
+    $reports = Get-OverflowReports @{ Log = @($normal, $refusal, $stop) }
+    @{ Ok = ($reports.Count -eq 2) -and ($reports[0] -eq $normal) -and ($reports[1] -eq $stop)
+       Why = "Expected only normal and shutdown reports, found $($reports.Count)" }
+}
+
 tc_scenario 'TEST-HILNETMON-038-log-queue-overflow-is-reported-as-incomplete-evidence-and-sampling-continues' {
     $script:scFh = $null
     $hook = { param($c) $p = Join-Path $script:OutDir 'observer.log'
@@ -673,7 +687,7 @@ tc_scenario 'TEST-HILNETMON-038-log-queue-overflow-is-reported-as-incomplete-evi
         $r = Invoke-Scenario 'overflow' -Candidate 0 -LogQueue 6 -OnCycle $hook @(
             (Step $LkN $H), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM), (Step $LkN $LnM -Delay 1), (Step $LkN $LnM), (Step $LkN $H))
     } finally { if ($script:scFh) { $script:scFh.Dispose(); $script:scFh = $null } }
-    $inc = Lines $r 'EVIDENCE INCOMPLETE'; $dropped = [int](Get-Prop $r.Status 'logDropped')
+    $inc = Get-OverflowReports $r; $dropped = [int](Get-Prop $r.Status 'logDropped')
     $ev = @(foreach ($x in $r.Dirs) { (Events $r $x 'evidence-incomplete') | ForEach-Object { $_ } })   # the events, not one array per dir
     # Every dropped record is reported in observer.log: the last report's total equals the final status (also records lost
     # in the last cycles, which are reported at stop; 'observer stopped' itself may be among them).
