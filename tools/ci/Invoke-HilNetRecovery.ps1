@@ -202,6 +202,14 @@ function Read-HilRecSnapshot($Dir, $Anomaly, $Now, $WindowStart) {
     return $ctx.baseline
 }
 
+# The publisher replaces the path, never edits a generation in place. Allow
+# replacement while reading one complete generation from a single handle.
+function Open-HilRecStatus([string]$Path) {
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { return [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true)) }
+    catch { $stream.Dispose(); throw }
+}
+
 # Conditions 1-6 with one fresh sample.  -HeldBy: the lock owner this recovery holds (revalidation under the lock).
 # @{ Ok; Why; Incident; Baseline; Target; Candidates; Sample; Utc }
 function Test-HilRecConditions {
@@ -212,10 +220,23 @@ function Test-HilRecConditions {
     $now = Get-HilRecNow; $res.Sample = $sample; $res.Utc = $now
     # 1. observer status
     $sp = Join-Path $OutDir 'status.json'
-    try { $null = Get-Item -LiteralPath $sp -Force -ErrorAction Stop }
-    catch [System.Management.Automation.ItemNotFoundException] { $res.Why = "observer status unavailable: $sp does not exist"; return $res }
-    catch { $res.Why = "observer status unavailable: $($_.Exception.Message)"; return $res }
-    try { $st = Get-Content -LiteralPath $sp -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+    # Five opens at most, 200 ms total backoff. Never reuse a previous sample.
+    # Only Win32 ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION qualify.
+    for ($read = 1; $read -le 5; $read++) {
+        try {
+            $reader = Open-HilRecStatus $sp
+            try { $json = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            break
+        } catch {
+            $err = $_.Exception.GetBaseException()
+            $busy = $err -is [IO.IOException] -and $err.HResult -in 0x80070020, 0x80070021
+            if ($busy -and $read -lt 5) { & $script:HilRecSleep 0.05; continue }
+            $res.StatusBusy = $busy
+            $res.Why = "observer status unavailable after $read read(s): $($err.Message)"
+            return $res
+        }
+    }
+    try { $st = ConvertFrom-Json -InputObject $json -ErrorAction Stop }
     catch { $res.Why = "observer status unavailable: unreadable ($($_.Exception.Message))"; return $res }
     # A fresh publication may have raced the sample. Compare against the read time.
     $now = Get-HilRecNow
@@ -314,6 +335,12 @@ function Write-HilRecAttempt($Path, $Record) {
 function Complete-HilRecovery {
     param($Rec, [string]$OutDir, [string]$Decision, [string]$Why)
     $Rec.decision = $Decision; $Rec.why = $Why; $Rec.endedUtc = (Get-HilRecNow).ToString('o')
+    $Rec.phase = if ($Rec.lockRelease -and -not $Rec.lockRelease.Ok) { 'UNSETTLED' }
+                 elseif ($Decision -eq 'RECOVERED') { 'VERIFIED_RECOVERY' }
+                 elseif ($Rec.attempted) { 'ATTEMPTED' }
+                 elseif ($Decision -eq 'REFUSED' -and $Rec.statusBusy) { 'TRANSIENT_PRE_ACTION' }
+                 elseif ($Decision -eq 'REFUSED') { 'SAFETY_REFUSAL' }
+                 else { $Decision }
     $dir = Join-Path $OutDir 'recovery'
     try {
         New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
@@ -328,7 +355,8 @@ function Complete-HilRecovery {
         try {
             $folder = Join-Path (Join-Path $OutDir 'incidents') $Rec.dispatchIncident
             Save-HilRecJson (Join-Path $folder 'recovery-evaluation.json') ([ordered]@{
-                incident = $Rec.dispatchIncident; pid = $PID; decision = $Decision; why = $Why; endedUtc = $Rec.endedUtc })
+                incident = $Rec.dispatchIncident; pid = $PID; decision = $Decision; why = $Why; endedUtc = $Rec.endedUtc
+                phase = $Rec.phase; attempted = $Rec.attempted })
         } catch { Write-Warning "observer summary unavailable: $($_.Exception.Message)" }
     }
     return @{ Decision = $Decision; Why = $Why; Incident = $Rec.incident; Target = $Rec.target; Record = $Rec }
@@ -458,6 +486,7 @@ function Invoke-HilNetRecovery {
                        window = [ordered]@{ persistSeconds = $PersistSeconds; intervalSeconds = $IntervalSeconds; gapToleranceSeconds = $GapToleranceSeconds
                                              statusMaxAgeSeconds = $StatusMaxAgeSeconds; logStallToleranceSeconds = $LogStallToleranceSeconds
                                              samples = 0; firstUtc = ''; lastUtc = '' }
+                       phase = 'EVALUATING'; statusBusy = $false; attempted = $false
                        lockOwner = $null; underLock = $null; action = $null; verification = $null; lockRelease = $null }
     if ($Execute -and $SimulateCycle) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' 'cannot combine execution and simulation') }
     $ck = @{ OutDir = $OutDir; LockPath = $LockPath; StatusMaxAgeSeconds = $StatusMaxAgeSeconds; LogStallToleranceSeconds = $LogStallToleranceSeconds }
@@ -472,7 +501,10 @@ function Invoke-HilNetRecovery {
         } catch { return (Complete-HilRecovery $rec $OutDir 'REFUSED' "measurement interrupted: $($_.Exception.Message)") }
         $rec.window.samples++
         $rec.window.lastUtc = $chk.Utc.ToString('o')
-        if (-not $chk.Ok) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' $chk.Why) }
+        if (-not $chk.Ok) {
+            $rec.statusBusy = [bool]$chk['StatusBusy']
+            return (Complete-HilRecovery $rec $OutDir 'REFUSED' $chk.Why)
+        }
         if ($ExpectedIncident -and $chk.Incident -cne $ExpectedIncident) { return (Complete-HilRecovery $rec $OutDir 'REFUSED' 'dispatched incident no longer matches current outage') }
         if ($null -eq $first) {
             $first = $chk.Utc; $rec.window.firstUtc = $first.ToString('o')
@@ -501,7 +533,7 @@ function Invoke-HilNetRecovery {
     try {
         $u = Test-HilRecConditions @ck -HeldBy $owner
         $rec.underLock = [ordered]@{ ok = $u.Ok; why = $u.Why; utc = $u.Utc.ToString('o'); target = $u.Target }
-        if (-not $u.Ok) { $why = "under the lock: $($u.Why)" }
+        if (-not $u.Ok) { $rec.statusBusy = [bool]$u['StatusBusy']; $why = "under the lock: $($u.Why)" }
         elseif ($u.Incident -ne $rec.incident) { $why = 'under the lock: the outage incident changed' }
         elseif ($u.Utc -lt $prev -or ($u.Utc - $prev).TotalSeconds -gt ($IntervalSeconds + $GapToleranceSeconds)) { $why = 'under the lock: sampling gap or clock regression' }
         else {
@@ -514,14 +546,19 @@ function Invoke-HilNetRecovery {
             } catch { $why = "recovery attempt record not created ($($_.Exception.Message)); no action"; $marker = '' }
             if ($created) {
                 $rec.decision = 'ATTEMPTING'
+                $rec.phase = 'ATTEMPTING'
                 try { Write-HilRecAttempt $marker $rec }
                 catch { throw "pre-action record not verified: $($_.Exception.Message)" }
                 $settled = $false
+                $rec.attempted = $null # unknown until the worker reports its native result
                 $actionStarted = Get-HilRecNow
                 $detected = ConvertFrom-HilRecUtc $rec.detectedUtc
                 $act = if ($Execute) { & $script:HilRecPhysicalCycle $rec.target $owner $LockPath $marker } else { & $SimulateCycle $rec.target }
                 $rec.action = $act
                 $intervention = Get-HilField $act 'interventionUtc'
+                $disabled = Get-HilField $act 'Disabled'
+                if ($intervention -or $act.Ok -or $disabled) { $rec.attempted = $true }
+                elseif ($act.Settled -eq $true -and $disabled -is [bool]) { $rec.attempted = $false }
                 if ($intervention) { $actionStarted = ConvertFrom-HilRecUtc $intervention }
                 if ($intervention -or $act.Ok) { $rec.detectionToInterventionSeconds = ($actionStarted - $detected).TotalSeconds }
                 $settled = $act.Settled -is [bool] -and $act.Settled

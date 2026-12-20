@@ -731,6 +731,45 @@ tc_scenario 'TEST-HILNETMON-040-eligible-incident-dispatches-physical-mode-once-
             ((Lines $r 'completed: .*REFUSED.*fixture target is no longer eligible').Count -eq 1)
        Why = "dispatch=$($r.Evaluations | ConvertTo-Json -Compress) " + (Why $r) } }
 
+# #589 TC-NETREC-02/04: exit 3 alone never authorizes another dispatch.
+function Invoke-BusyScenario([string]$Case) {
+    $script:busyCase = $Case
+    $hook = { param($c)
+        Start-Sleep -Milliseconds 300
+        if ($script:scEvaluation -and -not $script:scEvaluation.HasExited) {
+            $launch = $script:scEvaluations[-1]
+            $dir = Join-Path $launch.OutDir "incidents\$($launch.Incident)"
+            $summary = @{ incident = $launch.Incident; pid = 123; decision = 'REFUSED'; why = 'status sharing violation'
+                          phase = 'TRANSIENT_PRE_ACTION'; attempted = $false }
+            if ($script:busyCase -eq 'attempt') { [IO.File]::WriteAllText((Join-Path $dir 'recovery-attempt.json'), '{}') }
+            if ($script:busyCase -eq 'unsettled') { $summary.phase = 'UNSETTLED'; $summary.attempted = $true }
+            $summary | ConvertTo-Json | Set-Content (Join-Path $dir 'recovery-evaluation.json') -Encoding UTF8
+            $script:scEvaluation.HasExited = $true
+        }
+    }
+    $late = if ($Case -eq 'locked') { $LkA } else { $LkN }
+    Invoke-Scenario "busy-$Case" -OnCycle $hook -Steps (@((Step $LkN $H)) + @((Step $LkN $LnM)) * 5 + @((Step $late $LnM)) * 5)
+}
+
+tc_scenario 'TEST-HILNETMON-050-busy-before-action-permits-only-one-fresh-reevaluation' {
+    $r = Invoke-BusyScenario 'retry'
+    @{ Ok = $r.Evaluations.Count -eq 2 -and $r.Evaluations[1].Cycle -gt ($r.Evaluations[0].Cycle + 1) -and
+            $r.Evaluations[1].Execute -and $r.Evaluations[0].Incident -eq $r.Evaluations[1].Incident -and
+            (Lines $r 'reevaluation limit').Count -ge 1
+       Why = "dispatches=$($r.Evaluations.Count)" } }
+
+tc_scenario 'TEST-HILNETMON-051-no-reevaluation-after-marker-or-unsettled-operation' {
+    $a = Invoke-BusyScenario 'attempt'
+    $u = Invoke-BusyScenario 'unsettled'
+    @{ Ok = $a.Evaluations.Count -eq 1 -and $u.Evaluations.Count -eq 1 -and
+            (Lines $a 'recovery-attempt.json').Count -ge 1
+       Why = "attempt=$($a.Evaluations.Count) unsettled=$($u.Evaluations.Count)" } }
+
+tc_scenario 'TEST-HILNETMON-052-new-hil-owner-prevents-reevaluation' {
+    $r = Invoke-BusyScenario 'locked'
+    @{ Ok = $r.Evaluations.Count -eq 1 -and (Lines $r 'refused: .*lock active').Count -ge 1
+       Why = "dispatches=$($r.Evaluations.Count)" } }
+
 tc_scenario 'TEST-HILNETMON-041-no-autoevaluation-while-lock-is-unconfirmed-or-management-is-unmeasured' {
     $r = Invoke-Scenario 'autoeval-refuse' -Candidate 0 -OnCycle { param($c) Start-Sleep -Milliseconds 350 } -Steps @(
         (Step $LkN $H), (Step $LkA $LnM), (Step $LkU $LnM), (Step $LkI $LnM), (Step $LkS $LnM),
