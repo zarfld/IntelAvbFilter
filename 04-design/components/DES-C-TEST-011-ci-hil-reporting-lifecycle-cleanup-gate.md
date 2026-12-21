@@ -3,10 +3,10 @@ specType: component-design
 standard: IEEE 1016-2009
 component: Shared CI/HIL test reporting, executable lifecycle, baseline restoration and cleanup gate (proposed)
 phase: 04-design
-version: 1.1.0-draft
+version: 1.1.0
 author: Claude Code, for Q
 date: "2026-12-21"
-status: IN REVIEW. Version 1.0.0 was approved on 2026-12-21; the operator then reopened WP1 for a scope and traceability reconciliation (section 13). Nothing is implemented or hardware verified. No DES-C issue exists yet, so the number is not allocated.
+status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). Nothing is implemented or hardware verified. No DES-C issue exists yet, so the number is not allocated.
 baseline: master 7440fac
 traceability:
   work_package: "#591 (WP1); followed by #592 (WP2), #593 (WP3), #594 (WP4), #595 (WP5), #596 (WP6)"
@@ -47,7 +47,7 @@ Section 12 lists the open decisions. Section 13 allocates every open issue of Mi
 | #444 | Reporting parts allocated; the priority policy stays inactive (section 9.2) |
 | #530, #531, #535 | Interfaces defined; no work package owns them yet (sections 9.3, 9.4) |
 | Consumers | Every program that reads test results is listed (section 3.4) |
-| Approval | Withdrawn until the operator approves this version (sections 11.1, 14) |
+| Approval | Approved 2026-12-21 together with S1 to S6 (sections 11.1, 14) |
 
 ### Changes in 0.3.0
 
@@ -633,7 +633,7 @@ priorities will move. The types and priorities are therefore data, kept in one p
 ```json
 "adapterTypes": {
   "priorityClasses": [ { "id": "P0", "failureMakesCiRed": true },
-                       { "id": "P1", "failureMakesCiRed": null },
+                       { "id": "P1", "failureMakesCiRed": false },
                        { "id": "P2", "failureMakesCiRed": false } ],
   "types": [ { "id": "I226", "priority": "P0", "devices": ["INTEL_DEV_I226_LM", "INTEL_DEV_I226_V", "INTEL_DEV_I226_IT"] },
              { "id": "I210", "priority": "P0", "devices": ["INTEL_DEV_I210_AT", "INTEL_DEV_I210_AT2"] },
@@ -658,7 +658,7 @@ The names and the device lists in the example are illustrative; the real values 
   `programs` today. The new section needs a reader change and a test of its own, in WP2.
 - **CI effect:** reporting reads the section from WP2 on. The red or not-red effect per class takes effect with the #444
   implementation (Milestone 4). Until then every required failure stays red.
-- The value for P1 is not stated yet (S1).
+- P1 failures do not make CI red (operator decision S1, 2026-12-21).
 
 ### 9.3 DbgView and Driver Verifier (#530, #531)
 
@@ -766,7 +766,7 @@ a specific risk: on the I226, armed TAS came before undrained sends and a stalle
 
 | Condition | Evidence needed |
 |---|---|
-| Design approved | Version 1.0.0 was approved on 2026-12-21. WP1 was reopened the same day for the reconciliation in section 13. **Version 1.1.0 needs approval**, including the scope decisions S1 to S6 |
+| Design approved | Version 1.1.0 approved on 2026-12-21, including S1 to S6. Version 1.0.0 was approved earlier the same day and reopened for the reconciliation in section 13 |
 | Open decisions | Q3, Q5, Q8, Q9 and Q11 may stay open until WP3, Q10 until WP5 |
 | DES-C issue | Still to be created |
 
@@ -875,16 +875,16 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **New** | Not applicable only with two proofs: the request returns `NOT_IMPLEMENTED`, and the build has no raw register write (Release). Today neither CBS, VLAN, EEE nor PFC returns `NOT_IMPLEMENTED`, so all stay `NOT_VERIFIED` | WP3 |
 | Q12 | Reset for a state that no query can return? | **Decided 2026-12-21:** keep it simple | One rule: not verified healthy means one reset (section 7.5). This follows #583 without an exception | – |
 
-Scope decisions from the reconciliation (section 13). None of them is taken in this design.
+Scope decisions from the reconciliation (section 13). The operator approved the design with these recommendations and decided S1 on 2026-12-21.
 
 | # | Decision | State | Recommendation | Needed before |
 |---|---|---|---|---|
-| S1 | Value of `failureMakesCiRed` for P1 (I350, E610) in `adapterTypes` | Open | A data value; can change later without code | #444 policy |
-| S2 | Split #444: `adapterTypes` section, per-adapter results and coverage report (AC1, AC2, AC6, AC7) in WP2; the CI effect per class with the #444 implementation in Milestone 4 | Open | Approve. Nothing is excluded; until then every required failure stays red | WP2 |
-| S3 | Owner of #530, #531 and #535, which no work package names | Open | Their own issue branches: #530 and #531 after WP2, #535 after WP3. They stay in Milestone 3 | WP2 |
-| S4 | #578 AC6 in WP2; the per-requirement verdict of #443 in Milestone 4 | Open | Approve; it follows the wording of #578 AC6 | WP2 |
-| S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | Open | Approve; it belongs to #442 and #568 | – |
-| S6 | Q12 versus #581 AC4: further capability-based actions if one reset does not restore everything | Open | Keep Q12 now. If the pilot shows a state that a reset does not restore, decide then; the gate shows it as FAILED meanwhile | WP3 |
+| S1 | Value of `failureMakesCiRed` for P1 (I350, E610) in `adapterTypes` | **Decided 2026-12-21:** `false`, a P1 failure does not make CI red | A data value; can change later without code | #444 policy |
+| S2 | Split #444: `adapterTypes` section, per-adapter results and coverage report (AC1, AC2, AC6, AC7) in WP2; the CI effect per class with the #444 implementation in Milestone 4 | **Approved with the design, 2026-12-21** | Approve. Nothing is excluded; until then every required failure stays red | WP2 |
+| S3 | Owner of #530, #531 and #535, which no work package names | **Approved with the design, 2026-12-21** | Their own issue branches: #530 and #531 after WP2, #535 after WP3. They stay in Milestone 3 | WP2 |
+| S4 | #578 AC6 in WP2; the per-requirement verdict of #443 in Milestone 4 | **Approved with the design, 2026-12-21** | Approve; it follows the wording of #578 AC6 | WP2 |
+| S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | **Approved with the design, 2026-12-21** | Approve; it belongs to #442 and #568 | – |
+| S6 | Q12 versus #581 AC4: further capability-based actions if one reset does not restore everything | **Approved with the design, 2026-12-21** | Keep Q12 now. If the pilot shows a state that a reset does not restore, decide then; the gate shows it as FAILED meanwhile | WP3 |
 
 ## 13. Scope allocation
 
@@ -904,7 +904,7 @@ this document.
 | Migration dependency | #473, #488, #557, #558, #559, #594, #595 |
 | Regression verification | #584, #585, #586, #587, #588, #596 |
 | Independently managed defect | #401, #408, #409, #410, #411, #425, #452, #453, #455, #461, #464, #466, #476, #499, #501, #512, #513, #556, #573 |
-| Explicitly excluded scope | #569 (proposed, S5); #589 and #590 (operator decisions) |
+| Explicitly excluded scope | #569 (S5), #589 and #590 (operator decisions) |
 
 Some criteria have a different class from their issue; for example #444 AC1 is directly implemented, while #444 as a whole
 is an interface dependency.
@@ -930,9 +930,9 @@ view), #444 AC1 (capabilities per adapter).
 7886408037, #583 comment 7886427975, #480 comment 7144120390, #444 comment 7215474575, #562 comments of 2026-12-17 to
 2026-12-21, and the decisions Q2, Q4, Q6, Q7 and Q12 of 2026-12-21.
 
-**Needs operator approval.** S2 defers the #444 policy. S3 gives #530, #531 and #535 owners outside WP2 to WP6. S4 splits
-#578 AC6 and #443. S5 excludes #569. S6 asks whether Q12 replaces the further actions of #581 AC4. Nothing proposed here is
-active before approval.
+**Operator approval, 2026-12-21.** S1: P1 failures do not make CI red. S2: the CI effect per priority class comes with the
+#444 implementation. S3: #530, #531 and #535 get their own branches. S4: #578 AC6 and #443 are split. S5: #569 is outside
+this design. S6: Q12 stays; a state that a reset does not restore is decided when the pilot shows one.
 
 ## 14. Acceptance of this design
 
@@ -942,13 +942,13 @@ Exit criteria of #591 and where they are met:
 |---|---|---|
 | Inventory, reuse and gaps | 3, CSV | Reconciled with recorded output for 163 programs; preliminary for the other 40 |
 | Conflicting definitions reconciled | 2 | Done |
-| Schema, versioning and interfaces | 6 | Specified, approval pending |
+| Schema, versioning and interfaces | 6 | Specified and approved |
 | Lifecycle, fallback, ownership, interruptions | 5, 7 | Specified; reset effect measured only for TAS |
 | Gate and #443 interface | 8, 9 | Specified |
 | TEST mapping | 10 | Specified; #589 kept separate |
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
-| Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 open |
-| Operator approval | 12 | Version 1.0.0 approved 2026-12-21, then reopened. **Version 1.1.0 pending** |
+| Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 decided |
+| Operator approval | 12 | Version 1.1.0 approved 2026-12-21. Decisions Q3, Q5 and Q8 to Q11 stay open for WP3 and WP5 |
 
 No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.
