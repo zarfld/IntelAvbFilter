@@ -3,17 +3,18 @@ specType: component-design
 standard: IEEE 1016-2009
 component: Shared CI/HIL test reporting, executable lifecycle, baseline restoration and cleanup gate (proposed)
 phase: 04-design
-version: 1.0.0
+version: 1.1.0-draft
 author: Claude Code, for Q
 date: "2026-12-21"
-status: APPROVED by the operator on 2026-12-21. Nothing is implemented or hardware verified yet. No DES-C issue exists yet, so the number is not allocated.
+status: IN REVIEW. Version 1.0.0 was approved on 2026-12-21; the operator then reopened WP1 for a scope and traceability reconciliation (section 13). Nothing is implemented or hardware verified. No DES-C issue exists yet, so the number is not allocated.
 baseline: master 7440fac
 traceability:
   work_package: "#591 (WP1); followed by #592 (WP2), #593 (WP3), #594 (WP4), #595 (WP5), #596 (WP6)"
-  requirements: ["#578", "#581", "#543", "#443 (Milestone 4)", "#458"]
-  architecture: ["#579", "#580", "#582", "#583", "#584", "#132", "#552"]
+  requirements: ["#578", "#581", "#543", "#443 (Milestone 4)", "#444 (Milestone 4)", "#530", "#531", "#535", "#562", "#458"]
+  architecture: ["#579", "#580", "#582", "#583", "#584", "#566", "#569", "#132", "#552"]
   tests: ["#588", "#587", "#586", "#585 (Milestone 4)", "#589 (separate)"]
 inventory: DES-C-TEST-011-producers.csv
+allocation: DES-C-TEST-011-allocation.csv
 ---
 
 # DES-C-TEST-011: Shared test reporting, lifecycle, baseline restoration and cleanup gate
@@ -34,7 +35,19 @@ issue. Where an issue body and a dated operator clarification disagree, the clar
   report success without touching hardware. Section 7 shows where verification stops for each feature. The driver work is
   separate and is not part of WP2 or WP3.
 
-Section 12 lists the ten original decisions with their state, and two new ones.
+Section 12 lists the open decisions. Section 13 allocates every open issue of Milestones 2, 3 and 4.
+
+### Changes in 1.1.0 (scope reconciliation)
+
+| Topic | Change |
+|---|---|
+| Allocation | All 58 open issues of Milestones 2 to 4 and every criterion of the governing requirements are allocated (section 13, `DES-C-TEST-011-allocation.csv`) |
+| Adapter identity | The enumeration index is no longer accepted as identity; an unresolved identity stays visible (section 6.3) |
+| Records | Capabilities, other adapters by role, units, limits, Win32 errors, phase durations, adapter inventory, diagnostic records and the acceptance policy in force (section 6.3) |
+| #444 | Reporting parts allocated; the priority policy stays inactive (section 9.2) |
+| #530, #531, #535 | Interfaces defined; no work package owns them yet (sections 9.3, 9.4) |
+| Consumers | Every program that reads test results is listed (section 3.4) |
+| Approval | Withdrawn until the operator approves this version (sections 11.1, 14) |
 
 ### Changes in 0.3.0
 
@@ -66,6 +79,9 @@ Section 12 lists the ten original decisions with their state, and two new ones.
 | Who evaluates the gate | "Assessment integration" in #583 | #583 comment 7886427975: #583 only supplies evidence |
 | Baseline unhealthy after one test, healthy later | "Unresolved" in #543 comment 7886408037 left room for two readings | Operator decision Q4, 2026-12-21: a failed restoration boundary stays FAILED |
 | Baseline state not verified: attempt a repair? | – | #583 comment 7886427975: yes, one adapter reset (section 7.5) |
+| Reset does not restore everything | #581 AC4 and #587 TC-ISOLATION-03: add only the necessary capability-based actions | Operator decision Q12, 2026-12-21: one reset, no further action. **Needs confirmation (S6)** |
+| Priority classes of #444 | Body: P0 I210, I225, I226; P1 I350, E610, E810; P2 I217, I219 | Comment 7215474575 (2026-11-27): P0 I226, I210; P1 I350, E610; P2 I217, I219. I225 and E810 are missing. **Not decided (S1)**; nothing uses the classes before #444 is approved |
+| Consolidated CI and HIL report | #578 AC6 (Milestone 3) and #443 AC1 (Milestone 4) both ask for it | #578 AC6 itself: the consolidation supports #443 and does not replace it. Split in section 9.1 (S4) |
 
 The issue bodies stay unchanged, as ordered. A reader who sees only the bodies will find the old rule.
 
@@ -129,9 +145,31 @@ changes the meaning of `cleanup[]`. Its result reader and formatting may be reus
 | A9 | A test's cleanup is recognised by a text pattern; its success line is not read at all | `Invoke-HilPostTestCheck` |
 | A10 | Nothing in `hil.yml` reads the recorded cleanup data | `hil.yml`, acceptance job |
 | A11 | Six test sources carry their own device disable/enable code | `test_tas_activate`, `test_tas_isolated_arm`, `test_tas_query_clean`, `test_lifecycle_coverage`, `test_ioctl_dev_lifecycle`, `tas_gate_investigation` |
+| A12 | Results do not identify the adapter reliably. Lines carry `adapter:N`, the enumeration index | #578 AC3, #444 AC1. The runner's state check already maps NET_LUID to one PnP instance (`Get-AvbHilState`) |
+| A13 | No report shows which adapters were present. The acceptance job counts suites and cases, not adapters | `hil.yml`, acceptance step; #444 AC6. The recorded CI HIL runs of 2026-12-11 and 2026-12-17 had only I226-V adapters (#556, #499) |
+| A14 | The release job publishes a driver for a `v*` tag without any HIL result | `ci-standards-compliance.yml`, "Create GitHub Release"; #535 |
+| A15 | `Run-Tests-CI.ps1` rejects `-CaptureDbgView`; no Driver Verifier status is read | `Run-Tests-CI.ps1` lines 100 to 107; #530, #531 |
 
 One suspicion was not confirmed: a cleanup result can no longer set the runner's halt variable. Its only caller is the
 check for an elevated process.
+
+### 3.4 Programs that read test results
+
+#578 AC1 and AC7 cover consumers as well as producers. Each of these moves to the records, or is listed as legacy, in the
+step named.
+
+| Consumer | Reads today | Used by | Step |
+|---|---|---|---|
+| `tools/test/Convert-Logs-To-JUnit.ps1` | Logs, by file name | Runner, `Capture-RunEvidence.ps1`, the pre-commit hook | WP2: JUnit from `invocations[]`; log parsing only for `LEGACY_TEXT` |
+| `tools/test/Parse-TestResults.ps1`, `tools/lib/TestVerdict.ps1` | Verdict lines | The converter, the runner, five offline tests | WP2 keeps them for legacy programs; removed after WP5 |
+| `tools/test/pre-commit-update-evidence.ps1` | Latest logs | `.pre-commit-config.yaml` | WP2 (#533): builds `test-evidence/` from results documents |
+| `tools/test/Capture-RunEvidence.ps1` | One run's logs | Manual use | WP2 |
+| `scripts/requirement_test_outcomes.py` | Traceability summary rows | `test_requirement_outcomes.ps1` | WP2 writes the rows from records; #443 later |
+| `hil.yml`, acceptance step | JUnit and results documents | Every HIL run | WP2 reads `invocations[]`; WP3 adds the gate job |
+| `ci-standards-compliance.yml`, summaries and the committed evidence | JUnit and the traceability summary | Every CI run | WP2 |
+| `ci-standards-compliance.yml`, release | Nothing | `v*` tags | #535 (section 9.4) |
+
+`scripts/generate-readme-status.py` reads only job metadata from the GitHub API and is not affected.
 
 ## 4. Responsibilities
 
@@ -222,12 +260,19 @@ entry of 157 executables. The names are proposals.
 ```c
 int  AvbReportBegin(AVB_REPORT *r, const char *program);
 void AvbReportInit(AVB_REPORT *r, AVB_REPORT_OUTCOME outcome, const char *reason);
-void AvbReportCaseBegin(AVB_REPORT *r, const char *tcId, const AvbAdapterInfo *adapterOrNull);
-void AvbReportAssert(AVB_REPORT *r, int ok, const char *what, const char *expected, const char *actual);
-void AvbReportCaseEnd(AVB_REPORT *r, AVB_VERDICT verdict, unsigned long ntstatus, const char *reason);
+void AvbReportCaseBegin(AVB_REPORT *r, const char *tcId, const AVB_REPORT_ADAPTER *adapterOrNull);
+void AvbReportCaseAdapter(AVB_REPORT *r, const char *role, const AVB_REPORT_ADAPTER *other);   /* e.g. "observer" */
+void AvbReportAssert(AVB_REPORT *r, int ok, const char *what, const char *expected, const char *actual,
+                     const char *unitOrNull);
+void AvbReportCaseEnd(AVB_REPORT *r, AVB_VERDICT verdict, unsigned long ntstatus, unsigned long win32,
+                      const char *reason);
 void AvbReportCleanup(AVB_REPORT *r, AVB_REPORT_OUTCOME outcome, AVB_REPORT_REQUIRED required, const char *detail);
 int  AvbReportEnd(AVB_REPORT *r);   /* the process exit code, from the case verdicts only */
 ```
+
+`AVB_REPORT_ADAPTER` holds what `IOCTL_AVB_GET_ADAPTER_IDENTITY` returns: NET_LUID, vendor and device ID, capability mask,
+and the enumeration index for display. A test that has not read the identity passes NET_LUID 0; the case is then reported with
+identity `UNRESOLVED` (section 6.3). The expected value carries the limit, for example `<= 500`.
 
 `AvbReportCaseEnd` also prints a `[PASS] TC-ID/adapter:N: ...` line in the form the runner already reads, so operators and
 unmigrated consumers can still follow a run. `AvbReportEnd` applies the existing exit-code rules (0 pass, 1 fail, 2 only
@@ -255,18 +300,34 @@ Every record has these fields:
 | `origin` | `test`, `executor`, `baseline` or `gate`, with process ID |
 | `run` | Source revision, CI run and attempt, job, host, configuration, driver SHA256. Local runs carry a generated run ID |
 | `invocation` | Suite, Registry invocation ID, arguments, repeat number |
-| `adapter` | Interface GUID, NET_LUID, device ID, capabilities; or `null` with scope `host` or `none` |
+| `adapter` | See below; or `null` with scope `host` or `none` |
+| `adapters` | Other adapters a case uses, each with a role, for example the wire observer (#452, #556) |
 
 A test writes only what it knows. The runner adds `run` and `invocation` when it collects the journal.
+
+**Adapter identity** (#578 AC3, #444 AC1). The test writes NET_LUID, vendor and device ID and the capability mask it read
+with `GET_ADAPTER_IDENTITY`. The runner adds the interface GUID and PnP instance, mapped from NET_LUID as `Get-AvbHilState`
+does today. The record then says `identity: VERIFIED`. If no NET_LUID was written, or it maps to no instance or to several,
+it says `UNRESOLVED`. The enumeration index is kept for display only.
+
+- Two adapters of the same model stay separate because NET_LUID differs.
+- An `UNRESOLVED` result is reported, but no view assigns it to a physical adapter, and #443 cannot count it as verified.
+- The controller family is derived for display from the device ID. It never decides applicability; capabilities do (#464).
+
+**Run fields.** `run` also names the acceptance policy in force: `{"id":"all-required-pass","revision":1}`. That is
+today's rule, written down unchanged: every required failure blocks. #444 AC7 asks for this field; a new policy needs
+approval first (section 9.2). For HIL runs `run` refers to the deployment record with the package identity; #535 uses it.
 
 | Kind | Written by | Main fields |
 |---|---|---|
 | `dispatch` | executor | Planned cases; `STARTED` or `NOT_DISPATCHED` with reason |
-| `init` | test | `SUCCESS` or `FAILED`; per prerequisite: expected, actual |
-| `case-start`, `assert`, `case-end` | test | TC-ID; one of the six existing verdicts; NTSTATUS; reason; duration |
-| `cleanup` | test | `SUCCESS`, `FAILED`, `NOT_VERIFIED` or `NOT_REQUIRED`; required `YES`/`NO`/`UNKNOWN`; attempted |
+| `init` | test | `SUCCESS` or `FAILED`; per prerequisite: expected, actual; duration |
+| `case-start`, `assert`, `case-end` | test | TC-ID; one of the six existing verdicts; NTSTATUS; Win32 error; expected, actual and unit; reason; duration |
+| `cleanup` | test | `SUCCESS`, `FAILED`, `NOT_VERIFIED` or `NOT_REQUIRED`; required `YES`/`NO`/`UNKNOWN`; attempted; duration |
 | `end` | test | Number of records written |
-| `process` | executor | Exit code or `null`; `EXITED`, `TIMEOUT`, `CRASHED` or `INTERRUPTED`; whether the process tree ended |
+| `process` | executor | Exit code or `null`; `EXITED`, `TIMEOUT`, `CRASHED` or `INTERRUPTED`; whether the process tree ended; `budgetExceeded` |
+| `hardware` | executor | At session start and end: every adapter found, with identity and capabilities (#444 AC6) |
+| `diagnostic` | executor | DbgView or Driver Verifier: requested, available, started, `COMPLETE`, `INCOMPLETE` or `UNAVAILABLE`, reason, file reference (#530, #531) |
 | `posttest` | baseline | One entry per predicate, before any repair |
 | `recovery-decision` | baseline | `NOT_REQUIRED`, `REQUIRED` or `NOT_POSSIBLE`; reason |
 | `recovery-attempt` | baseline | Action, native result, settled, duration |
@@ -281,7 +342,7 @@ and `source`. An unsupported feature is `applicable: false` with the capability 
 Example, shortened:
 
 ```json
-{"kind":"case-end","tc":"TC-PORT-005","adapter":{"did":"0x125B"},"verdict":"PASS"}
+{"kind":"case-end","tc":"TC-PORT-005","adapter":{"luid":"0x0006008006000000","did":"0x125B","identity":"VERIFIED"},"verdict":"PASS"}
 {"kind":"cleanup","outcome":"FAILED","required":"YES","attempted":true}
 {"kind":"posttest","predicates":[{"id":"B4-TAS","required":"YES","state":"UNHEALTHY","observed":"hw_mode=TSN"}]}
 {"kind":"recovery-attempt","action":"ADAPTER_RESET","ok":true,"settled":true}
@@ -302,6 +363,10 @@ This invocation has a functional PASS, a visible cleanup FAILED, and a TAS state
 | Unknown schema version or malformed line | Line kept as raw evidence; evidence incomplete |
 | Migrated program without an `init` or `cleanup` record | Listed by the evidence check (TC-REPORT-04) and in the gate's report. Case verdicts and exit code unchanged |
 | Program not migrated yet | Existing text parser, marked `LEGACY_TEXT` in every report |
+| Adapter identity `UNRESOLVED` | Result kept; not assigned to an adapter; not counted as verified by any view |
+| `diagnostic` record, any state | Never a test case, never counted, never changes a verdict or the gate (#530 AC2, #531 AC2, #533) |
+| Process ran past its budget in a local run | `budgetExceeded` is recorded; the process is not ended for that reason (operator decision on #480) |
+| Program could not start, for example no Python interpreter | `dispatch` record `NOT_DISPATCHED` with the reason; how it is counted is decided in #564 |
 
 A migrated program's text is never parsed for results.
 
@@ -311,7 +376,9 @@ A migrated program's text is never parsed for results.
 fields keep their name and meaning. New are `reportModel: "avb-test-report/1"` and `invocations[]` with the validated records.
 The document is also written after each invocation, which removes gap A4.
 
-Console, JUnit, the traceability summary and the acceptance job read `invocations[]`. JUnit gets one test case per TC-ID,
+Console, JUnit, the traceability summary and the acceptance job read `invocations[]`. The views are per invocation,
+suite, configuration, run, test case, adapter and requirement (#578 AC5). Each keeps these results apart: functional,
+init, cleanup, execution completeness, evidence and provenance, and the gate. JUnit gets one test case per TC-ID,
 adapter and repeat. Cleanup and baseline findings appear as properties, never as a functional failure. Timeouts and missing
 evidence appear as errors, which also covers #495.
 
@@ -392,10 +459,14 @@ queues with `TXQCTL.Preemptable`.
 | B8 | Timestamp control neutral | Decision Q5 | PTP capability | Partly: SRRCTL is not mapped |
 | B9 | EEE as at session start | Configuration unchanged since then; the Intel driver owns it | EEE capability | **No** |
 | B10 | PFC and VLAN as at session start | Configuration unchanged since then | Unknown | **No** |
-| B11 | Test resources released | No surviving test process; driver service running | Host | Partly |
+| B11 | Test resources released | No surviving test process; driver service running; no fault or hold values left in the driver's registry key (#461) | Host | Partly |
 | B12 | Management connection kept | Management adapter enabled and connected | Host | Yes, by the network observer's method |
 
-A "No" becomes `NOT_VERIFIED`. No predicate is dropped or made optional. With this table the I226 stops at B5b, B6, B7, B9 and
+A "No" becomes `NOT_VERIFIED`. No predicate is dropped or made optional.
+
+The register comparison that the runner makes today (target times, TSAUXC, TSYNCRXCTL, TIMINCA) keeps running and is
+recorded in `posttest`. #501 and #513 forbid a comparison mask. Until decision Q5 says which values are neutral, any
+difference from the session start in these registers counts as `UNHEALTHY`, also if the enable bits are clear. With this table the I226 stops at B5b, B6, B7, B9 and
 B10, and the I210, I217 and I219 at B6, B9 and B10. B7, B9 and B10 use the session start and not the previous test, because
 otherwise gap A6 would return.
 
@@ -495,9 +566,16 @@ The functional result is the same in every row: whatever the test's assertions g
 
 A targeted single run is evaluated after its final check.
 
-## 9. CI/HIL traceability interface (#443, Milestone 4)
+## 9. Interfaces to other requirements
 
-This design supplies the data. #443 and #585 keep their own implementation and acceptance.
+This design supplies records and fields. Each requirement below keeps its own implementation, TEST issue and acceptance.
+Nothing here activates a new acceptance rule.
+
+### 9.1 CI/HIL traceability (#443, Milestone 4)
+
+**Split with #578 AC6 (S4).** WP2 delivers the consolidation of one run: records of CI and HIL for the same revision and
+run, missing legs explicit, preliminary until HIL has finished (TC-REPORT-05). #443 adds the requirement view: which
+requirement counts as verified (#585). Without #443 no report says VERIFIED for a requirement.
 
 - **Test case to TEST issue** (decision Q6). The Registry gets one optional field on the program record:
 
@@ -519,6 +597,49 @@ This design supplies the data. #443 and #585 keep their own implementation and a
   driver SHA256 match. Anything else is listed as ineligible with the reason.
 - **Preliminary and final.** The CI-only report is marked preliminary. The final report follows the HIL result. A missing leg
   can never produce VERIFIED.
+- **GitHub not readable (#386).** If the TEST issue of a case cannot be read, its requirement link is `UNKNOWN`, never
+  verified.
+
+### 9.2 Adapter priority and coverage (#444, Milestone 4, proposed)
+
+#444 is a proposed requirement. Its body says the policy changes need explicit stakeholder approval. This design therefore
+splits it:
+
+| Part | Criteria | Proposed allocation | State |
+|---|---|---|---|
+| Per-adapter results | AC1 | WP2: identity and capabilities in every record, adapter view (section 6.3) | Same data as #578 AC3 |
+| Unchanged test scope | AC2 | All components: no component reads a priority | Holds by design |
+| Present hardware | AC6, first part | WP2: `hardware` record and a list of adapters found, per configuration | Shows what ran; does not judge |
+| Priority policy | AC3, AC4, AC5, AC6 judgement, AC7 | Milestone 4, after #443, its own TEST issue and a policy decision | **Not active.** Today's rule stays: every required failure blocks |
+
+- The policy field in `run` (section 6.3) names today's rule. It changes only when a policy is approved.
+- Today's rule already meets AC3 and AC5. AC4 would relax it and needs approval.
+- AC6 would make the acceptance depend on which adapters the HIL host has. The recorded CI HIL runs had only I226-V adapters.
+  With I210 in P0, both lists in section 2 would then leave I210 coverage missing on every CI run.
+- The priority list itself is not decided (S1).
+
+### 9.3 DbgView and Driver Verifier (#530, #531)
+
+Both requirements say their findings are advisory. In the records:
+
+- One `diagnostic` record per capture or query, with state, reason and a file reference. It is never a case, never counted,
+  and never changes a verdict, the exit code, the restoration result or the gate.
+- `INCOMPLETE` is reported when the capture process ended early (#517). A finished process with a non-empty log is not
+  enough.
+- #531 publishes only allowlisted fields. The record holds those fields and the local path of any raw output; raw output
+  never goes into the record or the uploaded evidence.
+
+The capture, the queries and the workflow changes belong to #530 and #531, not to WP2 to WP6 (S3).
+
+### 9.4 Release promotion (#535)
+
+The release job publishes today without any HIL result (gap A14). #535 needs from this design:
+
+- the run identity in each results document (revision, CI run and attempt, HIL run and attempt, configuration, driver SHA256
+  and the deployment record), section 6.3;
+- the final acceptance and the #543 gate result of that run, section 8.
+
+How a gate result is required for a release is decision Q8. The promotion itself belongs to #535 (S3).
 
 ## 10. Verification
 
@@ -534,6 +655,12 @@ Each TEST issue has its own Registry entry and its own verdicts. They share fixt
 | #587 | #581 | New: `tests/hardware/test_baseline_isolation.c` | HardwareIntegration | TC-ISOLATION-01 to 05, physical |
 | #585 | #443 | New: `tests/unit/ci/test_hil_traceability.ps1` | Unit (Milestone 4) | TC-HIL-TRACE-01 to 05 |
 | #589 | #562 | Existing: `test_hil_network_observer.ps1`, `test_hil_network_recovery.ps1` | Unchanged | TC-NETREC-01 to 05 |
+| missing | #444 | Proposed TEST-HIL-POLICY-001; offline entry point, physical multi-adapter evidence | Unit, Milestone 4 | TC-HIL-POLICY-01 to 06 |
+| missing | #530 | Proposed TEST-HIL-DBGVIEW-001 | Unit, plus HIL evidence | TC-HIL-DBGVIEW-01 to 04 |
+| missing | #531 | Proposed TEST-HIL-VERIFIER-001 | Unit, plus HIL evidence | TC-HIL-VERIFIER-01 to 04 |
+| missing | #535 | Proposed TEST-HIL-RELEASE-001 | Unit, plus one real promotion | TC-HIL-RELEASE-01 to 04 |
+
+The four missing TEST issues are drafted for the operator. Their numbers do not exist until they are created.
 
 The hardware program has two kinds of invocation. The first creates one named deviation and exits without repairing it. The
 second is the next executable: it reads the state itself and establishes its own prerequisites. Between them the runner
@@ -559,7 +686,14 @@ repairs. The verdict therefore does not rest on the runner's own claim.
 | #543 | AC6 consumers | 6.5 | TC-CLEANUP-05 |
 | #543 | AC7 regression and hardware evidence | 10.3, 11 | TC-CLEANUP-01 to 05 |
 | #458 | Classification never blocks | 5, 7.6 | TC-CLEANUP-04, TC-ISOLATION-04 |
-| #443 | Exact attribution, eligible evidence | 9 | TC-HIL-TRACE-01 to 05 |
+| #443 | Exact attribution, eligible evidence | 9.1 | TC-HIL-TRACE-01 to 05 |
+| #444 | AC1, AC2, AC6 reporting part | 6.3, 9.2 | TC-HIL-POLICY-01, 02, 05 (proposed) |
+| #444 | AC3 to AC5, AC7 policy | 9.2, inactive | TC-HIL-POLICY-03, 04, 06 (proposed) |
+| #530 | AC2, AC3 record and non-blocking rule | 6.3, 6.4, 9.3 | TC-HIL-DBGVIEW-02, 03 (proposed) |
+| #531 | AC2 to AC4 record, non-blocking rule, allowlist | 6.3, 6.4, 9.3 | TC-HIL-VERIFIER-02 to 04 (proposed) |
+| #535 | AC1, AC2, AC4 identity and acceptance inputs | 6.3, 8, 9.4 | TC-HIL-RELEASE-01, 02 (proposed) |
+
+Every criterion of these requirements, with its class, is in `DES-C-TEST-011-allocation.csv`.
 
 ### 10.3 TDD plan
 
@@ -590,7 +724,13 @@ a specific risk: on the I226, armed TAS came before undrained sends and a stalle
 
 | Condition | Evidence needed |
 |---|---|
-| Design approved | Done, 2026-12-21. Q3, Q5, Q8, Q9 and Q11 may stay open until WP3, Q10 until WP5. The DES-C issue is still to be created |
+| Design approved | Version 1.0.0 was approved on 2026-12-21. WP1 was reopened the same day for the reconciliation in section 13. **Version 1.1.0 needs approval**, including the scope decisions S1 to S6 |
+| Open decisions | Q3, Q5, Q8, Q9 and Q11 may stay open until WP3, Q10 until WP5 |
+| DES-C issue | Still to be created |
+
+WP2 step 1 was started after the first approval, on the local branch `feat/592-test-report-records` (three commits, not
+pushed), and is paused. Its script writer and the uncommitted C writer still fall back to the index when no GUID is known.
+That is corrected to section 6.3 before the branch continues.
 
 WP0 (#590) is handled by another team and is not a condition here (operator decision, 2026-12-21). WP2 can be verified
 offline. A master HIL run with evidence from both configurations is needed from WP3 on, as the comparison for hardware results.
@@ -684,7 +824,7 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q2 | Create a DES-C issue for this design? | **Approved** | No DES-C issue or file with number 011 was found. Existing numbers end at 010 | WP2 |
 | Q3 | May the runner reset the adapter that carries the management connection? | Open | Not at first. Report `NOT_POSSIBLE` and revisit with pilot data | WP3 |
 | Q4 | Baseline unhealthy at one boundary, healthy later? | **Clarified** | The boundary stays FAILED (section 8) | – |
-| Q5 | What is neutral for the timestamp control registers (B8)? | Open | Compare with the state right after deployment, until values per family are established | WP3 |
+| Q5 | What is neutral for the timestamp control registers (B8) and for target-time values with the outputs off (B3)? | Open | Until decided: any difference from the session start is `UNHEALTHY` (section 7.4). No mask (#501, #513) | WP3 |
 | Q6 | Store the link from case to TEST issue in the Registry? | **Approved** | One list per program (section 9) | – |
 | Q7 | Exit code 0 when only the owned cleanup failed? | **Approved with conditions** | Conditions are in section 6.2 | – |
 | Q8 | When does the gate block a merge? | Open | Visible and red from WP3 on. Required for merging only when it can become green; otherwise it would also block the pull requests that fix the defects | WP3 |
@@ -693,7 +833,66 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **New** | Not applicable only with two proofs: the request returns `NOT_IMPLEMENTED`, and the build has no raw register write (Release). Today neither CBS, VLAN, EEE nor PFC returns `NOT_IMPLEMENTED`, so all stay `NOT_VERIFIED` | WP3 |
 | Q12 | Reset for a state that no query can return? | **Decided 2026-12-21:** keep it simple | One rule: not verified healthy means one reset (section 7.5). This follows #583 without an exception | – |
 
-## 13. Acceptance of this design
+Scope decisions from the reconciliation (section 13). None of them is taken in this design.
+
+| # | Decision | State | Recommendation | Needed before |
+|---|---|---|---|---|
+| S1 | Which priority list of #444 applies: the body or the comment of 2026-11-27? | Open | Decide only with the #444 policy; nothing uses the classes before | #444 policy |
+| S2 | Split #444: reporting parts (AC1, AC2, AC6 list of adapters) into WP2; policy (AC3 to AC5, AC6 judgement, AC7) stays inactive in Milestone 4 | Open | Approve. Nothing is excluded: the policy is deferred, today's stricter rule stays | WP2 |
+| S3 | Owner of #530, #531 and #535, which no work package names | Open | Their own issue branches: #530 and #531 after WP2, #535 after WP3. They stay in Milestone 3 | WP2 |
+| S4 | #578 AC6 in WP2; the per-requirement verdict of #443 in Milestone 4 | Open | Approve; it follows the wording of #578 AC6 | WP2 |
+| S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | Open | Approve; it belongs to #442 and #568 | – |
+| S6 | Q12 versus #581 AC4: further capability-based actions if one reset does not restore everything | Open | Keep Q12 now. If the pilot shows a state that a reset does not restore, decide then; the gate shows it as FAILED meanwhile | WP3 |
+
+## 13. Scope allocation
+
+Operator order of 2026-12-21: allocate every relevant open issue of Milestones 2, 3 and 4 before WP1 is complete.
+
+**Method.** All 58 open issues of the three milestones were read with all their comments, from the GitHub API on
+2026-12-21. Each issue has one row in `DES-C-TEST-011-allocation.csv`. The nine requirements that govern or touch this
+design (#443, #444, #530, #531, #535, #543, #562, #578, #581) also have one row per acceptance criterion. Every row names
+its class, requirement, design section, work package, verification, gap and open decision. A script checked that all 58
+issues and all criteria are present, that every issue number exists, and that every named section and decision exists in
+this document.
+
+| Class | Issues |
+|---|---|
+| Directly implemented | #495, #533, #543, #578, #579, #580, #581, #582, #583, #591, #592, #593 |
+| Interface dependency | #386, #443, #444, #480, #517, #530, #531, #535, #562, #564, #566 |
+| Migration dependency | #473, #488, #557, #558, #559, #594, #595 |
+| Regression verification | #584, #585, #586, #587, #588, #596 |
+| Independently managed defect | #401, #408, #409, #410, #411, #425, #452, #453, #455, #461, #464, #466, #476, #499, #501, #512, #513, #556, #573 |
+| Explicitly excluded scope | #569 (proposed, S5); #589 and #590 (operator decisions) |
+
+Some criteria have a different class from their issue; for example #444 AC1 is directly implemented, while #444 as a whole
+is an interface dependency.
+
+**Not allocated before this reconciliation.** Design 1.0.0 and the work package issues #591 to #596 did not name #444,
+#530, #531, #535, #569 or any of the defects. Five requirement criteria were not met by design 1.0.0 and are corrected now:
+#578 AC2 (units, limits, Win32 errors), #578 AC3 (index used as identity), #578 AC4 (phase durations), #578 AC5 (adapter
+view), #444 AC1 (capabilities per adapter).
+
+**Missing lifecycle artifacts.**
+
+| Artifact | For | State |
+|---|---|---|
+| TEST issue | #444, #530, #531, #535 | None exists. Drafts are prepared for the operator |
+| Policy or architecture decision | #444 | None. Needed before AC3 to AC7 can be activated |
+| Architecture | #530, #531, #535 | None traces to them; their bodies ask to reuse existing mechanisms |
+| DES-C issue | This design | Approved as Q2, not yet created |
+| `Verified by` in the requirement body | #443, #543, #562, #578, #581 | Given only in comments, because the bodies must stay unchanged |
+| TEST issue | #569 | None; outside this design (S5) |
+| Labels | #566 | Open, but labelled `status:closed` |
+
+**Preserved.** No criterion was removed or weakened. The dated operator clarifications used here are: #543 comment
+7886408037, #583 comment 7886427975, #480 comment 7144120390, #444 comment 7215474575, #562 comments of 2026-12-17 to
+2026-12-21, and the decisions Q2, Q4, Q6, Q7 and Q12 of 2026-12-21.
+
+**Needs operator approval.** S2 defers the #444 policy. S3 gives #530, #531 and #535 owners outside WP2 to WP6. S4 splits
+#578 AC6 and #443. S5 excludes #569. S6 asks whether Q12 replaces the further actions of #581 AC4. Nothing proposed here is
+active before approval.
+
+## 14. Acceptance of this design
 
 Exit criteria of #591 and where they are met:
 
@@ -706,7 +905,8 @@ Exit criteria of #591 and where they are met:
 | Gate and #443 interface | 8, 9 | Specified |
 | TEST mapping | 10 | Specified; #589 kept separate |
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
-| Operator approval | 12 | Approved 2026-12-21; six decisions stay open for WP3 and WP5 (Q3, Q5, Q8 to Q11) |
+| Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 open |
+| Operator approval | 12 | Version 1.0.0 approved 2026-12-21, then reopened. **Version 1.1.0 pending** |
 
-No test, build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
+No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.
