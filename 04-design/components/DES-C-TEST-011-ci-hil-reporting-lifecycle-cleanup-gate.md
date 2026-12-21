@@ -80,7 +80,7 @@ Section 12 lists the open decisions. Section 13 allocates every open issue of Mi
 | Baseline unhealthy after one test, healthy later | "Unresolved" in #543 comment 7886408037 left room for two readings | Operator decision Q4, 2026-12-21: a failed restoration boundary stays FAILED |
 | Baseline state not verified: attempt a repair? | – | #583 comment 7886427975: yes, one adapter reset (section 7.5) |
 | Reset does not restore everything | #581 AC4 and #587 TC-ISOLATION-03: add only the necessary capability-based actions | Operator decision Q12, 2026-12-21: one reset, no further action. **Needs confirmation (S6)** |
-| Priority classes of #444 | Body: P0 I210, I225, I226; P1 I350, E610, E810; P2 I217, I219 | Comment 7215474575 (2026-11-27): P0 I226, I210; P1 I350, E610; P2 I217, I219. I225 and E810 are missing. **Not decided (S1)**; nothing uses the classes before #444 is approved |
+| Priority classes of #444 | Body: P0 I210, I225, I226; P1 I350, E610, E810; P2 I217, I219 | Comment 7215474575 (2026-11-27): P0 I226, I210; P1 I350, E610; P2 I217, I219. The comment applies (operator, 2026-12-21: comments clarify and correct issue bodies). I225 and E810 are then unclassified |
 | Consolidated CI and HIL report | #578 AC6 (Milestone 3) and #443 AC1 (Milestone 4) both ask for it | #578 AC6 itself: the consolidation supports #443 and does not replace it. Split in section 9.1 (S4) |
 
 The issue bodies stay unchanged, as ordered. A reader who sees only the bodies will find the old rule.
@@ -626,7 +626,10 @@ splits it:
 - AC5 stays: provenance, deployment, restoration and evidence failures make CI red on any adapter.
 - Today every required failure makes CI red, also on I219. The low-priority rule is a change. It becomes active with the
   #444 implementation in Milestone 4, not in WP2 to WP6. Until then the policy field in `run` names today's rule.
-- Which families are high and which low is S1; the treatment of P1 (I350, E610) is not stated yet.
+- Priority classes, from #444 comment 7215474575: P0 I226, I210; P1 I350, E610; P2 I217, I219.
+- I225 and E810 are not in that list. The #444 body says an unclassified controller gets no implicit low priority, so their
+  failures make CI red like P0 failures. This is a reading of the body, not an operator statement.
+- Whether a P1 failure makes CI red is not stated yet (S1).
 
 ### 9.3 DbgView and Driver Verifier (#530, #531)
 
@@ -847,7 +850,7 @@ Scope decisions from the reconciliation (section 13). None of them is taken in t
 
 | # | Decision | State | Recommendation | Needed before |
 |---|---|---|---|---|
-| S1 | Which priority list of #444 applies: the body or the comment of 2026-11-27? Does a P1 failure make CI red? | Open | Decide with the #444 implementation; nothing uses the classes before | #444 policy |
+| S1 | Does a P1 failure (I350, E610) make CI red? The priority list itself follows comment 7215474575 | Open | Decide with the #444 implementation; nothing uses the classes before | #444 policy |
 | S2 | Split #444: reporting parts (AC1, AC2, AC6 list of adapters and families not verified) into WP2; the CI effect by priority (section 9.2) with the #444 implementation in Milestone 4 | Open | Approve. Nothing is excluded; until then today's rule stays | WP2 |
 | S3 | Owner of #530, #531 and #535, which no work package names | Open | Their own issue branches: #530 and #531 after WP2, #535 after WP3. They stay in Milestone 3 | WP2 |
 | S4 | #578 AC6 in WP2; the per-requirement verdict of #443 in Milestone 4 | Open | Approve; it follows the wording of #578 AC6 | WP2 |
