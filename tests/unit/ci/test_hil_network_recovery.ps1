@@ -396,6 +396,7 @@ tc_scenario 'TEST-HILNETREC-018-failed-verification-escalates-without-a-second-a
     $a = Get-AttemptRecord $f
     $again = Invoke-Rec $f @($Outage) -Simulate
     @{ Ok = ($r.Decision -eq 'ESCALATED') -and ($r.Why -match 'operator') -and ($a.decision -eq 'ESCALATED') -and -not $a.verification.windowsInternet -and
+            $a.phase -eq 'ATTEMPTED' -and $a.attempted -and $again.Record.phase -eq 'SAFETY_REFUSAL' -and
             ($again.Decision -eq 'REFUSED') -and ($again.Why -match 'already attempted') -and -not (Test-Path -LiteralPath $f.Lock)
        Why = "first={0} '{1}' second={2} '{3}' attempt={4}" -f $r.Decision, $r.Why, $again.Decision, $again.Why, ($a | ConvertTo-Json -Depth 4 -Compress) } }
 
@@ -440,6 +441,7 @@ tc_scenario 'TEST-HILNETREC-054-unsettled-timeout-keeps-exclusion' {
                @{ Ok = $false; Settled = $false; Why = 'TIMEOUT'; Disabled = $true; Enabled = $false } }
     $r = Invoke-Rec $f @($Outage) -Simulate -Cycle $cycle
     @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Why -match 'TIMEOUT' -and $script:recCycles.Count -eq 1 -and
+            $r.Record.phase -eq 'UNSETTLED' -and $r.Record.attempted -and
             (Test-Path -LiteralPath $f.Lock) -and -not $r.Record.lockRelease.Ok -and (Get-AttemptRecord $f).decision -eq 'ESCALATED'
        Why = "decision=$($r.Decision) '$($r.Why)' lockLeft=$(Test-Path -LiteralPath $f.Lock)" } }
 
@@ -586,6 +588,7 @@ tc_scenario 'TEST-HILNETREC-070-delayed-renewal-and-timing' {
     $r = Invoke-Rec $f (@(@($Outage) * 6) + @($Healthy)) -Execute -PhysicalCycle $action
     $v = $r.Record.verification
     @{ Ok = $r.Decision -eq 'RECOVERED' -and $script:recCycles.Count -eq 1 -and $script:probes -eq 2 -and
+            $r.Record.phase -eq 'VERIFIED_RECOVERY' -and $r.Record.attempted -and
             $v.detectionToReconnectionSeconds -eq ($r.Record.detectionToInterventionSeconds + 8) -and $v.jobOutcome -eq 'unknown'
        Why = "decision=$($r.Decision) '$($r.Why)' probes=$script:probes" } }
 
@@ -649,6 +652,99 @@ tc_scenario 'TEST-HILNETREC-075-early-automatic-refusal-retains-dispatch-identit
             $result.why -match 'observer status unavailable' -and $result.incident -eq $f.Incident -and
             $result.pid -eq $PID -and -not (Test-Path -LiteralPath $f.Lock) -and $script:recCycles.Count -eq 0
        Why = "refusal=$($r.Decision) '$($r.Why)'" } }
+
+# #589 TC-NETREC-02/03/04: Windows sharing contract (incident 20261220T112555013Z-12).
+tc_scenario 'TEST-HILNETREC-076-status-reader-allows-concurrent-atomic-replacement' {
+    $f = New-Fixture
+    $old = [IO.File]::ReadAllText($f.Status)
+    $reader = Open-HilRecStatus $f.Status
+    try {
+        # Keep the original handle open until the real asynchronous publisher exits.
+        Start-HilNetSinks
+        $script:HilSink.Status = @{ Path = $f.Status; ReadyIncident = $f.Incident
+            Text = '{"samples":2,"logQueue":0,"logDropped":0,"logWriteFailures":0,"consoleDropped":0,"logLastError":"","logStalledSeconds":0}' }
+        $blocked = Stop-HilNetSinks
+        $before = $reader.ReadToEnd()
+    } finally { $reader.Dispose() }
+    $next = Open-HilRecStatus $f.Status
+    try { $after = $next.ReadToEnd() } finally { $next.Dispose() }
+    @{ Ok = $blocked -eq 0 -and ($before -ceq $old) -and (ConvertFrom-Json $after).samples -eq 2
+       Why = 'blocked publisher, torn or stale status' } }
+
+tc_scenario 'TEST-HILNETREC-077-transient-sharing-reopens-and-revalidates' {
+    $f = New-Fixture
+    $f.NoStatus = $true  # leave publication to this fixture
+    $script:busy = [IO.File]::Open($f.Status, 'Open', 'ReadWrite', 'None')
+    try {
+        $r = Invoke-Rec $f @($Outage) -OnSample { param($n)
+            if ($n -eq 1) {
+                $script:HilRecSleep = { param($s)
+                    if ($s -lt 1) { $script:busy.Dispose(); $script:busy = $null }
+                    $script:vt = $script:vt.AddSeconds($s) }
+            }
+        }
+        @{ Ok = ($null -eq $script:busy) -and $r.Decision -eq 'WOULD_RECOVER' -and $r.Record.window.samples -ge 5
+           Why = "$($r.Decision) $($r.Why)" }
+    } finally { if ($script:busy) { $script:busy.Dispose() } } }
+
+tc_scenario 'TEST-HILNETREC-078-persistent-sharing-bounded-no-ownership-or-action' {
+    $f = New-Fixture
+    $f.NoStatus = $true
+    $busy = [IO.File]::Open($f.Status, 'Open', 'ReadWrite', 'None')
+    $start = $script:vt
+    try { $r = Invoke-Rec $f @($Outage) -Execute -ExpectedIncident $f.Incident }
+    finally { $busy.Dispose() }
+    $summary = Get-Content (Join-Path $f.IncDir 'recovery-evaluation.json') -Raw | ConvertFrom-Json
+    $delay = ($script:vt - $start).TotalSeconds
+    @{ Ok = $r.Decision -eq 'REFUSED' -and $summary.phase -eq 'TRANSIENT_PRE_ACTION' -and
+            $summary.attempted -eq $false -and $delay -gt 0 -and $delay -le 1 -and
+            -not $r.Record.lockOwner -and -not (Get-AttemptRecord $f) -and -not (Test-Path $f.Lock)
+       Why = "delay=$delay $($r.Why)" } }
+
+tc_scenario 'TEST-HILNETREC-079-stale-and-malformed-status-are-terminal' {
+    $bad = New-Fixture -BadStatus
+    $old = New-Fixture -StatusAge 90
+    $a = Invoke-Rec $bad @($Outage) -Execute -ExpectedIncident $bad.Incident
+    $b = Invoke-Rec $old @($Outage) -Execute -ExpectedIncident $old.Incident
+    @{ Ok = $a.Record.phase -eq 'SAFETY_REFUSAL' -and $b.Record.phase -eq 'SAFETY_REFUSAL' -and
+            $a.Decision -eq 'REFUSED' -and $b.Decision -eq 'REFUSED' -and $b.Why -match 'old'
+       Why = "$($a.Why) / $($b.Why)" } }
+
+tc_scenario 'TEST-HILNETREC-080-lock-acquired-during-status-retry-refuses' {
+    $f = New-Fixture
+    $f.NoStatus = $true
+    $script:busy = [IO.File]::Open($f.Status, 'Open', 'ReadWrite', 'None')
+    try {
+        $r = Invoke-Rec $f @($Outage) -Execute -ExpectedIncident $f.Incident -OnSample {
+            $script:HilRecSleep = { param($s)
+                $script:busy.Dispose()
+                New-LockFile $script:recFx.Lock @{ kind = 'local'; host = $env:COMPUTERNAME; pid = $PID; label = 'busy'; acquiredUtc = 't' }
+            }
+        }
+        @{ Ok = $r.Decision -eq 'REFUSED' -and $r.Why -match 'HIL lock' -and $r.Record.phase -eq 'SAFETY_REFUSAL' -and
+                (Test-Path $f.Lock) -and -not (Get-AttemptRecord $f)
+           Why = $r.Why }
+    } finally { $script:busy.Dispose() } }
+
+# File.Replace can briefly remove the directory entry on Windows even with Delete sharing.
+tc_scenario 'TEST-HILNETREC-081-publication-gap-reopens-current-status-only' {
+    $f = New-Fixture -NoStatus
+    $r = Invoke-Rec $f @($Outage) -OnSample { param($n)
+        if ($n -eq 1) {
+            $script:HilRecSleep = { param($s)
+                $script:vt = $script:vt.AddSeconds($s)
+                if ($s -lt 1) {
+                    $script:recFx.NoStatus = $false
+                    Set-FixtureStatus $script:recFx $script:vt
+                }
+            }
+        }
+    }
+    $absent = New-Fixture -NoStatus
+    $missing = Invoke-Rec $absent @($Outage) -Execute -ExpectedIncident $absent.Incident
+    @{ Ok = $r.Decision -eq 'WOULD_RECOVER' -and $missing.Decision -eq 'REFUSED' -and
+            $missing.Record.phase -eq 'SAFETY_REFUSAL' -and -not (Get-AttemptRecord $absent)
+       Why = "gap=$($r.Decision) $($r.Why) missing=$($missing.Decision)" } }
 
 # Source review: zero adapter mutations, no register/driver/blanket operations.
 $src = [System.IO.File]::ReadAllText($Tool)

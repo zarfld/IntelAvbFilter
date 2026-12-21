@@ -116,14 +116,18 @@ In another console, check the PID, advancing sample time, healthy baseline in th
 
 ```powershell
 $root = Join-Path $env:ProgramData 'IntelAvbFilter-hil-netmon'
-Get-Content (Join-Path $root 'status.json') -Raw | ConvertFrom-Json |
+$stream = [IO.File]::Open((Join-Path $root 'status.json'), 'Open', 'Read', 'ReadWrite,Delete')
+try { $reader = [IO.StreamReader]::new($stream); $json = $reader.ReadToEnd() } finally { $stream.Dispose() }
+$json | ConvertFrom-Json |
     Select-Object observerPid, lastSampleUtc, recoveryEnabled, lock, recoveryCandidate, logQueue, logDropped, logWriteFailures
 Get-Content (Join-Path $root 'observer.log') -Tail 20
 ```
 
 The observer waits for persistent management loss, confirmed lock absence and saved incident evidence. The recovery process rechecks the incident and target independently, acquires exclusive ownership and revalidates before one adapter cycle. It requires no operator or runner shutdown. A live or uncertain HIL lock prevents intervention. Never remove an unsettled recovery lock or repeat a cycle to clear an escalation.
 
-For [#562](https://github.com/zarfld/IntelAvbFilter/issues/562), correlate dispatch and refusal reasons in `observer.log` and `incidents\<id>\lifecycle.jsonl` with the incident's `recovery-evaluation.json` and full records under `recovery`. At the next natural outage, verify the adapter, independent HTTPS reachability, runner renewal, actual job disposition, intervention and reconnection times, and lock release or escalation. Preserve the original HIL and testcase verdicts.
+The evaluator makes up to five attempts to read status, 50 ms apart, if Windows reports sharing contention, a file lock or a missing file during replacement. Persistent absence fails closed. Only exhausted sharing or lock retries before action can yield `TRANSIENT_PRE_ACTION`. The observer permits one new evaluation for that open incident after fresh publication, clean evidence and confirmed absence of attempt and cycle markers. All eligibility, persistence and ownership checks run again. A safety refusal, an attempted or unsettled operation, or an ambiguous result cannot authorize reevaluation. A second busy refusal requires operator review.
+
+For [#562](https://github.com/zarfld/IntelAvbFilter/issues/562), correlate dispatch and refusal reasons in `observer.log` and `incidents\<id>\lifecycle.jsonl` with the incident's latest `recovery-evaluation.json` and full records under `recovery`. At the next natural outage, verify the adapter, independent HTTPS reachability, runner renewal, actual job disposition, intervention and reconnection times, and lock release or escalation. Preserve the original HIL and testcase verdicts.
 
 <details>
 <summary>📸 Historical Test Snapshot — April 2026 (click to expand)</summary>

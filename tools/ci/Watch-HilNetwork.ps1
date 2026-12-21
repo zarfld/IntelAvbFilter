@@ -30,7 +30,7 @@
 # snapshot (tools/ci/Get-HilNetworkSnapshot.ps1, the same implementation as a manual snapshot) runs in a background job, so
 # sampling continues; one at a time, later incidents wait in a bounded queue.  Retention never removes an open or waiting
 # incident.  RECOVERY CANDIDATE (status.json): a management outage that persisted -CandidateSeconds while the lock was
-# verifiably absent. The observer automatically dispatches the recovery tool once per qualifying
+# verifiably absent. The observer automatically dispatches the recovery tool for each qualifying
 # incident after successful snapshot collection and evidence publication. No opt-in is required.
 #
 # Sampling is passive. Only the separate recovery tool can cycle one eligible adapter, after
@@ -366,8 +366,13 @@ $script:HilFileWriter = {
                 [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $published -Depth 5), $enc)
                 if ([IO.File]::Exists($st.Path)) { [IO.File]::Replace($tmp, $st.Path, [NullString]::Value) }
                 else { [IO.File]::Move($tmp, $st.Path) }
+                $S.ReadySample = $published.samples
                 $S.ReadyIncident = if ($published.logQueue -eq 0 -and $published.logDropped -eq 0 -and $published.logWriteFailures -eq 0) { $st.ReadyIncident } else { '' }
-            } catch { $S.LastError = $_.Exception.Message }
+            } catch {
+                # Leave readiness cleared. The next sample publishes a new generation.
+                $S.LastError = $_.Exception.Message
+                try { [IO.File]::Delete($tmp) } catch { }
+            }
         }
         elseif ($S.Stop) { break }
         else { Start-Sleep -Milliseconds 50 }
@@ -385,7 +390,7 @@ $script:HilConsoleWriter = {
 
 function Start-HilNetSinks {
     $S = [hashtable]::Synchronized(@{ Stop = $false; Limit = [Math]::Max(1, $LogQueueLimit); Dropped = 0; DroppedLog = 0; DroppedLifecycle = 0
-                                      Failed = 0; ConsoleDropped = 0; LastError = ''; Status = $null; ReadyIncident = '' })
+                                      Failed = 0; ConsoleDropped = 0; LastError = ''; Status = $null; ReadyIncident = ''; ReadySample = 0 })
     $S.File = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
     $S.Console = if ($NoConsole) { $null } else { New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]' }
     $script:HilSinkWorkers = @(foreach ($w in @($script:HilFileWriter) + @(if (-not $NoConsole) { $script:HilConsoleWriter })) {
@@ -487,6 +492,18 @@ function Start-HilNetRecoveryEvaluation {
     Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $args -PassThru -WindowStyle Hidden -ErrorAction Stop
 }
 
+# Only positive absence permits a second evaluation. Unknown state is terminal.
+function Get-HilNetRetryBlock([string]$Dir) {
+    foreach ($name in 'recovery-attempt.json', 'recovery-cycle-started.json', 'recovery-cycle.json') {
+        try {
+            $null = Get-Item -LiteralPath (Join-Path $Dir $name) -Force -ErrorAction Stop
+            return "$name exists"
+        } catch [System.Management.Automation.ItemNotFoundException] { continue }
+        catch { return "cannot verify absence of $name ($($_.Exception.Message))" }
+    }
+    return ''
+}
+
 function Invoke-HilNetObserver {
     $incidentsDir = Join-Path $OutDir 'incidents'
     $snapshotScript = Join-Path $PSScriptRoot 'Get-HilNetworkSnapshot.ps1'
@@ -502,6 +519,7 @@ function Invoke-HilNetObserver {
     $lock = $null; $lastLock = $null; $sample = $null; $lastUnmeasured = ''
     $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''; $candSince = $null
     $completedSnapshots = @{}; $dispatched = @{}; $evaluation = $null; $lastRefusal = ''
+    $retryAfter = @{} # incident -> first completion sample; never remove this budget record
     $lostReported = 0; $lostSeen = 0
     $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
     $openIncidents = { @($open.Values | ForEach-Object { $_.incident } | Select-Object -Unique) }
@@ -687,6 +705,24 @@ function Invoke-HilNetObserver {
                     if ($result.incident -cne $evaluation.Incident -or $result.pid -ne $evaluation.Process.Id -or
                         -not $result.decision -or -not $result.why) { throw 'unmatched or incomplete evaluation record' }
                     $outcome = "$($result.decision) - $($result.why)"
+                    $phase = Get-HilField $result 'phase'
+                    $attempted = Get-HilField $result 'attempted'
+                    if ($phase) { $outcome += " [phase=$phase attempted=$attempted]" }
+                    # Exit 3 alone includes permanent safety refusals. Only the matching
+                    # exited controller can attest to exhausted sharing retries before action.
+                    if ($code -eq 3 -and $result.decision -ceq 'REFUSED' -and $phase -ceq 'TRANSIENT_PRE_ACTION' -and
+                        $attempted -is [bool] -and -not $attempted) {
+                        $id = $evaluation.Incident
+                        $block = if ($retryAfter.ContainsKey($id)) { 'reevaluation limit reached' }
+                                 elseif (-not $mg -or $id -cne $candIncident) { 'original outage no longer open' }
+                                 else { Get-HilNetRetryBlock $dir }
+                        if ($block) { $outcome += "; no reevaluation: $block" }
+                        else {
+                            $retryAfter[$id] = $samples
+                            $dispatched.Remove($id)
+                            $outcome += '; one fresh reevaluation pending'
+                        }
+                    }
                 } catch { $outcome = "evaluation result unavailable: $($_.Exception.Message)" }
                 Write-HilNetLog "RECOVERY-EVALUATION completed: incident $($evaluation.Incident), exit $code, $outcome"
                 Add-HilNetLifecycle $dir ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-completed'; exitCode = $code; why = $outcome })
@@ -700,9 +736,15 @@ function Invoke-HilNetObserver {
                        elseif (-not $completedSnapshots[$candIncident]) { 'successful snapshot not confirmed' }
                        elseif ($script:HilSink.Dropped -or $script:HilSink.Failed) {
                            "evidence incomplete: dropped=$($script:HilSink.Dropped) writeFailures=$($script:HilSink.Failed)" }
+                       elseif ($retryAfter.ContainsKey($candIncident) -and $script:HilSink.ReadySample -le $retryAfter[$candIncident]) {
+                           'waiting for fresh status after transient pre-action refusal' }
                        elseif ($script:HilSink.ReadyIncident -ne $candIncident -or $script:HilSink.File.Count -ne 0) {
                            'waiting for persisted evidence and matching status publication' }
                        else { '' }
+            if ($mg -and $candidate -and -not $refusal -and $retryAfter.ContainsKey($candIncident) -and -not $dispatched.ContainsKey($candIncident)) {
+                $refusal = Get-HilNetRetryBlock $incidents[$candIncident]
+                if ($refusal) { $dispatched[$candIncident] = $true }
+            }
             if ($refusal -and $lastRefusal -ne "$candIncident|$refusal") {
                 Write-HilNetLog "RECOVERY-EVALUATION refused: incident $candIncident, $refusal"
                 Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-refused'; why = $refusal })
