@@ -9,7 +9,7 @@
 # The probes start first, in parallel jobs bounded together by -ProbeTimeoutSeconds; the summary files are written while they
 # run.  A hung or failing probe or summary never prevents the others from being saved.
 #
-# Purely local and read-only: no network traffic, no IntelAvbFilter device access, no change to adapters, addresses,
+# Manual capture is local and read-only: no network traffic, no IntelAvbFilter device access, no change to adapters, addresses,
 # routes, services or the lock.  Works without a HIL lock, without a CI run and without network connectivity.
 #
 # Manual snapshot (elevated PowerShell shows the command lines of all processes):
@@ -33,7 +33,72 @@ function Get-HilUtc { return (Get-Date).ToUniversalTime().ToString('o') }
 #                        $null with connectivityError set when it could not be measured.  ~50 ms (HIL host, 2026-12-18).
 #   measurementErrors    query -> error message for every query that failed.  A failed query leaves its field $null
 #                        (unmeasured); a query that found nothing gives an empty list or 'absent' (measured).
+function Test-HilTransportLoss([Exception]$Failure) {
+    if ($Failure -is [Net.WebException]) {
+        return $Failure.Status -in 'NameResolutionFailure','ProxyNameResolutionFailure','Timeout','ConnectFailure'
+    }
+    if ($Failure -is [Net.Sockets.SocketException]) {
+        return $Failure.SocketErrorCode -in 'HostNotFound','TryAgain','TimedOut','NetworkDown','NetworkUnreachable','HostUnreachable','NoData'
+    }
+    return $Failure -is [OperationCanceledException]
+}
+
+# Probe only the configured HTTPS origins. Never send credentials, follow redirects,
+# or issue a job request. A 401/404/405 still proves DNS, TCP and authenticated TLS.
+function Get-HilManagementPath([string]$Root) {
+    $result = [ordered]@{ reachable = $null; endpoints = @(); error = '' }
+    $client = $null
+    $requests = @()
+    try {
+        $ErrorActionPreference = 'Stop'
+        $runner = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Root '.runner')))
+        $auth = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Root '.credentials')))).data.authorizationUrl
+        $broker = if ($runner.useV2Flow) { $runner.serverUrlV2 } else { $runner.serverUrl }
+        Add-Type -AssemblyName System.Net.Http
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $client = [Net.Http.HttpClient]::new($handler)
+        $client.Timeout = [timespan]::FromSeconds(3)
+        foreach ($url in $broker, $auth) {
+            $uri = [uri]$url
+            if ($uri.Scheme -ne 'https' -or -not $uri.IsDefaultPort -or $uri.UserInfo -or -not $uri.Host) {
+                throw 'invalid runner HTTPS origin'
+            }
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Head, $uri.GetLeftPart('Authority'))
+            $requests += @{ message = $request; task = $client.SendAsync($request) }
+        }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($item in $requests) {
+            $entry = [ordered]@{ host = $item.message.RequestUri.Host; outcome = ''; reachable = $null }
+            try {
+                if ($item.task.Wait([Math]::Max(0, 3200 - [int]$deadline.ElapsedMilliseconds))) {
+                    $reply = $item.task.Result
+                    $entry.outcome = [string]$reply.StatusCode
+                    $entry.reachable = $true
+                    $reply.Dispose()
+                } else { $entry.outcome = 'Timeout'; $entry.reachable = $false }
+            } catch {
+                $ex = $_.Exception.GetBaseException()
+                $entry.outcome = if ($ex -is [Net.Sockets.SocketException]) { [string]$ex.SocketErrorCode }
+                    elseif ($ex -is [Net.WebException]) { [string]$ex.Status }
+                    else { $ex.GetType().Name }
+                if (Test-HilTransportLoss $ex) { $entry.reachable = $false }
+            }
+            $result.endpoints += $entry
+        }
+        if (@($result.endpoints | Where-Object { $_.reachable -isnot [bool] }).Count -eq 0) {
+            $result.reachable = @($result.endpoints | Where-Object { -not $_.reachable }).Count -eq 0
+        }
+    } catch { $result.error = $_.Exception.GetType().Name }
+    finally {
+        if ($client) { $client.Dispose() }
+        foreach ($item in $requests) { $item.message.Dispose() }
+    }
+    return $result
+}
+
 function Get-HilNetSample {
+    param([string]$ManagementRoot)
     $err = [ordered]@{}
     $routes = Invoke-HilNetQuery 'defaultRoutes' $err { Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
                 ForEach-Object { [ordered]@{ ifIndex = $_.ifIndex; ifAlias = $_.InterfaceAlias; nextHop = $_.NextHop; metric = $_.RouteMetric } } }
@@ -51,6 +116,7 @@ function Get-HilNetSample {
                      connectivityError = $(if ($err.Contains('connectivity')) { $err['connectivity'] } else { '' })
                      filterService = $(if ($null -eq $svc) { $null } elseif (@($svc).Count -eq 0) { 'absent' } else { [string]@($svc)[0].Status })
                      measurementErrors = $err }
+    if ($ManagementRoot) { $s.management = Get-HilManagementPath $ManagementRoot; $s.utc = Get-HilUtc }
     return $s
 }
 

@@ -1,7 +1,7 @@
 # Invoke-HilNetRecoveryCycle.ps1 - private one-adapter worker (#562).
 # Only a durable ATTEMPTING record and its live recovery lock authorize mutation.
 # The parent watches a deadline but never kills this worker; no process-exit inference of provider settlement.
-param([string]$LockPath, [string]$Marker, [int]$ExpectedOwnerPid)
+param([string]$LockPath, [string]$Marker, [int]$ExpectedOwnerPid, [string]$RunnerRoot)
 
 function Resolve-HilRecNativeAdapter([guid]$TargetId) {
     $items = @(Get-NetAdapter -ErrorAction Stop | Where-Object { [guid]$_.InterfaceGuid -eq $TargetId })
@@ -45,16 +45,20 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         if (-not $Marker -or -not $LockPath -or $ExpectedOwnerPid -le 0) { throw 'missing recovery ownership context' }
         $dir = Split-Path -Parent $Marker
-        $incident = Split-Path -Leaf $dir
+        $incidentDir = $dir
+        if ((Split-Path -Leaf $dir) -cmatch '^attempt-[1-9]\d*$') { $incidentDir = Split-Path -Parent $dir }
+        $incident = Split-Path -Leaf $incidentDir
         if ((Split-Path -Leaf $Marker) -cne 'recovery-attempt.json' -or $incident -cnotmatch '^\d{8}T\d{9}Z-\d+$') { throw 'invalid attempt identity' }
-        $root = Split-Path -Parent (Split-Path -Parent $dir)
-        . (Join-Path $PSScriptRoot 'Invoke-HilNetRecovery.ps1') -OutDir $root -LockPath $LockPath
+        $root = Split-Path -Parent (Split-Path -Parent $incidentDir)
+        . (Join-Path $PSScriptRoot 'Invoke-HilNetRecovery.ps1') -OutDir $root -LockPath $LockPath -RunnerRoot $RunnerRoot
         $intent = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Marker)) -ErrorAction Stop
         if ($intent.schema -cne 'avb-hil-netrec-decision/1' -or $intent.host -ne $env:COMPUTERNAME -or
             $intent.incident -cne $incident -or $intent.mode -cne 'execute' -or $intent.decision -cne 'ATTEMPTING' -or
             $intent.lockOwner.kind -cne 'recovery' -or $intent.lockOwner.controllerPid -ne $ExpectedOwnerPid -or
             -not (Get-Process -Id $ExpectedOwnerPid -ErrorAction SilentlyContinue) -or
             -not (Test-AvbHilLockHeld -Owner $intent.lockOwner -Path $LockPath).Ok) { throw 'recovery ownership not verified' }
+        $expectedDir = if ($intent.sequence -gt 1) { Join-Path $incidentDir ("attempt-" + $intent.sequence) } else { $incidentDir }
+        if ($dir -ne $expectedDir -or $intent.sequence -isnot [int]) { throw 'invalid sequence' }
         $trusted = $true
         $check = Test-HilRecWorkerConditions $root $LockPath $intent
         if (-not $check.Ok) { throw $check.Why }
