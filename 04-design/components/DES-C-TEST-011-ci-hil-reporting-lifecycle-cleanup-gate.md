@@ -612,11 +612,21 @@ splits it:
 | Present hardware | AC6, first part | WP2: `hardware` record and a list of adapters found, per configuration | Shows what ran; does not judge |
 | Priority policy | AC3, AC4, AC5, AC6 judgement, AC7 | Milestone 4, after #443, its own TEST issue and a policy decision | **Not active.** Today's rule stays: every required failure blocks |
 
-- The policy field in `run` (section 6.3) names today's rule. It changes only when a policy is approved.
-- Today's rule already meets AC3 and AC5. AC4 would relax it and needs approval.
-- AC6 would make the acceptance depend on which adapters the HIL host has. The recorded CI HIL runs had only I226-V adapters.
-  With I210 in P0, both lists in section 2 would then leave I210 coverage missing on every CI run.
-- The priority list itself is not decided (S1).
+**Operator statement, 2026-12-21**, on how the policy works:
+
+| Situation | Result |
+|---|---|
+| High-priority adapter (for example I210) present, its test fails | CI red |
+| High-priority adapter not present | That adapter family is reported **not verified**. CI is not red because of it |
+| Low-priority adapter (for example I219) present, its test fails | The test keeps its verdict FAILED. CI is not red because of it |
+
+- Coverage (AC6) is therefore a report, not a gate: the run lists each family as verified, failed or not verified.
+  "Not verified" is visible and is never shown as passed, but it does not fail the run.
+- A failing test is never changed to PASS or SKIP. Only its effect on the CI result depends on the priority (AC2, AC4).
+- AC5 stays: provenance, deployment, restoration and evidence failures make CI red on any adapter.
+- Today every required failure makes CI red, also on I219. The low-priority rule is a change. It becomes active with the
+  #444 implementation in Milestone 4, not in WP2 to WP6. Until then the policy field in `run` names today's rule.
+- Which families are high and which low is S1; the treatment of P1 (I350, E610) is not stated yet.
 
 ### 9.3 DbgView and Driver Verifier (#530, #531)
 
@@ -837,8 +847,8 @@ Scope decisions from the reconciliation (section 13). None of them is taken in t
 
 | # | Decision | State | Recommendation | Needed before |
 |---|---|---|---|---|
-| S1 | Which priority list of #444 applies: the body or the comment of 2026-11-27? | Open | Decide only with the #444 policy; nothing uses the classes before | #444 policy |
-| S2 | Split #444: reporting parts (AC1, AC2, AC6 list of adapters) into WP2; policy (AC3 to AC5, AC6 judgement, AC7) stays inactive in Milestone 4 | Open | Approve. Nothing is excluded: the policy is deferred, today's stricter rule stays | WP2 |
+| S1 | Which priority list of #444 applies: the body or the comment of 2026-11-27? Does a P1 failure make CI red? | Open | Decide with the #444 implementation; nothing uses the classes before | #444 policy |
+| S2 | Split #444: reporting parts (AC1, AC2, AC6 list of adapters and families not verified) into WP2; the CI effect by priority (section 9.2) with the #444 implementation in Milestone 4 | Open | Approve. Nothing is excluded; until then today's rule stays | WP2 |
 | S3 | Owner of #530, #531 and #535, which no work package names | Open | Their own issue branches: #530 and #531 after WP2, #535 after WP3. They stay in Milestone 3 | WP2 |
 | S4 | #578 AC6 in WP2; the per-requirement verdict of #443 in Milestone 4 | Open | Approve; it follows the wording of #578 AC6 | WP2 |
 | S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | Open | Approve; it belongs to #442 and #568 | – |
