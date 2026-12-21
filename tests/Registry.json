@@ -10747,6 +10747,12 @@
             ]
           }
         }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/common/avb_test_report.h",
+          "reason": "native writer of the shared test reporting (DES-C-TEST-011 section 6.2); this test compiles a producer with it, no registered executable includes it yet"
+        }
       ]
     },
     {

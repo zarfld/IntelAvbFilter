@@ -39,9 +39,18 @@ function Write-AvbReportInit {
     Write-AvbReportRecord $Report 'init' ([ordered]@{ outcome = $Outcome; reason = $Reason })
 }
 
+# One case on one adapter. An adapter record holds what GET_ADAPTER_IDENTITY returned: luid (NET_LUID), vid, did, caps, and the
+# enumeration index for display. NET_LUID keeps two adapters of one model apart. Without it the index only keeps the records
+# apart; it never identifies an adapter (design section 6.3).
+function Get-AvbCaseKey {
+    param([string]$Tc, $Adapter)
+    if (-not $Adapter) { return $Tc }
+    return $Tc + '|' + $(if ($Adapter.luid) { "luid $($Adapter.luid)" } else { "unresolved index $($Adapter.index)" })
+}
+
 function Start-AvbReportCase {
     param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Tc, [System.Collections.IDictionary]$Adapter)
-    $key = $Tc + '|' + $(if ($Adapter) { $Adapter.guid } else { '' })
+    $key = Get-AvbCaseKey $Tc $Adapter
     $Report.Seen[$key] = 1 + [int]$Report.Seen[$key]
     $Report.Case = [ordered]@{ tc = $Tc; adapter = $Adapter; repeat = $Report.Seen[$key] }
     Write-AvbReportRecord $Report 'case-start' $Report.Case
@@ -100,11 +109,13 @@ function Complete-AvbTestReport {
 
 # Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
 # never changes a reported verdict. NotRun lists the planned cases without a result.
+# AdapterInstances is the runner's map NET_LUID -> PnP instance ids. A case's adapter is VERIFIED only when its NET_LUID maps
+# to exactly one instance; otherwise it is UNRESOLVED and no view may assign it to a physical adapter.
 function Read-AvbTestJournal {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$ProcessId, [int]$RunnerProcessId,
-          [string[]]$PlannedCases = @(), [Nullable[int]]$ExitCode)
+          [string[]]$PlannedCases = @(), [Nullable[int]]$ExitCode, [hashtable]$AdapterInstances = @{})
     $j = [pscustomobject]@{ Program = $null; Init = @(); Cases = @(); Cleanup = @(); Observations = @(); NotRun = @(); Problems = @(); Complete = $false }
-    $asserts = @(); $seq = 0; $ended = $false; $lineNo = 0
+    $asserts = @(); $open = $null; $seq = 0; $ended = $false; $lineNo = 0
     $lines = @(if (Test-Path -LiteralPath $Path) { [System.IO.File]::ReadAllLines($Path) } else { $j.Problems += 'journal missing' })
     foreach ($line in $lines) {
         $lineNo++
@@ -125,16 +136,25 @@ function Read-AvbTestJournal {
         switch ($rec.kind) {
             'init'       { $j.Init += $rec }
             'cleanup'    { $j.Cleanup += $rec }
-            'case-start' { $asserts = @() }
+            'case-start' { if ($open) { $j.Problems += "$open started without a result" }; $open = $rec.tc; $asserts = @() }
             'assert'     { $asserts += $rec }
-            'case-end'   { $rec | Add-Member -NotePropertyName asserts -NotePropertyValue $asserts; $j.Cases += $rec }
+            'case-end'   {
+                $rec | Add-Member -NotePropertyName asserts -NotePropertyValue $asserts
+                if ($rec.adapter) {
+                    $inst = @(if ($rec.adapter.luid -and $AdapterInstances.ContainsKey([string]$rec.adapter.luid)) { $AdapterInstances[[string]$rec.adapter.luid] })
+                    $rec | Add-Member -NotePropertyName identity -NotePropertyValue $(if ($inst.Count -eq 1) { 'VERIFIED' } else { 'UNRESOLVED' })
+                    $rec | Add-Member -NotePropertyName instance -NotePropertyValue $(if ($inst.Count -eq 1) { [string]$inst[0] } else { $null })
+                }
+                $j.Cases += $rec; $open = $null
+            }
             'end'        { $ended = $true }
             default      { $j.Problems += "unknown record kind '$($rec.kind)' in line $lineNo" }
         }
     }
+    if ($open) { $j.Problems += "$open started without a result" }
     $done = @($j.Cases | ForEach-Object { $_.tc })
     $j.NotRun = @($PlannedCases | Where-Object { $done -notcontains $_ })
-    foreach ($g in @($j.Cases | Group-Object { '{0}|{1}|{2}' -f $_.tc, $(if ($_.adapter) { $_.adapter.guid }), $_.repeat } | Where-Object { $_.Count -gt 1 })) {
+    foreach ($g in @($j.Cases | Group-Object { (Get-AvbCaseKey $_.tc $_.adapter) + " repeat $($_.repeat)" } | Where-Object { $_.Count -gt 1 })) {
         $v = @($g.Group | ForEach-Object { $_.verdict })
         $j.Problems += $(if (@($v | Sort-Object -Unique).Count -gt 1) { 'conflicting verdicts' } else { 'duplicate result' }) + " for $($g.Name): $($v -join ', ')"
     }
