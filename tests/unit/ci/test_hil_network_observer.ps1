@@ -707,6 +707,59 @@ tc_scenario 'TEST-HILNETMON-047-standard-startup-dispatches-without-a-mode-switc
             (Lines $r 'RECOVERY-EVALUATION started: .*persistent management outage.*lock absence').Count -eq 1
        Why = "enabled=$($r.Status.recoveryEnabled) dispatches=$($r.Evaluations.Count)" } }
 
+tc_scenario 'TEST-HILNETMON-054-transport-loss-despite-Internet-default-once-and-revision' {
+    $ok = New-ScSample
+    $ok.management = @{reachable=$true}
+    $down = New-ScSample
+    $down.management = @{reachable=$false}
+    $r = Invoke-Scenario 'transport' -OnCycle { Start-Sleep -Milliseconds 400 } -Steps (@((Step $LkN $ok)) + @((Step $LkN $down))*6)
+    @{ Ok = $r.Evaluations.Count -eq 1 -and $r.Evaluations[0].Execute -and $r.Status.runtime.watch -match '^[A-F0-9]{64}$'
+       Why = "dispatches=$($r.Evaluations.Count)" } }
+
+tc_scenario 'TEST-HILNETMON-055-cold-unverified-then-healthy' {
+    $cold = New-ScSample
+    $cold.management = @{reachable=$false}
+    $ok = New-ScSample
+    $ok.management = @{reachable=$true}
+    $a = Get-HilNetAssessment $cold $cold
+    $b = Update-HilNetBaseline $cold $ok @()
+    $ok.ipv4 = @()
+    $other = Update-HilNetBaseline $cold $ok @('ipv4-lost|{GUID-9}|192.0.2.9')
+    @{ Ok = -not $a.Anomalies.Contains('management-lost|host') -and $b.Baseline.management.reachable -and
+        $other.Baseline.management.reachable -and $other.Baseline.ipv4.Count -eq $cold.ipv4.Count
+       Why = 'cold outage cannot supply its own health evidence' } }
+
+tc_scenario 'TEST-HILNETMON-056-restart-cooldown-persists-and-observes' {
+    $root = Join-Path $Tmp 'sc-restart'
+    [void][IO.Directory]::CreateDirectory($root)
+    $ok = New-ScSample
+    $ok.utc = (Get-HilUtc)
+    $ok.management = @{reachable=$true}
+    $down = New-ScSample -Cn @{9='NoTraffic';19='NoTraffic'}
+    $down.management = @{reachable=$false}
+    $state = @{host=$env:COMPUTERNAME; baseline=$ok; startedUtc=$ok.utc; updatedUtc=$ok.utc; phase='cooldown'
+        sequence=3; used=@([guid]::NewGuid().ToString()); incident='20261218T182953316Z-1'}
+    $state | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $root 'recovery-state.json') -Encoding UTF8
+    $r = Invoke-Scenario 'restart' -OnCycle { Start-Sleep -Milliseconds 350 } -Steps (@((Step $LkN $down))*6)
+    @{ Ok = $r.Calls -eq 6 -and $r.Evaluations.Count -eq 0 -and (OpenKeys $r) -contains 'management-lost|host' -and
+        (Lines $r 'BASELINE extended: .*route').Count -eq 0
+       Why = "calls=$($r.Calls) evaluations=$($r.Evaluations.Count)" } }
+
+tc_scenario 'TEST-HILNETMON-057-reassess-after-settled-failure' {
+    $hook = { Start-Sleep -Milliseconds 350
+        if ($script:scEvaluation -and $script:scEvaluations.Count -eq 1 -and -not $script:scEvaluation.HasExited) {
+            $launch = $script:scEvaluations[-1]
+            $dir = Join-Path $launch.OutDir "incidents\$($launch.Incident)"
+            @{ incident=$launch.Incident; pid=123; decision='ESCALATED'; why='management unavailable'; phase='ATTEMPTED'
+               attempted=$true; reassessUtc=(Get-HilUtc) } | ConvertTo-Json | Set-Content (Join-Path $dir 'recovery-evaluation.json')
+            $script:scEvaluation.HasExited = $true
+            $script:scEvaluation.ExitCode = 2
+        }
+    }
+    $r = Invoke-Scenario 'reassess' -OnCycle $hook -Steps (@((Step $LkN $H)) + @((Step $LkN $LnM))*10)
+    @{ Ok = $r.Evaluations.Count -eq 2 -and $r.Evaluations[1].Execute
+       Why = "dispatches=$($r.Evaluations.Count)" } }
+
 tc_scenario 'TEST-HILNETMON-048-observer-explains-lock-refusals' {
     $r = Invoke-Scenario 'lock-refusal' -Steps @((Step $LkN $H), (Step $LkA $LnM), (Step $LkI $LnM), (Step $LkN $H))
     $d = $r.Dirs[0]

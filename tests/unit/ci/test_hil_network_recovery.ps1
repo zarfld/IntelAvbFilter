@@ -747,6 +747,105 @@ tc_scenario 'TEST-HILNETREC-081-publication-gap-reopens-current-status-only' {
        Why = "gap=$($r.Decision) $($r.Why) missing=$($missing.Decision)" } }
 
 # Source review: zero adapter mutations, no register/driver/blanket operations.
+# TEST #589, incident 13. Each invocation represents a fresh evaluator process.
+$Healthy.management = @{reachable=$true}
+$blind = New-NetSample
+$blind.management = @{ reachable = $false; evidence = 'DNS failure' }
+$online = New-NetSample
+$online.management = @{ reachable = $true }
+$offlineAction = { param($Target)
+    $script:recCycles += $Target.id
+    $script:HilRecIndependentProbe = { @{ reachable = $false; runnerReconnected = $null; jobOutcome = 'unknown' } }
+    @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+function Invoke-OutageStep($F) {
+    Invoke-Rec $F @($blind) -Execute -ExpectedIncident $F.Incident -PhysicalCycle $offlineAction
+}
+$actionSuccess = {
+    $script:HilRecIndependentProbe = { @{reachable=$true; runnerReconnected=$true; runnerUtc=$script:vt.ToString('o'); jobOutcome='unknown'} }
+    @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+tc_scenario 'TEST-HILNETREC-082-Windows-Internet-failed-management-next-GUID-restores' {
+    $f = New-Fixture
+    $first = Invoke-OutageStep $f
+    $second = Invoke-Rec $f (@(@($blind)*6)+@($online)) -Execute -ExpectedIncident $f.Incident -PhysicalCycle $actionSuccess
+    @{ Ok = $first.Record.target.id -eq $G9 -and $first.Why -match 'management unavailable' -and
+        $second.Decision -eq 'RECOVERED' -and $second.Record.target.id -eq $G14 -and
+        (Get-AttemptRecord $f).target.id -eq $G9 -and @(Get-DecisionRecords $f).Count -eq 2
+       Why = "$($first.Why) / $($second.Why)" } }
+tc_scenario 'TEST-HILNETREC-083-exhaustion-restart-cooldown-recheck' {
+    $f = New-Fixture
+    $one = Invoke-OutageStep $f
+    $two = Invoke-OutageStep $f
+    $early = Invoke-OutageStep $f
+    $script:vt = $script:vt.AddSeconds(601)
+    $next = Invoke-OutageStep $f
+    @{ Ok = $one.Record.attempted -and $two.Why -match 'cooldown' -and $early.Why -match 'cooldown' -and
+        -not $early.Record.attempted -and $next.Record.target.id -eq $G9 -and $next.Record.attempted
+       Why = "$($two.Why) / $($early.Why) / $($next.Why)" } }
+tc_scenario 'TEST-HILNETREC-084-restored-during-cooldown-no-reset' {
+    $f = New-Fixture
+    $null = Invoke-OutageStep $f
+    $two = Invoke-OutageStep $f
+    $script:vt = $script:vt.AddSeconds(601)
+    $r = Invoke-Rec $f @($online) -Execute -PhysicalCycle $offlineAction
+    @{ Ok = $two.Record.attempted -and -not $r.Record.attempted -and $script:recCycles.Count -eq 0
+       Why = $r.Why } }
+tc_scenario 'TEST-HILNETREC-085-owner-between-attempts-and-unknown-probe' {
+    $f = New-Fixture
+    $one = Invoke-OutageStep $f
+    $unknown = New-NetSample -Conn @{9='NoTraffic';14='NoTraffic'}
+    $unknown.management = @{reachable=$null}
+    $r = Invoke-Rec $f @($unknown) -Execute -PhysicalCycle $offlineAction
+    New-LockFile $f.Lock @{kind='local'; pid=$PID}
+    $locked = Invoke-OutageStep $f
+    @{ Ok = $one.Record.attempted -and $r.Why -match 'inconclusive' -and $locked.Why -match 'lock' -and
+        -not $locked.Record.attempted -and -not $r.Record.attempted
+       Why = "$($r.Why) / $($locked.Why)" } }
+tc_scenario 'TEST-HILNETREC-086-link-without-address-or-route' {
+    $f = New-Fixture
+    $link = New-NetSample -Routes @()
+    $link.ipv4 = @()
+    $r = Invoke-Rec $f (@(@($Outage)*6)+@($link)) -Execute -PhysicalCycle $actionSuccess
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and -not $r.Record.verification.adapterRestored -and
+        $r.Why -match 'route' -and $r.Why -match 'address'
+       Why = $r.Why } }
+tc_scenario 'TEST-HILNETREC-087-healthy-management-delayed-runner' {
+    $f = New-Fixture
+    $r = Invoke-Rec $f (@(@($Outage)*6)+@($online)) -Execute -PhysicalCycle {
+        @{ Ok = $true; Settled = $true; Disabled = $true; Enabled = $true } }
+    @{ Ok = $r.Decision -eq 'ESCALATED' -and $r.Why -match 'runner pending' -and $r.Record.verification.managementReachable
+       Why = $r.Why } }
+
+tc_scenario 'TEST-HILNETREC-088-unmeasured-address-refuses' {
+    $f = New-Fixture
+    $missing = New-NetSample
+    $missing.management = @{reachable=$false}
+    $missing.ipv4 = $null
+    $missing.measurementErrors.ipv4 = 'query failed'
+    $r = Invoke-Rec $f @($missing) -Execute -PhysicalCycle $offlineAction
+    @{ Ok = $r.Decision -eq 'REFUSED' -and -not $r.Record.attempted; Why = $r.Why } }
+tc_scenario 'TEST-HILNETREC-089-Windows-DNS-vs-TLS' {
+    $dns = [Net.WebException]::new('dns',[Net.WebExceptionStatus]::NameResolutionFailure)
+    $tls = [Net.WebException]::new('tls',[Net.WebExceptionStatus]::TrustFailure)
+    @{ Ok = (Test-HilTransportLoss $dns) -and -not (Test-HilTransportLoss $tls); Why = 'transport classification' } }
+tc_scenario 'TEST-HILNETREC-090-restart-pending-and-rotation' {
+    $pool = @(1..5 | ForEach-Object { @{id=[string]$_} })
+    $state = @{sequence=4; phase='ready'; used=@('4'); startedUtc=$script:vt; updatedUtc=$script:vt}
+    $p = Get-HilRecoveryPlan $state $script:vt $pool
+    $state.phase = 'pending'
+    $blocked = Get-HilRecoveryPlan $state $script:vt.AddDays(1) $pool
+    @{ Ok = $p.candidates[0].id -eq '5' -and $blocked.block -match 'outstanding'; Why = $p.candidates[0].id } }
+tc_scenario 'TEST-HILNETREC-091-worker-rechecks-reserved-second-target' {
+    $f = New-Fixture
+    $first = Invoke-OutageStep $f
+    $script:workerOK = $false
+    $action = { param($Target,$Owner,$LockPath,$Marker)
+        $intent = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Marker))
+        $check = Test-HilRecWorkerConditions $f.Dir $LockPath $intent
+        $script:workerOK = $check.Ok -and $check.Target.id -eq $G14
+        @{ Ok=$true; Settled=$true; Disabled=$true; Enabled=$true } }
+    $second = Invoke-Rec $f @($blind) -Execute -PhysicalCycle $action
+    @{ Ok = $first.Record.attempted -and $script:workerOK; Why = $second.Why } }
+
 $src = [System.IO.File]::ReadAllText($Tool)
 $code = ($src -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 $forbidden = @('(?i)READ_REGISTER|WRITE_REGISTER|DeviceIoControl|\\\\\.\\IntelAvbFilter', '(?i)\bRestart-NetAdapter\b', '(?i)\b(Restart|Stop|Start|Set)-Service\b',

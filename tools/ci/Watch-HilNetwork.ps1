@@ -6,7 +6,7 @@
 # (acquisition, release, replacement, stale, unreadable or indeterminate ownership), never the observer lifetime, the baseline
 # or an incident's identity.
 #
-# BASELINE: the first sample.  It is extended (logged as "BASELINE extended") only by an improvement of an interface that has
+# BASELINE: first sample or prior recovery evidence on an unresolved restart.  It is extended (logged as "BASELINE extended") only by an improvement of an interface that has
 # no open anomaly; a degradation never becomes the baseline.  What was missing, disconnected or disabled at baseline is never
 # an anomaly (permanently disconnected and quiesced controls).  A runtime change is never assumed to be intentional.
 #
@@ -18,7 +18,7 @@
 #   adapter-down|<if>          an adapter that was Up at baseline is not Up (Disabled, Disconnected, absent, ...)
 #   adapter-disabled|<if>      an adapter that was enabled but not Up at baseline is disabled or absent
 #   connectivity-lost|<if>     the interface's IPv4 connectivity (LocalNetwork or Internet at baseline) dropped below baseline
-#   management-lost|host       Internet connectivity at baseline, now no interface has it
+#   management-lost|host       previously reachable management transport now unavailable
 #   service|IntelAvbFilter     the filter service was Running at baseline and is not now
 # Connectivity is the IPv4Connectivity of the connection profiles that Windows NLA/NCSI maintains (passive for the observer).
 # A failed query (unmeasured) or an Up adapter without a profile (inconclusive) neither opens nor closes a connectivity anomaly.
@@ -33,7 +33,7 @@
 # verifiably absent. The observer automatically dispatches the recovery tool for each qualifying
 # incident after successful snapshot collection and evidence publication. No opt-in is required.
 #
-# Sampling is passive. Only the separate recovery tool can cycle one eligible adapter, after
+# Sampling includes credential-free HTTPS probes. Only the separate recovery tool can cycle one eligible adapter, after
 # independent confirmation and revalidation under the exclusive HIL lock. Runner presence is irrelevant.
 # Dispatch and refusal reasons are recorded in observer.log and the incident lifecycle. A completed
 # evaluation also records recovery-evaluation.json in the incident folder and a full decision under recovery.
@@ -112,6 +112,38 @@ function Get-HilLockState {
         return (& $as 'stale' "owner process '$ownerPid' not running")
     }
     return (& $as 'active' '')
+}
+
+# Host-wide journal, independent of observer lifetime and incident retention.
+# A pending reservation can only be settled by its controller while holding the HIL lock.
+$script:HilRecoveryLimit = 3
+$script:HilRecoveryCooldown = 600
+$script:HilRecoveryWindow = 900
+function Read-HilRecoveryState([string]$Root) {
+    $path = Join-Path $Root 'recovery-state.json'
+    try { $json = [IO.File]::ReadAllText($path) }
+    catch [IO.FileNotFoundException] { return $null }
+    $state = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    if ($state.host -ne $env:COMPUTERNAME -or $state.phase -cnotin 'pending','ready','cooldown' -or
+        $state.sequence -isnot [int] -or $state.sequence -lt 1 -or $state.used -isnot [array] -or
+        $state.used.Count -lt 1 -or $state.used.Count -gt $script:HilRecoveryLimit -or
+        $state.incident -cnotmatch '^\d{8}T\d{9}Z-\d+\z' -or -not $state.baseline.utc) { throw 'invalid recovery journal' }
+    foreach ($id in $state.used) { if ([guid]$id -eq [guid]::Empty) { throw 'invalid journal adapter' } }
+    foreach ($value in $state.startedUtc,$state.updatedUtc) {
+        if ($value -notmatch 'Z$') { throw 'invalid journal time' }
+        $null = [datetime]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return $state
+}
+
+function Get-HilRuntime {
+    $files = [ordered]@{ watch = 'Watch-HilNetwork.ps1'; evaluator = 'Invoke-HilNetRecovery.ps1'
+        worker = 'Invoke-HilNetRecoveryCycle.ps1'; sample = 'Get-HilNetworkSnapshot.ps1'; lock = '..\lib\HilLock.ps1' }
+    $runtime = [ordered]@{}
+    foreach ($key in $files.Keys) {
+        $runtime[$key] = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $files[$key]) -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+    return $runtime
 }
 
 # Optional field of a sample element (a dictionary, or an object from JSON): $null when absent.  An array is returned as
@@ -235,7 +267,13 @@ function Get-HilNetAssessment {
         }
         if (@($bc.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) {
             $k = 'management-lost|host'
-            if ($null -eq $cc) { $unknown += $k }
+            $path = Get-HilField $Current 'management'
+            if ($null -eq $cc -or ($path -and ($path.reachable -isnot [bool] -or @($cc.Values | Where-Object { $_.Rank -lt 0 }).Count))) { $unknown += $k }
+            elseif ($path) {
+                $priorPath = Get-HilField $Baseline management
+                if (-not $path.reachable -and (-not $priorPath -or $priorPath.reachable -isnot [bool] -or -not $priorPath.reachable)) { $unknown += $k }
+                elseif (-not $path.reachable) { $out[$k] = 'runner management transport unavailable' }
+            }
             elseif (@($cc.Values | Where-Object { $_.Rank -eq 4 }).Count -gt 0) { }
             elseif (@($cc.Values | Where-Object { $_.Rank -lt 0 }).Count -gt 0) { $unknown += $k }
             else { $out[$k] = 'no interface with IPv4 Internet connectivity: ' + (@($cc.Keys | Sort-Object | ForEach-Object { $cc[$_].Detail }) -join '; ') }
@@ -262,6 +300,15 @@ function Update-HilNetBaseline {
     $busy = { param([string]$Id) @($OpenKeys | Where-Object { $_ -like "*|$Id" -or $_ -like "*|$Id|*" }).Count -gt 0 }
     $nb = [ordered]@{}; foreach ($k in $Baseline.Keys) { $nb[$k] = $Baseline[$k] }
     $changes = @()
+    $health = Get-HilField $Current management
+    $previous = Get-HilField $Baseline management
+    if ($health -and $health.reachable -is [bool] -and $health.reachable -and
+        (-not $previous -or -not $previous.reachable) -and
+        $null -ne $Current.adapters -and $null -ne $Current.defaultRoutes -and $null -ne $Current.ipv4 -and
+        @($Current.connectivity | Where-Object { $_ -and $_.ipv4 -eq 'Internet' }).Count) {
+        $nb.management = $health
+        $changes += 'verified management path'
+    }
     if ($null -ne $Current.adapters) {
         $ads = Get-HilList $Baseline.adapters
         foreach ($c in (Get-HilList $Current.adapters)) {
@@ -278,9 +325,9 @@ function Update-HilNetBaseline {
         $f = $spec[0]; $v = $spec[1]
         if ($null -eq $Current[$f] -or $null -eq $Current.adapters) { continue }   # identity unverified: not adopted
         $base = Get-HilList $Baseline[$f]
-        $has = @(foreach ($e in $base) { "$(Get-HilIfId $Baseline $Current $e.ifIndex)|$($e[$v])" })
+        $has = @(foreach ($e in $base) { "$(Get-HilIfId $Baseline $Current $e.ifIndex)|$($e.$v)" })
         $add = @(foreach ($e in (Get-HilList $Current[$f])) { $id = Get-HilIfId $Current $Baseline $e.ifIndex
-                     if (($has -notcontains "$id|$($e[$v])") -and -not (& $busy $id)) { $e } })
+                     if (($has -notcontains "$id|$($e.$v)") -and -not (& $busy $id)) { $e } })
         if ($add.Count -or $null -eq $Baseline[$f]) {
             $nb[$f] = @($base + $add)
             $changes += @(foreach ($e in $add) { "$($spec[2]) ifIndex=$($e.ifIndex)" }); if ($null -eq $Baseline[$f]) { $changes += "$f measured" } }
@@ -485,9 +532,10 @@ function Start-HilNetRecoveryEvaluation {
     $tool = Join-Path $PSScriptRoot 'Invoke-HilNetRecovery.ps1'
     $out = [IO.Path]::GetFullPath($OutDir).TrimEnd('\')
     $lockFile = [IO.Path]::GetFullPath($LockPath)
-    if ($out -match '"' -or $lockFile -match '"' -or $tool -match '"') { throw 'invalid recovery path' }
+    $runner = [IO.Path]::GetFullPath($RunnerRoot).TrimEnd('\')
+    if ($runner -match '"' -or $out -match '"' -or $lockFile -match '"' -or $tool -match '"') { throw 'invalid recovery path' }
     $args = @('-NoProfile', '-NonInteractive', '-File', ('"{0}"' -f $tool), '-OutDir', ('"{0}"' -f $out),
-              '-LockPath', ('"{0}"' -f $lockFile), '-ExpectedIncident', $Incident)
+              '-LockPath', ('"{0}"' -f $lockFile), '-ExpectedIncident', $Incident, '-RunnerRoot', ('"{0}"' -f $runner))
     if ($Execute) { $args += '-Execute' }
     Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $args -PassThru -WindowStyle Hidden -ErrorAction Stop
 }
@@ -511,7 +559,16 @@ function Invoke-HilNetObserver {
     New-Item -ItemType Directory -Path $incidentsDir -Force | Out-Null
     Start-HilNetSinks
     Write-HilNetLog "observer started (pid $PID, lock $LockPath, interval ${IntervalSeconds}s active / ${IdleSeconds}s idle, recovery enabled=True)"
-    $baseline = $null; $history = New-Object System.Collections.Generic.List[object]
+    $runtime = Get-HilRuntime
+    Write-HilNetLog ("runtime SHA256 " + ($runtime | ConvertTo-Json -Compress))
+    $baseline = $null; $prior = $null; $resumeAfter = [datetime]::MinValue
+    try {
+        $prior = Read-HilRecoveryState $OutDir
+        if ($prior -and $prior.phase -eq 'cooldown') {
+            $resumeAfter = [datetime]::Parse($prior.updatedUtc).ToUniversalTime().AddSeconds($script:HilRecoveryCooldown)
+        }
+    } catch { Write-HilNetLog "recovery state unavailable: $($_.Exception.Message)" }
+    $history = New-Object System.Collections.Generic.List[object]
     $open = [ordered]@{}                                        # anomaly key -> @{ incident; onsetUtc; onsetLock; onsetLockId; detail }
     $incidents = @{}                                            # incident id -> folder
     $pending = New-Object System.Collections.Generic.List[string]
@@ -519,6 +576,7 @@ function Invoke-HilNetObserver {
     $lock = $null; $lastLock = $null; $sample = $null; $lastUnmeasured = ''
     $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''; $candSince = $null
     $completedSnapshots = @{}; $dispatched = @{}; $evaluation = $null; $lastRefusal = ''
+    $reassess = @{}
     $retryAfter = @{} # incident -> first completion sample; never remove this budget record
     $lostReported = 0; $lostSeen = 0
     $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
@@ -537,7 +595,7 @@ function Invoke-HilNetObserver {
     }
     $writeStatus = {
         try {
-            $st = [ordered]@{ observerPid = $PID; utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
+            $st = [ordered]@{ observerPid = $PID; runtime = $runtime; management = (Get-HilField $sample management); utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
                         samples = $samples; lastSampleUtc = $lastSampleUtc; maxSampleGapSeconds = [Math]::Round($maxGap, 1); connectivityMeasured = $connMeasured
                         openAnomalies = @(foreach ($k in $open.Keys) { $o = $open[$k]
                             [ordered]@{ key = $k; incident = $o.incident; onsetUtc = $o.onsetUtc; onsetLock = $o.onsetLock; onsetLockId = $o.onsetLockId; detail = $o.detail } })
@@ -570,7 +628,7 @@ function Invoke-HilNetObserver {
             }
             # --- Sample -----------------------------------------------------------------------------------------------
             $sample = $null; $gapNow = 0.0; $mgConfirmed = $false
-            try { $sample = Get-HilNetSample } catch { Write-HilNetLog "SAMPLE failed: $($_.Exception.Message)" }
+            try { $sample = Get-HilNetSample -ManagementRoot $RunnerRoot } catch { Write-HilNetLog "SAMPLE failed: $($_.Exception.Message)" }
             if ($sample) {
                 $t = Get-Date; $samples++; $lastSampleUtc = $sample.utc
                 if ($lastSampleAt) {
@@ -583,6 +641,14 @@ function Invoke-HilNetObserver {
                 }
                 $lastSampleAt = $t
                 $history.Add($sample); while ($history.Count -gt $HistorySamples) { $history.RemoveAt(0) }
+                if ($null -eq $baseline -and $prior) {
+                    $path = Get-HilField $sample management
+                    if (-not $path -or $path.reachable -isnot [bool] -or -not $path.reachable) {
+                        $baseline = [ordered]@{}
+                        foreach ($p in $prior.baseline.PSObject.Properties) { $baseline[$p.Name] = $p.Value }
+                        Write-HilNetLog "resuming recovery baseline from $($prior.incident)"
+                    }
+                }
                 if ($null -eq $baseline) { $baseline = $sample; Write-HilNetLog (Format-HilNetBaseline $baseline) }
                 $cm = $null -ne (Get-HilField $sample 'connectivity')
                 if ($cm -ne $connMeasured) {
@@ -663,7 +729,15 @@ function Invoke-HilNetObserver {
                 }
             }
             $mg = if ($open.Contains('management-lost|host')) { $open['management-lost|host'] } else { $null }
-            if ($mg) { $candIncident = $mg.incident }
+            if ($mg) {
+                $candIncident = $mg.incident
+                if ($reassess.ContainsKey($candIncident) -and [datetime]::UtcNow -ge $reassess[$candIncident]) {
+                    $dispatched.Remove($candIncident)
+                    $reassess.Remove($candIncident)
+                    $retryAfter.Remove($candIncident)
+                    $candSince = $null
+                }
+            }
             $persisting = $false
             $why = if (-not $mg) { 'no management outage' }
                    elseif (-not $sample) { 'sample failed: management outage not confirmed' }
@@ -699,12 +773,20 @@ function Invoke-HilNetObserver {
             # Dispatch only from successfully published, clean evidence for the same incident; never wait.
             if ($evaluation -and $evaluation.Process.HasExited) {
                 $code = $evaluation.Process.ExitCode
+                # A missing summary must not consume the outage. Only the evaluator can
+                # authorize work, after rereading the durable reservation and lock.
+                $reassess[$evaluation.Incident] = [datetime]::UtcNow.AddSeconds($script:HilRecoveryCooldown)
                 $dir = $incidents[$evaluation.Incident]
                 try {
                     $result = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $dir 'recovery-evaluation.json'))) -ErrorAction Stop
                     if ($result.incident -cne $evaluation.Incident -or $result.pid -ne $evaluation.Process.Id -or
                         -not $result.decision -or -not $result.why) { throw 'unmatched or incomplete evaluation record' }
                     $outcome = "$($result.decision) - $($result.why)"
+                    $next = Get-HilField $result 'reassessUtc'
+                    if ($next -and $code -in 2,3) {
+                        $reassess[$evaluation.Incident] = [datetime]::Parse($next).ToUniversalTime()
+                        $outcome += "; reassess $next"
+                    }
                     $phase = Get-HilField $result 'phase'
                     $attempted = Get-HilField $result 'attempted'
                     if ($phase) { $outcome += " [phase=$phase attempted=$attempted]" }
@@ -732,6 +814,7 @@ function Invoke-HilNetObserver {
             # sample would keep adding work to the very evidence queue we need to drain.
             $refusal = if (-not $mg -or $dispatched.ContainsKey($candIncident)) { '' }
                        elseif (-not $candidate) { $candWhy }
+                       elseif ([datetime]::UtcNow -lt $resumeAfter) { 'persisted recovery cooldown' }
                        elseif ($evaluation) { "evaluation still running for incident $($evaluation.Incident)" }
                        elseif (-not $completedSnapshots[$candIncident]) { 'successful snapshot not confirmed' }
                        elseif ($script:HilSink.Dropped -or $script:HilSink.Failed) {
@@ -758,6 +841,7 @@ function Invoke-HilNetObserver {
                     Write-HilNetLog "RECOVERY-EVALUATION started: incident $candIncident, pid $($p.Id), execution enabled, $candWhy"
                     Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-started'; pid = $p.Id; why = $candWhy })
                 } catch {
+                    $reassess[$candIncident] = [datetime]::UtcNow.AddSeconds($script:HilRecoveryCooldown)
                     Write-HilNetLog "RECOVERY-EVALUATION launch failed: incident $candIncident, $($_.Exception.Message)"
                     Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-launch-failed'; why = $_.Exception.Message })
                 }
