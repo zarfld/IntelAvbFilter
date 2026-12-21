@@ -17,15 +17,21 @@ function Write-AvbReportRecord {
                        origin = [ordered]@{ type = $Report.Origin; pid = $PID }; program = $Report.Program }
     foreach ($k in $Fields.Keys) { $rec[$k] = $Fields[$k] }
     $bytes = [System.Text.Encoding]::UTF8.GetBytes(($rec | ConvertTo-Json -Depth 8 -Compress) + "`n")
-    $fs = New-Object System.IO.FileStream($Report.Journal, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+    try {
+        $fs = New-Object System.IO.FileStream($Report.Journal, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+    } catch {   # the test runs on; the collector finds the gap in the journal
+        if (-not $Report.WriteFailed) { Write-Host "[REPORT:WRITE_FAILED] $($Report.Journal): $($_.Exception.Message)" }
+        $Report.WriteFailed = $true
+    }
 }
 
 # Origin 'test' is the test itself. The runner opens the same journal as 'executor' or 'baseline' after the process has ended.
 function New-AvbTestReport {
     param([Parameter(Mandatory = $true)][string]$Program, [string]$JournalPath = $env:AVB_TEST_JOURNAL,
           [ValidateSet('test', 'executor', 'baseline')][string]$Origin = 'test')
-    return [pscustomobject]@{ Program = $Program; Journal = $JournalPath; Origin = $Origin; Seq = 0; Case = $null; Seen = @{}; Verdicts = @() }
+    if ($Origin -eq 'test') { $env:AVB_TEST_JOURNAL = $null }   # processes the test starts do not write into its journal
+    return [pscustomobject]@{ Program = $Program; Journal = $JournalPath; Origin = $Origin; WriteFailed = $false; Seq = 0; Case = $null; Seen = @{}; Verdicts = @() }
 }
 
 function Write-AvbReportInit {
@@ -74,28 +80,47 @@ function Write-AvbObservation {
     Write-AvbReportRecord $Report $Kind $Fields
 }
 
-# Returns the process exit code. It follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only
-# skipped, 0 = otherwise (as read by AvbTestExecution.ps1). Init and cleanup outcomes do not enter it.
+# The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
+# 0 = otherwise (as read by AvbTestExecution.ps1). Init and cleanup outcomes do not enter it.
+function Get-AvbReportExitCode {
+    param([string[]]$Verdicts)
+    if ($Verdicts -contains 'FAIL') { return 1 }
+    if ($Verdicts -contains 'BLOCKED' -or $Verdicts -contains 'INCONCLUSIVE') { return 3 }
+    if ($Verdicts -notcontains 'PASS') { return 2 }
+    return 0
+}
+
 function Complete-AvbTestReport {
     param([Parameter(Mandatory = $true)]$Report)
     Write-AvbReportRecord $Report 'end' ([ordered]@{ records = $Report.Seq })
-    $v = @($Report.Verdicts)
-    if ($v -contains 'FAIL') { return 1 }
-    if ($v -contains 'BLOCKED' -or $v -contains 'INCONCLUSIVE') { return 3 }
-    if ($v -notcontains 'PASS') { return 2 }
-    return 0
+    return (Get-AvbReportExitCode $Report.Verdicts)
 }
 
 # --- Collector ------------------------------------------------------------------------------------------------------------
 
-# Reads one journal. Complete is true only if nothing in Problems speaks against the evidence.
+# Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
+# never changes a reported verdict. NotRun lists the planned cases without a result.
 function Read-AvbTestJournal {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$ProcessId, [int]$RunnerProcessId)
-    $j = [pscustomobject]@{ Program = $null; Init = @(); Cases = @(); Cleanup = @(); Observations = @(); Problems = @(); Complete = $false }
-    $asserts = @()
-    foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
-        $rec = $line | ConvertFrom-Json
-        if ($rec.origin.type -ne 'test') { $j.Observations += $rec; continue }
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$ProcessId, [int]$RunnerProcessId,
+          [string[]]$PlannedCases = @(), [Nullable[int]]$ExitCode)
+    $j = [pscustomobject]@{ Program = $null; Init = @(); Cases = @(); Cleanup = @(); Observations = @(); NotRun = @(); Problems = @(); Complete = $false }
+    $asserts = @(); $seq = 0; $ended = $false; $lineNo = 0
+    $lines = @(if (Test-Path -LiteralPath $Path) { [System.IO.File]::ReadAllLines($Path) } else { $j.Problems += 'journal missing' })
+    foreach ($line in $lines) {
+        $lineNo++
+        $rec = $null
+        try { $rec = $line | ConvertFrom-Json } catch { }
+        if ($null -eq $rec -or -not $rec.PSObject.Properties['schema'] -or -not $rec.PSObject.Properties['kind'] -or -not $rec.PSObject.Properties['origin']) {
+            $j.Problems += "malformed line ${lineNo}: $line"; continue
+        }
+        if ($rec.schema -ne $script:AvbRecordSchema) { $j.Problems += "unknown schema '$($rec.schema)' in line $lineNo"; continue }
+        $isTest = $rec.origin.type -eq 'test'
+        if ($rec.origin.pid -ne $(if ($isTest) { $ProcessId } else { $RunnerProcessId })) {
+            $j.Problems += "other process $($rec.origin.pid) wrote line $lineNo ($($rec.kind))"; continue
+        }
+        if (-not $isTest) { $j.Observations += $rec; continue }
+        if ($rec.seq -ne $seq + 1) { $j.Problems += "sequence $($rec.seq) after $seq in line $lineNo" }
+        $seq = $rec.seq
         $j.Program = $rec.program
         switch ($rec.kind) {
             'init'       { $j.Init += $rec }
@@ -103,8 +128,26 @@ function Read-AvbTestJournal {
             'case-start' { $asserts = @() }
             'assert'     { $asserts += $rec }
             'case-end'   { $rec | Add-Member -NotePropertyName asserts -NotePropertyValue $asserts; $j.Cases += $rec }
+            'end'        { $ended = $true }
+            default      { $j.Problems += "unknown record kind '$($rec.kind)' in line $lineNo" }
         }
     }
+    $done = @($j.Cases | ForEach-Object { $_.tc })
+    $j.NotRun = @($PlannedCases | Where-Object { $done -notcontains $_ })
+    foreach ($g in @($j.Cases | Group-Object { '{0}|{1}|{2}' -f $_.tc, $(if ($_.adapter) { $_.adapter.guid }), $_.repeat } | Where-Object { $_.Count -gt 1 })) {
+        $v = @($g.Group | ForEach-Object { $_.verdict })
+        $j.Problems += $(if (@($v | Sort-Object -Unique).Count -gt 1) { 'conflicting verdicts' } else { 'duplicate result' }) + " for $($g.Name): $($v -join ', ')"
+    }
+    if ($lines.Count) {
+        if (@($j.Init).Count -ne 1) { $j.Problems += $(if ($j.Init) { "$(@($j.Init).Count) init records" } else { 'no init record' }) }
+        if (@($j.Cleanup).Count -ne 1) { $j.Problems += $(if ($j.Cleanup) { "$(@($j.Cleanup).Count) cleanup records" } else { 'no cleanup record' }) }
+        if (-not $ended) { $j.Problems += 'no end record' }
+        if ($null -ne $ExitCode) {
+            $want = Get-AvbReportExitCode @($j.Cases | ForEach-Object { $_.verdict })
+            if ($ExitCode -ne $want) { $j.Problems += "exit code $ExitCode contradicts the case verdicts ($want)" }
+        }
+    }
+    if ($j.NotRun) { $j.Problems += "planned cases without a result: $($j.NotRun -join ', ')" }
     $j.Complete = ($j.Problems.Count -eq 0)
     return $j
 }
