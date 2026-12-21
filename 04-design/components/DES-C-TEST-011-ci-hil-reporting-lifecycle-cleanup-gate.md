@@ -312,11 +312,11 @@ it says `UNRESOLVED`. The enumeration index is kept for display only.
 
 - Two adapters of the same model stay separate because NET_LUID differs.
 - An `UNRESOLVED` result is reported, but no view assigns it to a physical adapter, and #443 cannot count it as verified.
-- The controller family is derived for display from the device ID. It never decides applicability; capabilities do (#464).
+- The adapter type is looked up from the device ID in the Registry section `adapterTypes` (section 9.2). It never decides
+  applicability; capabilities do (#464).
 
-**Run fields.** `run` also names the acceptance policy in force: `{"id":"all-required-pass","revision":1}`. That is
-today's rule, written down unchanged: every required failure blocks. #444 AC7 asks for this field; a new policy needs
-approval first (section 9.2). For HIL runs `run` refers to the deployment record with the package identity; #535 uses it.
+**Run fields.** `run` also names the adapter type section in force: the source revision and a hash of `adapterTypes`.
+#444 AC7 asks for this: the policy is versioned, reviewable and attached to every run. For HIL runs `run` refers to the deployment record with the package identity; #535 uses it.
 
 | Kind | Written by | Main fields |
 |---|---|---|
@@ -626,10 +626,39 @@ splits it:
 - AC5 stays: provenance, deployment, restoration and evidence failures make CI red on any adapter.
 - Today every required failure makes CI red, also on I219. The low-priority rule is a change. It becomes active with the
   #444 implementation in Milestone 4, not in WP2 to WP6. Until then the policy field in `run` names today's rule.
-- Priority classes, from #444 comment 7215474575: P0 I226, I210; P1 I350, E610; P2 I217, I219.
-- I225 and E810 are not in that list. The #444 body says an unclassified controller gets no implicit low priority, so their
-  failures make CI red like P0 failures. This is a reading of the body, not an operator statement.
-- Whether a P1 failure makes CI red is not stated yet (S1).
+**Parameters in one Registry section** (operator decision, 2026-12-21). Adapters will be added and retired, and
+priorities will move. The types and priorities are therefore data, kept in one place, `tests/Registry.json`, section
+`adapterTypes`. Nothing else holds them: no workflow, script or test lists adapter models or priorities.
+
+```json
+"adapterTypes": {
+  "priorityClasses": [ { "id": "P0", "failureMakesCiRed": true },
+                       { "id": "P1", "failureMakesCiRed": null },
+                       { "id": "P2", "failureMakesCiRed": false } ],
+  "types": [ { "id": "I226", "priority": "P0", "devices": ["INTEL_DEV_I226_LM", "INTEL_DEV_I226_V", "INTEL_DEV_I226_IT"] },
+             { "id": "I210", "priority": "P0", "devices": ["INTEL_DEV_I210_AT", "INTEL_DEV_I210_AT2"] },
+             { "id": "I219", "priority": "P2", "devices": ["..."] } ]
+}
+```
+
+The names and the device lists in the example are illustrative; the real values are set when the section is created.
+
+- **Device IDs** are named by their symbol in `include/intel_pci_ids.h`, the existing single source. The reader resolves them
+  and rejects an unknown symbol or a device listed under two types.
+- **Initial content** from #444 comment 7215474575: P0 I226, I210; P1 I350, E610; P2 I217, I219. I225 and E810 are not in
+  that list. By the #444 body an unclassified controller gets no implicit low priority, so they are treated like P0 until
+  an entry is added. This is a reading of the body, not an operator statement.
+- **New adapter:** a device found on the HIL host that no type lists is reported as unknown type and treated like P0. The
+  report makes it visible, so an entry can be added.
+- **Retired adapter:** its entry is removed. Git keeps the history; old runs keep the hash of the section they used.
+- **Coverage report:** for each listed type, per configuration: verified, failed or not verified. A type without hardware
+  on the host is not verified and does not make CI red.
+- **Never for test selection.** Tests and the runner do not read this section to choose adapters or verdicts.
+- **Registry contract:** the reader (#552, `AvbTestRegistry.ps1`) accepts only the root keys `schemaVersion`, `suites`,
+  `programs` today. The new section needs a reader change and a test of its own, in WP2.
+- **CI effect:** reporting reads the section from WP2 on. The red or not-red effect per class takes effect with the #444
+  implementation (Milestone 4). Until then every required failure stays red.
+- The value for P1 is not stated yet (S1).
 
 ### 9.3 DbgView and Driver Verifier (#530, #531)
 
@@ -850,8 +879,8 @@ Scope decisions from the reconciliation (section 13). None of them is taken in t
 
 | # | Decision | State | Recommendation | Needed before |
 |---|---|---|---|---|
-| S1 | Does a P1 failure (I350, E610) make CI red? The priority list itself follows comment 7215474575 | Open | Decide with the #444 implementation; nothing uses the classes before | #444 policy |
-| S2 | Split #444: reporting parts (AC1, AC2, AC6 list of adapters and families not verified) into WP2; the CI effect by priority (section 9.2) with the #444 implementation in Milestone 4 | Open | Approve. Nothing is excluded; until then today's rule stays | WP2 |
+| S1 | Value of `failureMakesCiRed` for P1 (I350, E610) in `adapterTypes` | Open | A data value; can change later without code | #444 policy |
+| S2 | Split #444: `adapterTypes` section, per-adapter results and coverage report (AC1, AC2, AC6, AC7) in WP2; the CI effect per class with the #444 implementation in Milestone 4 | Open | Approve. Nothing is excluded; until then every required failure stays red | WP2 |
 | S3 | Owner of #530, #531 and #535, which no work package names | Open | Their own issue branches: #530 and #531 after WP2, #535 after WP3. They stay in Milestone 3 | WP2 |
 | S4 | #578 AC6 in WP2; the per-requirement verdict of #443 in Milestone 4 | Open | Approve; it follows the wording of #578 AC6 | WP2 |
 | S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | Open | Approve; it belongs to #442 and #568 | – |
