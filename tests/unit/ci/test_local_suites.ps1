@@ -89,9 +89,20 @@ $a2 = Read-AvbSuiteResults -Path (Join-Path $Tmp 'absent.json') -Suite 'Hardware
 $a3 = Read-AvbSuiteResults -Path $pOk -Suite 'HardwareUnit' -Configuration 'Debug' -ObservedExit 0
 $a4 = Read-AvbSuiteResults -Path $pOk -Suite 'HardwareUnit' -Configuration 'Release' -ObservedExit 1
 $a5 = Read-AvbSuiteResults -Path $pOk -Suite 'HardwareUnit' -Configuration 'Debug' -ObservedExit $null
+# A document of a run that did not complete (#592 item 6): IN_PROGRESS (runner killed; exit code null, which [int] would read
+# as 0) and INTERRUPTED (stopped; its passed records cover only what ran) are never accepted, whatever exit code was observed.
+$pInc = Join-Path $Tmp 'inprogress.json'
+foreach ($ov in 'IN_PROGRESS', 'INTERRUPTED') {
+    $dInc = [ordered]@{ schema = 'avb-runner-results/1'; suite = 'HardwareUnit'; configuration = 'Debug'; exitCode = $(if ($ov -eq 'INTERRUPTED') { 1 } else { $null }); overall = $ov; stateHalt = ''
+                        executedCount = 1; records = @((New-Rec 't_a' 'PASSED' $true -Exit 0)) }
+    ($dInc | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath $pInc -Encoding UTF8
+    Set-Variable -Name ("a6" + $ov) -Value (Read-AvbSuiteResults -Path $pInc -Suite 'HardwareUnit' -Configuration 'Debug' -ObservedExit $(if ($ov -eq 'INTERRUPTED') { 1 } else { 0 }))
+}
 tc_check 'TEST-LOCALSUITES-001-missing-or-inconsistent-results-document-is-never-accepted' `
     ($a1.Ok -and -not $a2.Ok -and ($a2.Error -match 'no results document.*no exit code observed') -and -not $a3.Ok -and ($a3.Error -match 'disagrees') -and
-     -not $a4.Ok -and ($a4.Error -match 'Release') -and -not $a5.Ok) ("ok={0} absent={1}:{2} exitMismatch={3} cfg={4} noExit={5}" -f $a1.Ok, $a2.Ok, $a2.Error, $a3.Ok, $a4.Ok, $a5.Ok)
+     -not $a4.Ok -and ($a4.Error -match 'Release') -and -not $a5.Ok -and
+     -not $a6IN_PROGRESS.Ok -and ($a6IN_PROGRESS.Error -match 'did not complete.*IN_PROGRESS') -and -not $a6INTERRUPTED.Ok -and ($a6INTERRUPTED.Error -match 'did not complete.*INTERRUPTED')) `
+    ("ok={0} absent={1}:{2} exitMismatch={3} cfg={4} noExit={5} inProgress={6}:{7} interrupted={8}:{9}" -f $a1.Ok, $a2.Ok, $a2.Error, $a3.Ok, $a4.Ok, $a5.Ok, $a6IN_PROGRESS.Ok, $a6IN_PROGRESS.Error, $a6INTERRUPTED.Ok, $a6INTERRUPTED.Error)
 
 # --- Inventory categories (addendum cases 10, 11, 12, 15) ---------------------------------------------------
 $pInv = Join-Path $Tmp 'inv.json'
@@ -925,6 +936,103 @@ try {
     }
 } catch { $b45 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-045-a-test-process-that-cannot-start-is-one-failed-entry-and-the-run-goes-on' ($b45.Count -eq 0) ($b45 -join ' ### ')
+# --- 050 (#592, operator order item 6, 2026-12-22): an interrupted run is reported, a killed run leaves IN_PROGRESS evidence ---
+# Suite FxInt of a fixture tree: a migrated script, a 60 s script, a program, in that order.
+# (a) Graceful: the executor runs in a PowerShell instance that is stopped while the 60 s script runs (the pipeline stop that
+#     Ctrl+C causes).  The finished item keeps its result; the running one gets the process record INTERRUPTED (its pid,
+#     alive at the interruption) and is an error; the one not reached is NOT_DISPATCHED RUN_INTERRUPTED naming the running
+#     item; the document is overall INTERRUPTED, exit code 1, report INTERRUPTED; the runner records stay those of the
+#     finished item.
+# (b) Abrupt: the executor's process is killed at the same point.  Nothing terminal is written: the document stays
+#     IN_PROGRESS with exit code null and names the running item (report.inFlight) and its journal, which holds the dispatch
+#     record STARTED and no process record - so every consumer sees an incomplete run (TC-REPORT-03: no process record).
+$b50 = @()
+$fx50 = $null
+try {
+    $fx50 = New-AvbFxTree 'fx50'
+    $rp50 = Join-Path $fx50 'tests\Registry.json'
+    $reg50 = Get-Content -LiteralPath $rp50 -Raw | ConvertFrom-Json
+    $reg50.suites = @(@($reg50.suites) + [pscustomobject]@{ id = 'FxInt'; defaultTimeoutSeconds = 2 })
+    $ord50 = @{ 'ps1:tests/fx/fx_args.ps1 order' = 1; 'ps1:tests/fx/fx_long.ps1 hang' = 2; 'fx_argv --order' = 3 }
+    foreach ($pg in @($reg50.programs)) { foreach ($v in @($pg.invocations)) {
+        if ($ord50.ContainsKey([string]$v.runnerKey)) { $v.suiteMemberships = @([pscustomobject]@{ suiteId = 'FxInt'; disposition = 'scheduled'; order = $ord50[[string]$v.runnerKey] }) }
+    } }
+    [System.IO.File]::WriteAllText($rp50, (ConvertTo-Json -InputObject $reg50 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    $long50 = Join-Path $fx50 'tests\fx\fx-long.log'
+    @'
+param([string]$Results)
+foreach ($k in 'GITHUB_ACTIONS', 'GITHUB_ENV', 'AVB_HIL_EXPECTED_REVISION', 'AVB_TEST_SANDBOX', 'AVB_HIL_TARGET_DID') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+$ErrorActionPreference = 'Stop'
+$o = @{ Configuration = 'Debug'; Suite = 'FxInt'; Tests = @(); LogsDir = (Join-Path $PSScriptRoot 'logs\graceful'); ResultsJson = $Results; LocalDiagnostic = $true; ExecutionContext = 'local'
+        WaitForProcessEnd = $true; Producer = 'tests/unit/ci/test_local_suites.ps1 fixture 050' }
+$ps = [powershell]::Create()
+[void]$ps.AddScript({ param($Lib, $Opt) $exec = New-Module -Name AvbTestExecution -ArgumentList $Lib -ScriptBlock { param([string]$L) $ErrorActionPreference = 'Stop'; . $L; Export-ModuleMember -Function @() }; & $exec { param($x) Invoke-AvbTestRun -Options $x } $Opt }).AddArgument((Join-Path $PSScriptRoot 'tools\lib\AvbTestExecution.ps1')).AddArgument($o)
+$h = $ps.BeginInvoke()
+$long = Join-Path $PSScriptRoot 'tests\fx\fx-long.log'; $sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (-not ((Test-Path -LiteralPath $long) -and @(Get-Content -LiteralPath $long | Where-Object { $_ -like 'START *' }).Count) -and -not $h.IsCompleted -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+if ($h.IsCompleted -or -not (Test-Path -LiteralPath $long)) { Write-Host "[FIXTURE] the long test never ran (completed $($h.IsCompleted))"; foreach ($e in $ps.Streams.Error) { Write-Host "[FIXTURE-ERROR] $e" }; exit 95 }
+Start-Sleep -Milliseconds 500
+$ps.Stop()
+Write-Host "[FIXTURE] stopped: $($ps.InvocationStateInfo.State)"
+foreach ($e in $ps.Streams.Error) { Write-Host "[FIXTURE-ERROR] $e" }
+exit 0
+'@ | Set-Content (Join-Path $fx50 'run-interrupt.ps1') -Encoding UTF8
+    $kill50 = { Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($fx50, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -like '*fx_long.ps1*' } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+    $inv50 = { param($d) @(if ($d -and $d.PSObject.Properties['report']) { @($d.report.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.Entry, $_.Outcome, $_.Dispatch.state, $_.Dispatch.disposition, $_.Process.state } }) -join ' / ' }
+    # (a) graceful
+    Remove-Item -LiteralPath $long50 -ErrorAction SilentlyContinue
+    $resA = Join-Path $fx50 'results-graceful.json'
+    $ErrorActionPreference = 'Continue'
+    $outA = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $fx50 'run-interrupt.ps1') -Results $resA 2>&1 | Out-String
+    $ecA = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    & $kill50
+    $dA = $null; try { $dA = Get-Content -LiteralPath $resA -Raw | ConvertFrom-Json } catch { }
+    if ($ecA -ne 0 -or $null -eq $dA) { $b50 += "(a) fixture exit $ecA, document $(if ($dA) { 'read' } else { 'missing' }): $((($outA -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' | ')" }
+    else {
+        $wantA = 'ps1:tests/fx/fx_args.ps1 order|PASSED|STARTED||EXITED / ps1:tests/fx/fx_long.ps1 hang|ERROR|STARTED||INTERRUPTED / fx_argv --order|ERROR|NOT_DISPATCHED|RUN_INTERRUPTED|'
+        $gotA = & $inv50 $dA
+        if ($gotA -cne $wantA) { $b50 += "(a) report invocations:`n      got  $gotA`n      want $wantA" }
+        if ($dA.overall -cne 'INTERRUPTED' -or $dA.exitCode -ne 1 -or $dA.report.reportStatus -cne 'INTERRUPTED') { $b50 += "(a) overall $($dA.overall), exit $($dA.exitCode), report $($dA.report.reportStatus) - expected INTERRUPTED, 1, INTERRUPTED" }
+        if ($dA.report.PSObject.Properties['inFlight'] -and $null -ne $dA.report.inFlight) { $b50 += "(a) the interrupted document still names an item in flight: $($dA.report.inFlight | ConvertTo-Json -Compress)" }
+        $lp = @(@($dA.report.invocations) | Where-Object { $_.Entry -ceq 'ps1:tests/fx/fx_long.ps1 hang' })
+        if ($lp.Count -ne 1 -or -not $lp[0].Process.processId -or $lp[0].Process.aliveAtInterruption -ne $true -or ([string]$lp[0].Process.reason) -notmatch 'stopped') {
+            $b50 += "(a) interrupted process record: $(if ($lp.Count -eq 1) { $lp[0].Process | ConvertTo-Json -Compress } else { 'none' }) - expected processId, aliveAtInterruption true, a reason naming the stop" }
+        $rs = @(@($dA.report.invocations) | Where-Object { $_.Dispatch.disposition -ceq 'RUN_INTERRUPTED' -and ([string]$_.Dispatch.reason) -notmatch 'fx_long' })
+        if ($rs.Count) { $b50 += "(a) RUN_INTERRUPTED reason does not name the running item: $($rs[0].Dispatch.reason)" }
+        $recA = @(@($dA.records) | Where-Object { -not $_.check } | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','
+        if ($recA -cne 'ps1:tests/fx/fx_args.ps1 order=PASSED') { $b50 += "(a) runner records [$recA], expected only the finished item" }
+    }
+    # (b) abrupt
+    Remove-Item -LiteralPath $long50 -ErrorAction SilentlyContinue
+    $resB = Join-Path $fx50 'results-killed.json'
+    $pB = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', "`"$(Join-Path $fx50 'run-executor.ps1')`"", '-Suite', 'FxInt', '-Policy', 'local', '-Results', "`"$resB`"") -WindowStyle Hidden -PassThru
+    $sw50 = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not ((Test-Path -LiteralPath $long50) -and @(Get-Content -LiteralPath $long50 | Where-Object { $_ -like 'START *' }).Count) -and -not $pB.HasExited -and $sw50.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+    $ranB = -not $pB.HasExited
+    Start-Sleep -Milliseconds 500
+    Stop-Process -Id $pB.Id -Force -ErrorAction SilentlyContinue; $pB.WaitForExit(10000) | Out-Null
+    & $kill50
+    $dB = $null; try { $dB = Get-Content -LiteralPath $resB -Raw | ConvertFrom-Json } catch { }
+    if (-not $ranB -or $null -eq $dB) { $b50 += "(b) killed while the long test ran: $ranB; document $(if ($dB) { 'read' } else { 'missing' })" }
+    else {
+        $gotB = & $inv50 $dB
+        if ($gotB -cne 'ps1:tests/fx/fx_args.ps1 order|PASSED|STARTED||EXITED') { $b50 += "(b) report invocations [$gotB], expected only the finished item" }
+        if ($dB.overall -cne 'IN_PROGRESS' -or $null -ne $dB.exitCode -or $dB.report.reportStatus -cne 'IN_PROGRESS') { $b50 += "(b) overall $($dB.overall), exit $($dB.exitCode), report $($dB.report.reportStatus) - expected IN_PROGRESS, null, IN_PROGRESS (nothing terminal)" }
+        $fl = if ($dB.report.PSObject.Properties['inFlight']) { $dB.report.inFlight } else { $null }
+        if ($null -eq $fl -or $fl.entry -cne 'ps1:tests/fx/fx_long.ps1 hang' -or -not $fl.journal -or -not (Test-Path -LiteralPath $fl.journal) -or -not $fl.startedUtc) {
+            $b50 += "(b) report.inFlight $(if ($fl) { $fl | ConvertTo-Json -Compress } else { 'missing' }) - expected the running item with its journal and start time" }
+        else {
+            $kinds = @(Get-Content -LiteralPath $fl.journal | Where-Object { $_.Trim() } | ForEach-Object { $j = $_ | ConvertFrom-Json; "$($j.kind):$($j.state)" }) -join ','
+            if ($kinds -cne 'dispatch:STARTED') { $b50 += "(b) journal of the killed item [$kinds], expected only dispatch:STARTED (no fabricated process record)" }
+        }
+        $recB = @(@($dB.records) | Where-Object { -not $_.check } | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','
+        if ($recB -cne 'ps1:tests/fx/fx_args.ps1 order=PASSED') { $b50 += "(b) runner records [$recB], expected only the finished item" }
+    }
+} catch { $b50 += "exception: $($_.Exception.Message)" }
+finally { if ($fx50) { & $kill50 } }
+tc_check 'TEST-LOCALSUITES-050-an-interrupted-run-is-reported-and-a-killed-run-leaves-in-progress-evidence' ($b50.Count -eq 0) ($b50 -join ' ### ')
 # --- 046 (#486, Q 2026-12-15): a Python test reports one testcase per test function through the executor and JUnit ---
 # tests/status-generator/test_generate_readme_status.py and the generator it tests (scripts/generate-readme-status.py),
 # copied unchanged into a fixture tree with its own registry, run by the real executor (Invoke-AvbTestRun, as Run-Tests.ps1

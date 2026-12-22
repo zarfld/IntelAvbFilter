@@ -276,6 +276,7 @@ $script:AvbDispatchDispositions = [ordered]@{
     START_FAILED              = 'ERROR'            # the start was attempted and failed (record INFRA_FAILURE, TC-INFRA-START-001)
     COVERAGE_GAP              = 'ERROR'            # declared required coverage gap, not executed (record COVERAGE-GAP)
     RUN_STOPPED               = 'ERROR'            # the run stopped before it (-FailFast); no runner record
+    RUN_INTERRUPTED           = 'ERROR'            # the run was interrupted before it (Ctrl+C, a runner error); no runner record
 }
 
 # The canonical report of one invocation. The journal holds the runner's dispatch and process records and, for a migrated
@@ -456,10 +457,14 @@ function Get-AvbRunProvenance {
 # every invocation report so far and the counts of the same testcases the JUnit view shows.
 function ConvertTo-AvbReportSection {
     param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Run, [object[]]$Invocations = @(),
-          [Parameter(Mandatory = $true)][ValidateSet('IN_PROGRESS', 'COMPLETE')][string]$Status)
+          [Parameter(Mandatory = $true)][ValidateSet('IN_PROGRESS', 'COMPLETE', 'INTERRUPTED')][string]$Status, [System.Collections.IDictionary]$InFlight = $null)
     $inv = @($Invocations | Where-Object { $_ })
-    return [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = $Status; run = $Run; invocations = $inv
-                       counts = $(if ($inv.Count) { Get-AvbReportCounts -Invocations $inv } else { [pscustomobject]@{ Tests = 0; Failures = 0; Errors = 0; Skipped = 0; Passed = 0 } }) }
+    $section = [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = $Status; run = $Run; invocations = $inv
+                           counts = $(if ($inv.Count) { Get-AvbReportCounts -Invocations $inv } else { [pscustomobject]@{ Tests = 0; Failures = 0; Errors = 0; Skipped = 0; Passed = 0 } }) }
+    # The invocation started and not yet reported (IN_PROGRESS only): a runner that is killed leaves it named here, with its
+    # journal (dispatch STARTED, no process record), so the incomplete execution is visible without a fabricated record.
+    if ($null -ne $InFlight) { $section.inFlight = $InFlight }
+    return $section
 }
 
 # Writes JSON so that the file is always either the previous or the new complete document: serialized and checked first,

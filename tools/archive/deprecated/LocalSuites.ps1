@@ -68,6 +68,11 @@ function Read-AvbSuiteResults {
     if ($doc.suite -ne $Suite -or $doc.configuration -ne $Configuration) {
         return @{ Ok = $false; Doc = $doc; Error = "document is for $($doc.suite)/$($doc.configuration), expected $Suite/$Configuration" }
     }
+    # A run that did not complete (#592 item 6): IN_PROGRESS (runner killed; its exit code null, which [int] reads as 0) or
+    # INTERRUPTED (its records cover only what ran) is never accepted, whatever exit code was observed.
+    if ($doc.overall -in @('IN_PROGRESS', 'INTERRUPTED') -or $null -eq $doc.exitCode) {
+        return @{ Ok = $false; Doc = $doc; Error = "the run did not complete: results document overall $($doc.overall), exit code $(if ($null -eq $doc.exitCode) { 'null' } else { $doc.exitCode })" }
+    }
     if ($null -eq $ObservedExit -or [int]$doc.exitCode -ne [int]$ObservedExit) {
         return @{ Ok = $false; Doc = $doc; Error = "document exit code $($doc.exitCode) disagrees with the observed exit code $(Format-AvbExitCode $ObservedExit)" }
     }

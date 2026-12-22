@@ -797,7 +797,7 @@ function Get-AvbEvidenceClass {
 # Atomic write of the results document (Save-AvbJsonAtomic: always the previous or the new complete document); returns
 # the path.  Written after every work item with overall IN_PROGRESS and exitCode null (#592), and once more by Complete-AvbRun.
 function Write-AvbResultsJson {
-    param([Nullable[int]]$ExitCode, [string]$Overall)
+    param([Nullable[int]]$ExitCode, [string]$Overall, [System.Collections.IDictionary]$InFlight = $null)
     $records = @($script:AvbResultRecords)
     $counts = [ordered]@{}
     foreach ($v in 'PASSED', 'FAILED', 'FAILED(TIMEOUT)', 'BLOCKED(PROVENANCE)', 'BLOCKED(SAFETY)', 'BLOCKED(TESTCASE)', 'SKIPPED', 'COVERAGE-GAP',
@@ -839,7 +839,7 @@ function Write-AvbResultsJson {
         # The shared report (#592, DES-C-TEST-011 6.5): run provenance and the canonical report of every invocation so far.
         # It reports; overall, exitCode and records above stay the acceptance (WP2 changes no aggregate behaviour).
         report = ConvertTo-AvbReportSection -Run (Get-AvbRunReportProvenance -EvidenceClass $evidence -Source $src) -Invocations @($script:AvbInvocationReports) `
-                     -Status $(if ($Overall -eq 'IN_PROGRESS') { 'IN_PROGRESS' } else { 'COMPLETE' })
+                     -Status $(if ($Overall -in @('IN_PROGRESS', 'INTERRUPTED')) { $Overall } else { 'COMPLETE' }) -InFlight $(if ($Overall -eq 'IN_PROGRESS') { $InFlight } else { $null })
     }
     Save-AvbJsonAtomic -Path $script:ResultsJsonPath -Value $doc
     return $script:ResultsJsonPath
@@ -1335,6 +1335,7 @@ function Add-AvbNotDispatched {
     $script:execReport = New-AvbTestReport -Program $Display -JournalPath $p -Origin 'executor'
     Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = $Disposition; reason = $Reason })
     Add-AvbInvocationReport -Entry $Entry -Display $Display -ProcessId 0
+    if ($script:AvbItem -and $script:AvbItem.Entry -eq $Entry) { $script:AvbItem.Reported = $true }
 }
 
 # Build provenance (#328 F23): test build manifest, source identity and the Run/Block decision before an artifact runs -
@@ -2183,7 +2184,7 @@ function Start-AvbTestRun {
 
 # One work item (the former body of the runner's work-item loop; 'continue' is 'return', the -FailFast stop is FailFastStop).
 function Invoke-AvbTestWorkItem {
-    param([Parameter(Mandatory)]$WorkItem, [string]$StoppedAfter = '')
+    param([Parameter(Mandatory)]$WorkItem, [string]$NotDispatched = '', [string]$NotDispatchedReason = '')
 
         $script:TestName  = $WorkItem.Entry
         $script:targetDid = $WorkItem.Target
@@ -2229,11 +2230,11 @@ function Invoke-AvbTestWorkItem {
         $script:AvbItem = @{ Entry = $TestName; Artifact = $exePath; Arguments = $testArgs; Target = $targetDid; Class = ''; Sha256 = $null; Provenance = $null
                              Executed = $false; ProcessExit = $null; LogPath = $null; StartedUtc = $null; DurationSeconds = $null; Output = $null; Budget = $null }
 
-        # Selected, but the run stopped before it (-FailFast after an earlier item; D2): recorded, never started, no record.
-        if ($StoppedAfter) {
-            $why = "-FailFast: the run stopped after $StoppedAfter; not started"
-            Write-Host "  NOT DISPATCHED $exeName ($TestName): RUN_STOPPED --- $why" -ForegroundColor DarkGray
-            Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition 'RUN_STOPPED' -Reason $why
+        # Selected, but the run ended before it (RUN_STOPPED after a -FailFast stop, RUN_INTERRUPTED; D2 and item 6):
+        # recorded with the reason, never started, no runner record.
+        if ($NotDispatched) {
+            Write-Host "  NOT DISPATCHED $exeName ($TestName): $NotDispatched --- $NotDispatchedReason" -ForegroundColor DarkGray
+            Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition $NotDispatched -Reason $NotDispatchedReason
             return
         }
 
@@ -2389,9 +2390,11 @@ function Invoke-AvbTestWorkItem {
         # #560: UTC progress line right before the test starts (and END after its verdict below).
         Write-Host ("[{0}] START {1}{2}" -f (Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff"Z"'), $exeName, $(if ($testArgs) { " $testArgs" } else { '' }))
         Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $TestName; planned = @($(if ($regInv) { $regInv.TestCaseIds })) })
+        # The document names this invocation before it starts (item 6): a killed runner leaves it IN_PROGRESS with this item.
+        Save-AvbRunProgress -InFlight ([ordered]@{ entry = $TestName; program = $exeName; journal = $journalFile; startedUtc = $AvbItem.StartedUtc })
         try {
             $script:run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid -Journal $journalFile `
-                       -OnStarted { $script:AvbItem.Executed = $true } -OnTimeout $onTimeout
+                       -OnStarted { param($p) $script:AvbItem.Executed = $true; $script:AvbItem.ProcessRef = $p } -OnTimeout $onTimeout
         } catch {
             if ($script:AvbItem.Executed) { throw }
             $script:startError = ($_.Exception.Message -replace '\s+', ' ').Trim()
@@ -2402,6 +2405,7 @@ function Invoke-AvbTestWorkItem {
             Add-AvbResult -Name $exeName -Status 'INFRA_FAILURE' -Exit 'N/A' -Reason $startLine -LogPath $logFile -Lines @($startLine)
             Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $TestName; disposition = 'START_FAILED'; reason = $startError })
             Add-AvbInvocationReport -Display $exeName -ProcessId 0 -ConsoleLines @($startLine)
+            $script:AvbItem.Reported = $true
             if ($FailFast) {
                 Write-Note "-FailFast: stopping after first failure (a test process that could not be started)"
                 $script:AvbFailFastStop = $true
@@ -2431,7 +2435,9 @@ function Invoke-AvbTestWorkItem {
             state = $procState; exitCode = $run.ProcessExit; treeEnded = $(if ($run.TimedOut) { [bool]$run.Termination.Ok } else { $null })
             budgetExceeded = ([bool]$run.TimedOut -or ($null -ne $authSec -and -not [double]::IsInfinity([double]$authSec) -and [double]$run.DurationSeconds -gt [double]$authSec))
             durationSeconds = $run.DurationSeconds })
+        $script:AvbItem.ProcessRecorded = $true
         Add-AvbInvocationReport -Display $exeName -ProcessId $run.ProcessId -ConsoleLines @($combined -split "`r?`n")
+        $script:AvbItem.Reported = $true
         $combined -split "`n" | ForEach-Object { Write-Host "    $_" }
 
         # --- Lifecycle snapshot AFTER + diff ---
@@ -2574,8 +2580,9 @@ function Add-AvbInvocationReport {
 # final document, so a run that is ended early leaves every finished invocation behind and can never read as PASSED.  A
 # failed save is named; the final write decides the run (Complete-AvbRun).
 function Save-AvbRunProgress {
+    param([System.Collections.IDictionary]$InFlight = $null)
     if (-not $script:ResultsJsonPath) { return }
-    try { $null = Write-AvbResultsJson -ExitCode $null -Overall 'IN_PROGRESS' }
+    try { $null = Write-AvbResultsJson -ExitCode $null -Overall 'IN_PROGRESS' -InFlight $InFlight }
     catch { Write-Fail "results JSON (in progress) could not be written: $($_.Exception.Message)" }
 }
 
@@ -2668,6 +2675,43 @@ function Complete-AvbTestRun {
     Complete-AvbRun -Code $ov.Code -Overall $ov.Overall
 }
 
+# A run that ended before its last work item (item 6, operator order 2026-12-22): Ctrl+C (pipeline stop) or a runner error.
+# Only what was observed is written: the running invocation gets the process record INTERRUPTED (its pid and whether it
+# was still alive; the runner does not end it) and its report; one that had not started yet, and every later work item, is
+# NOT_DISPATCHED RUN_INTERRUPTED; the document is saved overall INTERRUPTED, exit code 1.  Lock and run marker stay as
+# before (the test process may still run).  An abrupt kill reaches none of this: the IN_PROGRESS document names the
+# running invocation (report.inFlight) and its journal has no process record.
+function Complete-AvbInterruptedRun {
+    param([string]$Why, [object[]]$Remaining = @())
+    try {
+        $it = $script:AvbItem; $running = ''
+        if ($it -and $it.JournalPath -and -not $it.Reported) {
+            $running = $it.Entry
+            if ($it.Executed) {
+                $tp = $it.ProcessRef; $tpid = $null; $alive = $null
+                if ($tp) { $tpid = $tp.Id; try { $alive = -not $tp.HasExited } catch { } }
+                if (-not $it.ProcessRecorded) {
+                    Write-AvbObservation -Report $script:execReport -Kind 'process' -Fields ([ordered]@{ state = 'INTERRUPTED'; exitCode = $null; treeEnded = $null; budgetExceeded = $null
+                                                                                                       processId = $tpid; aliveAtInterruption = $alive; reason = $Why })
+                }
+                Add-AvbInvocationReport -Entry $it.Entry -Display $exeName -ProcessId $(if ($tpid) { $tpid } else { 0 })
+            } else {
+                Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $it.Entry; disposition = 'RUN_INTERRUPTED'; reason = $Why })
+                Add-AvbInvocationReport -Entry $it.Entry -Display $exeName -ProcessId 0
+            }
+            $it.Reported = $true
+            Write-Host "  [INTERRUPTED] $running --- $Why$(if ($alive) { "; test process $tpid still running" })" -ForegroundColor Red
+        }
+        $reason = '{0}{1}; not started' -f $Why, $(if ($running) { " while $running ran" } else { '' })
+        foreach ($w in @($Remaining)) { $null = Invoke-AvbTestWorkItem -WorkItem $w -NotDispatched 'RUN_INTERRUPTED' -NotDispatchedReason $reason }
+        $script:AvbRunExitCode = 1; $script:AvbRunOverall = 'INTERRUPTED'
+        if ($script:ResultsJsonPath) { $null = Write-AvbResultsJson -ExitCode 1 -Overall 'INTERRUPTED' }
+        Write-Host "[FAIL] OVERALL: INTERRUPTED --- $Why; results document: $($script:ResultsJsonPath)" -ForegroundColor Red
+    } catch {
+        try { Write-Host "[FAIL] the interrupted run could not be recorded completely: $($_.Exception.Message)" -ForegroundColor Red } catch { }
+    }
+}
+
 # State of the current run for its entry point: ExitCode ($null while the run goes on; set by an early stop of
 # Start-AvbTestRun or by Complete-AvbTestRun), the work items, the -FailFast stop and the results document.
 function Get-AvbTestRunOutcome {
@@ -2682,12 +2726,26 @@ function Invoke-AvbTestRun {
     param([Parameter(Mandatory)][hashtable]$Options)
     Start-AvbTestRun -Options $Options | Out-Host   # console output of the run (transcribed), never part of the outcome
     if ($null -eq $script:AvbRunExitCode) {
-        # After a -FailFast stop every remaining work item is recorded NOT_DISPATCHED RUN_STOPPED, never started (D2).
-        $stoppedAfter = ''
-        foreach ($workItem in @($script:WorkItems)) {
-            Invoke-AvbTestWorkItem -WorkItem $workItem -StoppedAfter $stoppedAfter | Out-Host
-            Save-AvbRunProgress | Out-Host
-            if ($script:AvbFailFastStop -and -not $stoppedAfter) { $stoppedAfter = $workItem.Entry + $(if ($workItem.Target) { "@$($workItem.Target)" } else { '' }) }
+        # After a -FailFast stop every remaining work item is recorded NOT_DISPATCHED RUN_STOPPED, never started (D2).  A run
+        # that ends otherwise - Ctrl+C (pipeline stop) or a runner error - is reported INTERRUPTED (item 6,
+        # Complete-AvbInterruptedRun) and the error, if any, propagates as before.
+        $stoppedAfter = ''; $done = 0; $finished = $false
+        $why = 'the run was stopped (Ctrl+C or pipeline stop)'
+        try {
+            foreach ($workItem in @($script:WorkItems)) {
+                $script:AvbItem = $null
+                if ($stoppedAfter) { Invoke-AvbTestWorkItem -WorkItem $workItem -NotDispatched 'RUN_STOPPED' -NotDispatchedReason "-FailFast: the run stopped after $stoppedAfter; not started" | Out-Host }
+                else { Invoke-AvbTestWorkItem -WorkItem $workItem | Out-Host }
+                Save-AvbRunProgress | Out-Host
+                if ($script:AvbFailFastStop -and -not $stoppedAfter) { $stoppedAfter = $workItem.Entry + $(if ($workItem.Target) { "@$($workItem.Target)" } else { '' }) }
+                $done++
+            }
+            $finished = $true
+        } catch {
+            if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $why = "runner error: $(($_.Exception.Message -replace '\s+', ' ').Trim())" }
+            throw
+        } finally {
+            if (-not $finished) { Complete-AvbInterruptedRun -Why $why -Remaining @(@($script:WorkItems) | Select-Object -Skip ($done + 1)) }
         }
         Complete-AvbTestRun | Out-Host
     }

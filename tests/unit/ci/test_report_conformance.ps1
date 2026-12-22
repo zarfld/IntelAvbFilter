@@ -485,6 +485,7 @@ Invoke-Case 'TC-REPORT-04' 'one canonical report per invocation; JUnit and count
         'START_FAILED'              = 'ERROR|error|'
         'COVERAGE_GAP'              = 'ERROR|error|'
         'RUN_STOPPED'               = 'ERROR|error|'
+        'RUN_INTERRUPTED'           = 'ERROR|error|'
         'BOGUS'                     = "ERROR|error,error|unknown dispatch disposition 'BOGUS'"
         ''                          = 'ERROR|error,error|NOT_DISPATCHED without a disposition'
     }

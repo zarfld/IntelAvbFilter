@@ -481,7 +481,7 @@ The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
 - `process`: `TIMEOUT`; `CRASHED` for an exit code from 0xC0000000 to 0xCFFFFFFF (an unhandled exception, for example
   0xC0000005; -1 is 0xFFFFFFFF and stays `EXITED`); otherwise `EXITED`. `treeEnded` is observed only when a timeout ended the
   tree, otherwise `null`. `budgetExceeded` compares the duration with the authorized budget, also when the local executor
-  does not enforce it. `INTERRUPTED` is not produced yet.
+  does not enforce it. `INTERRUPTED`: the run was interrupted while the process ran (below).
 - Not dispatched (operator decisions D2 and D4, 2026-12-22): a selected invocation that is never started has a journal with
   the dispatch record `NOT_DISPATCHED`, its `disposition` and `reason`, and no process record. Its report has no program
   model and no cases; that is its own outcome, never a process or evidence failure and never a functional verdict. Every
@@ -498,6 +498,7 @@ The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
   | `START_FAILED` | the start was attempted and failed (after dispatch `STARTED`) | `INFRA_FAILURE` | `ERROR`, error |
   | `COVERAGE_GAP` | declared required coverage gap of a hardware suite | `COVERAGE-GAP` | `ERROR`, error |
   | `RUN_STOPPED` | every work item after a `-FailFast` stop; the reason names the item it stopped after | none, as before | `ERROR`, error |
+  | `RUN_INTERRUPTED` | every work item not started when the run was interrupted; the reason names the running item | none | `ERROR`, error |
 
   A test that cannot start is an execution error, never a failed functional assertion. #564 decides the policy for an
   unavailable Python interpreter only; that decision is not extended to other start failures. Verdicts, counts, `overall` and the exit code come
@@ -508,10 +509,24 @@ The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
 - A collector error is named on the console and kept as an invocation `REPORT_ERROR`, which cannot pass; the run goes on.
 
 The document is saved after each work item with `overall: IN_PROGRESS` and `exitCode: null`, and once more at the end as
-before. `hil.yml` accepts only `PASSED` or `INCOMPLETE` with gaps, so an interrupted run can never be read as passed. Every
+before. `hil.yml` accepts only `PASSED` or `INCOMPLETE` with gaps, so an interrupted run can never be read as passed.
+
+Interrupted and killed runs (operator order item 6, 2026-12-22):
+
+- Before each start the document is saved `IN_PROGRESS` with `report.inFlight` (entry, program, journal, start time). A runner
+  that is killed writes nothing more: the document stays `IN_PROGRESS`, `exitCode` null, and names the running invocation,
+  whose journal has dispatch `STARTED` and no process record (TC-REPORT-03: an error). No terminal record is fabricated.
+- A graceful interruption (Ctrl+C, that is a pipeline stop, or an error of the runner) reports what was observed: the running
+  invocation gets the process record `INTERRUPTED` with its `processId`, `aliveAtInterruption` and `reason` (the runner does
+  not end the test process); a work item not yet started is `NOT_DISPATCHED` `RUN_INTERRUPTED`; the document is saved
+  `overall: INTERRUPTED`, `exitCode: 1`, `reportStatus: INTERRUPTED`. Machine lock and run marker stay as before, because the
+  test process may still run. A runner error still propagates.
+- Consumers: `hil.yml` rejects both (not `PASSED`/`INCOMPLETE`); `LocalSuites.ps1` `Read-AvbSuiteResults` rejects a document
+  with `overall` `IN_PROGRESS` or `INTERRUPTED` or a null `exitCode`, whatever exit code was observed (TEST-LOCALSUITES-001);
+  TEST-LOCALSUITES-050 covers both paths. Every
 save is `Save-AvbJsonAtomic`: parse-checked text, UTF-8 with BOM as before (Windows PowerShell reads a file without BOM as
 ANSI), a temporary file, then `File.Replace`. A reader therefore sees the previous or the new complete document. This
-closes gap A4 for runs with a results document; a killed runner itself has not been tested.
+closes gap A4 for runs with a results document; a killed runner is covered by TEST-LOCALSUITES-050 (b).
 
 `overall`, `exitCode` and `records` remain the acceptance during WP2 (operator order for WP2, item 6: today's aggregate
 acceptance stays until #444). **Not migrated yet:** the console, JUnit (`Convert-Logs-To-JUnit.ps1`), the traceability
