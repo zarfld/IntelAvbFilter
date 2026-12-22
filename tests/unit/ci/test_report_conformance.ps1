@@ -594,6 +594,100 @@ Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invoca
     Expect ($sc -ceq "9001/1/Unit/NOT_APPLICABLE|7001/1/HardwareUnit/$S|abc123") "FINAL scopes: $sc"
 }
 
+Invoke-Case 'TC-REPORT-06' 'a process that passed testcases and then timed out: passes kept, the timeout an error in every view, no credit for the missing results' {
+    # Regression of CI run 50879362622 attempt 1 (job 157046627974, revision 7440fac; operator 2026-12-22, evidence
+    # logs/wp2-592/ci-50879362622-attempt1-evidence.txt): a process emitted passing testcase lines and timed out before its
+    # planned cases had results.  The fixture reproduces the reporting situation only - no observer, no hardware: an
+    # unmigrated program (LEGACY_TEXT) whose console has two [PASS] lines and summary text, the executor's dispatch with four
+    # planned cases and its process record TIMEOUT.  D1 (operator 2026-12-22): Convert-Logs-To-JUnit.ps1 keeps its
+    # interface and output structure and builds every invocation it can from the canonical report of the results document.
+    $dir = Join-Path $Tmp 'tc06'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $stem = 'fixture_legacy_timeout'; $ts = '20261221_193127'
+    $journal = Join-Path $dir "$stem.journal_$ts.jsonl"; $log = Join-Path $dir "$stem.exe_$ts.log"
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'tests/unit/ci/fixtures/report/legacy-timeout.jsonl') -Destination $journal
+    $console = @(Get-Content -LiteralPath (Join-Path $RepoRoot 'tests/unit/ci/fixtures/report/legacy-timeout.console.txt'))
+    Set-Content -LiteralPath $log -Value $console -Encoding UTF8
+    $inv = Get-AvbInvocationReport -Entry $stem -JournalPath $journal -ProcessId 4242 -RunnerProcessId 4343 -ConsoleLines $console
+
+    # The canonical report: the emitted PASS verdicts unchanged, the timeout its own process state, the two planned cases
+    # without a result NOT_RUN, the invocation an execution ERROR.  Summary text is no testcase.
+    $got = '{0}|{1}|{2}|notrun={3}|process={4}:{5}' -f $inv.Model, $inv.Outcome, (@($inv.Cases | ForEach-Object { '{0}:{1}' -f $_.tc, $_.verdict }) -join ','),
+        (@($inv.NotRun) -join ','), $inv.Process.state, $inv.Process.exitCode
+    $want = 'LEGACY_TEXT|ERROR|TC-OBS-001:PASS,TC-OBS-002:PASS|notrun=TC-OBS-003,TC-OBS-004|process=TIMEOUT:'
+    Expect ($got -ceq $want) "report:`n             got  $got`n             want $want"
+    $t = @(Get-AvbReportTestcases -Invocations @($inv))
+    $got = @($t | ForEach-Object { '{0}={1}:{2}' -f $_.Name, $_.Class, $_.Verdict }) -join ' '
+    $wantT = 'TC-OBS-001 #1=pass:PASS TC-OBS-002 #1=pass:PASS TC-OBS-003=error:NOT_RUN TC-OBS-004=error:NOT_RUN (process)=error:ERROR (evidence)=error:ERROR'
+    Expect ($got -ceq $wantT) "testcases:`n             got  $got`n             want $wantT"
+    $c = Get-AvbReportCounts -Invocations @($inv)
+    Expect (('{0}/{1}/{2}/{3}/{4}' -f $c.Tests, $c.Passed, $c.Failures, $c.Errors, $c.Skipped) -ceq '6/2/0/4/0') "counts $($c.Tests)/$($c.Passed)/$($c.Failures)/$($c.Errors)/$($c.Skipped), expected 6/2/0/4/0"
+    # Acceptance stays the runner's (records, overall): a timeout is a failed item, so the run is FAILED (Get-AvbRunOverall
+    # of the executor, extracted unchanged).
+    $exec = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'), [ref]$null, [ref]$null)
+    $ovFn = $exec.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AvbRunOverall' }, $true)
+    . ([scriptblock]::Create($ovFn.Extent.Text))
+    $ov = Get-AvbRunOverall -IsHardwareSuite $false -Passed 0 -Failed 1 -Incomplete 0 -CoverageGaps 0
+    Expect ($ov.Overall -eq 'FAILED' -and $ov.Code -ne 0) "overall of a run whose only item timed out: $($ov.Overall), code $($ov.Code)"
+
+    # The results document as the executor writes it: the record FAILED(TIMEOUT) and the report of the same invocation.
+    $run = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision '7440fac5439ee844e0121f7ce600aa9acd52e23f' -Configuration 'Release' -Suite 'Unit' -RunnerHost 'fixture' -RunId 'tc06'
+    $rec = [ordered]@{ name = "$stem.exe"; entry = $stem; suite = 'Unit'; configuration = 'Release'; verdict = 'FAILED(TIMEOUT)'; status = 'FAILED(TIMEOUT)'
+                       executed = $true; check = $false; exitCode = $null; logPath = $log; testcases = (Get-AvbTestcaseVerdicts -Lines $console) }
+    $docPath = Join-Path $dir 'results-Unit-Release-193127.json'
+    Save-AvbJsonAtomic -Path $docPath -Value ([ordered]@{ schema = 'avb-runner-results/1'; suite = 'Unit'; configuration = 'Release'; overall = 'FAILED'; exitCode = 1
+                                                           records = @($rec); report = (ConvertTo-AvbReportSection -Run $run -Invocations @($inv) -Status 'COMPLETE') })
+
+    # The converter as the executor calls it, in its own process (its console is a view too).
+    $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
+    $out = Join-Path $dir 'junit-Unit-Release-20261221.xml'
+    $cout = Join-Path $dir 'convert.txt'
+    $p = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput $cout -RedirectStandardError (Join-Path $dir 'convert-err.txt') -ArgumentList (
+        "-NoProfile -ExecutionPolicy Bypass -File `"$Convert`" -LogsDir `"$dir`" -RunDate 20261221 -OutputFile `"$out`" -Configuration Release -SuiteName Unit -LogFiles `"$log`" -ResultsJson `"$docPath`"")
+    $null = $p.Handle; $p.WaitForExit()
+    $ctext = [string](Get-Content -LiteralPath $cout -Raw)
+    $cerr = [string](Get-Content -LiteralPath (Join-Path $dir 'convert-err.txt') -Raw)
+    Expect ($p.ExitCode -eq 1) "converter exit code $($p.ExitCode), expected 1 (an execution error is nonpassing); stderr: $cerr"
+    if (-not (Test-Path -LiteralPath $out)) { Expect $false "no JUnit written; stderr: $cerr; console: $ctext"; return }
+    $xml = [xml](Get-Content -LiteralPath $out -Raw)
+    $suites = @($xml.testsuites.testsuite)
+    $suite = $suites[0]
+    $prop = { param($node, $name) @($node.properties.property | Where-Object { $_.name -eq $name } | ForEach-Object { $_.value }) -join ',' }
+    Expect ($suites.Count -eq 1 -and (& $prop $suite 'log_file') -ceq "$stem.exe_$ts.log") "testsuites: $($suites.Count), log_file '$(& $prop $suite 'log_file')' (one per record log, as before)"
+    Expect ((& $prop $suite 'reportModel') -ceq 'LEGACY_TEXT') "reportModel property '$(& $prop $suite 'reportModel')', expected LEGACY_TEXT (the canonical report's model)"
+    $cls = { param($tc) if ($tc.SelectSingleNode('failure')) { 'failure' } elseif ($tc.SelectSingleNode('error')) { 'error' } elseif ($tc.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' } }
+    $got = @($suite.testcase | ForEach-Object { '{0}={1}' -f $_.name, (& $cls $_) }) -join ' '
+    $wantX = 'TC-OBS-001 #1=pass TC-OBS-002 #1=pass TC-OBS-003=error TC-OBS-004=error (process)=error (evidence)=error'
+    Expect ($got -ceq $wantX) "JUnit testcases:`n             got  $got`n             want $wantX"
+    $attrs = { param($n) '{0}/{1}/{2}/{3}' -f $n.tests, $n.failures, $n.errors, $n.skipped }
+    Expect ((& $attrs $suite) -ceq '6/0/4/0' -and (& $attrs $xml.testsuites) -ceq '6/0/4/0') "JUnit totals suite $(& $attrs $suite), root $(& $attrs $xml.testsuites), expected 6/0/4/0 (tests/failures/errors/skipped)"
+    Expect (@($xml.SelectNodes('//failure')).Count -eq 0) 'a <failure> was invented for an execution error'
+    $pe = $suite.SelectSingleNode("testcase[@name='(process)']/error")
+    Expect ($null -ne $pe -and $pe.GetAttribute('message') -match 'TIMEOUT') "(process) error message '$(if ($pe) { $pe.GetAttribute('message') })' does not name the TIMEOUT"
+    Expect (@($suite.testcase | Where-Object { $_.name -match 'overall|Total|Section|PASS:' }).Count -eq 0) 'a summary line became a testcase'
+
+    # Traceability: the requirement row keeps the two passes and shows the four execution errors, so the requirement gets no
+    # verified credit; the console names the timeout and counts the errors.
+    $md = [string](Get-Content -LiteralPath (Join-Path $dir 'traceability-summary-20261221.md') -Raw -ErrorAction SilentlyContinue)
+    $row = @(($md -split "`r?`n") | Where-Object { $_ -match '^\| \[#990001\]' })
+    Expect ($row.Count -eq 1 -and $row[0] -match '\| 2 \| 0 \| 0 \| 0 \| 0 \| 4 \|\s*$') "traceability row of #990001: [$($row -join ' / ')], expected PASS 2, FAIL 0, SKIP 0, NOT_IMPL 0, INCONCL 0, ERROR 4"
+    Expect ($md -match '\| ERROR \|') 'traceability table has no ERROR column'
+    Expect ($ctext -match '\[ERROR\][^\r\n]*\(process\)[^\r\n]*TIMEOUT') "converter console names no [ERROR] (process) TIMEOUT line:`n$ctext"
+    Expect ($ctext -match '\| 4 errors \|') "converter summary does not count 4 errors:`n$ctext"
+
+    # Without a results document the converter reads log text only: it says so (LEGACY_TEXT compatibility input) and
+    # cannot see the timeout - never a parallel authority beside the canonical report.
+    $out2 = Join-Path $dir 'legacy\junit-legacy.xml'
+    New-Item -ItemType Directory -Path (Split-Path $out2) -Force | Out-Null
+    $cout2 = Join-Path $dir 'convert-legacy.txt'
+    $p2 = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput $cout2 -RedirectStandardError (Join-Path $dir 'convert-legacy-err.txt') -ArgumentList (
+        "-NoProfile -ExecutionPolicy Bypass -File `"$Convert`" -LogsDir `"$dir`" -RunDate 20261221 -OutputFile `"$out2`" -LogFiles `"$log`"")
+    $null = $p2.Handle; $p2.WaitForExit()
+    $x2 = if (Test-Path -LiteralPath $out2) { [xml](Get-Content -LiteralPath $out2 -Raw) } else { $null }
+    $m2 = if ($x2) { & $prop @($x2.testsuites.testsuite)[0] 'reportModel' } else { '<no JUnit>' }
+    Expect ($m2 -ceq 'LEGACY_TEXT' -and ([string](Get-Content -LiteralPath $cout2 -Raw)) -match 'LEGACY_TEXT') "legacy conversion: reportModel '$m2'; console does not name LEGACY_TEXT"
+}
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

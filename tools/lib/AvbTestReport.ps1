@@ -308,6 +308,7 @@ function Get-AvbInvocationReport {
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
     $cases = @($j.Cases)
+    $notRun = @($j.NotRun)
     if (-not $migrated) {
         $seen = @{}
         $lineVerdicts = Get-AvbTestcaseVerdicts -Lines $ConsoleLines   # returns its list as one object (unary comma)
@@ -317,6 +318,13 @@ function Get-AvbInvocationReport {
             [pscustomobject]@{ tc = $l.Id; adapter = $a; repeat = $seen[$key]; verdict = $l.Verdict; reason = $l.Detail
                                identity = $(if ($a) { 'UNRESOLVED' } else { $null }); instance = $null; identityReason = $(if ($a) { 'LEGACY_TEXT' } else { $null }) }
         })
+        # The planned cases without a result are those without a console line: the journal has no case records of an
+        # unmigrated program, so Read-AvbTestJournal names every planned case (CI run 50879362622 attempt 1, TC-REPORT-06:
+        # an emitted PASS was also reported NOT_RUN).
+        $lineIds = @($cases | ForEach-Object { $_.tc })
+        $notRun = @($notRun | Where-Object { $lineIds -notcontains $_ })
+        $problems = @($problems | Where-Object { $_ -notmatch '^planned cases without a result: ' })
+        if ($notRun) { $problems += "planned cases without a result: $($notRun -join ', ')" }
     }
     $classes = @($cases | ForEach-Object { Get-AvbVerdictClass $_.verdict })
     $exitClass = if ($null -eq $process.exitCode) { $null } elseif ($process.exitCode -eq 0) { 'pass' } elseif ($process.exitCode -eq 2) { 'skipped' } else { 'failure' }
@@ -324,11 +332,11 @@ function Get-AvbInvocationReport {
         $linesClass = if ($classes -contains 'failure') { 'failure' } elseif ($classes -contains 'pass') { 'pass' } else { 'skipped' }
         if (($exitClass -eq 'failure') -ne ($linesClass -eq 'failure')) { $problems += "exit code $($process.exitCode) contradicts the case verdicts ($linesClass)" }
     }
-    $outcome = if ($process.state -ne 'EXITED' -or @($j.NotRun).Count) { 'ERROR' }
+    $outcome = if ($process.state -ne 'EXITED' -or $notRun.Count) { 'ERROR' }
                elseif ($classes -contains 'failure' -or $exitClass -eq 'failure') { 'FAILED' }
                elseif ($classes -notcontains 'pass') { 'SKIPPED' } else { 'PASSED' }
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
-                              Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = @($j.NotRun); Init = @($j.Init); Cleanup = @($j.Cleanup)
+                              Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
                               Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
 }
 

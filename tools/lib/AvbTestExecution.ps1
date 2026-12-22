@@ -2649,6 +2649,12 @@ function Complete-AvbTestRun {
         $script:junitArgs = @{ LogsDir = $logsDir; RunDate = $runDateStr; OutputFile = $junitOut
                         Configuration = $Configuration; SuiteName = $Suite; LogFiles = $runLogs; RunIdentity = $runIdentity }
         if ($IsOptionalVerification) { $junitArgs.OptionalVerification = $true }
+        # The canonical report of this run is the converter's authority (#592 D1): the document saved now holds every
+        # invocation and record, including the end-of-suite checks above (still IN_PROGRESS; Complete-AvbRun finalizes it).
+        if ($script:ResultsJsonPath) {
+            Save-AvbRunProgress
+            if (Test-Path -LiteralPath $script:ResultsJsonPath) { $junitArgs.ResultsJson = $script:ResultsJsonPath }
+        }
         Reset-AvbExitCode
         & $junitScript @junitArgs -ErrorAction SilentlyContinue
         if (-not (Test-AvbExitSuccess (Get-AvbExitCode))) {

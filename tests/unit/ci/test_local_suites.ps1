@@ -926,6 +926,16 @@ try {
     if ($stopWhy.Count) { $b45 += "(b) RUN_STOPPED reasons do not name -FailFast and fx_badexe: $(@($stopWhy | ForEach-Object { "$($_.Entry)='$($_.Dispatch.reason)'" }) -join ', ')" }
     if (-not $b45r.Doc -or $b45r.Doc.overall -cne 'FAILED' -or $b45r.Doc.report.reportStatus -cne 'COMPLETE') { $b45 += "(b) overall $(if ($b45r.Doc) { $b45r.Doc.overall }), report $(if ($b45r.Doc) { $b45r.Doc.report.reportStatus }) - expected FAILED, COMPLETE" }
     if (@(($b45r.Out -split "`n") | Where-Object { $_ -match 'NOT DISPATCHED' -and $_ -match 'RUN_STOPPED' }).Count -ne 5) { $b45 += "(b) the console does not name the five stopped invocations (NOT DISPATCHED ... RUN_STOPPED)" }
+    # The run's JUnit is built from its results document (#592 D1): the five stopped invocations - no runner record, no log -
+    # are <error> testcases '(dispatch)' RUN_STOPPED, never a failure and never missing; the start failure stays the runner
+    # record's <failure> TC-INFRA-START-001.
+    if ($b45r.Junit) {
+        [xml]$xb = $b45r.Junit
+        $stoppedB = @($xb.SelectNodes("//testcase[@name='(dispatch)'][error[@type='RUN_STOPPED']]")).Count
+        $startB = @($xb.SelectNodes('//testcase[failure]') | Where-Object { $_.OuterXml -like '*TC-INFRA-START-001*' }).Count
+        $rootErrB = $xb.DocumentElement.GetAttribute('errors')
+        if ($stoppedB -ne 5 -or $startB -ne 1 -or $rootErrB -cne '5') { $b45 += "(b) JUnit: $stoppedB of 5 stopped invocations an <error> RUN_STOPPED, $startB start failure <failure> (expected 1), root errors '$rootErrB' (expected 5)" }
+    } else { $b45 += '(b) no JUnit file' }
     # (c) an unregistered program named by the operator: blocked by the gate, NOT_DISPATCHED BLOCKED_SAFETY with the gate's reason.
     $c45 = & $run45 'c' $false @('fx_unregistered')
     $rc = @($c45.Recs | Where-Object { $_.entry -ceq 'fx_unregistered' })

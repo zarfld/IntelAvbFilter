@@ -60,13 +60,30 @@ param(
     # Identity of that execution, written as <property> elements on every testsuite (run, revision, driver, results
     # document) so each JUnit is attributable without the directory it was found in.
     [Parameter(Mandatory=$false)]
-    [System.Collections.IDictionary]$RunIdentity
+    [System.Collections.IDictionary]$RunIdentity,
+
+    # The results document (avb-runner-results/1) of that execution (#592 D1, operator 2026-12-22).  When given, it is the
+    # authority: the logs are the records' logs of the document, a log of an executed invocation gets its testcases from
+    # the canonical report of that invocation (tools/lib/AvbTestReport.ps1 Get-AvbReportTestcases) - an execution error
+    # (timeout, crash, interruption, planned case without a result, evidence problem) is an <error>, never a <failure> -
+    # and an invocation that has no record (RUN_STOPPED, RUN_INTERRUPTED, interrupted while running) is a testsuite of its
+    # own.  Only the runner's own record lines (gates, coverage gaps, checks) are still read as log text.  Without it every
+    # log is read as text: LEGACY_TEXT, a compatibility input that cannot see execution errors.
+    [Parameter(Mandatory=$false)]
+    [string]$ResultsJson = ""
 )
 
 $ErrorActionPreference = 'Stop'
 
 # Canonical verdict vocabulary shared with Parse-TestResults.ps1 and Run-Tests-CI.ps1.
 . (Join-Path $PSScriptRoot '..\lib\TestVerdict.ps1')   # shared verdict vocabulary (library; tools/lib)
+$resultsDoc = $null
+if ($ResultsJson) {
+    . (Join-Path $PSScriptRoot '..\lib\AvbTestReport.ps1')   # the shared report projections (Get-AvbReportTestcases)
+    if (-not (Test-Path -LiteralPath $ResultsJson -PathType Leaf)) { Write-Error "Results document not found: $ResultsJson"; exit 1 }
+    $resultsDoc = Get-Content -LiteralPath $ResultsJson -Raw | ConvertFrom-Json
+    if (-not $resultsDoc.PSObject.Properties['report'] -or -not $resultsDoc.report) { Write-Error "Results document has no report section: $ResultsJson"; exit 1 }
+}
 
 # ------------------------------------------------------------------
 # Paths
@@ -90,7 +107,18 @@ if (-not (Test-Path $logsPath)) {
 # Discover available test log files (individual per-test logs)
 # Format: <testname>.exe_<YYYYMMDD>_<HHMMSS>.log
 # ------------------------------------------------------------------
-if ($PSBoundParameters.ContainsKey('LogFiles')) {
+if ($resultsDoc) {
+    # The logs of the document's records, in record order (a log shared by two records counts once).
+    $recLogs = @(@($resultsDoc.records) | Where-Object { $_ -and $_.PSObject.Properties['logPath'] -and $_.logPath } | ForEach-Object { [string]$_.logPath } | Select-Object -Unique)
+    $missingLogs = @($recLogs | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+    if ($missingLogs.Count -gt 0) {
+        Write-Error "Log file(s) of the results document's records not found: $($missingLogs -join ', ')"
+        exit 1
+    }
+    $targetLogs = @($recLogs | ForEach-Object { Get-Item -LiteralPath $_ })
+    if ($RunDate -eq "") { $RunDate = Get-Date -Format 'yyyyMMdd' }
+    Write-Host "[INFO] Results document $ResultsJson ($(@($resultsDoc.report.invocations).Count) invocation report(s), $($targetLogs.Count) record log(s))" -ForegroundColor Cyan
+} elseif ($PSBoundParameters.ContainsKey('LogFiles')) {
     $missingLogs = @($LogFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
     if ($missingLogs.Count -gt 0) {
         Write-Error "Listed log file(s) not found: $($missingLogs -join ', ')"
@@ -355,6 +383,46 @@ function Parse-TestLog {
 }
 
 # ------------------------------------------------------------------
+# Results document: testsuites from the canonical report (#592 D1)
+# ------------------------------------------------------------------
+# A testcase of the shared projection in this converter's form; the exact verdict leads the message, as in log text.
+function ConvertFrom-AvbReportTestcase {
+    param($X)
+    $msg = '[{0}] {1}{2}' -f $X.Verdict, $X.Name, $(if ($X.Message) { ": $($X.Message)" } else { '' })
+    return @{ Name = [string]$X.Name; Verdict = [string]$X.Verdict; Failed = ($X.Class -eq 'failure'); Skipped = ($X.Class -eq 'skipped')
+              Error = ($X.Class -eq 'error'); FailMsg = $(if ($X.Class -eq 'pass') { '' } else { $msg }) }
+}
+
+# One testsuite of one invocation report: its testcases from Get-AvbReportTestcases (each case once, execution errors as
+# their own testcases), Verifies/Implements from its log lines as traceability metadata only.
+function New-AvbReportSuite {
+    param([string]$Name, [string]$LogFile, [string[]]$Lines, $Invocation, [double]$RunTime)
+    $cases = [System.Collections.Generic.List[hashtable]]::new()
+    foreach ($x in @(Get-AvbReportTestcases -Invocations @($Invocation))) { $cases.Add((ConvertFrom-AvbReportTestcase $x)) }
+    $tracing = Get-TraceabilityFromLines -Lines $Lines
+    return @{ Name = $Name; Total = $cases.Count; Passed = 0; Failed = 0; Skipped = 0; LogFile = $LogFile; TestCases = $cases; RunTime = $RunTime
+              VerifiesNums = $tracing.VerifiesNums; ImplementsNums = $tracing.ImplementsNums
+              Model = $(if ($Invocation.Model) { [string]$Invocation.Model } else { 'avb-test-report/1' }) }
+}
+
+$invByJournal = @{}; $extraInvocations = @(); $recordByLog = @{}
+if ($resultsDoc) {
+    foreach ($i in @($resultsDoc.report.invocations)) {
+        if (-not $i) { continue }
+        $state = if ($i.PSObject.Properties['Process'] -and $i.Process) { $i.Process.state } else { $null }
+        # An executed invocation: its record's log is <stem>.exe_<ts>.log beside its journal <stem>.journal_<ts>.jsonl.
+        if ($state -and $i.Journal) { $invByJournal[[System.IO.Path]::GetFileName([string]$i.Journal)] = $i }
+        # Invocations the runner keeps no record of: not started after a -FailFast stop or an interruption, or running when
+        # the run was interrupted.  Every other one has a record whose log is converted below.
+        $disp = if ($i.PSObject.Properties['Dispatch'] -and $i.Dispatch) { $i.Dispatch } else { $null }
+        if (($disp -and $disp.state -eq 'NOT_DISPATCHED' -and $disp.disposition -in @('RUN_STOPPED', 'RUN_INTERRUPTED')) -or $state -eq 'INTERRUPTED') { $extraInvocations += $i }
+    }
+    foreach ($r in @($resultsDoc.records)) { if ($r -and $r.PSObject.Properties['logPath'] -and $r.logPath -and -not $recordByLog.ContainsKey([string]$r.logPath)) { $recordByLog[[string]$r.logPath] = $r } }
+} else {
+    Write-Host "[LEGACY_TEXT] No results document: testcases are read from log text, a compatibility input for unmigrated producers. Execution errors (timeouts, crashes, missing planned results) are not visible in this view." -ForegroundColor Yellow
+}
+
+# ------------------------------------------------------------------
 # Parse all target logs
 # ------------------------------------------------------------------
 Write-Host "[INFO] Parsing $($targetLogs.Count) test logs..." -ForegroundColor Cyan
@@ -362,8 +430,31 @@ Write-Host "[INFO] Parsing $($targetLogs.Count) test logs..." -ForegroundColor C
 $suites    = [System.Collections.Generic.List[hashtable]]::new()
 $totalPass = 0; $totalFail = 0; $totalSkip = 0
 
-foreach ($log in $targetLogs) {
-    $suite = Parse-TestLog -LogFile $log
+$allSuites = @(foreach ($log in $targetLogs) {
+    $suite = $null
+    if ($resultsDoc -and $log.Name -match '^(.+)\.exe_(\d{8}_\d{6})\.log$') {
+        $stem = $Matches[1]; $journalName = "$stem.journal_$($Matches[2]).jsonl"
+        if ($invByJournal.ContainsKey($journalName)) {
+            $lines = @(Get-Content -LiteralPath $log.FullName -ErrorAction SilentlyContinue)
+            $suite = New-AvbReportSuite -Name $stem -LogFile $log.Name -Lines $lines -Invocation $invByJournal[$journalName] `
+                         -RunTime ([Math]::Max(0, (($log.LastWriteTime) - ($log.CreationTime)).TotalSeconds))
+        }
+    }
+    if (-not $suite) {
+        $suite = Parse-TestLog -LogFile $log
+        if ($suite) {
+            # Log text: the runner's own record line (gate, coverage gap, check), or the output of a program without report.
+            $rec = $recordByLog[$log.FullName]; if (-not $rec) { $rec = $recordByLog[[string]$log] }
+            $suite.Model = if ($resultsDoc -and -not ($rec -and $rec.executed)) { 'RUNNER_RECORD' } else { 'LEGACY_TEXT' }
+        }
+    }
+    if ($suite) { $suite }
+})
+foreach ($i in $extraInvocations) {
+    $allSuites += New-AvbReportSuite -Name ([string]$i.Entry) -LogFile ([System.IO.Path]::GetFileName([string]$i.Journal)) -Lines @() -Invocation $i -RunTime 0
+}
+
+foreach ($suite in $allSuites) {
     if ($suite) {
         $suites.Add($suite)
         $totalPass += $suite.Passed
@@ -372,8 +463,8 @@ foreach ($log in $targetLogs) {
         if ($ShowDetails) {
             # Use actual case counts (not summary-line counts, which fail for TC-* style logs)
             $tcTotal = $suite.TestCases.Count
-            $tcPass  = @($suite.TestCases | Where-Object { -not $_.Failed -and -not $_.Skipped }).Count
-            $tcFail  = @($suite.TestCases | Where-Object { $_.Failed }).Count
+            $tcPass  = @($suite.TestCases | Where-Object { -not $_.Failed -and -not $_.Skipped -and -not $_.Error }).Count
+            $tcFail  = @($suite.TestCases | Where-Object { $_.Failed -or $_.Error }).Count
             $st  = if ($tcFail -gt 0) { "[FAIL]" } else { "[PASS]" }
             $clr = if ($tcFail -gt 0) { "Red" } else { "Green" }
             Write-Host "  $st $($suite.Name): $tcPass/$tcTotal passed  [$tcTotal cases]" -ForegroundColor $clr
@@ -391,6 +482,7 @@ $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine("<!-- Generated: $timestamp -->")
 [void]$sb.AppendLine("<!-- Machine: $machineName | Run date: $RunDate | OS: $osVersion -->")
 [void]$sb.AppendLine("<!-- NOTE: Tests require Intel NIC hardware and installed driver -->")
+[void]$sb.AppendLine($(if ($resultsDoc) { '<!-- Source: results document (canonical report, avb-test-report/1); record lines of the runner as log text -->' } else { '<!-- Source: LEGACY_TEXT - log text only, no results document: execution errors are not visible -->' }))
 
 # Traceability source of truth lives in the test files themselves.
 # Each test file prints "Verifies: #N" / "Implements: #N" lines which are
@@ -403,18 +495,25 @@ $ghBase = 'https://github.com/zarfld/IntelAvbFilter/issues/'
 $total   = ($suites | ForEach-Object { $_.TestCases.Count } | Measure-Object -Sum).Sum
 $fail    = ($suites | ForEach-Object { @($_.TestCases | Where-Object { $_.Failed  }).Count } | Measure-Object -Sum).Sum
 $skipped = ($suites | ForEach-Object { @($_.TestCases | Where-Object { $_.Skipped }).Count } | Measure-Object -Sum).Sum
-[void]$sb.AppendLine('<testsuites name="IntelAvbFilter Hardware Tests ' + $RunDate + '" tests="' + $total + '" failures="' + $fail + '" skipped="' + $skipped + '" time="0">')
+# Execution errors (results document only): never failures, never passes (#592 D1).
+$errors  = ($suites | ForEach-Object { @($_.TestCases | Where-Object { $_.Error }).Count } | Measure-Object -Sum).Sum
+if ($null -eq $total) { $total = 0 }; if ($null -eq $fail) { $fail = 0 }; if ($null -eq $skipped) { $skipped = 0 }; if ($null -eq $errors) { $errors = 0 }
+[void]$sb.AppendLine('<testsuites name="IntelAvbFilter Hardware Tests ' + $RunDate + '" tests="' + $total + '" failures="' + $fail + '" errors="' + $errors + '" skipped="' + $skipped + '" time="0">')
 
 foreach ($suite in $suites) {
     $tcCount = $suite.TestCases.Count
     $tcFail  = @($suite.TestCases | Where-Object { $_.Failed }).Count
     $tcSkip  = @($suite.TestCases | Where-Object { $_.Skipped }).Count
+    $tcErr   = @($suite.TestCases | Where-Object { $_.Error }).Count
     $rt      = [Math]::Round($suite.RunTime, 2)
     $sn      = EscapeXml $suite.Name
 
-    [void]$sb.AppendLine('  <testsuite name="' + $sn + '" tests="' + $tcCount + '" failures="' + $tcFail + '" skipped="' + $tcSkip + '" errors="0" time="' + $rt + '" hostname="' + $machineName + '">')
+    [void]$sb.AppendLine('  <testsuite name="' + $sn + '" tests="' + $tcCount + '" failures="' + $tcFail + '" skipped="' + $tcSkip + '" errors="' + $tcErr + '" time="' + $rt + '" hostname="' + $machineName + '">')
     [void]$sb.AppendLine('    <properties>')
     [void]$sb.AppendLine('      <property name="log_file" value="' + (EscapeXml $suite.LogFile) + '"/>')
+    # Where the testcases come from: the canonical report's model (avb-test-record/1, LEGACY_TEXT), RUNNER_RECORD (the
+    # runner's own record line) or LEGACY_TEXT without a results document.
+    if ($suite.Model) { [void]$sb.AppendLine('      <property name="reportModel" value="' + (EscapeXml $suite.Model) + '"/>') }
     [void]$sb.AppendLine('      <property name="run_date" value="' + $RunDate + '"/>')
     if ($Configuration) { [void]$sb.AppendLine('      <property name="configuration" value="' + (EscapeXml $Configuration) + '"/>') }
     if ($SuiteName)     { [void]$sb.AppendLine('      <property name="suite" value="' + (EscapeXml $SuiteName) + '"/>') }
@@ -444,6 +543,9 @@ foreach ($suite in $suites) {
         if (-not $hasProps) {
             if ($tc.Skipped) {
                 [void]$sb.AppendLine($open + '>' + $skipEl + '</testcase>')
+            } elseif ($tc.Error) {
+                $msg = EscapeXml $tc.FailMsg
+                [void]$sb.AppendLine($open + '><error' + $failTy + ' message="' + $msg + '">' + $msg + '</error></testcase>')
             } elseif ($tc.Failed) {
                 $msg = EscapeXml $tc.FailMsg
                 [void]$sb.AppendLine($open + '><failure' + $failTy + ' message="' + $msg + '">' + $msg + '</failure></testcase>')
@@ -458,6 +560,9 @@ foreach ($suite in $suites) {
             [void]$sb.AppendLine('      </properties>')
             if ($tc.Skipped) {
                 [void]$sb.AppendLine('      ' + $skipEl)
+            } elseif ($tc.Error) {
+                $msg = EscapeXml $tc.FailMsg
+                [void]$sb.AppendLine('      <error' + $failTy + ' message="' + $msg + '">' + $msg + '</error>')
             } elseif ($tc.Failed) {
                 $msg = EscapeXml $tc.FailMsg
                 [void]$sb.AppendLine('      <failure' + $failTy + ' message="' + $msg + '">' + $msg + '</failure>')
@@ -507,17 +612,19 @@ foreach ($suite in $suites) {
     # Matrix tallies: FAIL = genuine failure classes only; SKIP = everything that is neither a
     # pass nor a failure, which includes SKIP_NOT_IMPLEMENTED and INCONCLUSIVE (whatever JUnit
     # class INCONCLUSIVE got), so no reader can mistake them for a pure pass.
-    $tcPass = @($suite.TestCases | Where-Object { -not $_.Failed -and -not $_.Skipped }).Count
+    $tcPass = @($suite.TestCases | Where-Object { -not $_.Failed -and -not $_.Skipped -and -not $_.Error }).Count
     $tcFail = @($suite.TestCases | Where-Object { $_.Failed -and $_.Verdict -ne 'INCONCLUSIVE' }).Count
     $tcSkip = @($suite.TestCases | Where-Object { $_.Skipped -or $_.Verdict -eq 'INCONCLUSIVE' }).Count
     # Exact-verdict subsets of SKIP.
     $tcNimpl = @($suite.TestCases | Where-Object { $_.Verdict -eq 'SKIP_NOT_IMPLEMENTED' }).Count
     $tcIncon = @($suite.TestCases | Where-Object { $_.Verdict -eq 'INCONCLUSIVE' }).Count
+    # Execution errors (results document): neither pass nor functional failure, and never verified (#592 D1).
+    $tcErr = @($suite.TestCases | Where-Object { $_.Error }).Count
     foreach ($n in $suite.VerifiesNums) {
         if (-not $reqMap.ContainsKey($n)) {
             $reqMap[$n] = [System.Collections.Generic.List[hashtable]]::new()
         }
-        $reqMap[$n].Add(@{ Suite = $suite.Name; Implements = ($suite.ImplementsNums -join ', '); Pass = $tcPass; Fail = $tcFail; Skip = $tcSkip; NotImpl = $tcNimpl; Inconcl = $tcIncon })
+        $reqMap[$n].Add(@{ Suite = $suite.Name; Implements = ($suite.ImplementsNums -join ', '); Pass = $tcPass; Fail = $tcFail; Skip = $tcSkip; NotImpl = $tcNimpl; Inconcl = $tcIncon; Err = $tcErr })
     }
 }
 
@@ -528,20 +635,22 @@ $mdLines.Add('> **Source of truth**: `Verifies: #N` / `Implements: #N` statement
 $mdLines.Add('> SKIP is shown explicitly - skipped test cases are never assumed to pass or fail.')
 $mdLines.Add('> FAIL = genuine failures. SKIP = neither pass nor failure, and includes NOT_IMPL and INCONCL. NOT_IMPL (SKIP_NOT_IMPLEMENTED)')
 $mdLines.Add('> marks required work that is missing: the requirement is **incomplete**, not verified. INCONCL (INCONCLUSIVE) means the')
-$mdLines.Add('> evidence was insufficient (a JUnit failure when mandatory); it is likewise not verified.')
+$mdLines.Add('> evidence was insufficient (a JUnit failure when mandatory); it is likewise not verified. ERROR (results document only) counts')
+$mdLines.Add('> execution errors - a timeout, a crash, an interruption, a planned case without a result, a test not started - that are')
+$mdLines.Add('> neither a pass nor a functional failure; a requirement with an ERROR is **not verified**, whatever its passes.')
 $mdLines.Add("> A requirement may be covered by multiple test suites; each suite appears as a separate row.")
 $mdLines.Add("")
 
 if ($reqMap.Count -gt 0) {
-    $mdLines.Add("| Requirement | Test Suite | Test Issue | :white_check_mark: PASS | :x: FAIL | :next_track_button: SKIP | NOT_IMPL | INCONCL |")
-    $mdLines.Add("|-------------|------------|:----------:|:-----------------------:|:--------:|:------------------------:|:--------:|:-------:|")
+    $mdLines.Add("| Requirement | Test Suite | Test Issue | :white_check_mark: PASS | :x: FAIL | :next_track_button: SKIP | NOT_IMPL | INCONCL | ERROR |")
+    $mdLines.Add("|-------------|------------|:----------:|:-----------------------:|:--------:|:------------------------:|:--------:|:-------:|:-----:|")
     foreach ($reqNum in ($reqMap.Keys | Sort-Object { [int]$_ })) {
         $reqLink = "[#$reqNum]($ghBase$reqNum)"
         foreach ($entry in $reqMap[$reqNum]) {
             $implLinks = if ($entry.Implements) {
                 ($entry.Implements -split ',\s*' | ForEach-Object { "[#$_]($ghBase$_)" }) -join ' '
             } else { '—' }
-            $mdLines.Add("| $reqLink | $($entry.Suite) | $implLinks | $($entry.Pass) | $($entry.Fail) | $($entry.Skip) | $($entry.NotImpl) | $($entry.Inconcl) |")
+            $mdLines.Add("| $reqLink | $($entry.Suite) | $implLinks | $($entry.Pass) | $($entry.Fail) | $($entry.Skip) | $($entry.NotImpl) | $($entry.Inconcl) | $($entry.Err) |")
         }
     }
 } else {
@@ -557,15 +666,16 @@ if ($unlinked.Count -gt 0) {
     $mdLines.Add("")
     $mdLines.Add('These logs contain no `Verifies: #N` lines and are **not** in the matrix above:')
     $mdLines.Add("")
-    $mdLines.Add("| Test Suite | :white_check_mark: PASS | :x: FAIL | :next_track_button: SKIP | NOT_IMPL | INCONCL |")
-    $mdLines.Add("|------------|:-----------------------:|:--------:|:------------------------:|:--------:|:-------:|")
+    $mdLines.Add("| Test Suite | :white_check_mark: PASS | :x: FAIL | :next_track_button: SKIP | NOT_IMPL | INCONCL | ERROR |")
+    $mdLines.Add("|------------|:-----------------------:|:--------:|:------------------------:|:--------:|:-------:|:-----:|")
     foreach ($suite in $unlinked) {
-        $p = @($suite.TestCases | Where-Object { -not $_.Failed -and -not $_.Skipped }).Count
+        $p = @($suite.TestCases | Where-Object { -not $_.Failed -and -not $_.Skipped -and -not $_.Error }).Count
         $f = @($suite.TestCases | Where-Object { $_.Failed -and $_.Verdict -ne 'INCONCLUSIVE' }).Count
         $s = @($suite.TestCases | Where-Object { $_.Skipped -or $_.Verdict -eq 'INCONCLUSIVE' }).Count
         $ni =@($suite.TestCases | Where-Object { $_.Verdict -eq 'SKIP_NOT_IMPLEMENTED' }).Count
         $ic = @($suite.TestCases | Where-Object { $_.Verdict -eq 'INCONCLUSIVE' }).Count
-        $mdLines.Add("| $($suite.Name) | $p | $f | $s | $ni | $ic |")
+        $er = @($suite.TestCases | Where-Object { $_.Error }).Count
+        $mdLines.Add("| $($suite.Name) | $p | $f | $s | $ni | $ic | $er |")
     }
 }
 
@@ -595,12 +705,14 @@ if ($writeEvidenceDir) {
 }
 
 Write-Host "[OK] JUnit XML:       $outPath" -ForegroundColor Green
-$passed = $total - $fail - $skipped
-Write-Host "[OK] Summary:   $($suites.Count) test suites | $total tests | $passed passed | $fail failed | $skipped skipped" -ForegroundColor Cyan
+# Every execution error by name (results document only): a timeout or a missing result is never only a number.
+foreach ($suite in $suites) { foreach ($tc in @($suite.TestCases | Where-Object { $_.Error })) { Write-Host "[ERROR] $($suite.Name)/$($tc.Name): $($tc.FailMsg)" -ForegroundColor Red } }
+$passed = $total - $fail - $errors - $skipped
+Write-Host "[OK] Summary:   $($suites.Count) test suites | $total tests | $passed passed | $fail failed | $errors errors | $skipped skipped" -ForegroundColor Cyan
 $nimplTotal = ($suites | ForEach-Object { @($_.TestCases | Where-Object { $_.Verdict -eq 'SKIP_NOT_IMPLEMENTED' }).Count } | Measure-Object -Sum).Sum
 $inconTotal = ($suites | ForEach-Object { @($_.TestCases | Where-Object { $_.Verdict -eq 'INCONCLUSIVE' }).Count } | Measure-Object -Sum).Sum
 if ($nimplTotal -gt 0 -or $inconTotal -gt 0) {
     Write-Host "[NOT VERIFIED] $nimplTotal SKIP_NOT_IMPLEMENTED (incomplete) | $inconTotal INCONCLUSIVE (insufficient evidence) - counted inside the skipped/failed totals above" -ForegroundColor Yellow
 }
 
-exit $(if ($fail -gt 0) { 1 } else { 0 })
+exit $(if ($fail -gt 0 -or $errors -gt 0) { 1 } else { 0 })
