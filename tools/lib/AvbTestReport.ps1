@@ -373,3 +373,78 @@ function ConvertTo-AvbJUnitXml {
     $w.WriteEndElement(); $w.WriteEndElement(); $w.Flush(); $w.Dispose()
     return $sb.ToString()
 }
+
+# --- Run document ---------------------------------------------------------------------------------------------------------
+
+# The acceptance rule in force: every required failure blocks. The priority policy of #444 (adapterTypes failureMakesCiRed)
+# becomes effective only with the #444 implementation (design section 9.2); until then every run names this rule.
+$script:AvbAcceptanceRule = 'ALL_REQUIRED_FAILURES_BLOCK'
+
+# Provenance of one run, attached to every results document and projection (design 6.3 run fields, #444 AC7). The CI block
+# exists only for CI evidence, so local evidence can never pass for CI evidence; CI evidence without its GitHub run is
+# refused. AdapterTypes: Get-AvbAdapterTypes of the Registry the run used.
+function Get-AvbRunProvenance {
+    param([Parameter(Mandatory = $true)][string]$EvidenceClass, [string]$SourceRevision, [Nullable[bool]]$SourceDirty, [string]$Configuration,
+          [string]$Suite, [string]$RunnerHost, [System.Collections.IDictionary]$GitHub, [string]$DriverSha256, $AdapterTypes, [Parameter(Mandatory = $true)][string]$RunId)
+    $isCi = ($EvidenceClass -eq 'ci')
+    if ($isCi -and (-not $GitHub -or -not $GitHub['runId'] -or -not $GitHub['runAttempt'])) { throw "Get-AvbRunProvenance: CI evidence needs its GitHub run id and attempt" }
+    return [ordered]@{
+        runId = $RunId; evidenceClass = $EvidenceClass; sourceRevision = $SourceRevision; sourceDirty = $SourceDirty
+        configuration = $Configuration; suite = $Suite; host = $RunnerHost; driverSha256 = $DriverSha256
+        ci = $(if ($isCi) { [ordered]@{ runId = [string]$GitHub['runId']; runAttempt = [string]$GitHub['runAttempt']; workflow = [string]$GitHub['workflow'] } } else { $null })
+        adapterTypes = [ordered]@{ present = [bool]($AdapterTypes -and $AdapterTypes.Present); sha256 = $(if ($AdapterTypes) { $AdapterTypes.Sha256 } else { $null }) }
+        acceptanceRule = $script:AvbAcceptanceRule
+    }
+}
+
+# The report part of a results document: model, status (IN_PROGRESS after each invocation, COMPLETE at the end), the run,
+# every invocation report so far and the counts of the same testcases the JUnit view shows.
+function ConvertTo-AvbReportSection {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Run, [object[]]$Invocations = @(),
+          [Parameter(Mandatory = $true)][ValidateSet('IN_PROGRESS', 'COMPLETE')][string]$Status)
+    $inv = @($Invocations | Where-Object { $_ })
+    return [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = $Status; run = $Run; invocations = $inv
+                       counts = $(if ($inv.Count) { Get-AvbReportCounts -Invocations $inv } else { [pscustomobject]@{ Tests = 0; Failures = 0; Errors = 0; Skipped = 0; Passed = 0 } }) }
+}
+
+# Writes JSON so that the file is always either the previous or the new complete document: serialized and checked first,
+# written to a temporary file beside it, then swapped in. A reader holding the file open makes the swap fail for a moment;
+# the swap is repeated a bounded number of times and the last error is thrown. Nothing else is retried.
+function Save-AvbJsonAtomic {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Value)
+    $text = $Value | ConvertTo-Json -Depth 16
+    $null = $text | ConvertFrom-Json   # never replace a document with text that does not parse
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp-$PID-$([guid]::NewGuid().ToString('N'))"
+    try {
+        [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $Path) }
+                break
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                if ($attempt -ge 50) { throw }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+}
+
+# Consolidation of the CI and the HIL leg of one run (#578 AC6, design 9.1): FINAL only when both are CI evidence of the same
+# source revision, CI run and attempt, configuration and driver; PRELIMINARY while the HIL leg is missing; otherwise
+# INELIGIBLE with every reason. No status here says VERIFIED for a requirement (#443).
+function Join-AvbRunEvidence {
+    param($Ci, $Hil)
+    $reasons = @()
+    if (-not $Ci) { return [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = @('CI leg missing') } }
+    if ($Ci.evidenceClass -ne 'ci') { $reasons += 'CI leg is local evidence' }
+    if (-not $Hil) { if ($reasons) { return [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = $reasons } }; return [pscustomobject]@{ Status = 'PRELIMINARY'; Reasons = @('HIL leg missing') } }
+    if ($Hil.evidenceClass -ne 'ci') { $reasons += 'HIL leg is local evidence' }
+    if (-not $reasons) {
+        $pairs = [ordered]@{ sourceRevision = @($Ci.sourceRevision, $Hil.sourceRevision); ciRunId = @($Ci.ci.runId, $Hil.ci.runId); ciRunAttempt = @($Ci.ci.runAttempt, $Hil.ci.runAttempt)
+                             configuration = @($Ci.configuration, $Hil.configuration); driverSha256 = @($Ci.driverSha256, $Hil.driverSha256) }
+        foreach ($k in $pairs.Keys) { if ([string]$pairs[$k][0] -cne [string]$pairs[$k][1] -or -not $pairs[$k][0]) { $reasons += "$k $($pairs[$k][0])/$($pairs[$k][1])" } }
+    }
+    return [pscustomobject]@{ Status = $(if ($reasons) { 'INELIGIBLE' } else { 'FINAL' }); Reasons = $reasons }
+}

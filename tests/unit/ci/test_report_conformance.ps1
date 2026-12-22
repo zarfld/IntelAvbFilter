@@ -448,6 +448,60 @@ Invoke-Case 'TC-REPORT-04' 'one canonical report per invocation; JUnit and count
     Expect ((& $prop @($suite.testcase | Where-Object { $_.classname -eq 'legacy-exit1' })[0] 'reportModel') -eq 'LEGACY_TEXT') 'legacy testcase not marked LEGACY_TEXT'
 }
 
+Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invocation, CI and HIL consolidation of one run' {
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    $policy = Get-AvbAdapterTypes -Registry (Read-AvbTestRegistry).Registry
+    $gh = [ordered]@{ runId = '9001'; runAttempt = '1'; workflow = 'ci' }
+    # Local evidence never carries CI fields; a CI leg needs its run.
+    $local = Get-AvbRunProvenance -EvidenceClass 'local' -SourceRevision 'abc123' -SourceDirty $false -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -DriverSha256 'D1' -AdapterTypes $policy -GitHub $gh -RunId 'local-1'
+    Expect ($local.evidenceClass -eq 'local' -and $null -eq $local.ci) "local run: class $($local.evidenceClass), ci $($local.ci | ConvertTo-Json -Compress)"
+    Expect ($local.acceptanceRule -eq 'ALL_REQUIRED_FAILURES_BLOCK') "acceptance rule '$($local.acceptanceRule)' (#444 is not active in WP2)"
+    Expect ($local.adapterTypes.sha256 -eq $policy.Sha256 -and $local.adapterTypes.sha256) "adapterTypes hash '$($local.adapterTypes.sha256)'"
+    $threw = $false; try { $null = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -AdapterTypes $policy -RunId 'x' } catch { $threw = $true }
+    Expect $threw 'a CI provenance without GitHub run was accepted'
+
+    # The results file is replaced atomically: a reader in another process never sees a partial document.
+    $doc = Join-Path $Tmp 'atomic\results.json'
+    $big = [ordered]@{ filler = ('x' * 200000); n = 0 }
+    Save-AvbJsonAtomic -Path $doc -Value $big
+    $reader = Join-Path $Tmp 'atomic\reader.ps1'
+    # A reader that cannot open the file during a swap gets an IOException and retries, as every consumer must; only text
+    # that was read and does not parse is a partial document.
+    [System.IO.File]::WriteAllText($reader, "`$bad = 0; `$busy = 0; for (`$i = 0; `$i -lt 300; `$i++) { try { `$t = [System.IO.File]::ReadAllText('$doc') } catch [System.IO.IOException] { `$busy++; continue } catch [System.UnauthorizedAccessException] { `$busy++; continue }; try { `$null = `$t | ConvertFrom-Json } catch { `$bad++ } }; `"`$bad `$busy`"")
+    $rp = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$reader`"" -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Tmp 'atomic\reader.txt')
+    for ($i = 1; $i -le 100; $i++) { $big.n = $i; Save-AvbJsonAtomic -Path $doc -Value $big }
+    $rp.WaitForExit()
+    $bad, $busy = ([string](Get-Content -LiteralPath (Join-Path $Tmp 'atomic\reader.txt') -Raw)).Trim() -split ' '
+    Expect ($bad -eq '0') "reader saw $bad partial document(s) during 100 replacements (busy at open: $busy)"
+    Expect (@(Get-ChildItem -LiteralPath (Join-Path $Tmp 'atomic') -Filter '*.tmp-*').Count -eq 0) 'temporary file left behind'
+
+    # After each invocation the document holds every invocation so far, IN_PROGRESS until the run completes.
+    $fxd = 'tests/unit/ci/fixtures/report/migrated-mixed.jsonl', 'tests/unit/ci/fixtures/report/legacy-exit1.jsonl'
+    $invs = @(); $states = @()
+    foreach ($f in $fxd) {
+        $invs += Get-AvbInvocationReport -Entry (Split-Path -Leaf $f) -JournalPath (Join-Path $RepoRoot $f) -ProcessId 4242 -RunnerProcessId 4343 -ConsoleLines @('[PASS] TC-L-002: ok')
+        Save-AvbJsonAtomic -Path $doc -Value (ConvertTo-AvbReportSection -Run $local -Invocations $invs -Status 'IN_PROGRESS')
+        $r = Get-Content -LiteralPath $doc -Raw | ConvertFrom-Json
+        $states += '{0}:{1}:{2}' -f $r.reportStatus, @($r.invocations).Count, (@($r.invocations | ForEach-Object { $_.Outcome }) -join '/')
+    }
+    Save-AvbJsonAtomic -Path $doc -Value (ConvertTo-AvbReportSection -Run $local -Invocations $invs -Status 'COMPLETE')
+    $r = Get-Content -LiteralPath $doc -Raw | ConvertFrom-Json
+    $states += '{0}:{1}:{2}' -f $r.reportStatus, @($r.invocations).Count, $r.run.evidenceClass
+    Expect (($states -join ' ') -ceq 'IN_PROGRESS:1:FAILED IN_PROGRESS:2:FAILED/FAILED COMPLETE:2:local') "documents: $($states -join ' ')"
+    Expect ($r.reportModel -eq 'avb-test-report/1' -and @($r.invocations)[0].Cases[0].identity -eq 'UNRESOLVED') "document: model $($r.reportModel), first identity $(@($r.invocations)[0].Cases[0].identity)"
+    Expect ("$($r.counts.Tests)/$($r.counts.Failures)/$($r.counts.Errors)" -eq '4/2/0') "document counts $($r.counts | ConvertTo-Json -Compress)"
+
+    # One run, CI and HIL legs (#578 AC6): FINAL only when revision, CI run and attempt, configuration and driver match.
+    $ci = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'gh' -DriverSha256 'D1' -AdapterTypes $policy -GitHub $gh -RunId 'ci-1'
+    $hil = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'hil' -DriverSha256 'D1' -AdapterTypes $policy -GitHub $gh -RunId 'ci-1'
+    $j = { param($c, $h) $x = Join-AvbRunEvidence -Ci $c -Hil $h; "$($x.Status):$(@($x.Reasons) -join ',')" }
+    $got = @((& $j $ci $hil), (& $j $ci $null), (& $j $local $hil))
+    $hil2 = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Release' -Suite 'HardwareUnit' -RunnerHost 'hil' -DriverSha256 'D2' -AdapterTypes $policy -GitHub $gh -RunId 'ci-1'
+    $got += & $j $ci $hil2
+    $want = 'FINAL:', 'PRELIMINARY:HIL leg missing', 'INELIGIBLE:CI leg is local evidence', 'INELIGIBLE:configuration Debug/Release,driverSha256 D1/D2'
+    Expect (($got -join ' | ') -ceq ($want -join ' | ')) "consolidation:`n             got  $($got -join ' | ')`n             want $($want -join ' | ')"
+}
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))
