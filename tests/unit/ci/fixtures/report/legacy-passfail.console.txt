@@ -1,0 +1,2 @@
+[PASS] TC-L-001: first read
+[FAIL] TC-L-001: second read differs (expected 5)

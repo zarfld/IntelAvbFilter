@@ -395,6 +395,59 @@ exit (Complete-AvbTestReport $r)
     }
 }
 
+Invoke-Case 'TC-REPORT-04' 'one canonical report per invocation; JUnit and counts are projections of it, each case once, legacy text kept' {
+    # Common offline fixtures (tests/unit/ci/fixtures/report): a journal with the runner's dispatch and process records and
+    # the console text of the same invocation. Test process 4242, runner 4343.
+    $fixtures = [ordered]@{   # name: journal, console text (repository paths, so the Registry sees what this test reads)
+        'migrated-mixed'  = @('tests/unit/ci/fixtures/report/migrated-mixed.jsonl', 'tests/unit/ci/fixtures/report/migrated-mixed.console.txt')
+        'migrated-killed' = @('tests/unit/ci/fixtures/report/migrated-killed.jsonl', 'tests/unit/ci/fixtures/report/migrated-killed.console.txt')
+        'migrated-noinit' = @('tests/unit/ci/fixtures/report/migrated-noinit.jsonl', 'tests/unit/ci/fixtures/report/migrated-noinit.console.txt')
+        'legacy-passfail' = @('tests/unit/ci/fixtures/report/legacy-passfail.jsonl', 'tests/unit/ci/fixtures/report/legacy-passfail.console.txt')
+        'legacy-exit1'    = @('tests/unit/ci/fixtures/report/legacy-exit1.jsonl', 'tests/unit/ci/fixtures/report/legacy-exit1.console.txt')
+    }
+    $instances = @{ '0x00060080060000A0' = @('PCI\A0') }
+    $inv = @(foreach ($n in $fixtures.Keys) {
+        Get-AvbInvocationReport -Entry $n -JournalPath (Join-Path $RepoRoot $fixtures[$n][0]) -ProcessId 4242 -RunnerProcessId 4343 `
+            -ConsoleLines @(Get-Content -LiteralPath (Join-Path $RepoRoot $fixtures[$n][1])) -AdapterInstances $instances })
+    $show = { param($i) '{0}|{1}|{2}|{3}|{4}|notrun={5}|cleanup={6}|process={7}:{8}' -f $i.Entry, $i.Model, $i.Outcome, $i.EvidenceComplete,
+        (@($i.Cases | ForEach-Object { '{0}:{1}:{2}:{3}' -f $_.tc, $(if ($_.adapter) { $_.identity } else { '-' }), $_.repeat, $_.verdict }) -join ','),
+        (@($i.NotRun) -join ','), (@($i.Cleanup | ForEach-Object { $_.outcome }) -join ','), $i.Process.state, $i.Process.exitCode }
+    $want = @(
+        'migrated-mixed|avb-test-record/1|FAILED|True|TC-M-001:VERIFIED:1:PASS,TC-M-002:-:1:FAIL|notrun=|cleanup=FAILED|process=EXITED:1'
+        'migrated-killed|avb-test-record/1|ERROR|False|TC-K-001:-:1:PASS,TC-K-002:-:1:PASS|notrun=TC-K-003,TC-K-004|cleanup=|process=TIMEOUT:'
+        'migrated-noinit|avb-test-record/1|PASSED|False|TC-N-001:-:1:PASS|notrun=|cleanup=|process=EXITED:0'
+        'legacy-passfail|LEGACY_TEXT|FAILED|True|TC-L-001:-:1:PASS,TC-L-001:-:2:FAIL|notrun=|cleanup=|process=EXITED:1'
+        'legacy-exit1|LEGACY_TEXT|FAILED|False|TC-L-002:-:1:PASS|notrun=|cleanup=|process=EXITED:1')
+    for ($k = 0; $k -lt $want.Count; $k++) {
+        $got = if ($k -lt $inv.Count) { & $show $inv[$k] } else { '<none>' }
+        Expect ($got -ceq $want[$k]) "invocation report:`n             got  $got`n             want $($want[$k])"
+    }
+    Expect (@($inv[2].Problems -match 'no init record').Count -and @($inv[2].Problems -match 'no cleanup record').Count) "missing init/cleanup not listed: $($inv[2].Problems -join '; ')"
+    Expect (@($inv[4].Problems -match 'exit code 1 contradicts').Count) "exit code conflict not listed: $($inv[4].Problems -join '; ')"
+
+    # JUnit: one testcase per case report (TC, adapter, repeat); NOT_RUN, process and evidence findings as their own
+    # testcases; cleanup only as a property. The totals equal the counts of the same records.
+    $xml = [xml](ConvertTo-AvbJUnitXml -Invocations $inv -Suite 'Fixture' -EvidenceClass 'local')
+    $suite = $xml.testsuites.testsuite
+    $cls = { param($tc) if ($tc.SelectSingleNode('failure')) { 'failure' } elseif ($tc.SelectSingleNode('error')) { 'error' } elseif ($tc.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' } }
+    $got = @($suite.testcase | ForEach-Object { '{0}/{1}={2}' -f $_.classname, $_.name, (& $cls $_) }) -join ' '
+    $wantX = 'migrated-mixed/TC-M-001 @PCI\A0 #1=pass migrated-mixed/TC-M-002 #1=failure ' +
+             'migrated-killed/TC-K-001 #1=pass migrated-killed/TC-K-002 #1=pass migrated-killed/TC-K-003=error migrated-killed/TC-K-004=error ' +
+             'migrated-killed/(process)=error migrated-killed/(evidence)=error ' +
+             'migrated-noinit/TC-N-001 #1=pass migrated-noinit/(evidence)=error ' +
+             'legacy-passfail/TC-L-001 #1=pass legacy-passfail/TC-L-001 #2=failure ' +
+             'legacy-exit1/TC-L-002 #1=pass legacy-exit1/(process)=failure'
+    Expect ($got -ceq $wantX) "JUnit testcases:`n             got  $got`n             want $wantX"
+    $c = Get-AvbReportCounts -Invocations $inv
+    $x = '{0}/{1}/{2}/{3}' -f $suite.tests, $suite.failures, $suite.errors, $suite.skipped
+    Expect ($x -eq ('{0}/{1}/{2}/{3}' -f $c.Tests, $c.Failures, $c.Errors, $c.Skipped) -and $x -eq '14/3/5/0') "JUnit totals $x, counts $($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped), expected 14/3/5/0"
+    $prop = { param($node, $name) @($node.properties.property | Where-Object { $_.name -eq $name } | ForEach-Object { $_.value }) -join ',' }
+    Expect ((& $prop $suite 'evidenceClass') -eq 'local') "evidenceClass property '$(& $prop $suite 'evidenceClass')'"
+    $mixed = @($suite.testcase | Where-Object { $_.classname -eq 'migrated-mixed' })
+    Expect (@($mixed | Where-Object { (& $prop $_ 'cleanup') -ne 'FAILED' }).Count -eq 0) 'cleanup FAILED is not a property of every testcase of its invocation'
+    Expect ((& $prop @($suite.testcase | Where-Object { $_.classname -eq 'legacy-exit1' })[0] 'reportModel') -eq 'LEGACY_TEXT') 'legacy testcase not marked LEGACY_TEXT'
+}
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

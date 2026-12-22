@@ -6,6 +6,7 @@
 # display only. This component reports; it never changes hardware, a verdict or an exit code, and it evaluates no gate (#543).
 
 $script:AvbRecordSchema = 'avb-test-record/1'
+. (Join-Path $PSScriptRoot 'TestVerdict.ps1')   # the verdict vocabulary, its JUnit classes and the legacy line parser
 
 # --- Writer ---------------------------------------------------------------------------------------------------------------
 
@@ -133,7 +134,7 @@ function Write-AvbReportCleanup {
 # One observation of the runner. It is kept next to the records of the test and replaces none of them.
 function Write-AvbObservation {
     param([Parameter(Mandatory = $true)]$Report,
-          [Parameter(Mandatory = $true)][ValidateSet('dispatch', 'process', 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final', 'connectivity')][string]$Kind,
+          [Parameter(Mandatory = $true)][ValidateSet('dispatch', 'process', 'hardware', 'diagnostic', 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final', 'connectivity')][string]$Kind,
           [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Fields)
     Write-AvbReportRecord $Report $Kind $Fields
 }
@@ -176,7 +177,7 @@ function Read-AvbTestJournal {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$ProcessId, [int]$RunnerProcessId,
           [string[]]$PlannedCases = @(), [Nullable[int]]$ExitCode, [hashtable]$AdapterInstances = @{})
     $j = [pscustomobject]@{ Program = $null; Init = @(); Cases = @(); Cleanup = @(); Observations = @(); NotRun = @(); Problems = @(); Complete = $false }
-    $asserts = @(); $open = $null; $seq = 0; $ended = $false; $lineNo = 0; $models = @{}
+    $asserts = @(); $open = $null; $seq = 0; $ended = $false; $lineNo = 0; $models = @{}; $testRecords = 0
     $lines = @(if (Test-Path -LiteralPath $Path) { [System.IO.File]::ReadAllLines($Path) } else { $j.Problems += 'journal missing' })
     foreach ($line in $lines) {
         $lineNo++
@@ -191,6 +192,7 @@ function Read-AvbTestJournal {
             $j.Problems += "other process $($rec.origin.pid) wrote line $lineNo ($($rec.kind))"; continue
         }
         if (-not $isTest) { $j.Observations += $rec; continue }
+        $testRecords++
         if ($rec.seq -ne $seq + 1) { $j.Problems += "sequence $($rec.seq) after $seq in line $lineNo" }
         $seq = $rec.seq
         $j.Program = $rec.program
@@ -232,13 +234,16 @@ function Read-AvbTestJournal {
         }
     }
     if ($open) { $j.Problems += "$open started without a result" }
+    # What the runner recorded itself: the planned cases (dispatch) and the exit code (process), unless the caller gave them.
+    if (-not $PlannedCases) { $d = @($j.Observations | Where-Object { $_.kind -eq 'dispatch' -and $_.PSObject.Properties['planned'] }); if ($d) { $PlannedCases = @($d[-1].planned) } }
+    if ($null -eq $ExitCode) { $pr = @($j.Observations | Where-Object { $_.kind -eq 'process' -and $_.PSObject.Properties['exitCode'] -and $null -ne $_.exitCode }); if ($pr) { $ExitCode = [int]$pr[-1].exitCode } }
     $done = @($j.Cases | ForEach-Object { $_.tc })
     $j.NotRun = @($PlannedCases | Where-Object { $done -notcontains $_ })
     foreach ($g in @($j.Cases | Group-Object { (Get-AvbCaseKey $_.tc $_.adapter) + " repeat $($_.repeat)" } | Where-Object { $_.Count -gt 1 })) {
         $v = @($g.Group | ForEach-Object { $_.verdict })
         $j.Problems += $(if (@($v | Sort-Object -Unique).Count -gt 1) { 'conflicting verdicts' } else { 'duplicate result' }) + " for $($g.Name): $($v -join ', ')"
     }
-    if ($lines.Count) {
+    if ($testRecords) {   # a program that writes no records is not migrated: its console text is its result (LEGACY_TEXT)
         if (@($j.Init).Count -ne 1) { $j.Problems += $(if ($j.Init) { "$(@($j.Init).Count) init records" } else { 'no init record' }) }
         if (@($j.Cleanup).Count -ne 1) { $j.Problems += $(if ($j.Cleanup) { "$(@($j.Cleanup).Count) cleanup records" } else { 'no cleanup record' }) }
         if (-not $ended) { $j.Problems += 'no end record' }
@@ -250,4 +255,121 @@ function Read-AvbTestJournal {
     if ($j.NotRun) { $j.Problems += "planned cases without a result: $($j.NotRun -join ', ')" }
     $j.Complete = ($j.Problems.Count -eq 0)
     return $j
+}
+
+
+# --- Projections ----------------------------------------------------------------------------------------------------------
+# One report per invocation; every view (JUnit, counts, results document) is derived from it, so a verdict is never
+# overwritten, suppressed or counted twice. Shared by both entry points (design section 4.1).
+
+# The canonical report of one invocation. The journal holds the runner's dispatch and process records and, for a migrated
+# program, the program's own records. A program that wrote none is LEGACY_TEXT: its cases come from the console lines
+# (Get-AvbTestcaseVerdicts), never with an adapter identity. Outcome, worst first: ERROR (the process did not end by itself,
+# or planned cases have no result), FAILED, SKIPPED (no PASS), PASSED. A nonzero exit code of any program is a failure,
+# whatever its lines say (decision Q7); exit code 2 means only skipped. Init, cleanup and evidence stay separate fields and
+# never change the outcome.
+function Get-AvbInvocationReport {
+    param([Parameter(Mandatory = $true)][string]$Entry, [Parameter(Mandatory = $true)][string]$JournalPath, [Parameter(Mandatory = $true)][int]$ProcessId,
+          [int]$RunnerProcessId = $PID, [string[]]$ConsoleLines = @(), [hashtable]$AdapterInstances = @{})
+    $j = Read-AvbTestJournal -Path $JournalPath -ProcessId $ProcessId -RunnerProcessId $RunnerProcessId -AdapterInstances $AdapterInstances
+    $proc = @($j.Observations | Where-Object { $_.kind -eq 'process' })
+    $process = if ($proc) { $proc[-1] } else { [pscustomobject]@{ state = $null; exitCode = $null; treeEnded = $null; budgetExceeded = $null } }
+    $problems = @($j.Problems)
+    if (-not $proc) { $problems += 'no process record of the runner' }
+    $migrated = ($null -ne $j.Program)
+    $cases = @($j.Cases)
+    if (-not $migrated) {
+        $seen = @{}
+        $lineVerdicts = Get-AvbTestcaseVerdicts -Lines $ConsoleLines   # returns its list as one object (unary comma)
+        $cases = @(foreach ($l in $lineVerdicts) {
+            $key = "$($l.Id)|$($l.AdapterIndex)"; $seen[$key] = 1 + [int]$seen[$key]
+            $a = if ($null -ne $l.AdapterIndex) { [pscustomobject]@{ index = $l.AdapterIndex; did = $l.AdapterDid; luid = $null; identity = 'UNRESOLVED'; instance = $null; identityReason = 'LEGACY_TEXT' } } else { $null }
+            [pscustomobject]@{ tc = $l.Id; adapter = $a; repeat = $seen[$key]; verdict = $l.Verdict; reason = $l.Detail
+                               identity = $(if ($a) { 'UNRESOLVED' } else { $null }); instance = $null; identityReason = $(if ($a) { 'LEGACY_TEXT' } else { $null }) }
+        })
+    }
+    $classes = @($cases | ForEach-Object { Get-AvbVerdictClass $_.verdict })
+    $exitClass = if ($null -eq $process.exitCode) { $null } elseif ($process.exitCode -eq 0) { 'pass' } elseif ($process.exitCode -eq 2) { 'skipped' } else { 'failure' }
+    if (-not $migrated -and $exitClass) {   # a migrated journal is checked against the exact exit code by Read-AvbTestJournal
+        $linesClass = if ($classes -contains 'failure') { 'failure' } elseif ($classes -contains 'pass') { 'pass' } else { 'skipped' }
+        if (($exitClass -eq 'failure') -ne ($linesClass -eq 'failure')) { $problems += "exit code $($process.exitCode) contradicts the case verdicts ($linesClass)" }
+    }
+    $outcome = if ($process.state -ne 'EXITED' -or @($j.NotRun).Count) { 'ERROR' }
+               elseif ($classes -contains 'failure' -or $exitClass -eq 'failure') { 'FAILED' }
+               elseif ($classes -notcontains 'pass') { 'SKIPPED' } else { 'PASSED' }
+    return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
+                              Outcome = $outcome; Process = $process; Cases = $cases; NotRun = @($j.NotRun); Init = @($j.Init); Cleanup = @($j.Cleanup)
+                              Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
+}
+
+# The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per
+# planned case without a result, one '(process)' testcase when the process did not end by itself (error) or its exit code
+# contradicts the cases (failure), one '(evidence)' error for the other evidence problems. Class: pass, failure, error or
+# skipped. Properties: reportModel, identity, init and cleanup outcomes - never a class of their own.
+function Get-AvbReportTestcases {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations)
+    foreach ($i in $Invocations) {
+        $props = [ordered]@{ reportModel = $i.Model }
+        if (@($i.Init).Count) { $props.init = @($i.Init | ForEach-Object { $_.outcome }) -join ',' }
+        if (@($i.Cleanup).Count) { $props.cleanup = @($i.Cleanup | ForEach-Object { $_.outcome }) -join ',' }
+        foreach ($c in @($i.Cases)) {
+            $p = [ordered]@{}; foreach ($k in $props.Keys) { $p[$k] = $props[$k] }
+            $where = ''
+            if ($c.adapter) {
+                $p.identity = $c.identity
+                $where = ' @' + $(if ($c.identity -eq 'VERIFIED') { $c.instance } elseif ($c.adapter.luid) { "luid $($c.adapter.luid)" } else { "unresolved index $($c.adapter.index)" })
+            }
+            $cls = Get-AvbVerdictClass $c.verdict
+            [pscustomobject]@{ Invocation = $i.Entry; Name = "$($c.tc)$where #$($c.repeat)"; Class = $cls; Verdict = $c.verdict; Message = $c.reason; Properties = $p }
+        }
+        foreach ($n in @($i.NotRun)) {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = $n; Class = 'error'; Verdict = 'NOT_RUN'; Message = "NOT_RUN: process $($i.Process.state)"; Properties = $props }
+        }
+        $exitProblems = @($i.Problems | Where-Object { $_ -match '^exit code -?\d+ contradicts' })
+        if ($i.Process.state -ne 'EXITED') {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(process)'; Class = 'error'; Verdict = 'ERROR'; Message = "process $(if ($i.Process.state) { $i.Process.state } else { 'not recorded' })"; Properties = $props }
+        } elseif ($exitProblems) {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(process)'; Class = 'failure'; Verdict = 'FAIL'; Message = ($exitProblems -join '; '); Properties = $props }
+        }
+        $other = @($i.Problems | Where-Object { $_ -notmatch '^exit code -?\d+ contradicts' })
+        if ($other) { [pscustomobject]@{ Invocation = $i.Entry; Name = '(evidence)'; Class = 'error'; Verdict = 'ERROR'; Message = ($other -join '; '); Properties = $props } }
+    }
+}
+
+# Totals of the testcases of Get-AvbReportTestcases.
+function Get-AvbReportCounts {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations)
+    $t = @(Get-AvbReportTestcases -Invocations $Invocations)
+    return [pscustomobject]@{ Tests = $t.Count; Failures = @($t | Where-Object { $_.Class -eq 'failure' }).Count; Errors = @($t | Where-Object { $_.Class -eq 'error' }).Count
+                              Skipped = @($t | Where-Object { $_.Class -eq 'skipped' }).Count; Passed = @($t | Where-Object { $_.Class -eq 'pass' }).Count }
+}
+
+# JUnit XML of invocation reports: one testsuite, the testcases of Get-AvbReportTestcases, the evidence class of the run
+# (local evidence is never shown as CI evidence) and any further run fields as testsuite properties.
+function ConvertTo-AvbJUnitXml {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations, [Parameter(Mandatory = $true)][string]$Suite,
+          [Parameter(Mandatory = $true)][string]$EvidenceClass, [System.Collections.IDictionary]$RunProperties = @{})
+    $t = @(Get-AvbReportTestcases -Invocations $Invocations)
+    $c = Get-AvbReportCounts -Invocations $Invocations
+    $sb = New-Object System.Text.StringBuilder
+    $set = New-Object System.Xml.XmlWriterSettings; $set.Indent = $true; $set.OmitXmlDeclaration = $true
+    $w = [System.Xml.XmlWriter]::Create($sb, $set)
+    $w.WriteStartElement('testsuites')
+    $w.WriteStartElement('testsuite')
+    foreach ($a in @(@('name', $Suite), @('tests', $c.Tests), @('failures', $c.Failures), @('errors', $c.Errors), @('skipped', $c.Skipped))) { $w.WriteAttributeString($a[0], [string]$a[1]) }
+    $props = [ordered]@{ evidenceClass = $EvidenceClass; reportModel = 'avb-test-report/1' }
+    foreach ($k in $RunProperties.Keys) { $props[$k] = $RunProperties[$k] }
+    $writeProps = { param($p) $w.WriteStartElement('properties'); foreach ($k in $p.Keys) { $w.WriteStartElement('property'); $w.WriteAttributeString('name', [string]$k); $w.WriteAttributeString('value', [string]$p[$k]); $w.WriteEndElement() }; $w.WriteEndElement() }
+    & $writeProps $props
+    foreach ($x in $t) {
+        $w.WriteStartElement('testcase'); $w.WriteAttributeString('classname', $x.Invocation); $w.WriteAttributeString('name', $x.Name)
+        & $writeProps $x.Properties
+        if ($x.Class -ne 'pass') {
+            $w.WriteStartElement($(if ($x.Class -eq 'skipped') { 'skipped' } else { $x.Class }))
+            $w.WriteAttributeString('message', "$($x.Verdict)$(if ($x.Message) { ": $($x.Message)" })"); $w.WriteEndElement()
+        }
+        $w.WriteEndElement()
+    }
+    $w.WriteEndElement(); $w.WriteEndElement(); $w.Flush(); $w.Dispose()
+    return $sb.ToString()
 }
