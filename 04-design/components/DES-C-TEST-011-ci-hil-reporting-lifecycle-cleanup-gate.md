@@ -272,7 +272,14 @@ int  AvbReportEnd(AVB_REPORT *r);   /* the process exit code, from the case verd
 
 `AVB_REPORT_ADAPTER` holds what `IOCTL_AVB_GET_ADAPTER_IDENTITY` returns: NET_LUID, vendor and device ID, capability mask,
 and the enumeration index for display. A test that has not read the identity passes NET_LUID 0; the case is then reported with
-identity `UNRESOLVED` (section 6.3). The expected value carries the limit, for example `<= 500`.
+identity `UNRESOLVED` (section 6.3). The expected value carries the limit, for example `<= 500`; the unit names the unit of
+the expected and the actual value. `AVB_NTSTATUS_UNAVAILABLE` and `AVB_WIN32_UNAVAILABLE` mean that no status was observed;
+they are written as `null`, never as a fake success value.
+
+Phase times: `init`, `case-end`, `cleanup` and `end` carry `startUtc` and `durationMs`. Init starts at `AvbReportBegin`, a case
+at its `AvbReportCaseBegin`, cleanup at the end of the phase before it, and `end` covers the whole program. Durations come from
+a monotonic counter, not from the difference of two UTC times. All times have the form `2026-12-22T10:15:30.123Z`.
+`cleanup.attempted` is false only for `NOT_REQUIRED`; `NOT_VERIFIED` means that the attempt could not be checked.
 
 `AvbReportCaseEnd` also prints a `[PASS] TC-ID/adapter:N: ...` line in the form the runner already reads, so operators and
 unmigrated consumers can still follow a run. `AvbReportEnd` applies the existing exit-code rules (0 pass, 1 fail, 2 only
@@ -308,7 +315,8 @@ A test writes only what it knows. The runner adds `run` and `invocation` when it
 **Adapter identity** (#578 AC3, #444 AC1). The test writes NET_LUID, vendor and device ID and the capability mask it read
 with `GET_ADAPTER_IDENTITY`. The runner adds the interface GUID and PnP instance, mapped from NET_LUID as `Get-AvbHilState`
 does today. The record then says `identity: VERIFIED`. If no NET_LUID was written, or it maps to no instance or to several,
-it says `UNRESOLVED`. The enumeration index is kept for display only.
+it says `UNRESOLVED`, with `identityReason` `NO_LUID`, `NOT_FOUND` or `AMBIGUOUS (instances)`. The same rule applies to every
+adapter in `adapters`. The enumeration index is kept for display only.
 
 - Two adapters of the same model stay separate because NET_LUID differs.
 - An `UNRESOLVED` result is reported, but no view assigns it to a physical adapter, and #443 cannot count it as verified.
@@ -365,6 +373,11 @@ This invocation has a functional PASS, a visible cleanup FAILED, and a TAS state
 | Program not migrated yet | Existing text parser, marked `LEGACY_TEXT` in every report |
 | Adapter identity `UNRESOLVED` | Result kept; not assigned to an adapter; not counted as verified by any view |
 | `diagnostic` record, any state | Never a test case, never counted, never changes a verdict or the gate (#530 AC2, #531 AC2, #533) |
+| `case-end` with verdict `PASS` and a failed `assert` of the same case | Contradiction; evidence incomplete; the verdict is kept unchanged |
+| One NET_LUID with two different vendor or device IDs in one journal | Contradicting identity; evidence incomplete |
+| `case-end` without a `case-start` of the same TC-ID | Result without start; evidence incomplete; the result is kept |
+| `assert` with a unit but no actual value | Measurement without value; evidence incomplete |
+| `init`, `case-end`, `cleanup` or `end` without `startUtc` and `durationMs` | Evidence incomplete |
 | Process ran past its budget in a local run | `budgetExceeded` is recorded; the process is not ended for that reason (operator decision on #480) |
 | Program could not start, for example no Python interpreter | `dispatch` record `NOT_DISPATCHED` with the reason; how it is counted is decided in #564 |
 
@@ -770,9 +783,9 @@ a specific risk: on the I226, armed TAS came before undrained sends and a stalle
 | Open decisions | Q3, Q5, Q8, Q9 and Q11 may stay open until WP3, Q10 until WP5 |
 | DES-C issue | Still to be created |
 
-WP2 step 1 was started after the first approval, on the local branch `feat/592-test-report-records` (three commits, not
-pushed), and is paused. Its script writer and the uncommitted C writer still fall back to the index when no GUID is known.
-That is corrected to section 6.3 before the branch continues.
+WP2 step 1 was started after the first approval, on the local branch `feat/592-test-report-records` (not pushed). It was
+paused for the reconciliation and resumed after the approval of 1.1.0. The index fallback of the first writer was replaced by
+the NET_LUID rule of section 6.3 before the branch continued.
 
 WP0 (#590) is handled by another team and is not a condition here (operator decision, 2026-12-21). WP2 can be verified
 offline. A master HIL run with evidence from both configurations is needed from WP3 on, as the comparison for hardware results.

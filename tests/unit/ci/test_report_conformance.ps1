@@ -22,7 +22,7 @@ function Expect { param([bool]$Ok, [string]$Why) if (-not $Ok) { $script:why += 
 function Invoke-Case {
     param([string]$Id, [string]$Title, [scriptblock]$Body)
     $script:why = @()
-    try { & $Body } catch { $script:why += "exception: $($_.Exception.Message)" }
+    try { & $Body } catch { $script:why += "exception: $($_.Exception.Message) at $(($_.ScriptStackTrace -split "`n")[0])" }
     if ($script:why.Count -eq 0) { Write-Host "  [PASS] ${Id}: $Title" -ForegroundColor Green; return }
     $script:failed++
     Write-Host "  [FAIL] ${Id}: $Title" -ForegroundColor Red
@@ -52,6 +52,44 @@ function Invoke-Producer {
                               Console = @(Get-Content -LiteralPath $out); StdErr = [string](Get-Content -LiteralPath (Join-Path $dir 'stderr.txt') -Raw) }
 }
 
+# A journal without what differs between two runs by nature: times, durations, process IDs. Keys sorted, so the C and the
+# PowerShell writer can be compared record by record.
+function ConvertTo-AvbComparable {
+    param($Value)
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $o = [ordered]@{}
+        foreach ($n in @($Value.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)) {   # also for {}
+            if ($n -notin 'utc', 'startUtc', 'durationMs', 'pid') { $o[$n] = ConvertTo-AvbComparable $Value.$n }
+        }
+        return $o
+    }
+    if ($Value -is [array]) { return , @($Value | ForEach-Object { ConvertTo-AvbComparable $_ }) }
+    return $Value
+}
+function Get-AvbComparableJournal {
+    param([string]$Path)
+    return @([System.IO.File]::ReadAllLines($Path) | ForEach-Object { ConvertTo-AvbComparable ($_ | ConvertFrom-Json) | ConvertTo-Json -Depth 10 -Compress })
+}
+# Both writers must write the same records; the first difference is named.
+function Expect-SameJournal {
+    param($Script, $Native, [string]$Name)
+    if (-not $Native) { return }
+    $s = @(Get-AvbComparableJournal $Script.Journal); $n = @(Get-AvbComparableJournal $Native.Journal)
+    for ($i = 0; $i -lt [Math]::Max($s.Count, $n.Count); $i++) {
+        if ($s[$i] -cne $n[$i]) { Expect $false "${Name}: writers differ in record $($i + 1):`n             script $($s[$i])`n             native $($n[$i])"; return }
+    }
+}
+# Every record of both writers carries its time in one format.
+function Expect-UtcFormat {
+    param($Producer)
+    foreach ($line in [System.IO.File]::ReadAllLines($Producer.Journal)) {
+        $rec = $line | ConvertFrom-Json
+        foreach ($f in 'utc', 'startUtc') {
+            if ($rec.PSObject.Properties[$f] -and "$($rec.$f)" -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$') { Expect $false "$f '$($rec.$f)' in $($rec.kind)" }
+        }
+    }
+}
+
 Write-Host 'TEST-TEST-REPORT-001: shared test reporting conformance'
 . (Join-Path $RepoRoot 'tools\lib\TestVerdict.ps1')
 if (Test-Path -LiteralPath $LibPath) { . $LibPath }
@@ -64,9 +102,10 @@ $NativeSrc = Join-Path $Tmp 'producer.c'
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
-    /* same model; a2's NET_LUID maps to two instances; a3 has no NET_LUID */
+    /* same model; a2's NET_LUID maps to two instances; a3 has no NET_LUID; a9's NET_LUID is not in the runner's map */
     AVB_REPORT_ADAPTER a0 = { 0, 0x8086, 0x125B, 0x1C3, 0x00060080060000A0ULL }, a1 = { 1, 0x8086, 0x125B, 0x1C3, 0x00060080060000A1ULL };
     AVB_REPORT_ADAPTER a2 = { 2, 0x8086, 0x125B, 0x1C3, 0x00060080060000A2ULL }, a3 = { 3, 0x8086, 0x125B, 0x1C3, 0 };
+    AVB_REPORT_ADAPTER a9 = { 9, 0x8086, 0x125B, 0x1C3, 0x00060080060000A9ULL };
     AVB_REPORT r;
     char prog[64];
     int i;
@@ -75,37 +114,40 @@ int main(int argc, char **argv)
     AvbReportBegin(&r, prog);
     if (!strcmp(mode, "initfail")) {
         AvbReportInit(&r, AVB_REPORT_FAILED, "driver not reachable");
-        AvbReportCaseBegin(&r, "TC-FIX-020", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_BLOCKED, AVB_NTSTATUS_UNAVAILABLE, "INIT_FAILED");
+        AvbReportCaseBegin(&r, "TC-FIX-020", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_BLOCKED, AVB_NTSTATUS_UNAVAILABLE, AVB_WIN32_UNAVAILABLE, "INIT_FAILED");
         AvbReportCleanup(&r, AVB_REPORT_NOT_REQUIRED, AVB_REPORT_REQUIRED_NO, NULL);
         return AvbReportEnd(&r);
     }
     AvbReportInit(&r, AVB_REPORT_SUCCESS, NULL);
     if (!strcmp(mode, "mixed")) {
         AvbReportCaseBegin(&r, "TC-FIX-001", &a0);
-        AvbReportAssert(&r, 1, "first", "1", "1"); AvbReportAssert(&r, 1, "second", "2", "2");
-        AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
+        AvbReportCaseAdapter(&r, "observer", &a1);
+        Sleep(60);
+        AvbReportAssert(&r, 1, "latency", "<= 500", "120", "ns"); AvbReportAssert(&r, 1, "second", "2", "2", NULL);
+        AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, ERROR_SUCCESS, NULL);
         AvbReportCaseBegin(&r, "TC-FIX-001", &a1);
-        AvbReportAssert(&r, 0, "first", "1", "9");
-        AvbReportCaseEnd(&r, AVB_VERDICT_FAIL, STATUS_SUCCESS, "value mismatch");
-        for (i = 0; i < 2; i++) { AvbReportCaseBegin(&r, "TC-FIX-002", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, AVB_NTSTATUS_UNAVAILABLE, NULL); }
-        AvbReportCaseBegin(&r, "TC-FIX-003", &a0); AvbReportCaseEnd(&r, AVB_VERDICT_SKIP_UNSUPPORTED, STATUS_NOT_SUPPORTED, "capability absent");
-        AvbReportCaseBegin(&r, "TC-FIX-004", &a2); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
-        AvbReportCaseBegin(&r, "TC-FIX-004", &a3); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
+        AvbReportAssert(&r, 0, "first", "1", "9", NULL);
+        AvbReportCaseEnd(&r, AVB_VERDICT_FAIL, STATUS_SUCCESS, AVB_WIN32_UNAVAILABLE, "value mismatch");
+        for (i = 0; i < 2; i++) { AvbReportCaseBegin(&r, "TC-FIX-002", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, AVB_NTSTATUS_UNAVAILABLE, AVB_WIN32_UNAVAILABLE, NULL); }
+        AvbReportCaseBegin(&r, "TC-FIX-003", &a0); AvbReportCaseAdapter(&r, "observer", &a9);
+        AvbReportCaseEnd(&r, AVB_VERDICT_SKIP_UNSUPPORTED, STATUS_NOT_SUPPORTED, ERROR_NOT_SUPPORTED, "capability absent");
+        AvbReportCaseBegin(&r, "TC-FIX-004", &a2); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, ERROR_SUCCESS, NULL);
+        AvbReportCaseBegin(&r, "TC-FIX-004", &a3); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, ERROR_SUCCESS, NULL);
     } else if (!strcmp(mode, "killed")) {
-        AvbReportCaseBegin(&r, "TC-FIX-030", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
-        AvbReportCaseBegin(&r, "TC-FIX-031", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
+        AvbReportCaseBegin(&r, "TC-FIX-030", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, AVB_WIN32_UNAVAILABLE, NULL);
+        AvbReportCaseBegin(&r, "TC-FIX-031", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, AVB_WIN32_UNAVAILABLE, NULL);
         AvbReportCaseBegin(&r, "TC-FIX-032", NULL);
         TerminateProcess(GetCurrentProcess(), 99);
     } else if (!strcmp(mode, "text")) {
         AvbReportCaseBegin(&r, "TC-FIX-070", NULL);
-        AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, "quote \" backslash \\ tab \t newline \n umlaut \xC3\xBC 100%s");
+        AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, AVB_WIN32_UNAVAILABLE, "quote \" backslash \\ tab \t newline \n umlaut \xC3\xBC 100%s");
     } else if (!strcmp(mode, "nested")) {
         wchar_t v[8];
         AvbReportCaseBegin(&r, "TC-FIX-060", NULL);
-        AvbReportAssert(&r, GetEnvironmentVariableW(L"AVB_TEST_JOURNAL", v, 8) == 0, "journal in child", "", "");
-        AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
+        AvbReportAssert(&r, GetEnvironmentVariableW(L"AVB_TEST_JOURNAL", v, 8) == 0, "journal in child", "", "", NULL);
+        AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, AVB_WIN32_UNAVAILABLE, NULL);
     } else {
-        AvbReportCaseBegin(&r, "TC-FIX-010", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, NULL);
+        AvbReportCaseBegin(&r, "TC-FIX-010", NULL); AvbReportCaseEnd(&r, AVB_VERDICT_PASS, STATUS_SUCCESS, AVB_WIN32_UNAVAILABLE, NULL);
     }
     if (!strcmp(mode, "cleanupfail")) AvbReportCleanup(&r, AVB_REPORT_FAILED, AVB_REPORT_REQUIRED_YES, "schedule still set");
     else AvbReportCleanup(&r, AVB_REPORT_SUCCESS, AVB_REPORT_REQUIRED_YES, NULL);
@@ -123,40 +165,67 @@ Invoke-Case 'TC-REPORT-01' 'mixed cases of one executable keep exact attribution
     Expect (Test-Path -LiteralPath $LibPath) 'tools/lib/AvbTestReport.ps1 does not exist'
     if ($script:why.Count) { return }
     $p = Invoke-Producer 'mixed' @'
-$a = foreach ($i in 0..3) { @{ index = $i; vid = '0x8086'; did = '0x125B'; caps = '0x000001C3'; luid = $(if ($i -lt 3) { '0x00060080060000A{0}' -f $i } else { $null }) } }
+$a = foreach ($i in 0..3) { New-AvbReportAdapter -Index $i -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid $(if ($i -lt 3) { 0x00060080060000A0 + $i } else { 0 }) }
 $a0, $a1, $a2, $a3 = $a
+$a9 = New-AvbReportAdapter -Index 9 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid 0x00060080060000A9
 $r = New-AvbTestReport -Program 'fixture_mixed'
 Write-AvbReportInit $r -Outcome SUCCESS
 Start-AvbReportCase $r -Tc 'TC-FIX-001' -Adapter $a0
-Write-AvbReportAssert $r -Ok $true -What 'first' -Expected 1 -Actual 1
+Add-AvbReportCaseAdapter $r -Role observer -Adapter $a1
+Start-Sleep -Milliseconds 60
+Write-AvbReportAssert $r -Ok $true -What 'latency' -Expected '<= 500' -Actual 120 -Unit ns
 Write-AvbReportAssert $r -Ok $true -What 'second' -Expected 2 -Actual 2
-Complete-AvbReportCase $r -Verdict PASS
+Complete-AvbReportCase $r -Verdict PASS -NtStatus 0 -Win32Error 0
 Start-AvbReportCase $r -Tc 'TC-FIX-001' -Adapter $a1
 Write-AvbReportAssert $r -Ok $false -What 'first' -Expected 1 -Actual 9
-Complete-AvbReportCase $r -Verdict FAIL -Reason 'value mismatch'
+Complete-AvbReportCase $r -Verdict FAIL -NtStatus 0 -Reason 'value mismatch'
 foreach ($i in 1, 2) { Start-AvbReportCase $r -Tc 'TC-FIX-002'; Complete-AvbReportCase $r -Verdict PASS }
 Start-AvbReportCase $r -Tc 'TC-FIX-003' -Adapter $a0
-Complete-AvbReportCase $r -Verdict SKIP_UNSUPPORTED -NtStatus 0xC00000BB -Reason 'capability absent'
-foreach ($x in $a2, $a3) { Start-AvbReportCase $r -Tc 'TC-FIX-004' -Adapter $x; Complete-AvbReportCase $r -Verdict PASS }
+Add-AvbReportCaseAdapter $r -Role observer -Adapter $a9
+Complete-AvbReportCase $r -Verdict SKIP_UNSUPPORTED -NtStatus 0xC00000BB -Win32Error 50 -Reason 'capability absent'
+foreach ($x in $a2, $a3) { Start-AvbReportCase $r -Tc 'TC-FIX-004' -Adapter $x; Complete-AvbReportCase $r -Verdict PASS -NtStatus 0 -Win32Error 0 }
 Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
 exit (Complete-AvbTestReport $r)
 '@
-    # The runner's NET_LUID -> PnP instance map (Get-AvbHilState). A2 is ambiguous, A3 has no NET_LUID: both UNRESOLVED.
+    # The runner's NET_LUID -> PnP instance map (Get-AvbHilState). A2 is ambiguous, A3 has no NET_LUID, A9 is not in the map:
+    # all three UNRESOLVED, each with its reason.
     $instances = @{ '0x00060080060000A0' = @('PCI\A0'); '0x00060080060000A1' = @('PCI\A1'); '0x00060080060000A2' = @('PCI\A2', 'PCI\A2B') }
+    $who = { param($c) if ($c) { "$($c.identity):$(if ($c.instance) { $c.instance } else { $c.identityReason })" } else { '-' } }
     Expect (-not $NativeWhy) $NativeWhy
-    foreach ($p in @($p; if (-not $NativeWhy) { Invoke-Producer 'mixed' -Native })) {
+    $both = @($p; if (-not $NativeWhy) { Invoke-Producer 'mixed' -Native })
+    Expect-SameJournal $both[0] $(if ($both.Count -gt 1) { $both[1] }) 'mixed'
+    foreach ($p in $both) {
     Expect ($p.ExitCode -eq 1) "exit code $($p.ExitCode), expected 1; $($p.StdErr)"
+    Expect-UtcFormat $p
     $j = Read-AvbTestJournal -Path $p.Journal -ProcessId $p.ProcessId -AdapterInstances $instances
     Expect $j.Complete "evidence not complete: $($j.Problems -join '; ')"
     Expect ($j.Program -eq 'fixture_mixed') "program '$($j.Program)'"
     $c0 = @($j.Cases)[0].adapter
     Expect ($c0.vid -eq '0x8086' -and $c0.did -eq '0x125B' -and $c0.caps -eq '0x000001C3' -and $c0.luid -eq '0x00060080060000A0') "adapter record: $($c0 | ConvertTo-Json -Compress)"
     Expect (@($j.Init).Count -eq 1 -and @($j.Init)[0].outcome -eq 'SUCCESS') "init records: $(@($j.Init).Count)"
-    Expect (@($j.Cleanup).Count -eq 1 -and @($j.Cleanup)[0].outcome -eq 'SUCCESS' -and @($j.Cleanup)[0].required -eq 'YES') "cleanup records: $(@($j.Cleanup).Count)"
-    $got = @($j.Cases | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.tc, $(if ($_.adapter) { "$($_.identity):$($_.instance)" } else { '-' }), $_.repeat, $_.verdict, @($_.asserts).Count }) -join ' '
+    Expect (@($j.Cleanup).Count -eq 1 -and @($j.Cleanup)[0].outcome -eq 'SUCCESS' -and @($j.Cleanup)[0].required -eq 'YES' -and @($j.Cleanup)[0].attempted -eq $true) "cleanup records: $(@($j.Cleanup) | ConvertTo-Json -Compress)"
+    $got = @($j.Cases | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.tc, (& $who $(if ($_.adapter) { $_ })), $_.repeat, $_.verdict, @($_.asserts).Count }) -join ' '
     $want = 'TC-FIX-001|VERIFIED:PCI\A0|1|PASS|2 TC-FIX-001|VERIFIED:PCI\A1|1|FAIL|1 TC-FIX-002|-|1|PASS|0 TC-FIX-002|-|2|PASS|0 ' +
-            'TC-FIX-003|VERIFIED:PCI\A0|1|SKIP_UNSUPPORTED|0 TC-FIX-004|UNRESOLVED:|1|PASS|0 TC-FIX-004|UNRESOLVED:|1|PASS|0'
+            'TC-FIX-003|VERIFIED:PCI\A0|1|SKIP_UNSUPPORTED|0 TC-FIX-004|UNRESOLVED:AMBIGUOUS (PCI\A2, PCI\A2B)|1|PASS|0 TC-FIX-004|UNRESOLVED:NO_LUID|1|PASS|0'
     Expect ($got -eq $want) "cases:`n             got  $got`n             want $want"
+    # Original status values and the other adapters of a case, each with its role and its own identity.
+    $got = @($j.Cases | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.tc, $(if ($null -ne $_.ntstatus) { $_.ntstatus } else { '-' }), $(if ($null -ne $_.win32) { $_.win32 } else { '-' }),
+                                          (@($_.adapters | ForEach-Object { "$($_.role)=$(& $who $_)" }) -join ',') }) -join ' '
+    $want = 'TC-FIX-001|0x00000000|0|observer=VERIFIED:PCI\A1 TC-FIX-001|0x00000000|-| TC-FIX-002|-|-| TC-FIX-002|-|-| ' +
+            'TC-FIX-003|0xC00000BB|50|observer=UNRESOLVED:NOT_FOUND TC-FIX-004|0x00000000|0| TC-FIX-004|0x00000000|0|'
+    Expect ($got -eq $want) "status and roles:`n             got  $got`n             want $want"
+    # A measurement keeps its value, its limit and its unit.
+    $got = @(@($j.Cases)[0].asserts | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.what, $_.expected, $_.actual, $_.unit }) -join ' '
+    Expect ($got -ceq 'latency|<= 500|120|ns second|2|2|') "measurements: $got"
+    # Phase times: the case lasted at least its 60 ms sleep; init, every case, cleanup and end carry start and duration.
+    $raw = @([System.IO.File]::ReadAllLines($p.Journal) | ForEach-Object { $_ | ConvertFrom-Json })
+    $timed = @($raw | Where-Object { $_.kind -in 'init', 'case-end', 'cleanup', 'end' })
+    Expect (@($timed | Where-Object { $_.durationMs -isnot [int] -or $_.durationMs -lt 0 -or -not $_.startUtc }).Count -eq 0) "phase without start or duration: $(@($timed | ForEach-Object { "$($_.kind)=$($_.durationMs)" }) -join ' ')"
+    Expect (@($j.Cases)[0].durationMs -ge 50) "case with a 60 ms sleep lasted $(@($j.Cases)[0].durationMs) ms"
+    $starts = @($raw | Where-Object { $_.kind -eq 'case-start' } | ForEach-Object { $_.utc }) -join ' '
+    Expect ((@($j.Cases | ForEach-Object { $_.startUtc }) -join ' ') -eq $starts) 'case-end startUtc is not the time of its case-start'
+    $prev = $raw[[array]::IndexOf($raw, @($raw | Where-Object { $_.kind -eq 'cleanup' })[0]) - 1]
+    Expect (@($j.Cleanup)[0].startUtc -eq $prev.utc) "cleanup starts at $(@($j.Cleanup)[0].startUtc), the phase before it ended at $($prev.utc)"
     $lines = Get-AvbTestcaseVerdicts -Lines $p.Console   # returns one array object
     $con = @($lines | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.AdapterIndex, $_.Verdict }) -join ' '
     $wantCon = 'TC-FIX-001|0|PASS TC-FIX-001|1|FAIL TC-FIX-002||PASS TC-FIX-002||PASS TC-FIX-003|0|SKIP_UNSUPPORTED TC-FIX-004|2|PASS TC-FIX-004|3|PASS'
@@ -169,12 +238,14 @@ Invoke-Case 'TC-REPORT-02' 'init, cleanup and runner observations stay separate 
     $p = Invoke-Producer 'cleanupfail' @'
 $r = New-AvbTestReport -Program 'fixture_cleanupfail'
 Write-AvbReportInit $r -Outcome SUCCESS
-Start-AvbReportCase $r -Tc 'TC-FIX-010'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-FIX-010'; Complete-AvbReportCase $r -Verdict PASS -NtStatus 0
 Write-AvbReportCleanup $r -Outcome FAILED -Required YES -Detail 'schedule still set'
 exit (Complete-AvbTestReport $r)
 '@
     Expect (-not $NativeWhy) $NativeWhy
-    foreach ($p in @($p; if (-not $NativeWhy) { Invoke-Producer 'cleanupfail' -Native })) {
+    $both = @($p; if (-not $NativeWhy) { Invoke-Producer 'cleanupfail' -Native })
+    Expect-SameJournal $both[0] $(if ($both.Count -gt 1) { $both[1] }) 'cleanupfail'
+    foreach ($p in $both) {
     Expect ($p.ExitCode -eq 0) "functional PASS with failed cleanup: exit code $($p.ExitCode), expected 0"
 
     # The runner adds what it observed after the process has ended: dirty, reset, healthy.
@@ -187,6 +258,7 @@ exit (Complete-AvbTestReport $r)
     Expect $j.Complete "evidence not complete: $($j.Problems -join '; ')"
     Expect (@($j.Cases).Count -eq 1 -and @($j.Cases)[0].verdict -eq 'PASS') 'functional PASS not kept'
     Expect (@($j.Cleanup)[0].outcome -eq 'FAILED' -and @($j.Cleanup)[0].detail -eq 'schedule still set') 'cleanup FAILED not kept'
+    Expect (@($j.Cleanup)[0].attempted -eq $true) 'failed cleanup is not marked as attempted'
     $obs = @($j.Observations | ForEach-Object { $_.kind }) -join ' '
     Expect ($obs -eq 'posttest recovery-decision recovery-attempt baseline-final') "observations: $obs"
     Expect (@($j.Observations)[0].predicates[0].state -eq 'UNHEALTHY') 'the state before the reset was overwritten'
@@ -201,10 +273,13 @@ Start-AvbReportCase $r -Tc 'TC-FIX-020'; Complete-AvbReportCase $r -Verdict BLOC
 Write-AvbReportCleanup $r -Outcome NOT_REQUIRED -Required NO
 exit (Complete-AvbTestReport $r)
 '@
-    foreach ($p in @($p; if (-not $NativeWhy) { Invoke-Producer 'initfail' -Native })) {
+    $both = @($p; if (-not $NativeWhy) { Invoke-Producer 'initfail' -Native })
+    Expect-SameJournal $both[0] $(if ($both.Count -gt 1) { $both[1] }) 'initfail'
+    foreach ($p in $both) {
     Expect ($p.ExitCode -eq 3) "init failure: exit code $($p.ExitCode), expected 3"
     $j = Read-AvbTestJournal -Path $p.Journal -ProcessId $p.ProcessId
     Expect (@($j.Init)[0].outcome -eq 'FAILED' -and @($j.Init)[0].reason -eq 'driver not reachable') 'init FAILED not kept'
+    Expect (@($j.Cleanup)[0].attempted -eq $false) 'cleanup that was not required is marked as attempted'
     Expect (@($j.Cases)[0].verdict -eq 'BLOCKED' -and @($j.Cases)[0].reason -eq 'INIT_FAILED') 'case is not BLOCKED with INIT_FAILED'
     }
 }
@@ -216,13 +291,15 @@ Invoke-Case 'TC-REPORT-03' 'missing, damaged, foreign or contradicting evidence 
     $p = Invoke-Producer 'killed' @'
 $r = New-AvbTestReport -Program 'fixture_killed'
 Write-AvbReportInit $r -Outcome SUCCESS
-foreach ($t in 'TC-FIX-030', 'TC-FIX-031') { Start-AvbReportCase $r -Tc $t; Complete-AvbReportCase $r -Verdict PASS }
+foreach ($t in 'TC-FIX-030', 'TC-FIX-031') { Start-AvbReportCase $r -Tc $t; Complete-AvbReportCase $r -Verdict PASS -NtStatus 0 }
 Start-AvbReportCase $r -Tc 'TC-FIX-032'
 Stop-Process -Id $PID -Force
 '@
     $plan = 'TC-FIX-030', 'TC-FIX-031', 'TC-FIX-032', 'TC-FIX-033'
     Expect (-not $NativeWhy) $NativeWhy
-    foreach ($p in @($p; if (-not $NativeWhy) { Invoke-Producer 'killed' -Native })) {
+    $both = @($p; if (-not $NativeWhy) { Invoke-Producer 'killed' -Native })
+    Expect-SameJournal $both[0] $(if ($both.Count -gt 1) { $both[1] }) 'killed'
+    foreach ($p in $both) {
     $j = Read-AvbTestJournal -Path $p.Journal -ProcessId $p.ProcessId -PlannedCases $plan
     Expect (-not $j.Complete) 'killed: evidence is reported as complete'
     Expect (& $has $j 'no end record') "killed: problems '$($j.Problems -join '; ')'"
@@ -233,9 +310,14 @@ Stop-Process -Id $PID -Force
 
     # One good journal, damaged in one way at a time.
     $good = Invoke-Producer 'good' @'
+$g = New-AvbReportAdapter -Index 0 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid 0x00060080060000B0
+$h = New-AvbReportAdapter -Index 1 -VendorId 0x8086 -DeviceId 0x1533 -Capabilities 0x1 -NetLuid 0x00060080060000B1
 $r = New-AvbTestReport -Program 'fixture_good'
 Write-AvbReportInit $r -Outcome SUCCESS
-Start-AvbReportCase $r -Tc 'TC-FIX-040'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-FIX-040' -Adapter $g
+Add-AvbReportCaseAdapter $r -Role observer -Adapter $h
+Write-AvbReportAssert $r -Ok $true -What 'latency' -Expected '<= 500' -Actual 120 -Unit ns
+Complete-AvbReportCase $r -Verdict PASS
 Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
 exit (Complete-AvbTestReport $r)
 '@
@@ -252,6 +334,11 @@ exit (Complete-AvbTestReport $r)
         'sequence'         = @($text | Where-Object { $_ -notmatch '"kind":"case-start"' })
         'no init record'   = @($text | Where-Object { $_ -notmatch '"kind":"init"' })
         'no cleanup record' = @($text | Where-Object { $_ -notmatch '"kind":"cleanup"' })
+        'result without start' = @($text | Where-Object { $_ -notmatch '"kind":"case-start"' })
+        'PASS with failed assert' = @($text -replace '"ok":true', '"ok":false')
+        'contradicting identity' = @($text -replace '00060080060000B1', '00060080060000B0')
+        'measurement without value' = @($text -replace '"actual":"120"', '"actual":null')
+        'no duration' = @($text -replace ',"durationMs":\d+', '')
     }
     $j = & $read $text
     Expect $j.Complete "undamaged journal: $($j.Problems -join '; ')"
@@ -287,11 +374,13 @@ $r = New-AvbTestReport -Program 'fixture_nested'
 Write-AvbReportInit $r -Outcome SUCCESS
 Start-AvbReportCase $r -Tc 'TC-FIX-060'
 powershell.exe -NoProfile -Command "[string]`$env:AVB_TEST_JOURNAL" | ForEach-Object { Write-AvbReportAssert $r -Ok ($_ -eq '') -What 'journal in child' -Expected '' -Actual $_ }
-Complete-AvbReportCase $r -Verdict PASS
+Complete-AvbReportCase $r -Verdict PASS -NtStatus 0
 Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
 exit (Complete-AvbTestReport $r)
 '@
-    foreach ($p in @($p; if (-not $NativeWhy) { Invoke-Producer 'nested' -Native })) {
+    $both = @($p; if (-not $NativeWhy) { Invoke-Producer 'nested' -Native })
+    Expect-SameJournal $both[0] $(if ($both.Count -gt 1) { $both[1] }) 'nested'
+    foreach ($p in $both) {
     $j = Read-AvbTestJournal -Path $p.Journal -ProcessId $p.ProcessId
     $checks = @(@($j.Cases)[0].asserts)
     Expect ($checks.Count -eq 1 -and $checks[0].ok) "a child process inherits the journal ($($checks.Count) check(s))"
