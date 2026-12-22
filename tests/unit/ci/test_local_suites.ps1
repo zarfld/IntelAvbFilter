@@ -1013,6 +1013,18 @@ exit 0
         if ($rs.Count) { $b50 += "(a) RUN_INTERRUPTED reason does not name the running item: $($rs[0].Dispatch.reason)" }
         $recA = @(@($dA.records) | Where-Object { -not $_.check } | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','
         if ($recA -cne 'ps1:tests/fx/fx_args.ps1 order=PASSED') { $b50 += "(a) runner records [$recA], expected only the finished item" }
+        # The JUnit of the interrupted run, from its results document (#592 D1): the interrupted process and the invocation
+        # not started are <error> testcases, the finished item's testcase stays a pass; no <failure> is invented.
+        $jA = @(Get-ChildItem -LiteralPath (Join-Path $fx50 'logs\graceful') -Filter 'junit-FxInt-Debug-*.xml' -ErrorAction SilentlyContinue)
+        if ($jA.Count -ne 1) { $b50 += "(a) $($jA.Count) JUnit file(s) of the interrupted run, expected 1" }
+        else {
+            [xml]$xA = Get-Content -LiteralPath $jA[0].FullName -Raw
+            $pA = @($xA.SelectNodes("//testsuite[@name='ps1:tests/fx/fx_long.ps1 hang']/testcase[@name='(process)']/error") | Where-Object { $_.GetAttribute('message') -match 'INTERRUPTED' }).Count
+            $sA = @($xA.SelectNodes("//testcase[@name='(dispatch)']/error[@type='RUN_INTERRUPTED']")).Count
+            $okA = @($xA.SelectNodes('//testcase[not(*)] | //testcase[properties and not(failure) and not(error) and not(skipped)]')).Count
+            if ($pA -ne 1 -or $sA -ne 1 -or @($xA.SelectNodes('//failure')).Count -ne 0 -or $okA -lt 1) {
+                $b50 += "(a) JUnit: (process) INTERRUPTED errors $pA (expected 1), (dispatch) RUN_INTERRUPTED errors $sA (expected 1), failures $(@($xA.SelectNodes('//failure')).Count) (expected 0), passing testcases $okA (expected >= 1)" }
+        }
     }
     # (b) abrupt
     Remove-Item -LiteralPath $long50 -ErrorAction SilentlyContinue

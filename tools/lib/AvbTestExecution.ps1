@@ -2586,6 +2586,53 @@ function Save-AvbRunProgress {
     catch { Write-Fail "results JSON (in progress) could not be written: $($_.Exception.Message)" }
 }
 
+# The JUnit XML report of this run (tools/test/Convert-Logs-To-JUnit.ps1): at the end of a run (Complete-AvbTestRun, which saves
+# the results document first: -SaveProgress) and after an interruption (Complete-AvbInterruptedRun, from the INTERRUPTED
+# document just written), so an interrupted process and the invocations not started are visible in JUnit too (#592 D1).
+function Write-AvbRunJUnit {
+    param([switch]$SaveProgress)
+    $script:junitScript = Join-Path $scriptDir 'Convert-Logs-To-JUnit.ps1'
+    if (Test-Path $junitScript) {
+        $script:runDateStr = Get-Date -Format 'yyyyMMdd'
+        $script:junitOut   = Join-Path $logsDir "junit-${Suite}-${Configuration}-${runDateStr}.xml"
+        Write-Host ""
+        Write-Step "Generating JUnit XML report..."
+        # Exactly the logs of THIS run's records (never every same-date log of the logs directory) and the run identity the
+        # results document records, so every JUnit is attributable to one run, configuration, suite, revision and driver.
+        $script:runLogs = @($script:AvbResultRecords | ForEach-Object { $_.logPath } | Where-Object { $_ } | Sort-Object -Unique)
+        $script:srcId = $script:SourceIdentity
+        $script:runIdentity = [ordered]@{
+            run_started_utc = $script:AvbRunStartedUtc; host = $env:COMPUTERNAME
+            source_revision = $(if ($srcId) { $srcId.Revision } else { '' }); source_digest = $(if ($srcId) { $srcId.Digest } else { '' })
+            source_dirty = $(if ($srcId) { [string]$srcId.Dirty } else { '' })
+            evidence_class = (Get-AvbEvidenceClass -UnderGitHubActions $script:UnderGitHubActions -IsSandbox $script:IsSandbox -LocalDiagnostic ([bool]$LocalDiagnostic) -Source $srcId)
+            provenance_enforced = [string](-not $LocalDiagnostic)
+            driver_sha256 = [string]$env:HIL_DRIVER_SHA256; github_run = $(if ($script:UnderGitHubActions) { "$env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT" } else { '' })
+            results_json = [string]$script:ResultsJsonPath
+        }
+        $script:junitArgs = @{ LogsDir = $logsDir; RunDate = $runDateStr; OutputFile = $junitOut
+                        Configuration = $Configuration; SuiteName = $Suite; LogFiles = $runLogs; RunIdentity = $runIdentity }
+        if ($IsOptionalVerification) { $junitArgs.OptionalVerification = $true }
+        # The canonical report of this run is the converter's authority (#592 D1): the document saved now holds every
+        # invocation and record, including the end-of-suite checks above (still IN_PROGRESS; Complete-AvbRun finalizes it).
+        if ($script:ResultsJsonPath) {
+            if ($SaveProgress) { Save-AvbRunProgress }
+            if (Test-Path -LiteralPath $script:ResultsJsonPath) { $junitArgs.ResultsJson = $script:ResultsJsonPath }
+        }
+        Reset-AvbExitCode
+        & $junitScript @junitArgs -ErrorAction SilentlyContinue
+        if (-not (Test-AvbExitSuccess (Get-AvbExitCode))) {
+            Write-Note "JUnit conversion returned non-zero (failures or execution errors in the report, or no logs yet)"
+        }
+        if (Test-Path $junitOut) {
+            Write-Ok "JUnit XML: $junitOut"
+            if ($ExportGitHubEnv) {
+                "JUNIT_XML=$junitOut" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+        }
+    }
+}
+
 function Complete-AvbTestRun {
 
     $script:AvbItem = $null
@@ -2624,49 +2671,7 @@ function Complete-AvbTestRun {
     Write-Host "  Total  : $totalTests ($runExecuted executed, $runNotStarted not started)" -ForegroundColor Cyan
     Write-Host ""
 
-    # ===========================
-    # JUnit XML report
-    # ===========================
-    $script:junitScript = Join-Path $scriptDir 'Convert-Logs-To-JUnit.ps1'
-    if (Test-Path $junitScript) {
-        $script:runDateStr = Get-Date -Format 'yyyyMMdd'
-        $script:junitOut   = Join-Path $logsDir "junit-${Suite}-${Configuration}-${runDateStr}.xml"
-        Write-Host ""
-        Write-Step "Generating JUnit XML report..."
-        # Exactly the logs of THIS run's records (never every same-date log of the logs directory) and the run identity the
-        # results document records, so every JUnit is attributable to one run, configuration, suite, revision and driver.
-        $script:runLogs = @($script:AvbResultRecords | ForEach-Object { $_.logPath } | Where-Object { $_ } | Sort-Object -Unique)
-        $script:srcId = $script:SourceIdentity
-        $script:runIdentity = [ordered]@{
-            run_started_utc = $script:AvbRunStartedUtc; host = $env:COMPUTERNAME
-            source_revision = $(if ($srcId) { $srcId.Revision } else { '' }); source_digest = $(if ($srcId) { $srcId.Digest } else { '' })
-            source_dirty = $(if ($srcId) { [string]$srcId.Dirty } else { '' })
-            evidence_class = (Get-AvbEvidenceClass -UnderGitHubActions $script:UnderGitHubActions -IsSandbox $script:IsSandbox -LocalDiagnostic ([bool]$LocalDiagnostic) -Source $srcId)
-            provenance_enforced = [string](-not $LocalDiagnostic)
-            driver_sha256 = [string]$env:HIL_DRIVER_SHA256; github_run = $(if ($script:UnderGitHubActions) { "$env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT" } else { '' })
-            results_json = [string]$script:ResultsJsonPath
-        }
-        $script:junitArgs = @{ LogsDir = $logsDir; RunDate = $runDateStr; OutputFile = $junitOut
-                        Configuration = $Configuration; SuiteName = $Suite; LogFiles = $runLogs; RunIdentity = $runIdentity }
-        if ($IsOptionalVerification) { $junitArgs.OptionalVerification = $true }
-        # The canonical report of this run is the converter's authority (#592 D1): the document saved now holds every
-        # invocation and record, including the end-of-suite checks above (still IN_PROGRESS; Complete-AvbRun finalizes it).
-        if ($script:ResultsJsonPath) {
-            Save-AvbRunProgress
-            if (Test-Path -LiteralPath $script:ResultsJsonPath) { $junitArgs.ResultsJson = $script:ResultsJsonPath }
-        }
-        Reset-AvbExitCode
-        & $junitScript @junitArgs -ErrorAction SilentlyContinue
-        if (-not (Test-AvbExitSuccess (Get-AvbExitCode))) {
-            Write-Note "JUnit conversion returned non-zero (may be no logs yet -- skipped tests only)"
-        }
-        if (Test-Path $junitOut) {
-            Write-Ok "JUnit XML: $junitOut"
-            if ($ExportGitHubEnv) {
-                "JUNIT_XML=$junitOut" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            }
-        }
-    }
+    Write-AvbRunJUnit -SaveProgress
 
     $script:ov = Get-AvbRunOverall -IsHardwareSuite $IsHardwareSuite -Passed $passedTests -Failed $failedTests -Incomplete $incompleteTests -CoverageGaps $coverageGapTests
     if ($failedTests - $runNotStarted -gt 0) { Write-Fail "OVERALL: $($failedTests - $runNotStarted) test(s) FAILED" }
@@ -2712,6 +2717,7 @@ function Complete-AvbInterruptedRun {
         foreach ($w in @($Remaining)) { $null = Invoke-AvbTestWorkItem -WorkItem $w -NotDispatched 'RUN_INTERRUPTED' -NotDispatchedReason $reason }
         $script:AvbRunExitCode = 1; $script:AvbRunOverall = 'INTERRUPTED'
         if ($script:ResultsJsonPath) { $null = Write-AvbResultsJson -ExitCode 1 -Overall 'INTERRUPTED' }
+        Write-AvbRunJUnit
         Write-Host "[FAIL] OVERALL: INTERRUPTED --- $Why; results document: $($script:ResultsJsonPath)" -ForegroundColor Red
     } catch {
         try { Write-Host "[FAIL] the interrupted run could not be recorded completely: $($_.Exception.Message)" -ForegroundColor Red } catch { }
