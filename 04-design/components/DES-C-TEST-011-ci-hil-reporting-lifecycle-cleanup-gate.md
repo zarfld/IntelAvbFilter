@@ -201,6 +201,45 @@ flowchart LR
 | Cleanup gate (#543) | Read validated records and return one result | Start, stop or skip a test |
 | Workflow | Schedule the gate and publish its result | Contain gate rules |
 
+### 4.1 Runner separation (operator clarification, 2026-12-22, binding)
+
+1. `tools/test/Run-Tests.ps1` is the only local execution entry point; `tools/test/Run-Tests-CI.ps1` is the only CI execution
+   entry point. Neither invokes, imports or parses the other, directly or transitively.
+2. Both use the same shared implementation: canonical records, traceability mappings, verdict semantics and report
+   projections. They differ only in execution policy.
+3. The shared code is `tools/lib/AvbTestExecution.ps1` (executor, `Invoke-AvbTestRun`) and `tools/lib/AvbTestReport.ps1`
+   (records, collector, projections). Reporting and aggregation logic exists once.
+4. TC-REPORT-04 and 05 verify the shared implementation with common offline fixtures.
+5. Local integration is verified through `Run-Tests.ps1`; CI integration through `Run-Tests-CI.ps1` in CI. A sandboxed CI
+   runner is not executed locally.
+6. Execution policies stay apart: a local run has no mandatory watchdog (a budget overrun is recorded, the process is not
+   ended); a CI run keeps its timeout and provenance enforcement. Local evidence is never presented as CI evidence: the
+   evidence class of the run is part of every results document and of every projection.
+7. Existing regression coverage is not removed or weakened. Tests and callers that conflict with the separation are listed
+   below before any of them is changed.
+8. Both runner integrations are verified before WP2 is complete.
+
+**Conflicts found (2026-12-22, not changed yet).** Five registered tests of the Unit suite start a sandboxed copy of
+`Run-Tests-CI.ps1`. In CI that is the CI entry point testing itself; a local Unit run through `Run-Tests.ps1` also starts
+them, which contradicts point 5.
+
+| Test | What it starts |
+|---|---|
+| `tests/unit/ci/test_hil_binary_provenance.ps1` | Copy of `Run-Tests-CI.ps1` with `AVB_TEST_SANDBOX=1` |
+| `tests/unit/ci/test_runner_registry_selection.ps1` | Copy of `Run-Tests-CI.ps1` per suite |
+| `tests/unit/ci/test_runner_results_json.ps1` | Copy of `Run-Tests-CI.ps1` on fake tests |
+| `tests/unit/ioctl/test_health_sentinel.ps1` | Copy of `Run-Tests-CI.ps1` |
+| `tests/unit/ioctl/test_hil_safety_gate.ps1` | Copy of `Run-Tests-CI.ps1` on fake tests |
+
+Twelve further tests read `Run-Tests-CI.ps1` statically (text or syntax tree) and start nothing:
+`test_native_exit_codes`, `test_agent_testing_guidance`, `test_ci_driver_deploy`, `test_hil_dispatch_paths`,
+`test_hil_suite_safety`, `test_hil_trust_boundary`, `test_local_suites`, `test_registry_json_completeness`,
+`test_regs_configuration_context`, `test_junit_verdict_normalization`, `Test-REGS-001`, `Test-REGS-003`. They are not in
+conflict. The runners themselves meet points 1 and 3: neither names the other except in comments and an operator message.
+
+How the five tests are resolved (for example: CI-only membership, or the same checks against `Invoke-AvbTestRun` through
+the local entry point) is an operator decision; none is removed or weakened.
+
 ## 5. Lifecycle of one invocation
 
 ```mermaid
