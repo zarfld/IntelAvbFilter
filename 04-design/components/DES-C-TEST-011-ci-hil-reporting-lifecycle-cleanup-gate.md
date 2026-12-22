@@ -160,7 +160,7 @@ step named.
 
 | Consumer | Reads today | Used by | Step |
 |---|---|---|---|
-| `tools/test/Convert-Logs-To-JUnit.ps1` | Logs, by file name | Runner, `Capture-RunEvidence.ps1`, the pre-commit hook | WP2: JUnit from `invocations[]`; log parsing only for `LEGACY_TEXT` |
+| `tools/test/Convert-Logs-To-JUnit.ps1` | Logs, by file name; with `-ResultsJson` the results document | Runner, `Capture-RunEvidence.ps1`, the pre-commit hook | WP2 (D1, done for the runner): JUnit from `invocations[]`; log text only for runner records and `LEGACY_TEXT` |
 | `tools/test/Parse-TestResults.ps1`, `tools/lib/TestVerdict.ps1` | Verdict lines | The converter, the runner, five offline tests | WP2 keeps them for legacy programs; removed after WP5 |
 | `tools/test/pre-commit-update-evidence.ps1` | Latest logs | `.pre-commit-config.yaml` | WP2 (#533): builds `test-evidence/` from results documents |
 | `tools/test/Capture-RunEvidence.ps1` | One run's logs | Manual use | WP2 |
@@ -541,8 +541,30 @@ ANSI), a temporary file, then `File.Replace`. A reader therefore sees the previo
 closes gap A4 for runs with a results document; a killed runner is covered by TEST-LOCALSUITES-050 (b).
 
 `overall`, `exitCode` and `records` remain the acceptance during WP2 (operator order for WP2, item 6: today's aggregate
-acceptance stays until #444). **Not migrated yet:** the console, JUnit (`Convert-Logs-To-JUnit.ps1`), the traceability
-summary and the acceptance job still read records and logs. After their migration they read `invocations[]`. The views are per invocation,
+acceptance stays until #444).
+
+**JUnit and traceability from the report (D1, operator 2026-12-22).** `Convert-Logs-To-JUnit.ps1` keeps its interface and
+output structure and takes `-ResultsJson`; the executor saves the document and passes it, at the end of a run and after an
+interruption (`Write-AvbRunJUnit`). With it the document is the authority:
+
+- One testsuite per record log, as before. The log of an executed invocation gets its testcases from that invocation's
+  report (`Get-AvbReportTestcases`): execution errors - timeout, crash, interruption, a planned case without a result, an
+  evidence problem - are `<error>`, never `<failure>`, and a summary line is never a testcase.
+- An invocation without a runner record (`RUN_STOPPED`, `RUN_INTERRUPTED`, interrupted while running) is a testsuite of its
+  own, named by its entry.
+- The runner's own record lines (gates, coverage gaps, health and state checks) are still read as text, marked
+  `reportModel` `RUNNER_RECORD`, so `TC-HIL-COVERAGE-GAP-001` and `TC-INFRA-START-001` keep the names and classes the
+  acceptance job reads.
+- The traceability table gets an `ERROR` column after `INCONCL`. A requirement with an execution error keeps its passes and
+  gets no verified credit: `scripts/requirement_test_outcomes.py` and the coverage step of `ci-standards-compliance.yml`
+  count it as incomplete (not verified, never failing).
+- Console: one `[ERROR]` line per execution error and the error count in the summary; exit code 1 on any failure or error.
+- Without `-ResultsJson` (`Capture-RunEvidence.ps1`, the pre-commit hook) the converter says it reads `LEGACY_TEXT`, a
+  compatibility input that cannot see execution errors.
+
+Regression example: CI run 50879362622 attempt 1 (job 157046627974, revision 7440fac), a process that passed testcases and
+then timed out (TC-REPORT-06, fixture `legacy-timeout`). The acceptance job (`hil.yml`) still reads records, JUnit and
+traceability files as before; JUnit `<error>` counts as nonpassing there. The views are per invocation,
 suite, configuration, run, test case, adapter and requirement (#578 AC5). Each keeps these results apart: functional,
 init, cleanup, execution completeness, evidence and provenance, and the gate. JUnit gets one test case per TC-ID,
 adapter and repeat. Cleanup and baseline findings appear as properties, never as a functional failure. Timeouts and missing
