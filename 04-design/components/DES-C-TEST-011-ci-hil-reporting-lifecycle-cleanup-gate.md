@@ -563,16 +563,18 @@ implemented but do not say so. For them no skip is justified by the response, be
 
 ### 7.3 Frame preemption and PTM in detail
 
-**Frame preemption.** The I225 software manual (Rev 1.3) enables transmit preemption with `TQAVCTRL.PREEMPT_ENA` and marks
-queues with `TXQCTL.Preemptable`.
+**Frame preemption.** The public Linux igc patch "igc: Add support for setting frame preemption configuration" (netdev,
+`[PATCH net-next v4 09/12]`, Vinicius Costa Gomes, posted 2021-06-26,
+<https://lists.openwall.net/netdev/2021/06/26/10>) enables transmit preemption with `IGC_TQAVCTRL_PREEMPT_ENA`
+(`TQAVCTRL`, `0x00000002`) and marks preemptable queues with `IGC_TXQCTL_PREEMPTABLE` (`TXQCTL`, `0x00000008`).
 
 - Both registers are returned by `TAS_QUERY_HW` on the I226, in Debug and Release. This part of the predicate can be verified
   now. `QUERY_HW_SNAPSHOT` does not help: its I226 map has no TQAVCTRL.
-- The driver never sets either bit. It writes only `0x08700`. A text search finds no such address in the I225 manual, and our
-  register definition names no source for it.
+- The driver never sets either bit. It writes only `0x08700`, which our register definition names `FP_CONFIG` without a
+  source.
 - Verification therefore stops at `FP_CONFIG` in Release builds. In Debug builds the raw register read can return it.
-- **Likely consequence, not verified:** `SETUP_FP` may report success without enabling preemption. The I225 manual does not
-  prove how the I226 behaves. This belongs in its own driver issue.
+- **Likely consequence, not verified:** `SETUP_FP` may report success without enabling preemption. The Linux patch shows how
+  that driver programs the bits; it does not prove how our I226 behaves. This belongs in its own driver issue.
 
 **PTM.** The control bits are in the PCIe configuration space.
 
