@@ -615,7 +615,9 @@ function Get-AvbTestSuiteSelection {
             if (-not ($null -ne $v)) { continue }
             $info = @{ RunnerKey = [string]$v.runnerKey; Kind = [string]$p.kind; Program = [string]$p.id; Script = $(if ([string]$p.kind -ceq 'script') { [string]$p.script } else { $null })
                        Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } })
-                       SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null }) }
+                       SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null })
+                       # The planned cases of this invocation (traceability.testCaseIds, #592): the dispatch record names them.
+                       TestCaseIds = [string[]]@(if ($v.PSObject.Properties['traceability'] -and $null -ne $v.traceability -and $v.traceability.PSObject.Properties['testCaseIds']) { @($v.traceability.testCaseIds) | Where-Object { $null -ne $_ } }) }
             $index[[string]$v.runnerKey] = $info
             foreach ($m in @($v.suiteMemberships)) {
                 if (-not ($null -ne $m)) { continue }

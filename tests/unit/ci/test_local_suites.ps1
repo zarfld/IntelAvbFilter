@@ -544,9 +544,13 @@ function New-AvbFxTree([string]$Name) {
     # fx_args.ps1 (no param block: $args is the vector as received); fx_argv.exe (a console program built here);
     # fx_long.ps1: START, its work, then the completion marker immediately before its regular end (fx-long.log).
     @('Add-Content -LiteralPath (Join-Path $PSScriptRoot ''order.log'') -Value (''SCRIPT '' + ((@($args) | ForEach-Object { "[$_]" }) -join ''|''))',
+      # A migrated test (#592): with a journal from the executor it reports through the shared writer, else as text.
+      'if ($env:AVB_TEST_JOURNAL) { . (Join-Path $PSScriptRoot ''..\..\tools\lib\AvbTestReport.ps1''); $r = New-AvbTestReport -Program ''fx_args''; Write-AvbReportInit $r ''SUCCESS''; Start-AvbReportCase $r ''TEST-FX-ARGS-001''; Complete-AvbReportCase $r ''PASS'' -Reason ''arguments received''; Write-AvbReportCleanup $r ''NOT_REQUIRED'' ''NO''; exit (Complete-AvbTestReport $r) }',
       'Write-Host ''  [PASS] TEST-FX-ARGS-001: arguments received''', 'exit 0') | Set-Content (Join-Path $t 'tests\fx\fx_args.ps1') -Encoding UTF8
     @('param([string]$Label, [int]$Seconds = 6)', '$log = Join-Path $PSScriptRoot ''fx-long.log''',
       'Add-Content -LiteralPath (Join-Path $PSScriptRoot ''order.log'') -Value "LONG [$Label]"',
+      # The results document as the executor left it before this item (#592: saved after every item).
+      'foreach ($g in (Join-Path $PSScriptRoot ''..\..\results-*.json''), (Join-Path $PSScriptRoot ''..\..\logs\*-results.json'')) { Get-ChildItem $g -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $PSScriptRoot (''snap-'' + $_.Name)) -Force } }',
       'Add-Content -LiteralPath $log -Value ("START [{0}] {1}" -f $Label, (Get-Date).ToUniversalTime().ToString(''o''))', 'Write-Host "FX-LONG-START [$Label]"',
       'Start-Sleep -Seconds $Seconds',
       'Write-Host ''  [PASS] TEST-FX-LONG-001: ran to its own end''', 'Write-Host "FX-LONG-END [$Label]"',
@@ -603,13 +607,16 @@ public static class FxArgv {
 function Invoke-AvbFxExecutor([string]$Tree, [string]$Suite, [string]$Policy) {
     $res = Join-Path $Tree "results-$Policy.json"
     $log = Join-Path $Tree 'tests\fx\fx-long.log'; $ord = Join-Path $Tree 'tests\fx\order.log'; Remove-Item -LiteralPath $log, $ord -ErrorAction SilentlyContinue
+    $snapF = Join-Path $Tree "tests\fx\snap-results-$Policy.json"; Remove-Item -LiteralPath $snapF -ErrorAction SilentlyContinue
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $Tree 'run-executor.ps1') -Suite $Suite -Policy $Policy -Results $res 2>&1 | Out-String
     $ec = $LASTEXITCODE
     $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
     $rec = @(if ($doc) { $doc.records | Where-Object { $_.executed } })
     $marks = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log })
-    return @{ Exit = $ec; Out = $out; Records = $rec; Marks = $marks; Seconds = $sw.Elapsed.TotalSeconds; Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord }) }
+    $snap = $null; try { $snap = Get-Content -LiteralPath $snapF -Raw | ConvertFrom-Json } catch { }
+    return @{ Exit = $ec; Out = $out; Records = $rec; Marks = $marks; Seconds = $sw.Elapsed.TotalSeconds; Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
+              Doc = $doc; Snapshot = $snap; Logs = (Join-Path $Tree "logs\$Policy") }
 }
 $rcBad = @()
 $libP = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'
@@ -637,6 +644,31 @@ $ci = Invoke-AvbFxExecutor $fx37 'FxBudget' 'ci'
 if ($ci.Exit -eq 0 -or $ci.Records.Count -ne 3 -or @($ci.Records | Where-Object { $_.entry -like '*fx_long*' -and $_.verdict -eq 'FAILED(TIMEOUT)' }).Count -ne 1 -or
     @($ci.Records | Where-Object { $_.entry -notlike '*fx_long*' -and $_.verdict -eq 'PASSED' }).Count -ne 2 -or @($ci.Marks | Where-Object { $_ -like 'END *' }).Count -ne 0) {
     $rcBad += "CI policy: exit $($ci.Exit), records $(@($ci.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','), marks [$($ci.Marks -join ' | ')]"
+}
+# Shared report section (#592, DES-C-TEST-011 4.1 and 6.5), the same for both policies: one journal per item in the logs,
+# named to the test only through AVB_TEST_JOURNAL; the executor's dispatch and process records; the canonical invocation
+# report of every item (a migrated test by its records, the others LEGACY_TEXT); run provenance with the evidence class of
+# the results document and no CI fields outside CI; the document saved after every item (IN_PROGRESS) and completed at
+# the end. A local budget overrun is recorded (budgetExceeded), the CI budget ends the process (TIMEOUT, tree ended).
+$want592 = @{
+    local = 'ps1:tests/fx/fx_args.ps1|avb-test-record/1|PASSED|EXITED:0|tree=|over=False|complete=True / fx_argv|LEGACY_TEXT|PASSED|EXITED:0|tree=|over=False|complete=True / ps1:tests/fx/fx_long.ps1|LEGACY_TEXT|PASSED|EXITED:0|tree=|over=True|complete=True'
+    ci    = 'ps1:tests/fx/fx_args.ps1|avb-test-record/1|PASSED|EXITED:0|tree=|over=False|complete=True / fx_argv|LEGACY_TEXT|PASSED|EXITED:0|tree=|over=False|complete=True / ps1:tests/fx/fx_long.ps1|LEGACY_TEXT|ERROR|TIMEOUT:|tree=True|over=True|complete=True' }
+foreach ($pr in @(@{ R = $loc; P = 'local' }, @{ R = $ci; P = 'ci' })) {
+    $d = $pr.R.Doc; $rep = if ($d -and $d.PSObject.Properties['report']) { $d.report } else { $null }
+    if ($null -eq $rep) { $rcBad += "report ($($pr.P)): the results document has no report section"; continue }
+    $got = @(@($rep.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}:{4}|tree={5}|over={6}|complete={7}' -f (($_.Entry -split ' ')[0]), $_.Model, $_.Outcome, $_.Process.state, $_.Process.exitCode,
+                                                     $_.Process.treeEnded, $_.Process.budgetExceeded, $_.EvidenceComplete }) -join ' / '
+    if ($got -cne $want592[$pr.P]) { $rcBad += "report ($($pr.P)) invocations:`n      got  $got`n      want $($want592[$pr.P])" }
+    $jr = @(@($rep.invocations) | Where-Object { -not $_.Journal -or -not (Test-Path -LiteralPath $_.Journal) -or -not ([string]$_.Journal).StartsWith($pr.R.Logs, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.Entry)=$($_.Journal)" })
+    if ($jr.Count -or @(@($rep.invocations).Journal | Sort-Object -Unique).Count -ne @($rep.invocations).Count) { $rcBad += "report ($($pr.P)): journals not one per item in $($pr.R.Logs): $($jr -join ', ')" }
+    $run = $rep.run
+    if ($rep.reportModel -ne 'avb-test-report/1' -or $rep.reportStatus -ne 'COMPLETE' -or $null -eq $run -or $run.evidenceClass -ne $d.evidenceClass -or $run.evidenceClass -eq 'ci' -or
+        $null -ne $run.ci -or $run.acceptanceRule -ne 'ALL_REQUIRED_FAILURES_BLOCK' -or $run.configuration -ne 'Debug' -or $run.suite -ne 'FxBudget') {
+        $rcBad += "report ($($pr.P)): model $($rep.reportModel), status $($rep.reportStatus), run $($run | ConvertTo-Json -Compress -Depth 3)" }
+    $sn = $pr.R.Snapshot
+    $snInv = if ($sn -and $sn.PSObject.Properties['report']) { @($sn.report.invocations).Count } else { -1 }
+    if ($null -eq $sn -or $sn.overall -ne 'IN_PROGRESS' -or $snInv -ne 2 -or $sn.report.reportStatus -ne 'IN_PROGRESS') {
+        $rcBad += "report ($($pr.P)): the document was not saved after each item: at the start of the third item overall '$(if ($sn) { $sn.overall })', invocations $snInv" }
 }
 tc_check 'TEST-LOCALSUITES-037-a-registry-budget-never-ends-a-local-run-and-no-budget-is-reported' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
 # --- 047 (#486 AC-16/17, Increment 6, Q 2026-12-15): a suite's default timeout is read from the registry by every policy ---
