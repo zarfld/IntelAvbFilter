@@ -478,12 +478,21 @@ Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invoca
     $policy = Get-AvbAdapterTypes -Registry (Read-AvbTestRegistry).Registry
     $gh = [ordered]@{ runId = '9001'; runAttempt = '1'; workflow = 'ci' }
     # Local evidence never carries CI fields; a CI leg needs its run.
-    $local = Get-AvbRunProvenance -EvidenceClass 'local' -SourceRevision 'abc123' -SourceDirty $false -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -DriverSha256 'D1' -AdapterTypes $policy -GitHub $gh -RunId 'local-1'
+    $local = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc123' -SourceDirty $false -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -AdapterTypes $policy -GitHub $gh -RunId 'local-1'
     Expect ($local.evidenceClass -eq 'local' -and $null -eq $local.ci) "local run: class $($local.evidenceClass), ci $($local.ci | ConvertTo-Json -Compress)"
     Expect ($local.acceptanceRule -eq 'ALL_REQUIRED_FAILURES_BLOCK') "acceptance rule '$($local.acceptanceRule)' (#444 is not active in WP2)"
     Expect ($local.adapterTypes.sha256 -eq $policy.Sha256 -and $local.adapterTypes.sha256) "adapterTypes hash '$($local.adapterTypes.sha256)'"
-    $threw = $false; try { $null = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -AdapterTypes $policy -RunId 'x' } catch { $threw = $true }
+    $threw = $false; try { $null = Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -AdapterTypes $policy -RunId 'x' } catch { $threw = $true }
     Expect $threw 'a CI provenance without GitHub run was accepted'
+    # Driver identity by verification scope (operator 2026-12-22): a hardware-independent run has none - not required, not
+    # applicable, never fabricated, and refused when given.  A hardware run names the staged driver (deploy-staging manifest)
+    # and the installed one the runner hashed; what is unavailable stays null, never filled in.
+    $drv = { param($r) '{0}|{1}|{2}|{3}|{4}' -f $r.scope, $r.driver.applicability, $r.driver.stagedSha256, $r.driver.installedSha256, $r.driver.stagedEqualsInstalled }
+    Expect ((& $drv $local) -ceq 'HARDWARE_INDEPENDENT|NOT_APPLICABLE|||' -and [string]$local.driver.reason -and $local.Contains('driver') -and -not $local.Contains('driverSha256')) "hardware-independent driver: $(& $drv $local)"
+    $threw = $false; try { $null = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE_INDEPENDENT' -InstalledDriverSha256 ('A' * 64) -AdapterTypes $policy -RunId 'x' } catch { $threw = $true }
+    Expect $threw 'a driver identity was accepted for a hardware-independent run'
+    $hw = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'H' -InstalledDriverSha256 ('B' * 64) -AdapterTypes $policy -RunId 'local-2'
+    Expect ((& $drv $hw) -ceq ('HARDWARE|REQUIRED||{0}|' -f ('B' * 64)) -and $null -eq $hw.upstream) "local hardware driver (no staging): $(& $drv $hw), upstream $($hw.upstream | ConvertTo-Json -Compress)"
 
     # The results file is replaced atomically: a reader in another process never sees a partial document.
     $doc = Join-Path $Tmp 'atomic\results.json'
@@ -523,15 +532,33 @@ Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invoca
     Expect ($r.reportModel -eq 'avb-test-report/1' -and @($r.invocations)[0].Cases[0].identity -eq 'UNRESOLVED') "document: model $($r.reportModel), first identity $(@($r.invocations)[0].Cases[0].identity)"
     Expect ("$($r.counts.Tests)/$($r.counts.Failures)/$($r.counts.Errors)" -eq '4/2/0') "document counts $($r.counts | ConvertTo-Json -Compress)"
 
-    # One run, CI and HIL legs (#578 AC6): FINAL only when revision, CI run and attempt, configuration and driver match.
-    $ci = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'gh' -DriverSha256 'D1' -AdapterTypes $policy -GitHub $gh -RunId 'ci-1'
-    $hil = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'hil' -DriverSha256 'D1' -AdapterTypes $policy -GitHub $gh -RunId 'ci-1'
+    # Normal CI and HIL-CI of one authorized revision (#578 AC6; operator 2026-12-22): the CI leg is hardware-independent and
+    # carries no driver; the HIL leg is its own workflow run whose upstream run and attempt are the CI run, of the same
+    # revision and configuration, and whose staged driver (deploy-staging manifest) is the installed one.  FINAL keeps the
+    # two verification scopes apart; every mismatch is a reason.
+    $S = 'C' * 64; $S2 = 'D' * 64
+    $ci = Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'gh' -AdapterTypes $policy -GitHub $gh -RunId '9001/1'
+    $hilOf = { param([string]$Rev = 'abc123', [string]$Cfg = 'Debug', [string]$UpRun = '9001', [string]$UpAttempt = '1', [string]$Staged = $S, [string]$Installed = $S)
+        Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE' -SourceRevision $Rev -Configuration $Cfg -Suite 'HardwareUnit' -RunnerHost 'hil' -AdapterTypes $policy `
+            -GitHub ([ordered]@{ runId = '7001'; runAttempt = '1'; workflow = 'hil' }) -Upstream ([ordered]@{ runId = $UpRun; runAttempt = $UpAttempt }) `
+            -StagedDriverSha256 $Staged -InstalledDriverSha256 $Installed -RunId '7001/1' }
+    $hil = & $hilOf
+    Expect ((& $drv $hil) -ceq "HARDWARE|REQUIRED|$S|$S|True" -and $hil.upstream.runId -eq '9001' -and $hil.upstream.runAttempt -eq '1') "HIL leg: $(& $drv $hil), upstream $($hil.upstream | ConvertTo-Json -Compress)"
     $j = { param($c, $h) $x = Join-AvbRunEvidence -Ci $c -Hil $h; "$($x.Status):$(@($x.Reasons) -join ',')" }
-    $got = @((& $j $ci $hil), (& $j $ci $null), (& $j $local $hil))
-    $hil2 = Get-AvbRunProvenance -EvidenceClass 'ci' -SourceRevision 'abc123' -Configuration 'Release' -Suite 'HardwareUnit' -RunnerHost 'hil' -DriverSha256 'D2' -AdapterTypes $policy -GitHub $gh -RunId 'ci-1'
-    $got += & $j $ci $hil2
-    $want = 'FINAL:', 'PRELIMINARY:HIL leg missing', 'INELIGIBLE:CI leg is local evidence', 'INELIGIBLE:configuration Debug/Release,driverSha256 D1/D2'
-    Expect (($got -join ' | ') -ceq ($want -join ' | ')) "consolidation:`n             got  $($got -join ' | ')`n             want $($want -join ' | ')"
+    $got = @((& $j $ci $hil), (& $j $ci $null), (& $j $local $hil), (& $j $ci (& $hilOf -Cfg 'Release')), (& $j $ci (& $hilOf -UpAttempt '2')),
+             (& $j $ci (& $hilOf -UpRun '9002')), (& $j $ci (& $hilOf -Rev 'abc124')), (& $j $ci (& $hilOf -Installed $S2)), (& $j $ci (& $hilOf -Staged ''))
+             (& $j $hil $hil), (& $j $ci $ci))
+    $want = 'FINAL:', 'PRELIMINARY:HIL leg missing', 'INELIGIBLE:CI leg is local evidence', 'INELIGIBLE:configuration Debug/Release',
+            'INELIGIBLE:upstream run attempt 1/2', 'INELIGIBLE:upstream run 9001/9002', 'INELIGIBLE:sourceRevision abc123/abc124',
+            "INELIGIBLE:installed driver $S2 is not the staged $S", 'INELIGIBLE:staged driver not identified',
+            'INELIGIBLE:CI leg scope HARDWARE (expected HARDWARE_INDEPENDENT)', 'INELIGIBLE:HIL leg scope HARDWARE_INDEPENDENT (expected HARDWARE)'
+    for ($k = 0; $k -lt $want.Count; $k++) { Expect ($got[$k] -ceq $want[$k]) "consolidation ${k}:`
+             got  $($got[$k])`
+             want $($want[$k])" }
+    $fin = Join-AvbRunEvidence -Ci $ci -Hil $hil
+    $sc = '{0}/{1}/{2}|{3}/{4}/{5}|{6}' -f $fin.Scopes.HardwareIndependent.runId, $fin.Scopes.HardwareIndependent.suite, $fin.Scopes.HardwareIndependent.driver.applicability,
+        $fin.Scopes.Hardware.runId, $fin.Scopes.Hardware.suite, $fin.Scopes.Hardware.driver.installedSha256, $fin.Revision
+    Expect ($sc -ceq "9001/1/Unit/NOT_APPLICABLE|7001/1/HardwareUnit/$S|abc123") "FINAL scopes: $sc"
 }
 
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue

@@ -399,18 +399,35 @@ function ConvertTo-AvbJUnitXml {
 # becomes effective only with the #444 implementation (design section 9.2); until then every run names this rule.
 $script:AvbAcceptanceRule = 'ALL_REQUIRED_FAILURES_BLOCK'
 
-# Provenance of one run, attached to every results document and projection (design 6.3 run fields, #444 AC7). The CI block
-# exists only for CI evidence, so local evidence can never pass for CI evidence; CI evidence without its GitHub run is
+# Provenance of one run, attached to every results document and projection (design 6.3 run fields, 6.5, #444 AC7). The CI
+# block exists only for CI evidence, so local evidence can never pass for CI evidence; CI evidence without its GitHub run is
 # refused. AdapterTypes: Get-AvbAdapterTypes of the Registry the run used.
+# Driver identity by verification scope (operator 2026-12-22): a HARDWARE_INDEPENDENT run (normal CI, Unit, Integration)
+# needs none - driver NOT_APPLICABLE, and a driver identity given for it is refused (no artificial driver dependency). A
+# HARDWARE run names the staged driver (the deploy-staging manifest, HIL_STAGED_DRIVER_SHA256) and the installed one the
+# runner hashed; what is unavailable stays null, never filled in. Upstream: the CI run and attempt a HIL run was authorized
+# from (HIL_UPSTREAM_RUN_ID / _ATTEMPT), the relation Join-AvbRunEvidence checks.
 function Get-AvbRunProvenance {
-    param([Parameter(Mandatory = $true)][string]$EvidenceClass, [string]$SourceRevision, [Nullable[bool]]$SourceDirty, [string]$Configuration,
-          [string]$Suite, [string]$RunnerHost, [System.Collections.IDictionary]$GitHub, [string]$DriverSha256, $AdapterTypes, [Parameter(Mandatory = $true)][string]$RunId)
+    param([Parameter(Mandatory = $true)][string]$EvidenceClass, [Parameter(Mandatory = $true)][ValidateSet('HARDWARE_INDEPENDENT', 'HARDWARE')][string]$Scope,
+          [string]$SourceRevision, [Nullable[bool]]$SourceDirty, [string]$Configuration, [string]$Suite, [string]$RunnerHost, [System.Collections.IDictionary]$GitHub,
+          [System.Collections.IDictionary]$Upstream, [string]$StagedDriverSha256, [string]$InstalledDriverSha256, $AdapterTypes, [Parameter(Mandatory = $true)][string]$RunId)
     $isCi = ($EvidenceClass -eq 'ci')
     if ($isCi -and (-not $GitHub -or -not $GitHub['runId'] -or -not $GitHub['runAttempt'])) { throw "Get-AvbRunProvenance: CI evidence needs its GitHub run id and attempt" }
+    if ($Scope -eq 'HARDWARE_INDEPENDENT') {
+        if ($StagedDriverSha256 -or $InstalledDriverSha256 -or $Upstream) { throw "Get-AvbRunProvenance: a hardware-independent run carries no driver identity and no HIL upstream run" }
+        $driver = [ordered]@{ applicability = 'NOT_APPLICABLE'; reason = 'hardware-independent verification scope: no driver is tested'
+                              stagedSha256 = $null; installedSha256 = $null; stagedEqualsInstalled = $null }
+    } else {
+        $st = if ($StagedDriverSha256) { $StagedDriverSha256.ToUpperInvariant() } else { $null }
+        $in = if ($InstalledDriverSha256) { $InstalledDriverSha256.ToUpperInvariant() } else { $null }
+        $driver = [ordered]@{ applicability = 'REQUIRED'; reason = 'hardware verification scope: the staged driver is the tested one'
+                              stagedSha256 = $st; installedSha256 = $in; stagedEqualsInstalled = $(if ($st -and $in) { $st -ceq $in } else { $null }) }
+    }
     return [ordered]@{
-        runId = $RunId; evidenceClass = $EvidenceClass; sourceRevision = $SourceRevision; sourceDirty = $SourceDirty
-        configuration = $Configuration; suite = $Suite; host = $RunnerHost; driverSha256 = $DriverSha256
+        runId = $RunId; evidenceClass = $EvidenceClass; scope = $Scope; sourceRevision = $SourceRevision; sourceDirty = $SourceDirty
+        configuration = $Configuration; suite = $Suite; host = $RunnerHost; driver = $driver
         ci = $(if ($isCi) { [ordered]@{ runId = [string]$GitHub['runId']; runAttempt = [string]$GitHub['runAttempt']; workflow = [string]$GitHub['workflow'] } } else { $null })
+        upstream = $(if ($Upstream) { [ordered]@{ runId = [string]$Upstream['runId']; runAttempt = [string]$Upstream['runAttempt'] } } else { $null })
         adapterTypes = [ordered]@{ present = [bool]($AdapterTypes -and $AdapterTypes.Present); sha256 = $(if ($AdapterTypes) { $AdapterTypes.Sha256 } else { $null }) }
         acceptanceRule = $script:AvbAcceptanceRule
     }
@@ -451,20 +468,31 @@ function Save-AvbJsonAtomic {
     } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
 }
 
-# Consolidation of the CI and the HIL leg of one run (#578 AC6, design 9.1): FINAL only when both are CI evidence of the same
-# source revision, CI run and attempt, configuration and driver; PRELIMINARY while the HIL leg is missing; otherwise
-# INELIGIBLE with every reason. No status here says VERIFIED for a requirement (#443).
+# Consolidation of normal CI and HIL-CI evidence of one authorized revision (#578 AC6, design 6.5 and 9.1; operator
+# 2026-12-22). The CI leg is CI evidence of hardware-independent scope (no driver); the HIL leg is CI evidence of hardware
+# scope from its own workflow run, whose upstream run and attempt are the CI leg's run and attempt, of the same source
+# revision and configuration, with an identified staged driver that is the installed one. FINAL keeps the two scopes apart
+# (Scopes.HardwareIndependent, Scopes.Hardware); PRELIMINARY while the HIL leg is missing; otherwise INELIGIBLE with every
+# reason. No status here says VERIFIED for a requirement (#443).
 function Join-AvbRunEvidence {
     param($Ci, $Hil)
+    $no = { param([string[]]$Why) [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = $Why; Scopes = $null; Revision = $null } }
+    if (-not $Ci) { return & $no @('CI leg missing') }
     $reasons = @()
-    if (-not $Ci) { return [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = @('CI leg missing') } }
     if ($Ci.evidenceClass -ne 'ci') { $reasons += 'CI leg is local evidence' }
-    if (-not $Hil) { if ($reasons) { return [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = $reasons } }; return [pscustomobject]@{ Status = 'PRELIMINARY'; Reasons = @('HIL leg missing') } }
+    elseif ($Ci.scope -ne 'HARDWARE_INDEPENDENT') { $reasons += "CI leg scope $($Ci.scope) (expected HARDWARE_INDEPENDENT)" }
+    if (-not $Hil) { if ($reasons) { return & $no $reasons }; return [pscustomobject]@{ Status = 'PRELIMINARY'; Reasons = @('HIL leg missing'); Scopes = $null; Revision = $null } }
     if ($Hil.evidenceClass -ne 'ci') { $reasons += 'HIL leg is local evidence' }
-    if (-not $reasons) {
-        $pairs = [ordered]@{ sourceRevision = @($Ci.sourceRevision, $Hil.sourceRevision); ciRunId = @($Ci.ci.runId, $Hil.ci.runId); ciRunAttempt = @($Ci.ci.runAttempt, $Hil.ci.runAttempt)
-                             configuration = @($Ci.configuration, $Hil.configuration); driverSha256 = @($Ci.driverSha256, $Hil.driverSha256) }
-        foreach ($k in $pairs.Keys) { if ([string]$pairs[$k][0] -cne [string]$pairs[$k][1] -or -not $pairs[$k][0]) { $reasons += "$k $($pairs[$k][0])/$($pairs[$k][1])" } }
-    }
-    return [pscustomobject]@{ Status = $(if ($reasons) { 'INELIGIBLE' } else { 'FINAL' }); Reasons = $reasons }
+    elseif ($Hil.scope -ne 'HARDWARE') { $reasons += "HIL leg scope $($Hil.scope) (expected HARDWARE)" }
+    if ($reasons) { return & $no $reasons }
+    $pairs = [ordered]@{ sourceRevision = @($Ci.sourceRevision, $Hil.sourceRevision); configuration = @($Ci.configuration, $Hil.configuration)
+                         'upstream run' = @($Ci.ci.runId, $(if ($Hil.upstream) { $Hil.upstream.runId })); 'upstream run attempt' = @($Ci.ci.runAttempt, $(if ($Hil.upstream) { $Hil.upstream.runAttempt })) }
+    foreach ($k in $pairs.Keys) { if ([string]$pairs[$k][0] -cne [string]$pairs[$k][1] -or -not $pairs[$k][0]) { $reasons += "$k $($pairs[$k][0])/$($pairs[$k][1])" } }
+    $d = $Hil.driver
+    if (-not $d -or -not $d.stagedSha256) { $reasons += 'staged driver not identified' }
+    elseif ($d.installedSha256 -cne $d.stagedSha256) { $reasons += "installed driver $(if ($d.installedSha256) { $d.installedSha256 } else { 'not identified' }) is not the staged $($d.stagedSha256)" }
+    if ($reasons) { return & $no $reasons }
+    $leg = { param($r) [pscustomobject]@{ runId = "$($r.ci.runId)/$($r.ci.runAttempt)"; suite = $r.suite; configuration = $r.configuration; driver = $r.driver } }
+    return [pscustomobject]@{ Status = 'FINAL'; Reasons = @(); Revision = $Ci.sourceRevision
+                              Scopes = [pscustomobject]@{ HardwareIndependent = (& $leg $Ci); Hardware = (& $leg $Hil) } }
 }

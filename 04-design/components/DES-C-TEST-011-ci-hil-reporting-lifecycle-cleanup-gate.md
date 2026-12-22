@@ -359,7 +359,7 @@ Every record has these fields:
 | `schema`, `seq`, `utc` | Version, position in the journal, time |
 | `kind` | See the next table |
 | `origin` | `test`, `executor`, `baseline` or `gate`, with process ID |
-| `run` | Source revision, CI run and attempt, job, host, configuration, driver SHA256. Local runs carry a generated run ID |
+| `run` | Source revision, CI run and attempt, job, host, configuration; the driver only for a hardware run (section 6.5). Local runs carry a generated run ID |
 | `invocation` | Suite, Registry invocation ID, arguments, repeat number |
 | `adapter` | See below; or `null` with scope `host` or `none` |
 | `adapters` | Other adapters a case uses, each with a role, for example the wire observer (#452, #556) |
@@ -446,9 +446,30 @@ fields keep their name and meaning. New is the object `report` (a top-level `cou
 |---|---|
 | `reportModel` | `avb-test-report/1` |
 | `reportStatus` | `IN_PROGRESS` after each invocation, `COMPLETE` in the final document |
-| `run` | Run provenance (`Get-AvbRunProvenance`): evidence class of the document, source revision and dirty flag, configuration, suite, host, installed driver SHA-256 hashed by the runner, `adapterTypes` presence and hash, `acceptanceRule` (`ALL_REQUIRED_FAILURES_BLOCK` until #444). `ci` with GitHub run id, attempt and workflow only for CI evidence; CI evidence without its run is refused |
+| `run` | Run provenance (`Get-AvbRunProvenance`): evidence class of the document, verification `scope`, source revision and dirty flag, configuration, suite, host, `driver` (below), `upstream`, `adapterTypes` presence and hash, `acceptanceRule` (`ALL_REQUIRED_FAILURES_BLOCK` until #444). `ci` with GitHub run id, attempt and workflow only for CI evidence; CI evidence without its run is refused |
 | `invocations[]` | The canonical report of every started or not dispatched invocation (`Get-AvbInvocationReport`) |
 | `counts` | Tests, failures, errors, skipped, passed of the same testcases the JUnit view shows |
+
+**Driver identity and the CI/HIL relation (operator correction, 2026-12-22).** The driver identity belongs to the verification
+scope, not to every run. No driver is built, deployed or hashed for reporting; the existing deploy-staging manifest and the
+HIL deployment provenance are reused.
+
+- `scope` `HARDWARE_INDEPENDENT`: normal CI and every Unit or Integration run, local ones included. `driver.applicability` is
+  `NOT_APPLICABLE` with its reason; no SHA-256 is recorded, and `Get-AvbRunProvenance` refuses one, so no hardware-independent
+  result can be tied to a driver.
+- `scope` `HARDWARE`: a `Hardware*` suite. `driver.applicability` is `REQUIRED`. `stagedSha256` is the driver of the
+  deploy-staging manifest: `hil.yml` authorize checks the staged `.sys` against its manifest and passes it as
+  `HIL_STAGED_DRIVER_SHA256`. `installedSha256` is the file the runner hashed (`installedDriver`, as before).
+  `stagedEqualsInstalled` compares them. A value that is not available, for example the staged driver of a local run without
+  staging, stays `null`; it is never filled in.
+- `upstream`: for a HIL run under CI, the CI run and attempt it was authorized from (`HIL_UPSTREAM_RUN_ID`,
+  `HIL_UPSTREAM_RUN_ATTEMPT`). The HIL run has its own `ci` run id. The deployment record and `hil-run-identity.json` (staged,
+  installed and ImagePath SHA-256) stay the deployment evidence; the run record refers to the same values.
+- `Join-AvbRunEvidence` consolidates normal CI and HIL-CI: the CI leg is CI evidence of hardware-independent scope, the HIL
+  leg CI evidence of hardware scope, of the same source revision and configuration, whose upstream run and attempt are the CI
+  leg's run and attempt, and whose identified staged driver is the installed one. Then it is `FINAL` and keeps both scopes
+  apart (`Scopes.HardwareIndependent`, `Scopes.Hardware`); without the HIL leg it is `PRELIMINARY`; anything else is
+  `INELIGIBLE` with every reason (TC-REPORT-05). The driver SHA-256 is verified on the HIL leg only.
 
 The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
 
@@ -698,8 +719,9 @@ requirement counts as verified (#585). Without #443 no report says VERIFIED for 
   - 62 programs also carry free-text build properties (`Issue`, `Requirement`, `TestCases` as a plain count). No tool was found
     that reads them. They are removed when the program is migrated, after their content has been compared.
   - A case without a TEST issue has `"testIssue": null` and is reported as unmapped.
-- **CI to HIL.** Results are combined only if the source revision, the triggering CI run and attempt, the configuration and the
-  driver SHA256 match. Anything else is listed as ineligible with the reason.
+- **CI to HIL.** Results are combined only if the source revision and the configuration match, the HIL run's upstream run and
+  attempt are the CI run and attempt, and the HIL run's staged driver is the installed one (section 6.5). Hardware-independent
+  CI results carry no driver identity. Anything else is listed as ineligible with the reason.
 - **Preliminary and final.** The CI-only report is marked preliminary. The final report follows the HIL result. A missing leg
   can never produce VERIFIED.
 - **GitHub not readable (#386).** If the TEST issue of a case cannot be read, its requirement link is `UNKNOWN`, never

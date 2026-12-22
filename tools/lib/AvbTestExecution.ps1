@@ -854,9 +854,17 @@ function Get-AvbRunReportProvenance {
     }
     $gh = if ($EvidenceClass -eq 'ci') { @{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; workflow = $env:GITHUB_WORKFLOW } } else { $null }
     $runId = if ($gh) { "$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)" } else { "$EvidenceClass/$($env:COMPUTERNAME)/$($script:AvbRunStartedUtc)" }
+    # Driver identity by verification scope (design 6.5, operator 2026-12-22): a hardware suite names the staged driver of the
+    # deploy-staging manifest (HIL_STAGED_DRIVER_SHA256, set by hil.yml authorize; absent outside HIL) and the installed one
+    # this runner hashed, and under CI the upstream CI run it was authorized from; any other run is hardware-independent and
+    # names no driver.  Nothing is built, deployed or hashed for this record.
+    $hw = @{}
+    if ($IsHardwareSuite) {
+        $hw = @{ Scope = 'HARDWARE'; StagedDriverSha256 = [string]$env:HIL_STAGED_DRIVER_SHA256; InstalledDriverSha256 = $(if ($script:InstalledDriver) { [string]$script:InstalledDriver.sha256 } else { '' }) }
+        if ($EvidenceClass -eq 'ci' -and $env:HIL_UPSTREAM_RUN_ID) { $hw.Upstream = [ordered]@{ runId = $env:HIL_UPSTREAM_RUN_ID; runAttempt = $env:HIL_UPSTREAM_RUN_ATTEMPT } }
+    } else { $hw = @{ Scope = 'HARDWARE_INDEPENDENT' } }
     return Get-AvbRunProvenance -EvidenceClass $EvidenceClass -SourceRevision $(if ($Source) { $Source.Revision }) -SourceDirty $(if ($Source) { $Source.Dirty }) `
-        -Configuration $Configuration -Suite $Suite -RunnerHost $env:COMPUTERNAME -GitHub $gh -DriverSha256 $(if ($script:InstalledDriver) { $script:InstalledDriver.sha256 }) `
-        -AdapterTypes $script:AvbAdapterPolicy -RunId $runId
+        -Configuration $Configuration -Suite $Suite -RunnerHost $env:COMPUTERNAME -GitHub $gh -AdapterTypes $script:AvbAdapterPolicy -RunId $runId @hw
 }
 
 # Completion of a run: results document first, then the exit code it records ($script:AvbRunExitCode; the entry point exits).

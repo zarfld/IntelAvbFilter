@@ -663,7 +663,10 @@ foreach ($pr in @(@{ R = $loc; P = 'local' }, @{ R = $ci; P = 'ci' })) {
     if ($jr.Count -or @(@($rep.invocations).Journal | Sort-Object -Unique).Count -ne @($rep.invocations).Count) { $rcBad += "report ($($pr.P)): journals not one per item in $($pr.R.Logs): $($jr -join ', ')" }
     $run = $rep.run
     if ($rep.reportModel -ne 'avb-test-report/1' -or $rep.reportStatus -ne 'COMPLETE' -or $null -eq $run -or $run.evidenceClass -ne $d.evidenceClass -or $run.evidenceClass -eq 'ci' -or
-        $null -ne $run.ci -or $run.acceptanceRule -ne 'ALL_REQUIRED_FAILURES_BLOCK' -or $run.configuration -ne 'Debug' -or $run.suite -ne 'FxBudget') {
+        $null -ne $run.ci -or $run.acceptanceRule -ne 'ALL_REQUIRED_FAILURES_BLOCK' -or $run.configuration -ne 'Debug' -or $run.suite -ne 'FxBudget' -or
+        # hardware-independent scope: no driver identity, not applicable (operator 2026-12-22), no HIL upstream run
+        $run.scope -cne 'HARDWARE_INDEPENDENT' -or $null -eq $run.driver -or $run.driver.applicability -cne 'NOT_APPLICABLE' -or $null -ne $run.driver.installedSha256 -or
+        $null -ne $run.driver.stagedSha256 -or $run.PSObject.Properties['driverSha256'] -or $null -ne $run.upstream) {
         $rcBad += "report ($($pr.P)): model $($rep.reportModel), status $($rep.reportStatus), run $($run | ConvertTo-Json -Compress -Depth 3)" }
     $sn = $pr.R.Snapshot
     $snInv = if ($sn -and $sn.PSObject.Properties['report']) { @($sn.report.invocations).Count } else { -1 }
