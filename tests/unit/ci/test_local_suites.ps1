@@ -1502,7 +1502,9 @@ tc_check 'TEST-LOCALSUITES-040-STATIC-the-local-production-path-never-names-pars
 #   (b) -Suite FxBudget -CaptureDbgView, no -TimeoutSeconds: script, executable, long script in the declared order with
 #       their argument vectors (one with a space); the long test exceeds its 2 s registry budget and reaches its completion
 #       marker; wrapper exit 0, every record PASSED with exit 0, the transcript holds the whole run to its last line, the
-#       capture spans the test and ends STOPPED/CAPTURED, no process of the fixture remains.
+#       capture spans the test and ends STOPPED/CAPTURED, no process of the fixture remains.  The results document of
+#       Run-Tests.ps1 carries the shared report (#592): fx_args by its records, the others LEGACY_TEXT, the long test with
+#       budgetExceeded, local evidence without CI fields, and it was saved with IN_PROGRESS before the third item.
 #   (c) -Suite FxTimeout -CaptureDbgView -TimeoutSeconds 15: the 60 s test is running when the one deadline expires; the
 #       existing timeout path ends the call: exit 1, TIMEOUT with verified termination, no completion marker, capture
 #       STOPPED/CAPTURED with deadline 'explicit', no process of the fixture remains.
@@ -1560,8 +1562,20 @@ return (Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $cm
     # (b)
     $res41 = Join-Path $fx41 'logs\fxbudget-results.json'
     Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Remove-Item -Force
+    $snap41 = Join-Path $fx41 'tests\fx\snap-fxbudget-results.json'; Remove-Item -LiteralPath $snap41 -ErrorAction SilentlyContinue
     $rb = & $run41 'budget' @('-Configuration', 'Debug', '-Suite', 'FxBudget', '-ResultsJson', $res41, '-CaptureDbgView')
     $doc41 = $null; try { $doc41 = Get-Content -LiteralPath $res41 -Raw | ConvertFrom-Json } catch { }
+    # The shared report through the local entry point (#592, DES-C-TEST-011 4.1 point 5): the same report section as the
+    # executor gives in 037, local evidence only, saved after every item.
+    $rep41 = if ($doc41 -and $doc41.PSObject.Properties['report']) { $doc41.report } else { $null }
+    $want41 = 'ps1:tests/fx/fx_args.ps1|avb-test-record/1|PASSED|EXITED:0|over=False / fx_argv|LEGACY_TEXT|PASSED|EXITED:0|over=False / ps1:tests/fx/fx_long.ps1|LEGACY_TEXT|PASSED|EXITED:0|over=True'
+    $got41 = if ($rep41) { @(@($rep41.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}:{4}|over={5}' -f (($_.Entry -split ' ')[0]), $_.Model, $_.Outcome, $_.Process.state, $_.Process.exitCode, $_.Process.budgetExceeded }) -join ' / ' } else { '<no report section>' }
+    if ($got41 -cne $want41) { $b41 += "(b) report invocations:`n      got  $got41`n      want $want41" }
+    if ($rep41 -and ($rep41.reportStatus -ne 'COMPLETE' -or $rep41.run.evidenceClass -ne $doc41.evidenceClass -or $rep41.run.evidenceClass -eq 'ci' -or $null -ne $rep41.run.ci)) {
+        $b41 += "(b) report: status $($rep41.reportStatus), run $($rep41.run | ConvertTo-Json -Compress -Depth 3), document evidence class $($doc41.evidenceClass)" }
+    $sn41 = $null; try { $sn41 = Get-Content -LiteralPath $snap41 -Raw | ConvertFrom-Json } catch { }
+    if ($null -eq $sn41 -or $sn41.overall -ne 'IN_PROGRESS' -or -not $sn41.PSObject.Properties['report'] -or @($sn41.report.invocations).Count -ne 2) {
+        $b41 += "(b) the results document was not saved after each item: at the start of the third item overall '$(if ($sn41) { $sn41.overall })'" }
     $recs41 = @(if ($doc41) { $doc41.records | Where-Object { $_.executed } })
     $st41 = @($rb.Long | Where-Object { $_ -like 'START *' }); $en41 = @($rb.Long | Where-Object { $_ -like 'END *' })
     $cb = $rb.Capture
