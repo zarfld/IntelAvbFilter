@@ -425,10 +425,41 @@ A migrated program's text is never parsed for results.
 ### 6.5 Results document and views
 
 `avb-runner-results/1` stays, because `hil.yml` runs from master while the scripts come from the tested revision. All existing
-fields keep their name and meaning. New are `reportModel: "avb-test-report/1"` and `invocations[]` with the validated records.
-The document is also written after each invocation, which removes gap A4.
+fields keep their name and meaning. New is the object `report` (a top-level `counts` already exists with another meaning):
 
-Console, JUnit, the traceability summary and the acceptance job read `invocations[]`. The views are per invocation,
+| Field | Content |
+|---|---|
+| `reportModel` | `avb-test-report/1` |
+| `reportStatus` | `IN_PROGRESS` after each invocation, `COMPLETE` in the final document |
+| `run` | Run provenance (`Get-AvbRunProvenance`): evidence class of the document, source revision and dirty flag, configuration, suite, host, installed driver SHA-256 hashed by the runner, `adapterTypes` presence and hash, `acceptanceRule` (`ALL_REQUIRED_FAILURES_BLOCK` until #444). `ci` with GitHub run id, attempt and workflow only for CI evidence; CI evidence without its run is refused |
+| `invocations[]` | The canonical report of every started or not dispatched invocation (`Get-AvbInvocationReport`) |
+| `counts` | Tests, failures, errors, skipped, passed of the same testcases the JUnit view shows |
+
+The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
+
+- One journal per invocation beside its log. `Invoke-AvbTestProcess -Journal` sets `AVB_TEST_JOURNAL` for the test process
+  only and removes an inherited one, as for `AVB_HIL_TARGET_DID`.
+- The executor writes only before the start (`dispatch STARTED`, then `NOT_DISPATCHED` with the reason if the start fails) and
+  after the end (`process`). Both writers open the journal for writing alone; a write while the test runs could cost the test
+  a record.
+- `process`: `TIMEOUT`; `CRASHED` for an exit code from 0xC0000000 to 0xCFFFFFFF (an unhandled exception, for example
+  0xC0000005; -1 is 0xFFFFFFFF and stays `EXITED`); otherwise `EXITED`. `treeEnded` is observed only when a timeout ended the
+  tree, otherwise `null`. `budgetExceeded` compares the duration with the authorized budget, also when the local executor
+  does not enforce it. `INTERRUPTED` is not produced yet.
+- Planned cases come from `traceability.testCaseIds` of the invocation; no invocation declares any yet.
+- The adapter identity map is the NET_LUID map of the HIL state (`InstancesByLuid`); without a HIL state every identity
+  stays `UNRESOLVED`.
+- A collector error is named on the console and kept as an invocation `REPORT_ERROR`, which cannot pass; the run goes on.
+
+The document is saved after each work item with `overall: IN_PROGRESS` and `exitCode: null`, and once more at the end as
+before. `hil.yml` accepts only `PASSED` or `INCOMPLETE` with gaps, so an interrupted run can never be read as passed. Every
+save is `Save-AvbJsonAtomic`: parse-checked text, UTF-8 with BOM as before (Windows PowerShell reads a file without BOM as
+ANSI), a temporary file, then `File.Replace`. A reader therefore sees the previous or the new complete document. This
+closes gap A4 for runs with a results document; a killed runner itself has not been tested.
+
+`overall`, `exitCode` and `records` remain the acceptance during WP2 (operator order for WP2, item 6: today's aggregate
+acceptance stays until #444). **Not migrated yet:** the console, JUnit (`Convert-Logs-To-JUnit.ps1`), the traceability
+summary and the acceptance job still read records and logs. After their migration they read `invocations[]`. The views are per invocation,
 suite, configuration, run, test case, adapter and requirement (#578 AC5). Each keeps these results apart: functional,
 init, cleanup, execution completeness, evidence and provenance, and the gate. JUnit gets one test case per TC-ID,
 adapter and repeat. Cleanup and baseline findings appear as properties, never as a functional failure. Timeouts and missing
@@ -778,6 +809,9 @@ repairs. The verdict therefore does not rest on the runner's own claim.
 | #578 | AC4 execution integrity | 6.1, 6.4 | TC-REPORT-03 |
 | #578 | AC5 aggregation, AC7 consistent views | 6.4, 6.5 | TC-REPORT-01, 04 |
 | #578 | AC6 CI and HIL | 9 | TC-REPORT-05 |
+| Section 4.1 | Shared executor produces records and the report section, both policies | 4.1, 6.5 | TEST-LOCALSUITES-037 (offline fixture, no CI runner) |
+| Section 4.1 | Local integration through `Run-Tests.ps1` | 4.1 | TEST-LOCALSUITES-041 (b), elevated, operator run |
+| Section 4.1 | CI integration through `Run-Tests-CI.ps1` | 4.1 | CI run of the branch; not executed locally |
 | #581 | AC1 ownership | 5 | TC-ISOLATION-01, 04 |
 | #581 | AC2 fallback, AC4 simplest repair | 7.5, 7.6 | TC-ISOLATION-03, 05 |
 | #581 | AC3 baseline | 7.1, 7.4 | TC-ISOLATION-02 |
