@@ -471,6 +471,38 @@ Invoke-Case 'TC-REPORT-04' 'one canonical report per invocation; JUnit and count
     Expect ($got -ceq "(dispatch)|NOT_APPLICABLE: $ndWhy") "not applicable JUnit testcase '$got'"
     $c = Get-AvbReportCounts -Invocations @($ni)
     Expect (('{0}/{1}/{2}/{3}/{4}' -f $c.Tests, $c.Failures, $c.Errors, $c.Skipped, $c.Passed) -ceq '1/0/0/1/0') "not applicable counts $($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed), expected 1/0/0/1/0"
+
+    # Every disposition of a selected invocation that was never started (operator decision D2, 2026-12-22), a closed set.
+    # Only NOT_APPLICABLE and an optional artifact that is not built are skipped (as their records are today); every other
+    # disposition is an execution error - never a functional failure.  An unknown or missing disposition is an evidence
+    # problem besides: a consumer can never read it as a reason to skip.
+    $dispCases = [ordered]@{
+        'NOT_APPLICABLE'            = 'NOT_APPLICABLE|skipped|'
+        'ARTIFACT_MISSING_OPTIONAL' = 'SKIPPED|skipped|'
+        'ARTIFACT_MISSING_REQUIRED' = 'ERROR|error|'
+        'BLOCKED_SAFETY'            = 'ERROR|error|'
+        'BLOCKED_PROVENANCE'        = 'ERROR|error|'
+        'START_FAILED'              = 'ERROR|error|'
+        'COVERAGE_GAP'              = 'ERROR|error|'
+        'RUN_STOPPED'               = 'ERROR|error|'
+        'BOGUS'                     = "ERROR|error,error|unknown dispatch disposition 'BOGUS'"
+        ''                          = 'ERROR|error,error|NOT_DISPATCHED without a disposition'
+    }
+    $n = 0
+    foreach ($dk in $dispCases.Keys) {
+        $n++
+        $p = Join-Path $Tmp "not-dispatched-$n.jsonl"
+        $er = New-AvbTestReport -Program 'nd.exe' -JournalPath $p -Origin 'executor'
+        $f = [ordered]@{ state = 'NOT_DISPATCHED'; entry = 'nd' }
+        if ($dk) { $f.disposition = $dk }
+        $f.reason = "why $n"
+        Write-AvbObservation -Report $er -Kind 'dispatch' -Fields $f
+        $ri = Get-AvbInvocationReport -Entry 'nd' -JournalPath $p -ProcessId 0
+        $tc = @(Get-AvbReportTestcases -Invocations @($ri))
+        $got = '{0}|{1}|{2}' -f $ri.Outcome, (@($tc | ForEach-Object { $_.Class }) -join ','), (@($ri.Problems) -join '; ')
+        Expect ($got -ceq $dispCases[$dk]) "disposition '$dk': got $got, want $($dispCases[$dk])"
+        Expect ($tc[0].Name -ceq '(dispatch)' -and $tc[0].Message -ceq "why $n" -and $null -eq $ri.Model -and $null -eq $ri.Process.state) "disposition '$dk': first testcase $($tc[0].Name) '$($tc[0].Message)', model '$($ri.Model)'"
+    }
 }
 
 Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invocation, CI and HIL consolidation of one run' {

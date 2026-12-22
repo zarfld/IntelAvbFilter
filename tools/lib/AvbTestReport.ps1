@@ -262,6 +262,22 @@ function Read-AvbTestJournal {
 # One report per invocation; every view (JUnit, counts, results document) is derived from it, so a verdict is never
 # overwritten, suppressed or counted twice. Shared by both entry points (design section 4.1).
 
+# Dispositions of a selected invocation that was never started (dispatch NOT_DISPATCHED; operator decisions D2 and D4,
+# 2026-12-22), a closed set, with the outcome of its report.  Only an invocation that does not belong to this run is skipped:
+# NOT_APPLICABLE (registered for another execution context) and an optional artifact that is not built (its record is
+# SKIPPED).  Every other one is an error of the execution - it could not start or was not started - never a functional
+# failure.  Its acceptance stays with the runner records (WP2 item 6).
+$script:AvbDispatchDispositions = [ordered]@{
+    NOT_APPLICABLE            = 'NOT_APPLICABLE'   # registered for another execution context (DES-C-TEST-011 4.1)
+    ARTIFACT_MISSING_OPTIONAL = 'SKIPPED'          # binary not built, not required in this suite (record SKIPPED)
+    ARTIFACT_MISSING_REQUIRED = 'ERROR'            # binary not built, required (record FAILED(BUILD))
+    BLOCKED_SAFETY            = 'ERROR'            # the safety gate did not start it (record BLOCKED(SAFETY))
+    BLOCKED_PROVENANCE        = 'ERROR'            # the provenance gate did not start it (record BLOCKED(PROVENANCE))
+    START_FAILED              = 'ERROR'            # the start was attempted and failed (record INFRA_FAILURE, TC-INFRA-START-001)
+    COVERAGE_GAP              = 'ERROR'            # declared required coverage gap, not executed (record COVERAGE-GAP)
+    RUN_STOPPED               = 'ERROR'            # the run stopped before it (-FailFast); no runner record
+}
+
 # The canonical report of one invocation. The journal holds the runner's dispatch and process records and, for a migrated
 # program, the program's own records. A program that wrote none is LEGACY_TEXT: its cases come from the console lines
 # (Get-AvbTestcaseVerdicts), never with an adapter identity. Outcome, worst first: ERROR (the process did not end by itself,
@@ -282,7 +298,9 @@ function Get-AvbInvocationReport {
     if ($disp) { $d = $disp[-1]; foreach ($f in 'state', 'disposition', 'reason') { if ($d.PSObject.Properties[$f]) { $dispatch.$f = $d.$f } } }
     $problems = @($j.Problems)
     if ($dispatch.state -eq 'NOT_DISPATCHED' -and -not $proc -and -not $j.Program) {
-        $outcome = if ($dispatch.disposition -eq 'NOT_APPLICABLE') { 'NOT_APPLICABLE' } else { 'ERROR' }
+        $outcome = if (-not $dispatch.disposition) { $problems += 'NOT_DISPATCHED without a disposition'; 'ERROR' }
+                   elseif (-not $script:AvbDispatchDispositions.Contains([string]$dispatch.disposition)) { $problems += "unknown dispatch disposition '$($dispatch.disposition)'"; 'ERROR' }
+                   else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
         return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
                                   Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
     }
@@ -333,10 +351,11 @@ function Get-AvbReportTestcases {
             $cls = Get-AvbVerdictClass $c.verdict
             [pscustomobject]@{ Invocation = $i.Entry; Name = "$($c.tc)$where #$($c.repeat)"; Class = $cls; Verdict = $c.verdict; Message = $c.reason; Properties = $p }
         }
-        # Not dispatched: one '(dispatch)' testcase with the disposition and reason; NOT_APPLICABLE (another execution context)
-        # is skipped, any other disposition an error of the execution, never a functional failure.  Nothing else follows.
+        # Not dispatched: one '(dispatch)' testcase with the disposition and reason; skipped for the dispositions whose outcome
+        # is NOT_APPLICABLE or SKIPPED ($AvbDispatchDispositions), any other an error of the execution, never a functional
+        # failure.  Only an evidence problem (unknown or missing disposition) follows.
         if ($i.PSObject.Properties['Dispatch'] -and $i.Dispatch.state -eq 'NOT_DISPATCHED' -and $null -eq $i.Process.state -and $null -eq $i.Model) {
-            [pscustomobject]@{ Invocation = $i.Entry; Name = '(dispatch)'; Class = $(if ($i.Outcome -eq 'NOT_APPLICABLE') { 'skipped' } else { 'error' }); Verdict = $(if ($i.Dispatch.disposition) { $i.Dispatch.disposition } else { 'NOT_DISPATCHED' })
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(dispatch)'; Class = $(if ($i.Outcome -in @('NOT_APPLICABLE', 'SKIPPED')) { 'skipped' } else { 'error' }); Verdict = $(if ($i.Dispatch.disposition) { $i.Dispatch.disposition } else { 'NOT_DISPATCHED' })
                                Message = $i.Dispatch.reason; Properties = $props }
             if (@($i.Problems).Count) { [pscustomobject]@{ Invocation = $i.Entry; Name = '(evidence)'; Class = 'error'; Verdict = 'ERROR'; Message = (@($i.Problems) -join '; '); Properties = $props } }
             continue

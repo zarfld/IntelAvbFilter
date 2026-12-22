@@ -433,7 +433,7 @@ This invocation has a functional PASS, a visible cleanup FAILED, and a TAS state
 | `assert` with a unit but no actual value | Measurement without value; evidence incomplete |
 | `init`, `case-end`, `cleanup` or `end` without `startUtc` and `durationMs` | Evidence incomplete |
 | Process ran past its budget in a local run | `budgetExceeded` is recorded; the process is not ended for that reason (operator decision on #480) |
-| Program could not start, for example no Python interpreter | `dispatch` record `NOT_DISPATCHED` with the reason; how it is counted is decided in #564 |
+| Program could not start, for example no Python interpreter | `dispatch` record `NOT_DISPATCHED`, disposition `START_FAILED` and the reason: an execution error (section 6.5). #564 decides only the case of an unavailable Python interpreter |
 
 A migrated program's text is never parsed for results.
 
@@ -485,9 +485,23 @@ The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
 - Not dispatched (operator decisions D2 and D4, 2026-12-22): a selected invocation that is never started has a journal with
   the dispatch record `NOT_DISPATCHED`, its `disposition` and `reason`, and no process record. Its report has no program
   model and no cases; that is its own outcome, never a process or evidence failure and never a functional verdict. Every
-  view shows one `(dispatch)` testcase with the disposition and the reason. Disposition `NOT_APPLICABLE` (registered for
-  another execution context, section 4.1) is outcome `NOT_APPLICABLE` and a skipped testcase; any other disposition is an
-  execution error.
+  view shows one `(dispatch)` testcase with the disposition and the reason. The dispositions are a closed set
+  (`$AvbDispatchDispositions`); an unknown or missing one is an evidence problem as well:
+
+  | Disposition | Path | Runner record (unchanged) | Outcome, testcase |
+  |---|---|---|---|
+  | `NOT_APPLICABLE` | registered for another execution context (section 4.1) | `NOT_APPLICABLE(CONTEXT)` | `NOT_APPLICABLE`, skipped |
+  | `ARTIFACT_MISSING_OPTIONAL` | binary not built, not required in this suite | `SKIPPED` | `SKIPPED`, skipped |
+  | `ARTIFACT_MISSING_REQUIRED` | binary not built, mandatory suite or required hardware case | `FAILED(BUILD)` | `ERROR`, error |
+  | `BLOCKED_SAFETY` | safety gate: hardware outside a hardware suite, unregistered, sandbox, class gate | `BLOCKED(SAFETY)` | `ERROR`, error |
+  | `BLOCKED_PROVENANCE` | provenance gate, enforced | `BLOCKED(PROVENANCE)` | `ERROR`, error |
+  | `START_FAILED` | the start was attempted and failed (after dispatch `STARTED`) | `INFRA_FAILURE` | `ERROR`, error |
+  | `COVERAGE_GAP` | declared required coverage gap of a hardware suite | `COVERAGE-GAP` | `ERROR`, error |
+  | `RUN_STOPPED` | every work item after a `-FailFast` stop; the reason names the item it stopped after | none, as before | `ERROR`, error |
+
+  A test that cannot start is an execution error, never a failed functional assertion. #564 decides the policy for an
+  unavailable Python interpreter only; that decision is not extended to other start failures. Verdicts, counts, `overall` and the exit code come
+  from the runner records as before (WP2 item 6), so the dispositions change no acceptance.
 - Planned cases come from `traceability.testCaseIds` of the invocation; no invocation declares any yet.
 - The adapter identity map is the NET_LUID map of the HIL state (`InstancesByLuid`); without a HIL state every identity
   stays `UNRESOLVED`.

@@ -887,7 +887,8 @@ function Complete-AvbRun {
 }
 
 function Add-HilFailureRecord {
-    param([string]$Display, [string]$Status, [string]$Stem, [string]$Line, [switch]$Check, [object[]]$Incidents = @())
+    param([string]$Display, [string]$Status, [string]$Stem, [string]$Line, [switch]$Check, [object[]]$Incidents = @(),
+          [string]$Entry = '', [string]$Disposition = '', [string]$Reason = '')
     $script:failedTests++
     $script:totalTests++
     Write-Host "  $Line" -ForegroundColor Red
@@ -897,6 +898,8 @@ function Add-HilFailureRecord {
     while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Stem, $i, $ts); $i++ }
     $Line | Set-Content -LiteralPath $p -Encoding utf8
     Add-AvbResult -Name $Display -Status $Status -Exit 'N/A' -Reason $Line -LogPath $p -Lines @($Line) -Check:$Check -Incidents $Incidents
+    # A selected invocation that a gate did not start (D2): its disposition beside the record, which stays as it was.
+    if ($Disposition) { Add-AvbNotDispatched -Entry $Entry -Display $Display -Stem $Stem -Disposition $Disposition -Reason $Reason }
 }
 
 # Earlier suites of the same run or job (#458, comment 7008463710, Q 2026-11-19): their results are EVIDENCE about those
@@ -1268,7 +1271,8 @@ function Add-HilBlocked {
     # Every blocked item names its intended adapter (a fanned-out Mutating:Target item is one per exact target DID).
     $tgt = if ($script:AvbItem -and $script:AvbItem.Target) { "; intended target $($script:AvbItem.Target)" } else { '' }
     Add-HilFailureRecord -Display $Display -Status 'BLOCKED(SAFETY)' -Stem $Stem `
-        -Line ("[BLOCKED] TC-SAFETY-GATE-001: {0}: {1} --- not executed{2}" -f $Entry, $Reason, $tgt)
+        -Line ("[BLOCKED] TC-SAFETY-GATE-001: {0}: {1} --- not executed{2}" -f $Entry, $Reason, $tgt) `
+        -Entry $Entry -Disposition 'BLOCKED_SAFETY' -Reason ("{0}{1}" -f $Reason, $tgt)
 }
 
 # A declared automatic-HIL coverage gap (registry coverage-gap membership): a REQUIRED test that is not executed because its
@@ -1295,6 +1299,7 @@ function Add-HilCoverageGap {
     while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Entry, $i, $ts); $i++ }
     $line | Set-Content -LiteralPath $p -Encoding utf8
     Add-AvbResult -Name $Entry -Status 'COVERAGE-GAP' -Exit 'N/A' -Reason $Reason -LogPath $p -Lines @($line)
+    Add-AvbNotDispatched -Entry $Entry -Display $Entry -Stem $Entry -Disposition 'COVERAGE_GAP' -Reason $Reason
 }
 
 # An invocation registered for other execution contexts than this run's (executionPolicy.executionContexts; DES-C-TEST-011
@@ -1312,11 +1317,24 @@ function Add-AvbNotApplicable {
     $i = 2
     while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Stem, $i, $ts); $i++ }
     $line | Set-Content -LiteralPath $p -Encoding utf8
-    $script:journalFile = $p -replace '\.exe_(\d{8}_\d{6})\.log$', '.journal_$1.jsonl'   # beside its log, as for a started item
-    $script:execReport = New-AvbTestReport -Program $Display -JournalPath $script:journalFile -Origin 'executor'
-    Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = 'NOT_APPLICABLE'; reason = $reason })
     Add-AvbResult -Name $Display -Status 'NOT_APPLICABLE(CONTEXT)' -Exit 'N/A' -Reason $reason -LogPath $p -Lines @($line)
-    Add-AvbInvocationReport -Display $Display -ProcessId 0 -ConsoleLines @($line)
+    Add-AvbNotDispatched -Entry $Entry -Display $Display -Stem $Stem -Disposition 'NOT_APPLICABLE' -Reason $reason
+}
+
+# A selected invocation that is not started (operator decision D2, 2026-12-22): its own journal in the logs directory with
+# the executor's dispatch record NOT_DISPATCHED, the disposition (closed set $AvbDispatchDispositions, AvbTestReport.ps1)
+# and the reason, and its report invocation.  Execution disposition only: a runner record, where the path writes one, is
+# written by the caller as before, so verdicts, counts and the run result are unchanged.
+function Add-AvbNotDispatched {
+    param([string]$Entry, [string]$Display, [string]$Stem, [string]$Disposition, [string]$Reason)
+    $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $p = Join-Path $script:logsDir ("{0}.journal_{1}.jsonl" -f $Stem, $ts)
+    $i = 2
+    while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.journal_{2}.jsonl" -f $Stem, $i, $ts); $i++ }
+    $script:journalFile = $p
+    $script:execReport = New-AvbTestReport -Program $Display -JournalPath $p -Origin 'executor'
+    Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = $Disposition; reason = $Reason })
+    Add-AvbInvocationReport -Entry $Entry -Display $Display -ProcessId 0
 }
 
 # Build provenance (#328 F23): test build manifest, source identity and the Run/Block decision before an artifact runs -
@@ -2165,7 +2183,7 @@ function Start-AvbTestRun {
 
 # One work item (the former body of the runner's work-item loop; 'continue' is 'return', the -FailFast stop is FailFastStop).
 function Invoke-AvbTestWorkItem {
-    param([Parameter(Mandatory)]$WorkItem)
+    param([Parameter(Mandatory)]$WorkItem, [string]$StoppedAfter = '')
 
         $script:TestName  = $WorkItem.Entry
         $script:targetDid = $WorkItem.Target
@@ -2211,6 +2229,14 @@ function Invoke-AvbTestWorkItem {
         $script:AvbItem = @{ Entry = $TestName; Artifact = $exePath; Arguments = $testArgs; Target = $targetDid; Class = ''; Sha256 = $null; Provenance = $null
                              Executed = $false; ProcessExit = $null; LogPath = $null; StartedUtc = $null; DurationSeconds = $null; Output = $null; Budget = $null }
 
+        # Selected, but the run stopped before it (-FailFast after an earlier item; D2): recorded, never started, no record.
+        if ($StoppedAfter) {
+            $why = "-FailFast: the run stopped after $StoppedAfter; not started"
+            Write-Host "  NOT DISPATCHED $exeName ($TestName): RUN_STOPPED --- $why" -ForegroundColor DarkGray
+            Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition 'RUN_STOPPED' -Reason $why
+            return
+        }
+
         # An invocation registered for other execution contexts is never started here, whatever its hardware need (D4).
         if ($regInv -and @($regInv.ExecutionContexts).Count -and @($regInv.ExecutionContexts) -cnotcontains $ExecutionContext) {
             Add-AvbNotApplicable -Entry $TestName -Display $exeName -Stem $itemStem -Contexts @($regInv.ExecutionContexts)
@@ -2253,10 +2279,14 @@ function Invoke-AvbTestWorkItem {
                 $script:failedTests++
                 $script:totalTests++
                 Add-AvbResult -Name $exeName -Status "FAILED(BUILD)" -Exit "N/A"
+                Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition 'ARTIFACT_MISSING_REQUIRED' `
+                    -Reason "binary not found at $exePath --- $(if ($IsMandatorySuite) { 'mandatory test suite' } else { 'required hardware case' })"
             } else {
                 Write-Skip "$exeName (binary not found -- not built or not applicable)"
                 $script:skippedTests++
                 Add-AvbResult -Name $exeName -Status "SKIPPED" -Exit "N/A"
+                Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition 'ARTIFACT_MISSING_OPTIONAL' `
+                    -Reason "binary not found at $exePath --- not built or not applicable, not required in this suite"
             }
             return
         }
@@ -2270,7 +2300,8 @@ function Invoke-AvbTestWorkItem {
             if ($prov.Action -ne 'Run') {
                 if (-not $LocalDiagnostic) {
                     Add-HilFailureRecord -Display $exeName -Status 'BLOCKED(PROVENANCE)' -Stem $itemStem `
-                        -Line ("[BLOCKED] TC-SAFETY-GATE-002: {0}: provenance: {1} --- not executed" -f $TestName, $prov.Reason)
+                        -Line ("[BLOCKED] TC-SAFETY-GATE-002: {0}: provenance: {1} --- not executed" -f $TestName, $prov.Reason) `
+                        -Entry $TestName -Disposition 'BLOCKED_PROVENANCE' -Reason "provenance: $($prov.Reason)"
                     return
                 }
                 Write-Host ("  [LOCAL_DIAGNOSTIC] TC-SAFETY-GATE-002: {0}: provenance NOT verified: {1} --- not enforced (manual local diagnostic run); result is LOCAL_DIAGNOSTIC evidence only" -f $TestName, $prov.Reason) -ForegroundColor Yellow
@@ -2369,7 +2400,7 @@ function Invoke-AvbTestWorkItem {
             Write-Fail "$exeName NOT STARTED --- the test process could not be started: $startError"
             $startLine | Set-Content -LiteralPath $logFile -Encoding utf8
             Add-AvbResult -Name $exeName -Status 'INFRA_FAILURE' -Exit 'N/A' -Reason $startLine -LogPath $logFile -Lines @($startLine)
-            Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $TestName; reason = $startError })
+            Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $TestName; disposition = 'START_FAILED'; reason = $startError })
             Add-AvbInvocationReport -Display $exeName -ProcessId 0 -ConsoleLines @($startLine)
             if ($FailFast) {
                 Write-Note "-FailFast: stopping after first failure (a test process that could not be started)"
@@ -2525,14 +2556,14 @@ function Invoke-AvbTestWorkItem {
 # or LEGACY_TEXT from the console lines when the test wrote none.  A collector error never changes the run: it is named on
 # the console and kept as an invocation that cannot pass (state REPORT_ERROR, the error as evidence problem).
 function Add-AvbInvocationReport {
-    param([string]$Display, [int]$ProcessId, [string[]]$ConsoleLines)
+    param([string]$Display, [int]$ProcessId, [string[]]$ConsoleLines = @(), [string]$Entry = $TestName)
     $map = if ($script:HilBaseline -and $script:HilBaseline.InstancesByLuid) { $script:HilBaseline.InstancesByLuid } else { @{} }
     try {
-        $r = Get-AvbInvocationReport -Entry $TestName -JournalPath $journalFile -ProcessId $ProcessId -RunnerProcessId $PID -ConsoleLines $ConsoleLines -AdapterInstances $map
+        $r = Get-AvbInvocationReport -Entry $Entry -JournalPath $journalFile -ProcessId $ProcessId -RunnerProcessId $PID -ConsoleLines $ConsoleLines -AdapterInstances $map
     } catch {
         $why = ($_.Exception.Message -replace '\s+', ' ').Trim()
         Write-Fail "$Display report could not be built from $journalFile --- $why"
-        $r = [pscustomobject]@{ Entry = $TestName; Program = $Display; Model = 'REPORT_ERROR'; Outcome = 'ERROR'
+        $r = [pscustomobject]@{ Entry = $Entry; Program = $Display; Model = 'REPORT_ERROR'; Outcome = 'ERROR'
                                 Process = [pscustomobject]@{ state = 'REPORT_ERROR'; exitCode = $null; treeEnded = $null; budgetExceeded = $null }
                                 Cases = @(); NotRun = @(); Init = $null; Cleanup = $null; Observations = @(); Problems = @("report error: $why"); EvidenceComplete = $false; Journal = $journalFile }
     }
@@ -2651,10 +2682,12 @@ function Invoke-AvbTestRun {
     param([Parameter(Mandatory)][hashtable]$Options)
     Start-AvbTestRun -Options $Options | Out-Host   # console output of the run (transcribed), never part of the outcome
     if ($null -eq $script:AvbRunExitCode) {
+        # After a -FailFast stop every remaining work item is recorded NOT_DISPATCHED RUN_STOPPED, never started (D2).
+        $stoppedAfter = ''
         foreach ($workItem in @($script:WorkItems)) {
-            Invoke-AvbTestWorkItem -WorkItem $workItem | Out-Host
+            Invoke-AvbTestWorkItem -WorkItem $workItem -StoppedAfter $stoppedAfter | Out-Host
             Save-AvbRunProgress | Out-Host
-            if ($script:AvbFailFastStop) { break }
+            if ($script:AvbFailFastStop -and -not $stoppedAfter) { $stoppedAfter = $workItem.Entry + $(if ($workItem.Target) { "@$($workItem.Target)" } else { '' }) }
         }
         Complete-AvbTestRun | Out-Host
     }

@@ -828,31 +828,33 @@ try {
         suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'Integration'; defaultTimeoutSeconds = 120 }, [ordered]@{ id = 'HardwareUnit'; defaultTimeoutSeconds = 300 },
                    [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxStart'; defaultTimeoutSeconds = 60 })
         programs = @((& $exe45 'fx_badexe' 'fx_badexe' @() 1), (& $scr45 'tests/fx/fx_args.ps1' @('-Label', 'two words') 2), (& $scr45 'tests/fx/fx_badext.txt' @() 3),
-                     (& $scr45 'tests/fx/fx_nopy.py' @() 4), (& $exe45 'fx_argv' 'fx_argv --variant a' @('--variant', 'a') 5)) }
+                     (& $scr45 'tests/fx/fx_nopy.py' @() 4), (& $exe45 'fx_argv' 'fx_argv --variant a' @('--variant', 'a') 5), (& $exe45 'fx_nobuild' 'fx_nobuild' @() 6)) }
     [System.IO.File]::WriteAllText((Join-Path $fx45 'tests\Registry.json'), (ConvertTo-Json -InputObject $reg45 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
-    @('param([string]$Results, [string]$Logs, [switch]$FailFast)',
+    @('param([string]$Results, [string]$Logs, [switch]$FailFast, [string[]]$Tests = @())',
       'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
       '$ErrorActionPreference = ''Stop''',
       '# No python.exe on the PATH of this run (every other entry stays): the Python start failure.',
       '$env:PATH = (@($env:PATH -split '';'') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ ''python.exe'')) }) -join '';''',
       'if (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue) { Write-Host ''[FIXTURE] python.exe still on the PATH''; exit 96 }',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast; ExecutionContext = ''local''',
+      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @($Tests); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast; ExecutionContext = ''local''',
       '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 045'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx45 'run-executor45.ps1') -Encoding UTF8
     $run45 = {
-        param([string]$Tag, [bool]$Ff)
+        param([string]$Tag, [bool]$Ff, [string[]]$Only = @())
         $logs = Join-Path $fx45 "logs\$Tag"; $res = Join-Path $fx45 "results-$Tag.json"; $ord = Join-Path $fx45 'tests\fx\order.log'
         New-Item -ItemType Directory -Path $logs -Force | Out-Null; Remove-Item -LiteralPath $ord -ErrorAction SilentlyContinue
         $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', (Join-Path $fx45 'run-executor45.ps1'), '-Results', $res, '-Logs', $logs)
         if ($Ff) { $a += '-FailFast' }
+        if ($Only.Count) { $a += '-Tests'; $a += ($Only -join ',') }
         $ErrorActionPreference = 'Continue'   # the child's stderr (an error it reports) is recorded, never thrown here
         $out = & powershell.exe @a 2>&1 | Out-String
         $ec = $LASTEXITCODE
         $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
         $junit = @(Get-ChildItem -LiteralPath $logs -Filter 'junit-FxStart-Debug-*.xml' -ErrorAction SilentlyContinue)
-        return @{ Exit = $ec; Out = $out; Doc = $doc; Recs = @(if ($doc) { @($doc.records) | Where-Object { -not $_.check } }); Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
+        $inv = @(if ($doc -and $doc.PSObject.Properties['report']) { @($doc.report.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Entry, $_.Outcome, $_.Dispatch.state, $_.Dispatch.disposition } })
+        return @{ Exit = $ec; Out = $out; Doc = $doc; Inv = $inv; Recs = @(if ($doc) { @($doc.records) | Where-Object { -not $_.check } }); Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
                   Junit = $(if ($junit.Count -eq 1) { Get-Content -LiteralPath $junit[0].FullName -Raw } else { '' }) }
     }
     # The original error per start failure: the OS text for the .exe, the executor's own refusal for the other two.
@@ -861,7 +863,7 @@ try {
     $a45 = & $run45 'a' $false
     if ($a45.Exit -eq 0 -or $a45.Exit -ge 96) { $b45 += "(a) exit $($a45.Exit), expected a failing run (not 0, not a fixture/runner abort 96/97): $((($a45.Out -split "`n") | Select-Object -Last 6) -join ' | ')" }
     $keys45 = @($a45.Recs | ForEach-Object { $_.entry })
-    $wantKeys45 = @('fx_badexe', 'ps1:tests/fx/fx_args.ps1', 'ps1:tests/fx/fx_badext.txt', 'ps1:tests/fx/fx_nopy.py', 'fx_argv --variant a')
+    $wantKeys45 = @('fx_badexe', 'ps1:tests/fx/fx_args.ps1', 'ps1:tests/fx/fx_badext.txt', 'ps1:tests/fx/fx_nopy.py', 'fx_argv --variant a', 'fx_nobuild')
     if (($keys45 -join ' / ') -cne ($wantKeys45 -join ' / ')) { $b45 += "(a) records [$($keys45 -join ' / ')], expected [$($wantKeys45 -join ' / ')]" }
     foreach ($k in $want45.Keys) {
         $r = @($a45.Recs | Where-Object { $_.entry -ceq $k })
@@ -879,6 +881,19 @@ try {
     }
     if (($a45.Order -join ' / ') -cne 'SCRIPT [-Label]|[two words] / EXE [--variant]|[a]') { $b45 += "(a) started [$($a45.Order -join ' / ')], expected the script and the program after the start failures" }
     if ($a45.Out -notmatch 'NOT STARTED: 3\b') { $b45 += '(a) the summary does not count the three entries NOT STARTED' }
+    # Execution disposition of every selected invocation (operator decision D2, 2026-12-22): a start failure is NOT_DISPATCHED
+    # START_FAILED with the original error as its reason; an optional program that is not built ARTIFACT_MISSING_OPTIONAL
+    # (record SKIPPED, unchanged).  Records, verdicts and the run result stay as they were.
+    $inv45 = 'fx_badexe|ERROR|NOT_DISPATCHED|START_FAILED / ps1:tests/fx/fx_args.ps1|PASSED|STARTED| / ps1:tests/fx/fx_badext.txt|ERROR|NOT_DISPATCHED|START_FAILED / ' +
+             'ps1:tests/fx/fx_nopy.py|ERROR|NOT_DISPATCHED|START_FAILED / fx_argv --variant a|PASSED|STARTED| / fx_nobuild|SKIPPED|NOT_DISPATCHED|ARTIFACT_MISSING_OPTIONAL'
+    if (($a45.Inv -join ' / ') -cne $inv45) { $b45 += "(a) report invocations:`n      got  $($a45.Inv -join ' / ')`n      want $inv45" }
+    foreach ($k in $want45.Keys) {
+        $ri = @(if ($a45.Doc) { @($a45.Doc.report.invocations) | Where-Object { $_.Entry -ceq $k } })
+        if ($ri.Count -ne 1 -or ([string]$ri[0].Dispatch.reason).IndexOf($want45[$k]) -lt 0) { $b45 += "(a) $k : dispatch reason '$(if ($ri.Count -eq 1) { $ri[0].Dispatch.reason })' lacks the original error '$($want45[$k])'" }
+    }
+    $nb = @($a45.Recs | Where-Object { $_.entry -ceq 'fx_nobuild' })
+    if ($nb.Count -ne 1 -or $nb[0].verdict -cne 'SKIPPED' -or $nb[0].executed) { $b45 += "(a) fx_nobuild record: $(if ($nb.Count -eq 1) { "$($nb[0].verdict), executed $($nb[0].executed)" } else { 'none' }) - expected SKIPPED, not executed (unchanged)" }
+    if ($a45.Doc -and $a45.Doc.overall -cne 'FAILED') { $b45 += "(a) overall $($a45.Doc.overall), expected FAILED (unchanged)" }
     $xfail45 = 0
     if ($a45.Junit) {
         [xml]$xj = $a45.Junit
@@ -890,6 +905,23 @@ try {
     $keysB = @($b45r.Recs | ForEach-Object { $_.entry })
     if ($b45r.Exit -eq 0 -or $b45r.Exit -ge 96 -or ($keysB -join ' / ') -cne 'fx_badexe' -or $b45r.Order.Count -ne 0 -or $b45r.Out -notmatch '-FailFast: stopping') {
         $b45 += "(b) -FailFast: exit $($b45r.Exit), records [$($keysB -join ' / ')], started [$($b45r.Order -join ' / ')], FailFast note $($b45r.Out -match '-FailFast: stopping') - expected a failing run that stops after fx_badexe"
+    }
+    # Every selected invocation after the stop: NOT_DISPATCHED RUN_STOPPED with the reason, no runner record (as before), the
+    # run FAILED as before; the console names each one.
+    $invB = 'fx_badexe|ERROR|NOT_DISPATCHED|START_FAILED / ps1:tests/fx/fx_args.ps1|ERROR|NOT_DISPATCHED|RUN_STOPPED / ps1:tests/fx/fx_badext.txt|ERROR|NOT_DISPATCHED|RUN_STOPPED / ' +
+            'ps1:tests/fx/fx_nopy.py|ERROR|NOT_DISPATCHED|RUN_STOPPED / fx_argv --variant a|ERROR|NOT_DISPATCHED|RUN_STOPPED / fx_nobuild|ERROR|NOT_DISPATCHED|RUN_STOPPED'
+    if (($b45r.Inv -join ' / ') -cne $invB) { $b45 += "(b) report invocations:`n      got  $($b45r.Inv -join ' / ')`n      want $invB" }
+    $stopWhy = @(if ($b45r.Doc) { @($b45r.Doc.report.invocations) | Where-Object { $_.Dispatch.disposition -ceq 'RUN_STOPPED' -and ([string]$_.Dispatch.reason) -notmatch '-FailFast.*fx_badexe' } })
+    if ($stopWhy.Count) { $b45 += "(b) RUN_STOPPED reasons do not name -FailFast and fx_badexe: $(@($stopWhy | ForEach-Object { "$($_.Entry)='$($_.Dispatch.reason)'" }) -join ', ')" }
+    if (-not $b45r.Doc -or $b45r.Doc.overall -cne 'FAILED' -or $b45r.Doc.report.reportStatus -cne 'COMPLETE') { $b45 += "(b) overall $(if ($b45r.Doc) { $b45r.Doc.overall }), report $(if ($b45r.Doc) { $b45r.Doc.report.reportStatus }) - expected FAILED, COMPLETE" }
+    if (@(($b45r.Out -split "`n") | Where-Object { $_ -match 'NOT DISPATCHED' -and $_ -match 'RUN_STOPPED' }).Count -ne 5) { $b45 += "(b) the console does not name the five stopped invocations (NOT DISPATCHED ... RUN_STOPPED)" }
+    # (c) an unregistered program named by the operator: blocked by the gate, NOT_DISPATCHED BLOCKED_SAFETY with the gate's reason.
+    $c45 = & $run45 'c' $false @('fx_unregistered')
+    $rc = @($c45.Recs | Where-Object { $_.entry -ceq 'fx_unregistered' })
+    $ic = @(if ($c45.Doc) { @($c45.Doc.report.invocations) | Where-Object { $_.Entry -ceq 'fx_unregistered' } })
+    if ($rc.Count -ne 1 -or $rc[0].verdict -cne 'BLOCKED(SAFETY)' -or ($c45.Inv -join ' / ') -cne 'fx_unregistered|ERROR|NOT_DISPATCHED|BLOCKED_SAFETY' -or
+        $ic.Count -ne 1 -or ([string]$ic[0].Dispatch.reason) -notmatch 'not registered') {
+        $b45 += "(c) unregistered: exit $($c45.Exit), record $(if ($rc.Count -eq 1) { $rc[0].verdict } else { 'none' }), report [$($c45.Inv -join ' / ')], reason '$(if ($ic.Count -eq 1) { $ic[0].Dispatch.reason })' - expected BLOCKED(SAFETY), BLOCKED_SAFETY naming 'not registered'; $((($c45.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | ')"
     }
 } catch { $b45 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-045-a-test-process-that-cannot-start-is-one-failed-entry-and-the-run-goes-on' ($b45.Count -eq 0) ($b45 -join ' ### ')
