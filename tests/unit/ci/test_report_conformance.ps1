@@ -471,6 +471,13 @@ Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invoca
     $rp = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$reader`"" -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Tmp 'atomic\reader.txt')
     for ($i = 1; $i -le 100; $i++) { $big.n = $i; Save-AvbJsonAtomic -Path $doc -Value $big }
     $rp.WaitForExit()
+    # The format of the results document stays what its readers know: UTF-8 with BOM, so Windows PowerShell's Get-Content
+    # reads non-ASCII text (a localized system error message) unchanged.
+    $txt = "Datei ausf$([char]0x00FC)hrbar"
+    Save-AvbJsonAtomic -Path $doc -Value ([ordered]@{ reason = $txt })
+    $head = [System.IO.File]::ReadAllBytes($doc)[0..2] -join ','
+    $back = (Get-Content -LiteralPath $doc -Raw | ConvertFrom-Json).reason
+    Expect ($head -eq '239,187,191' -and $back -ceq $txt) "encoding: first bytes $head, Get-Content gives '$back'"
     $bad, $busy = ([string](Get-Content -LiteralPath (Join-Path $Tmp 'atomic\reader.txt') -Raw)).Trim() -split ' '
     Expect ($bad -eq '0') "reader saw $bad partial document(s) during 100 replacements (busy at open: $busy)"
     Expect (@(Get-ChildItem -LiteralPath (Join-Path $Tmp 'atomic') -Filter '*.tmp-*').Count -eq 0) 'temporary file left behind'

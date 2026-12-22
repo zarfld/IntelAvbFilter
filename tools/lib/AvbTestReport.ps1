@@ -408,6 +408,7 @@ function ConvertTo-AvbReportSection {
 }
 
 # Writes JSON so that the file is always either the previous or the new complete document: serialized and checked first,
+# UTF-8 with BOM as the results document always was (Windows PowerShell reads a file without BOM as ANSI),
 # written to a temporary file beside it, then swapped in. A reader holding the file open makes the swap fail for a moment;
 # the swap is repeated a bounded number of times and the last error is thrown. Nothing else is retried.
 function Save-AvbJsonAtomic {
@@ -418,7 +419,7 @@ function Save-AvbJsonAtomic {
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $tmp = "$Path.tmp-$PID-$([guid]::NewGuid().ToString('N'))"
     try {
-        [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($true)))
         for ($attempt = 1; ; $attempt++) {
             try {
                 if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $Path) }
