@@ -239,7 +239,7 @@ function Invoke-AvbLocalRun {
     Write-Host ("`n  => {0}: suite {1}{2} (shared executor, waits for the end of every test process)" -f $Label, $Suite, $(if (@($Entries).Count) { ' -- ' + (@($Entries) -join ', ') } else { '' })) -ForegroundColor Cyan
     $exec = New-Module -Name AvbTestExecution -ArgumentList $executorLib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
     $options = @{ Configuration = $Configuration; Suite = $Suite; Tests = @($Entries); LogsDir = $logs; ResultsJson = $json; PriorResultsDir = $prior
-                  LocalDiagnostic = $true; WaitForProcessEnd = $true; Producer = 'tools/test/Run-Tests.ps1'; NamedInvocations = @($NamedInvocations)
+                  LocalDiagnostic = $true; WaitForProcessEnd = $true; ExecutionContext = 'local'; Producer = 'tools/test/Run-Tests.ps1'; NamedInvocations = @($NamedInvocations)
                   Title = 'Local Test Executor (Run-Tests.ps1)'; SummaryTitle = 'Local Test Summary (Run-Tests.ps1)' }
     $ec = $null
     # A run that throws is recorded as a failure of this suite; the next suite still runs (#458).

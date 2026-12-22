@@ -219,7 +219,7 @@ flowchart LR
    below before any of them is changed.
 8. Both runner integrations are verified before WP2 is complete.
 
-**Conflicts found (2026-12-22, not changed yet).** Five registered tests of the Unit suite start a sandboxed copy of
+**Conflicts found (2026-12-22).** Six registered tests of the Unit suite start a sandboxed copy of
 `Run-Tests-CI.ps1`. In CI that is the CI entry point testing itself; a local Unit run through `Run-Tests.ps1` also starts
 them, which contradicts point 5.
 
@@ -230,15 +230,30 @@ them, which contradicts point 5.
 | `tests/unit/ci/test_runner_results_json.ps1` | Copy of `Run-Tests-CI.ps1` on fake tests |
 | `tests/unit/ioctl/test_health_sentinel.ps1` | Copy of `Run-Tests-CI.ps1` |
 | `tests/unit/ioctl/test_hil_safety_gate.ps1` | Copy of `Run-Tests-CI.ps1` on fake tests |
+| `tests/unit/ioctl/test_junit_verdict_normalization.ps1` | Copy of `Run-Tests-CI.ps1` in TEST-VERDICT-007 to 009 (added 2026-12-22: first listed as static by mistake) |
 
-Twelve further tests read `Run-Tests-CI.ps1` statically (text or syntax tree) and start nothing:
+Eleven further tests read `Run-Tests-CI.ps1` statically (text or syntax tree) and start nothing:
 `test_native_exit_codes`, `test_agent_testing_guidance`, `test_ci_driver_deploy`, `test_hil_dispatch_paths`,
 `test_hil_suite_safety`, `test_hil_trust_boundary`, `test_local_suites`, `test_registry_json_completeness`,
-`test_regs_configuration_context`, `test_junit_verdict_normalization`, `Test-REGS-001`, `Test-REGS-003`. They are not in
+`test_regs_configuration_context`, `Test-REGS-001`, `Test-REGS-003`. They are not in
 conflict. The runners themselves meet points 1 and 3: neither names the other except in comments and an operator message.
 
-How the five tests are resolved (for example: CI-only membership, or the same checks against `Invoke-AvbTestRun` through
-the local entry point) is an operator decision; none is removed or weakened.
+**Resolution (operator decision D4, 2026-12-22).** Tests that start `Run-Tests-CI.ps1`, a sandboxed copy included, run in CI
+only. The Registry declares this per invocation, with the smallest validated extension of the existing contract:
+
+- `executionPolicy.executionContexts` is optional. When present it is a non-empty list of distinct contexts `ci` and
+  `local`; absent means every context. The reader rejects anything else and names the invocation
+  (`TEST-REGISTRY-JSON-001-reader-execution-contexts`). The selection index carries it as `ExecutionContexts`.
+- The six tests above declare `["ci"]`. Suite membership, disposition, order and traceability are unchanged
+  (`TEST-REGISTRY-JSON-001-registry-ci-entry-point-tests`).
+- Each entry point names its context to the shared executor: `Run-Tests.ps1` `ExecutionContext = 'local'`,
+  `Run-Tests-CI.ps1` `ExecutionContext = 'ci'`. The option is required and never inferred. The results document records it
+  as `executionContext`.
+- An invocation registered for other contexts is never started. It gets one record `NOT_APPLICABLE` (not executed, no exit
+  code, reason naming the contexts) and one report invocation with dispatch `NOT_DISPATCHED`, disposition `NOT_APPLICABLE`
+  (section 6.5). It is no failure, no functional verdict and no coverage claim; the acceptance rules are unchanged
+  (`TEST-LOCALSUITES-049`).
+- Tests of shared functionality that do not start the CI entry point declare nothing and stay eligible locally.
 
 ## 5. Lifecycle of one invocation
 
@@ -367,7 +382,7 @@ adapter in `adapters`. The enumeration index is kept for display only.
 
 | Kind | Written by | Main fields |
 |---|---|---|
-| `dispatch` | executor | Planned cases; `STARTED` or `NOT_DISPATCHED` with reason |
+| `dispatch` | executor | Planned cases; `STARTED`, or `NOT_DISPATCHED` with `disposition` and `reason` (section 6.5) |
 | `init` | test | `SUCCESS` or `FAILED`; per prerequisite: expected, actual; duration |
 | `case-start`, `assert`, `case-end` | test | TC-ID; one of the six existing verdicts; NTSTATUS; Win32 error; expected, actual and unit; reason; duration |
 | `cleanup` | test | `SUCCESS`, `FAILED`, `NOT_VERIFIED` or `NOT_REQUIRED`; required `YES`/`NO`/`UNKNOWN`; attempted; duration |
@@ -446,6 +461,12 @@ The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
   0xC0000005; -1 is 0xFFFFFFFF and stays `EXITED`); otherwise `EXITED`. `treeEnded` is observed only when a timeout ended the
   tree, otherwise `null`. `budgetExceeded` compares the duration with the authorized budget, also when the local executor
   does not enforce it. `INTERRUPTED` is not produced yet.
+- Not dispatched (operator decisions D2 and D4, 2026-12-22): a selected invocation that is never started has a journal with
+  the dispatch record `NOT_DISPATCHED`, its `disposition` and `reason`, and no process record. Its report has no program
+  model and no cases; that is its own outcome, never a process or evidence failure and never a functional verdict. Every
+  view shows one `(dispatch)` testcase with the disposition and the reason. Disposition `NOT_APPLICABLE` (registered for
+  another execution context, section 4.1) is outcome `NOT_APPLICABLE` and a skipped testcase; any other disposition is an
+  execution error.
 - Planned cases come from `traceability.testCaseIds` of the invocation; no invocation declares any yet.
 - The adapter identity map is the NET_LUID map of the HIL state (`InstancesByLuid`); without a HIL state every identity
   stays `UNRESOLVED`.

@@ -4110,6 +4110,52 @@ if ($selfCheck) {
         else { $pol = Get-AvbAdapterTypes -Registry $real.Registry; $rr += @($pol.Problems) }
     } catch { $rr += "not evaluated: $($_.Exception.Message)" }
     Write-Check 'registry-adapter-types' $rr
+
+    # reader-execution-contexts (DES-C-TEST-011 4.1 point 5; operator decision D4, 2026-12-22): executionPolicy.executionContexts
+    #   of an invocation is optional; when present, a non-empty list of distinct execution contexts 'ci' and 'local'.  The
+    #   selection index carries it (empty: every context).  Valid data gives no finding, each defect one naming the invocation.
+    # registry-ci-entry-point-tests: the registered tests that start a copy of Run-Tests-CI.ps1 (design 4.1 table) run only in
+    #   CI: executionContexts ['ci'], their Unit membership, disposition and order unchanged.
+    $rx = @(); $rc = @()
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("avb-registry-contexts-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllText($tmp, $contractJson, (New-Object System.Text.UTF8Encoding($false)))
+        $inv = "invocation 'contract_alpha --case TC-B --verbose'"
+        $withCtx = { param($m, $v) $m.programs[1].invocations[0].executionPolicy | Add-Member -NotePropertyName executionContexts -NotePropertyValue $v -Force; $m }
+        foreach ($ok in @(, @('ci')), @(, @('local')), @(, @('ci', 'local'))) {
+            $m = & $withCtx (Read-AvbTestRegistry -Path $tmp).Registry $ok[0]
+            $f = @(& $findings $m)
+            if ($f.Count) { $rx += "valid executionContexts [$($ok[0] -join ',')] reported: $($f -join ' | ')" }
+        }
+        $m = & $withCtx (Read-AvbTestRegistry -Path $tmp).Registry @('ci')
+        $sel = Get-AvbTestSuiteSelection -Registry $m -Suite 'Unit'
+        $ix = $sel.Index['contract_alpha --case TC-B --verbose']
+        if ($null -eq $ix -or (@($ix.ExecutionContexts) -join ',') -cne 'ci') { $rx += "index ExecutionContexts [$(if ($ix) { @($ix.ExecutionContexts) -join ',' })], expected [ci]" }
+        $iz = $sel.Index['ps1:tests/unit/ci/contract_zeta.ps1']
+        if ($null -ne $iz -and @($iz.ExecutionContexts).Count) { $rx += "an invocation without executionContexts got [$(@($iz.ExecutionContexts) -join ',')], expected none (every context)" }
+        foreach ($bad in @(@('empty', @()), @('unknown context', @('cloud')), @('twice', @('ci', 'ci')), @('no array', 'ci'), @('no string', @(1)))) {
+            $m = & $withCtx (Read-AvbTestRegistry -Path $tmp).Registry $bad[1]
+            $f = @(& $findings $m)
+            if (-not @($f | Where-Object { $_.Contains($inv) -and $_.Contains('executionContexts') })) { $rx += "$($bad[0]): no finding names $inv and executionContexts (findings: $(if ($f.Count) { $f -join ' | ' } else { 'none' }))" }
+        }
+    } catch { $rx += "not evaluated: $($_.Exception.Message) at $(($_.ScriptStackTrace -split "`n")[0])" }
+    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
+    Write-Check 'reader-execution-contexts' $rx
+    try {
+        $real = (Read-AvbTestRegistry).Registry
+        $want = [ordered]@{ 'tests/unit/ci/test_hil_binary_provenance.ps1' = 21; 'tests/unit/ci/test_runner_registry_selection.ps1' = 41; 'tests/unit/ci/test_runner_results_json.ps1' = 22
+                            'tests/unit/ioctl/test_health_sentinel.ps1' = 19; 'tests/unit/ioctl/test_hil_safety_gate.ps1' = 20
+                            'tests/unit/ioctl/test_junit_verdict_normalization.ps1' = 16 }   # TEST-VERDICT-007..009 start a sandboxed copy
+        foreach ($sp in $want.Keys) {
+            $pr = @($real.programs | Where-Object { [string]$_.kind -ceq 'script' -and [string]$_.script -ceq $sp })
+            $v = @(if ($pr.Count -eq 1) { @($pr[0].invocations) })
+            if ($v.Count -ne 1) { $rc += "${sp}: $($v.Count) invocation(s), expected 1"; continue }
+            $ctx = if ($v[0].executionPolicy.PSObject.Properties['executionContexts']) { @($v[0].executionPolicy.executionContexts) -join ',' } else { '<every context>' }
+            $mem = @($v[0].suiteMemberships | ForEach-Object { "$($_.suiteId)/$($_.disposition)/$($_.order)" }) -join ','
+            if ($ctx -cne 'ci' -or $mem -cne "Unit/scheduled/$($want[$sp])") { $rc += "${sp}: contexts [$ctx], memberships [$mem]; expected [ci], [Unit/scheduled/$($want[$sp])]" }
+        }
+    } catch { $rc += "not evaluated: $($_.Exception.Message)" }
+    Write-Check 'registry-ci-entry-point-tests' $rc
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

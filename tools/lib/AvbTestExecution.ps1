@@ -703,6 +703,7 @@ function ConvertTo-AvbRunnerVerdict {
         'SKIPPED'                     { return 'SKIPPED' }
         'SKIPPED(INFRA)'              { return 'SKIPPED' }
         'COVERAGE-GAP'                { return 'COVERAGE-GAP' }
+        'NOT_APPLICABLE(CONTEXT)'     { return 'NOT_APPLICABLE' }      # registered for another execution context; never started (D4)
     }
     throw "Unknown runner status '$Status' - map it in ConvertTo-AvbRunnerVerdict (tools/lib/AvbTestExecution.ps1)"
 }
@@ -800,7 +801,7 @@ function Write-AvbResultsJson {
     $records = @($script:AvbResultRecords)
     $counts = [ordered]@{}
     foreach ($v in 'PASSED', 'FAILED', 'FAILED(TIMEOUT)', 'BLOCKED(PROVENANCE)', 'BLOCKED(SAFETY)', 'BLOCKED(TESTCASE)', 'SKIPPED', 'COVERAGE-GAP',
-                   'INCOMPLETE', 'INCONCLUSIVE', 'INFRA_FAILURE', 'CLEANUP_FAILED', 'INCONCLUSIVE_RESTORATION', 'FAILED_SETUP') {
+                   'INCOMPLETE', 'INCONCLUSIVE', 'INFRA_FAILURE', 'CLEANUP_FAILED', 'INCONCLUSIVE_RESTORATION', 'FAILED_SETUP', 'NOT_APPLICABLE') {
         $counts[$v] = @($records | Where-Object { $_.verdict -eq $v }).Count
     }
     # One persistent discrepancy = one incident, whatever number of independent checks observed it (Decision B).  Since
@@ -819,7 +820,7 @@ function Write-AvbResultsJson {
     }
     $doc = [ordered]@{
         schema = 'avb-runner-results/1'; producer = $script:Producer
-        suite = $Suite; configuration = $Configuration; evidenceClass = $evidence; provenanceEnforced = (-not $LocalDiagnostic); host = $env:COMPUTERNAME
+        suite = $Suite; configuration = $Configuration; executionContext = $script:ExecutionContext; evidenceClass = $evidence; provenanceEnforced = (-not $LocalDiagnostic); host = $env:COMPUTERNAME
         startedUtc = $script:AvbRunStartedUtc; finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
         github = $(if ($script:UnderGitHubActions) { [ordered]@{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; sha = $env:GITHUB_SHA
                                                                  expectedRevision = $env:AVB_HIL_EXPECTED_REVISION; workflow = $env:GITHUB_WORKFLOW } } else { $null })
@@ -1288,6 +1289,28 @@ function Add-HilCoverageGap {
     Add-AvbResult -Name $Entry -Status 'COVERAGE-GAP' -Exit 'N/A' -Reason $Reason -LogPath $p -Lines @($line)
 }
 
+# An invocation registered for other execution contexts than this run's (executionPolicy.executionContexts; DES-C-TEST-011
+# 4.1, operator decision D4 2026-12-22): never started.  Execution disposition only - no functional verdict, no coverage
+# claim, no failure: one record NOT_APPLICABLE (not executed) and one report invocation NOT_DISPATCHED / NOT_APPLICABLE with
+# the reason, so every view names it.  Membership, order and traceability stay as registered.
+function Add-AvbNotApplicable {
+    param([string]$Entry, [string]$Display, [string]$Stem, [string[]]$Contexts)
+    $script:notApplicableTests++
+    $reason = 'registered for execution context {0}; this run is {1}' -f (@($Contexts) -join ', '), $script:ExecutionContext
+    $line = '[NOT_APPLICABLE] {0}: {1} --- not executed' -f $Entry, $reason
+    Write-Host "  NOT APPLICABLE $Display ($Entry): $reason --- not started" -ForegroundColor DarkGray
+    $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $p = Join-Path $script:logsDir ("{0}.exe_{1}.log" -f $Stem, $ts)
+    $i = 2
+    while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Stem, $i, $ts); $i++ }
+    $line | Set-Content -LiteralPath $p -Encoding utf8
+    $script:journalFile = $p -replace '\.exe_(\d{8}_\d{6})\.log$', '.journal_$1.jsonl'   # beside its log, as for a started item
+    $script:execReport = New-AvbTestReport -Program $Display -JournalPath $script:journalFile -Origin 'executor'
+    Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = 'NOT_APPLICABLE'; reason = $reason })
+    Add-AvbResult -Name $Display -Status 'NOT_APPLICABLE(CONTEXT)' -Exit 'N/A' -Reason $reason -LogPath $p -Lines @($line)
+    Add-AvbInvocationReport -Display $Display -ProcessId 0 -ConsoleLines @($line)
+}
+
 # Build provenance (#328 F23): test build manifest, source identity and the Run/Block decision before an artifact runs -
 # tools/lib/ArtifactProvenance.ps1 (#486, shared by every entry point).
 
@@ -1563,7 +1586,7 @@ function Start-AvbTestRun {
     # The run's inputs, as the runner's parameters were: script scope, defaults of the former runner parameters.
     $defaults = [ordered]@{ Configuration = 'Debug'; Suite = 'Unit'; Tests = @(); FailFast = $false; TestTimeoutSeconds = 0; LogsDir = ''; ResultsJson = ''
                             PriorResultsDir = ''; HilLockWaitSeconds = 60; LocalDiagnostic = $false; EnforceProvenance = $false; Producer = ''
-                            Title = 'Test Runner'; SummaryTitle = 'Test Summary'; WaitForProcessEnd = $false; NamedInvocations = @() }
+                            Title = 'Test Runner'; SummaryTitle = 'Test Summary'; WaitForProcessEnd = $false; NamedInvocations = @(); ExecutionContext = '' }
     foreach ($k in @($Options.Keys)) { if (-not $defaults.Contains($k)) { throw "Start-AvbTestRun: unknown option '$k'" } }
     foreach ($k in @($defaults.Keys)) { Set-Variable -Scope Script -Name $k -Value $(if ($Options.ContainsKey($k)) { $Options[$k] } else { $defaults[$k] }) }
     $script:Tests = [string[]]@($script:Tests | Where-Object { $null -ne $_ })
@@ -1572,6 +1595,10 @@ function Start-AvbTestRun {
     $script:LocalDiagnostic = [switch][bool]$script:LocalDiagnostic; $script:EnforceProvenance = [switch][bool]$script:EnforceProvenance; $script:FailFast = [switch][bool]$script:FailFast
     # The entry point names itself (results document producer, lock label, banner); this library names none.
     if (-not $script:Producer) { throw 'Start-AvbTestRun: option Producer (the repository path of the calling entry point) is required' }
+    # The execution context the entry point runs in (DES-C-TEST-011 4.1, operator decision D4 2026-12-22): Run-Tests.ps1 'local',
+    # Run-Tests-CI.ps1 'ci'.  Named by the entry point, never inferred; an invocation registered for other contexts
+    # (executionPolicy.executionContexts) is reported not applicable and never started.
+    if (@('ci', 'local') -cnotcontains [string]$script:ExecutionContext) { throw "Start-AvbTestRun: option ExecutionContext ('ci' or 'local', named by the calling entry point) is required, got '$($script:ExecutionContext)'" }
     $script:ProducerLabel = [System.IO.Path]::GetFileNameWithoutExtension($script:Producer)
     $script:ProducerTitle = $script:Title
     $script:ProducerSummary = $script:SummaryTitle
@@ -1921,6 +1948,7 @@ function Start-AvbTestRun {
     $script:passedTests  = 0
     $script:failedTests  = 0
     $script:skippedTests = 0
+    $script:notApplicableTests = 0   # registered for another execution context: never started (D4)
     $script:incompleteTests = 0   # exit 0 but SKIP_NOT_IMPLEMENTED reported on mandatory verification
     $script:results      = @()
     $script:AvbResultRecords = @()
@@ -2174,6 +2202,12 @@ function Invoke-AvbTestWorkItem {
         }
         $script:AvbItem = @{ Entry = $TestName; Artifact = $exePath; Arguments = $testArgs; Target = $targetDid; Class = ''; Sha256 = $null; Provenance = $null
                              Executed = $false; ProcessExit = $null; LogPath = $null; StartedUtc = $null; DurationSeconds = $null; Output = $null; Budget = $null }
+
+        # An invocation registered for other execution contexts is never started here, whatever its hardware need (D4).
+        if ($regInv -and @($regInv.ExecutionContexts).Count -and @($regInv.ExecutionContexts) -cnotcontains $ExecutionContext) {
+            Add-AvbNotApplicable -Entry $TestName -Display $exeName -Stem $itemStem -Contexts @($regInv.ExecutionContexts)
+            return
+        }
 
         # #458 (comment 7008463710): an earlier driver health failure is recorded where it occurred (TC-INFRA-HEALTH-001,
         # FAILED(INFRA), #328 sentinel) and never stops this item: it executes and attempts its own setup (was: every later
@@ -2532,11 +2566,12 @@ function Complete-AvbTestRun {
     # Rows counted as failed although no process was started (blocked, missing artifact, runner infrastructure): reported as
     # NOT STARTED, never as executed functional failures.  Counts, overall verdict and exit code are unchanged by this split.
     $script:runExecuted   = @($AvbResultRecords | Where-Object { $_.executed }).Count
-    $script:runNotStarted = @($AvbResultRecords | Where-Object { -not $_.executed -and -not $_.check -and $_.verdict -notin @('SKIPPED', 'COVERAGE-GAP') }).Count
+    $script:runNotStarted = @($AvbResultRecords | Where-Object { -not $_.executed -and -not $_.check -and $_.verdict -notin @('SKIPPED', 'COVERAGE-GAP', 'NOT_APPLICABLE') }).Count
     Write-Host "  Passed : $passedTests" -ForegroundColor Green
     Write-Host "  Failed : $failedTests$(if ($runNotStarted -gt 0) { " (of which NOT STARTED: $runNotStarted)" })" -ForegroundColor $(if ($failedTests -gt 0) { "Red" } else { "Green" })
     Write-Host "  Incomplete (SKIP_NOT_IMPLEMENTED): $incompleteTests" -ForegroundColor $(if ($incompleteTests -gt 0) { "Red" } else { "Green" })
     Write-Host "  Skipped: $skippedTests" -ForegroundColor DarkGray
+    if ($notApplicableTests -gt 0) { Write-Host "  Not applicable ($ExecutionContext execution context, NOT executed, no coverage): $notApplicableTests" -ForegroundColor DarkGray }
     if ($coverageGapTests -gt 0) {
         Write-Host "  Coverage gaps (required, NOT executed): $coverageGapTests" -ForegroundColor Red
     }

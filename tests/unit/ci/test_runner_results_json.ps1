@@ -55,6 +55,8 @@ $map = [ordered]@{
     'INCONCLUSIVE_RESTORATION' = 'INCONCLUSIVE_RESTORATION'; 'FAILED_SETUP' = 'FAILED_SETUP'
     # Executed test, no functional FAIL, BLOCKED testcases (exit 3 confirmed by the lines) - not a functional failure.
     'BLOCKED(TESTCASE)' = 'BLOCKED(TESTCASE)'
+    # Registered for another execution context (executionPolicy.executionContexts, #592 D4): never started, no functional verdict.
+    'NOT_APPLICABLE(CONTEXT)' = 'NOT_APPLICABLE'
 }
 $bad = @(foreach ($k in $map.Keys) { $v = ConvertTo-AvbRunnerVerdict $k; if ($v -ne $map[$k]) { "$k -> $v" } })
 tc_check 'TEST-RESULTSJSON-001-every-runner-status-maps-to-a-distinct-results-verdict' ($bad.Count -eq 0) ($bad -join '; ')

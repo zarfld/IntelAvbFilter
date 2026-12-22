@@ -274,7 +274,18 @@ function Get-AvbInvocationReport {
     $j = Read-AvbTestJournal -Path $JournalPath -ProcessId $ProcessId -RunnerProcessId $RunnerProcessId -AdapterInstances $AdapterInstances
     $proc = @($j.Observations | Where-Object { $_.kind -eq 'process' })
     $process = if ($proc) { $proc[-1] } else { [pscustomobject]@{ state = $null; exitCode = $null; treeEnded = $null; budgetExceeded = $null } }
+    # The executor's last dispatch record: STARTED, or NOT_DISPATCHED with the disposition and reason (operator decisions D2
+    # and D4, 2026-12-22).  Execution disposition, functional verdict, coverage and acceptance stay apart: an invocation that
+    # was never started has no process and no functional result, and that is no evidence problem.
+    $disp = @($j.Observations | Where-Object { $_.kind -eq 'dispatch' })
+    $dispatch = [pscustomobject]@{ state = $null; disposition = $null; reason = $null }
+    if ($disp) { $d = $disp[-1]; foreach ($f in 'state', 'disposition', 'reason') { if ($d.PSObject.Properties[$f]) { $dispatch.$f = $d.$f } } }
     $problems = @($j.Problems)
+    if ($dispatch.state -eq 'NOT_DISPATCHED' -and -not $proc -and -not $j.Program) {
+        $outcome = if ($dispatch.disposition -eq 'NOT_APPLICABLE') { 'NOT_APPLICABLE' } else { 'ERROR' }
+        return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
+                                  Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
+    }
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
     $cases = @($j.Cases)
@@ -298,7 +309,7 @@ function Get-AvbInvocationReport {
                elseif ($classes -contains 'failure' -or $exitClass -eq 'failure') { 'FAILED' }
                elseif ($classes -notcontains 'pass') { 'SKIPPED' } else { 'PASSED' }
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
-                              Outcome = $outcome; Process = $process; Cases = $cases; NotRun = @($j.NotRun); Init = @($j.Init); Cleanup = @($j.Cleanup)
+                              Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = @($j.NotRun); Init = @($j.Init); Cleanup = @($j.Cleanup)
                               Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
 }
 
@@ -321,6 +332,14 @@ function Get-AvbReportTestcases {
             }
             $cls = Get-AvbVerdictClass $c.verdict
             [pscustomobject]@{ Invocation = $i.Entry; Name = "$($c.tc)$where #$($c.repeat)"; Class = $cls; Verdict = $c.verdict; Message = $c.reason; Properties = $p }
+        }
+        # Not dispatched: one '(dispatch)' testcase with the disposition and reason; NOT_APPLICABLE (another execution context)
+        # is skipped, any other disposition an error of the execution, never a functional failure.  Nothing else follows.
+        if ($i.PSObject.Properties['Dispatch'] -and $i.Dispatch.state -eq 'NOT_DISPATCHED' -and $null -eq $i.Process.state -and $null -eq $i.Model) {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(dispatch)'; Class = $(if ($i.Outcome -eq 'NOT_APPLICABLE') { 'skipped' } else { 'error' }); Verdict = $(if ($i.Dispatch.disposition) { $i.Dispatch.disposition } else { 'NOT_DISPATCHED' })
+                               Message = $i.Dispatch.reason; Properties = $props }
+            if (@($i.Problems).Count) { [pscustomobject]@{ Invocation = $i.Entry; Name = '(evidence)'; Class = 'error'; Verdict = 'ERROR'; Message = (@($i.Problems) -join '; '); Properties = $props } }
+            continue
         }
         foreach ($n in @($i.NotRun)) {
             [pscustomobject]@{ Invocation = $i.Entry; Name = $n; Class = 'error'; Verdict = 'NOT_RUN'; Message = "NOT_RUN: process $($i.Process.state)"; Properties = $props }

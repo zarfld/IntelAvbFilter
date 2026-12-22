@@ -104,7 +104,7 @@ function Test-AvbTestRegistry($Registry) {
         parameter = @('name', 'value', 'minimum', 'maximum', 'unit', 'override', 'budget', 'reason', 'traceability'); budget = @('scope', 'group', 'times', 'repeat', 'invocations')
         artifact = @('id', 'fileName', 'buildTargetId', 'classification'); build = @('targets'); target = @('id', 'properties')
         invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
-        membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
+        membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout', 'executionContexts')
         info = @('setId', 'order'); traceability = @('issueRefs')
         programTraceability = @('issueRefs', 'testCases'); testCase = @('id', 'testIssue'); invocationTraceability = @('issueRefs', 'testCaseIds')
         adapterTypes = @('priorityClasses', 'types'); priorityClass = @('id', 'failureMakesCiRed'); adapterType = @('id', 'priority', 'devices')
@@ -408,7 +408,23 @@ function Test-AvbTestRegistry($Registry) {
                 if ($ordered.ContainsKey($ok)) { $collisionFindings.Add("order collision $ok between '$($ordered[$ok])' and '$rkv'") } else { $ordered[$ok] = $rk }
             }
             $q = $null; if ($vObj) { $q = $vr['executionPolicy'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
-            $queue.Add([object[]]@($x, 'policy', "$w executionPolicy", [string[]]$schema['policy']))
+            $queue.Add([object[]]@($x, 'policy', "$w executionPolicy", [string[]]@('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')))
+            # executionContexts (optional; DES-C-TEST-011 4.1, operator decision D4 2026-12-22): the execution contexts the
+            # invocation may run in, a non-empty array of distinct 'ci' / 'local'.  Absent: every context.  Membership, order and
+            # traceability stay as registered; a runner outside the list reports the invocation not applicable, never runs it.
+            $q = $null; if ($x -is $pso) { $q = $x.PSObject.Properties['executionContexts'] }
+            if ($null -ne $q) {
+                $ec = $q.Value
+                if ($ec -isnot [System.Array] -or $ec.Count -eq 0) { $queue.Add("$w executionPolicy: executionContexts must be a non-empty array of 'ci' / 'local'") }
+                else {
+                    $ecSeen = @()
+                    foreach ($e in $ec) {
+                        if ($e -isnot [string] -or @('ci', 'local') -cnotcontains $e) { $queue.Add("$w executionPolicy: executionContexts entry '$e' is no execution context ('ci', 'local')") }
+                        elseif ($ecSeen -ccontains $e) { $queue.Add("$w executionPolicy: executionContexts lists '$e' twice") }
+                        $ecSeen += $e
+                    }
+                }
+            }
             $q = $null; if ($vObj) { $q = $vr['informationalMemberships'] }
             foreach ($m in @(if ($null -ne $q) { $q.Value } else { $null })) { $queue.Add([object[]]@($m, 'info', "$w informational membership", [string[]]$schema['info'])) }
             $q = $null; if ($vObj) { $q = $vr['traceability'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
@@ -591,7 +607,8 @@ function Get-AvbAdapterTypeOf {
 #   Index         every registered invocation of the model by entry text (runnerKey and every spelling):
 #                 @{ RunnerKey; Kind (executable | script); Program (program id); Script (repository-relative script path, scripts
 #                 only); Arguments (string[], the argument vector exactly as registered); SafetyClass (executionPolicy.safetyClass,
-#                 $null for an invocation that needs no hardware) }
+#                 $null for an invocation that needs no hardware); TestCaseIds (string[], traceability.testCaseIds);
+#                 ExecutionContexts (string[], executionPolicy.executionContexts; empty when it may run in every context) }
 # Runtime (#486): one pass over the programs builds the index and, per part of the suite, the membership rows of each
 # disposition in registry order; each disposition is then sorted by order (Sort-Object, as before).
 function Get-AvbTestSuiteSelection {
@@ -617,7 +634,9 @@ function Get-AvbTestSuiteSelection {
                        Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } })
                        SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null })
                        # The planned cases of this invocation (traceability.testCaseIds, #592): the dispatch record names them.
-                       TestCaseIds = [string[]]@(if ($v.PSObject.Properties['traceability'] -and $null -ne $v.traceability -and $v.traceability.PSObject.Properties['testCaseIds']) { @($v.traceability.testCaseIds) | Where-Object { $null -ne $_ } }) }
+                       TestCaseIds = [string[]]@(if ($v.PSObject.Properties['traceability'] -and $null -ne $v.traceability -and $v.traceability.PSObject.Properties['testCaseIds']) { @($v.traceability.testCaseIds) | Where-Object { $null -ne $_ } })
+                       # The execution contexts it may run in (executionPolicy.executionContexts, D4); empty: every context.
+                       ExecutionContexts = [string[]]@(if ($null -ne $v.executionPolicy -and $v.executionPolicy.PSObject.Properties['executionContexts']) { @($v.executionPolicy.executionContexts) | Where-Object { $null -ne $_ } }) }
             $index[[string]$v.runnerKey] = $info
             foreach ($m in @($v.suiteMemberships)) {
                 if (-not ($null -ne $m)) { continue }

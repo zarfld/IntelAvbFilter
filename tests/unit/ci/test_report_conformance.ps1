@@ -446,6 +446,31 @@ Invoke-Case 'TC-REPORT-04' 'one canonical report per invocation; JUnit and count
     $mixed = @($suite.testcase | Where-Object { $_.classname -eq 'migrated-mixed' })
     Expect (@($mixed | Where-Object { (& $prop $_ 'cleanup') -ne 'FAILED' }).Count -eq 0) 'cleanup FAILED is not a property of every testcase of its invocation'
     Expect ((& $prop @($suite.testcase | Where-Object { $_.classname -eq 'legacy-exit1' })[0] 'reportModel') -eq 'LEGACY_TEXT') 'legacy testcase not marked LEGACY_TEXT'
+    # The dispatch of every report: STARTED for an invocation that ran (the fixtures' dispatch records).
+    Expect ((@($inv | ForEach-Object { $_.Dispatch.state }) -join ',') -ceq 'STARTED,STARTED,STARTED,STARTED,STARTED') "dispatch states $(@($inv | ForEach-Object { $_.Dispatch.state }) -join ',')"
+
+    # Not dispatched (operator decisions D2 and D4, 2026-12-22): a selected invocation that never started has the executor's
+    # dispatch record NOT_DISPATCHED with its disposition and reason, and no process record.  That is an outcome of its own,
+    # never a process or evidence failure and never a functional verdict.  NOT_APPLICABLE (the invocation is registered for
+    # another execution context): no program model, one skipped '(dispatch)' testcase with the reason, evidence complete.
+    $nd = Join-Path $Tmp 'not-dispatched-context.jsonl'
+    $ndWhy = 'registered for execution context ci; this run is local'
+    $er = New-AvbTestReport -Program 'ctx_only.ps1' -JournalPath $nd -Origin 'executor'
+    Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = 'ps1:ctx_only.ps1'; disposition = 'NOT_APPLICABLE'; reason = $ndWhy })
+    $ni = Get-AvbInvocationReport -Entry 'ps1:ctx_only.ps1' -JournalPath $nd -ProcessId 0
+    $got = '{0}|{1}|{2}|{3}|{4}|{5}|process={6}|problems={7}' -f $ni.Model, $ni.Outcome, $ni.EvidenceComplete, $ni.Dispatch.state, $ni.Dispatch.disposition, $ni.Dispatch.reason,
+        $ni.Process.state, (@($ni.Problems) -join '; ')
+    $want = "|NOT_APPLICABLE|True|NOT_DISPATCHED|NOT_APPLICABLE|$ndWhy|process=|problems="
+    Expect ($got -ceq $want) "not dispatched (not applicable):`n             got  $got`n             want $want"
+    $t = @(Get-AvbReportTestcases -Invocations @($ni))
+    $got = @($t | ForEach-Object { '{0}/{1}={2}:{3}:{4}' -f $_.Invocation, $_.Name, $_.Class, $_.Verdict, $_.Message }) -join ' '
+    $want = "ps1:ctx_only.ps1/(dispatch)=skipped:NOT_APPLICABLE:$ndWhy"
+    Expect ($got -ceq $want) "not dispatched (not applicable) testcases:`n             got  $got`n             want $want"
+    $nx = ([xml](ConvertTo-AvbJUnitXml -Invocations @($ni) -Suite 'Fixture' -EvidenceClass 'local')).testsuites.testsuite.testcase
+    $got = '{0}|{1}' -f $nx.name, $(if ($nx.SelectSingleNode('skipped')) { $nx.SelectSingleNode('skipped').GetAttribute('message') } else { '<not skipped>' })
+    Expect ($got -ceq "(dispatch)|NOT_APPLICABLE: $ndWhy") "not applicable JUnit testcase '$got'"
+    $c = Get-AvbReportCounts -Invocations @($ni)
+    Expect (('{0}/{1}/{2}/{3}/{4}' -f $c.Tests, $c.Failures, $c.Errors, $c.Skipped, $c.Passed) -ceq '1/0/0/1/0') "not applicable counts $($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed), expected 1/0/0/1/0"
 }
 
 Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invocation, CI and HIL consolidation of one run' {

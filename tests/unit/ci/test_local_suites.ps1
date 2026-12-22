@@ -598,7 +598,7 @@ public static class FxArgv {
       'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
       '$ErrorActionPreference = ''Stop''',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = (Join-Path $PSScriptRoot "logs\$Policy"); ResultsJson = $Results; LocalDiagnostic = $true',
+      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = (Join-Path $PSScriptRoot "logs\$Policy"); ResultsJson = $Results; LocalDiagnostic = $true; ExecutionContext = $Policy',
       '        WaitForProcessEnd = ($Policy -eq ''local''); Producer = ''tests/unit/ci/test_local_suites.ps1 fixture'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $t 'run-executor.ps1') -Encoding UTF8
@@ -748,6 +748,51 @@ try {
     }
 } catch { $b48 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-048-a-registered-argument-value-reaches-the-started-test-unchanged' ($b48.Count -eq 0) ($b48 -join ' ### ')
+# --- 049 (#592, DES-C-TEST-011 4.1; operator decision D4, 2026-12-22): an invocation registered for another execution context ---
+# The fixture tree of 037; one canonical change only, in its registry: the Unit invocation 'fx_argv --variant b' declares
+# executionPolicy.executionContexts ['ci'].  The real executor, as each entry point loads it, with its execution context:
+#   (local) variant a runs and passes; variant b is never started and is one record NOT_APPLICABLE (not executed, no exit
+#           code, its reason names the contexts), one report invocation NOT_DISPATCHED / NOT_APPLICABLE with that reason (a
+#           skipped '(dispatch)' testcase, no functional verdict, no coverage claim); the run stays PASSED with exit 0 - the
+#           acceptance rules are unchanged; membership and order stay as registered;
+#   (ci)    both variants run and pass, nothing is not applicable.
+# Each entry point names its own context: Run-Tests.ps1 'local', Run-Tests-CI.ps1 'ci' (neither reads the other).
+$b49 = @()
+try {
+    if ($rtT -notmatch '\$options = @\{[^}]*ExecutionContext = ''local''') { $b49 += "Run-Tests.ps1 does not pass ExecutionContext = 'local'" }
+    if ($ciT -notmatch '\$runOptions = @\{[^}]*ExecutionContext = ''ci''') { $b49 += "Run-Tests-CI.ps1 does not pass ExecutionContext = 'ci'" }
+    $fx49c = New-AvbFxTree 'fx49c'
+    $rp49 = Join-Path $fx49c 'tests\Registry.json'
+    $reg49 = Get-Content -LiteralPath $rp49 -Raw | ConvertFrom-Json
+    $v49 = @(@($reg49.programs | ForEach-Object { @($_.invocations) }) | Where-Object { $_.runnerKey -ceq 'fx_argv --variant b' })
+    if ($v49.Count -ne 1) { throw 'the fixture registry has no invocation fx_argv --variant b' }
+    $v49[0].executionPolicy | Add-Member -NotePropertyName executionContexts -NotePropertyValue @('ci')
+    [System.IO.File]::WriteAllText($rp49, (ConvertTo-Json -InputObject $reg49 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    $why49 = "registered for execution context ci; this run is local"
+    $l49 = Invoke-AvbFxExecutor $fx49c 'Unit' 'local'
+    $d49 = $l49.Doc
+    $all49 = @(if ($d49) { @($d49.records) })
+    $na49 = @($all49 | Where-Object { $_.entry -like 'fx_argv*' -and $_.verdict -ceq 'NOT_APPLICABLE' })
+    $got = '{0}|{1}|{2}|{3}' -f $l49.Exit, ($l49.Order -join ' / '), $(if ($d49) { $d49.overall } else { '-' }),
+        (@($all49 | ForEach-Object { '{0}={1}/{2}/{3}' -f $_.entry, $_.verdict, $_.executed, $_.exitCode }) -join ',')
+    $want = '0|EXE [--variant]|[a]|PASSED|fx_argv --variant a=PASSED/True/0,fx_argv --variant b=NOT_APPLICABLE/False/'
+    if ($got -cne $want) { $b49 += "(local) exit|started|overall|records:`n      got  $got`n      want $want" }
+    if ($na49.Count -ne 1 -or [string]$na49[0].reason -cne $why49) { $b49 += "(local) not applicable record reason '$(if ($na49.Count) { $na49[0].reason })', expected '$why49'" }
+    $ri49 = @(if ($d49 -and $d49.PSObject.Properties['report']) { @($d49.report.invocations) })
+    $got = @($ri49 | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.Entry, $_.Outcome, $_.Dispatch.state, $_.Dispatch.disposition, $_.Dispatch.reason }) -join ' / '
+    $want = "fx_argv --variant a|PASSED|STARTED|| / fx_argv --variant b|NOT_APPLICABLE|NOT_DISPATCHED|NOT_APPLICABLE|$why49"
+    if ($got -cne $want) { $b49 += "(local) report invocations:`n      got  $got`n      want $want" }
+    $rc49 = if ($d49 -and $d49.PSObject.Properties['report']) { $d49.report.counts } else { $null }
+    if ($null -eq $rc49 -or ('{0}/{1}/{2}/{3}' -f $rc49.failures, $rc49.errors, $rc49.skipped, $rc49.passed) -cne '0/0/1/1') { $b49 += "(local) report counts $($rc49 | ConvertTo-Json -Compress)" }
+    if (-not $d49 -or [int]$d49.counts.'NOT_APPLICABLE' -ne 1 -or [string]$d49.executionContext -cne 'local') { $b49 += "(local) document counts NOT_APPLICABLE '$(if ($d49) { $d49.counts.'NOT_APPLICABLE' })', executionContext '$(if ($d49) { $d49.executionContext })'" }
+    if ($l49.Out -notmatch 'NOT APPLICABLE[^\r\n]*fx_argv[^\r\n]*execution context ci') { $b49 += "(local) the console does not name the not applicable invocation: $((($l49.Out -split "`n") | Where-Object { $_ -match 'APPLICABLE' }) -join ' | ')" }
+    $c49 = Invoke-AvbFxExecutor $fx49c 'Unit' 'ci'
+    $got = '{0}|{1}|{2}' -f $c49.Exit, ($c49.Order -join ' / '), (@($c49.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ',')
+    $want = '0|EXE [--variant]|[a] / EXE [--variant]|[b]|fx_argv --variant a=PASSED,fx_argv --variant b=PASSED'
+    if ($got -cne $want) { $b49 += "(ci) exit|started|records:`n      got  $got`n      want $want" }
+    if ($c49.Doc -and [string]$c49.Doc.executionContext -cne 'ci') { $b49 += "(ci) document executionContext '$($c49.Doc.executionContext)'" }
+} catch { $b49 += "exception: $($_.Exception.Message) at $(($_.ScriptStackTrace -split "`n")[0])" }
+tc_check 'TEST-LOCALSUITES-049-an-invocation-registered-for-another-execution-context-is-not-applicable-and-never-started' ($b49.Count -eq 0) ($b49 -join ' ### ')
 # --- 045 (#486 Increment 4, Q 2026-12-15): a test process that cannot be started is one failed entry, not the end of the run ---
 # The real executor (Invoke-AvbTestRun, as Run-Tests.ps1 loads it) in a fixture tree with its own registry; suite FxStart, in
 # order: an .exe that is no program (CreateProcess refuses it), a PowerShell script, a script with an extension no
@@ -789,7 +834,7 @@ try {
       '$env:PATH = (@($env:PATH -split '';'') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ ''python.exe'')) }) -join '';''',
       'if (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue) { Write-Host ''[FIXTURE] python.exe still on the PATH''; exit 96 }',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast',
+      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast; ExecutionContext = ''local''',
       '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 045'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx45 'run-executor45.ps1') -Encoding UTF8
@@ -888,7 +933,7 @@ try {
       'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
       '$ErrorActionPreference = ''Stop''',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = $false',
+      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = $false; ExecutionContext = ''local''',
       '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 046'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx46 'run-executor46.ps1') -Encoding UTF8

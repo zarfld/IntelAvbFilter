@@ -10536,7 +10536,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10620,7 +10623,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10650,7 +10656,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 1800,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10680,7 +10689,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 240,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10710,7 +10722,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 120,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -11359,7 +11374,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 180,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
