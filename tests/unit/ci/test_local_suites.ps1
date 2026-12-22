@@ -670,6 +670,24 @@ foreach ($pr in @(@{ R = $loc; P = 'local' }, @{ R = $ci; P = 'ci' })) {
     if ($null -eq $sn -or $sn.overall -ne 'IN_PROGRESS' -or $snInv -ne 2 -or $sn.report.reportStatus -ne 'IN_PROGRESS') {
         $rcBad += "report ($($pr.P)): the document was not saved after each item: at the start of the third item overall '$(if ($sn) { $sn.overall })', invocations $snInv" }
 }
+# Source identity of every run (#592, provenance contract; operator 2026-12-22): a local -TestName or Unit run records the
+# revision it ran and whether tracked files differed, in the results document and in the report's run, not only a
+# hardware suite.  The fixture is its own git repository: clean, then with one tracked file changed.
+$fxg = New-AvbFxTree 'fx49'
+# git's stderr is not redirected: Windows PowerShell would turn a warning into a terminating error under 'Stop'.
+$gq = { param([string[]]$A) $o = & git -C $fxg -c core.autocrlf=false -c core.safecrlf=false @A; if ($LASTEXITCODE -ne 0) { throw "git $($A -join ' ') exit $LASTEXITCODE" }; $o }
+$null = & $gq @('init', '-q'); $null = & $gq @('add', '-A'); $null = & $gq @('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit', '-q', '-m', 'fixture')
+$head49 = [string](& $gq @('rev-parse', 'HEAD')).Trim()
+$src49 = @()
+foreach ($dirty in $false, $true) {
+    if ($dirty) { Add-Content -LiteralPath (Join-Path $fxg 'tests\fx\fx_args.ps1') -Value '# tracked change' }
+    $r49 = Invoke-AvbFxExecutor $fxg 'Unit' 'local'
+    $d49 = $r49.Doc
+    $src49 += '{0}:{1}/{2}|run {3}/{4}' -f $(if ($dirty) { 'dirty' } else { 'clean' }), $(if ($d49 -and $d49.source) { $d49.source.revision } else { '-' }), $(if ($d49 -and $d49.source) { $d49.source.dirty } else { '-' }),
+        $(if ($d49 -and $d49.PSObject.Properties['report']) { $d49.report.run.sourceRevision } else { '-' }), $(if ($d49 -and $d49.PSObject.Properties['report']) { $d49.report.run.sourceDirty } else { '-' })
+}
+$want49 = "clean:$head49/False|run $head49/False dirty:$head49/True|run $head49/True"
+if (($src49 -join ' ') -cne $want49) { $rcBad += "source identity of a local Unit run:`n      got  $($src49 -join ' ')`n      want $want49" }
 tc_check 'TEST-LOCALSUITES-037-a-registry-budget-never-ends-a-local-run-and-no-budget-is-reported' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
 # --- 047 (#486 AC-16/17, Increment 6, Q 2026-12-15): a suite's default timeout is read from the registry by every policy ---
 # The fixture tree of 037 with one canonical change only: suites[Unit].defaultTimeoutSeconds 60 -> 2 in its registry, and

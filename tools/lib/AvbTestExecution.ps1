@@ -2075,6 +2075,9 @@ function Start-AvbTestRun {
             Set-Content -LiteralPath $RunMarkerPath -Encoding UTF8
     }
 
+    # Source identity of every run (#592, provenance contract, operator 2026-12-22): revision and tracked changes are recorded
+    # for each suite and each -TestName run, not only for hardware suites.  Recorded only; enforcement below stays hardware.
+    if (-not $SourceIdentity) { $script:SourceIdentity = Get-AvbSourceIdentity }
     $script:BuildManifest = $null
     if ($IsHardwareSuite) {
         $script:provConsequence = if ($LocalDiagnostic) { 'reported per item, not enforced (-LocalDiagnostic)' } else { 'every non-repository test artifact is BLOCKED' }
