@@ -615,6 +615,14 @@ public static class FxArgv {
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $t 'run-executor.ps1') -Encoding UTF8
     return $t
 }
+# The canonical long form of an existing path.  One directory has two spellings on Windows when 8.3 names exist: %TEMP% on
+# GitHub-hosted runners is C:\Users\RUNNER~1\..., while a script started from it sees its $PSScriptRoot in the long form
+# (CI run 51137189500, TEST-LOCALSUITES-037).  Paths are compared in this form only, never as text of either spelling; a
+# path that does not exist is returned unchanged and so matches nothing that exists.
+if (-not ('AvbFxLongPath' -as [type])) {
+    Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class AvbFxLongPath { [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetLongPathNameW(string s, StringBuilder l, uint n); public static string Get(string p) { var b = new StringBuilder(32768); uint n = GetLongPathNameW(p, b, (uint)b.Capacity); return (n == 0 || n >= b.Capacity) ? p : b.ToString(); } }'
+}
+function ConvertTo-AvbFxLongPath([string]$Path) { return [AvbFxLongPath]::Get([System.IO.Path]::GetFullPath($Path)).TrimEnd('\') }
 function Invoke-AvbFxExecutor([string]$Tree, [string]$Suite, [string]$Policy) {
     $res = Join-Path $Tree "results-$Policy.json"
     $log = Join-Path $Tree 'tests\fx\fx-long.log'; $ord = Join-Path $Tree 'tests\fx\order.log'; Remove-Item -LiteralPath $log, $ord -ErrorAction SilentlyContinue
@@ -670,8 +678,12 @@ foreach ($pr in @(@{ R = $loc; P = 'local' }, @{ R = $ci; P = 'ci' })) {
     $got = @(@($rep.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}:{4}|tree={5}|over={6}|complete={7}' -f (($_.Entry -split ' ')[0]), $_.Model, $_.Outcome, $_.Process.state, $_.Process.exitCode,
                                                      $_.Process.treeEnded, $_.Process.budgetExceeded, $_.EvidenceComplete }) -join ' / '
     if ($got -cne $want592[$pr.P]) { $rcBad += "report ($($pr.P)) invocations:`n      got  $got`n      want $($want592[$pr.P])" }
-    $jr = @(@($rep.invocations) | Where-Object { -not $_.Journal -or -not (Test-Path -LiteralPath $_.Journal) -or -not ([string]$_.Journal).StartsWith($pr.R.Logs, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.Entry)=$($_.Journal)" })
-    if ($jr.Count -or @(@($rep.invocations).Journal | Sort-Object -Unique).Count -ne @($rep.invocations).Count) { $rcBad += "report ($($pr.P)): journals not one per item in $($pr.R.Logs): $($jr -join ', ')" }
+    # Ownership and uniqueness on canonical long paths: each journal exists, lies in THIS run's logs directory, and no two
+    # items share one file under any spelling.
+    $logsL = (ConvertTo-AvbFxLongPath $pr.R.Logs) + '\'
+    $jr = @(@($rep.invocations) | Where-Object { -not $_.Journal -or -not (Test-Path -LiteralPath $_.Journal) -or -not (ConvertTo-AvbFxLongPath $_.Journal).StartsWith($logsL, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.Entry)=$($_.Journal)" })
+    $jl = @(@($rep.invocations) | Where-Object { $_.Journal } | ForEach-Object { ConvertTo-AvbFxLongPath $_.Journal })
+    if ($jr.Count -or @($jl | Sort-Object -Unique).Count -ne @($rep.invocations).Count) { $rcBad += "report ($($pr.P)): journals not one per item in $logsL : $($jr -join ', ') (canonical: $($jl -join ', '))" }
     $run = $rep.run
     if ($rep.reportModel -ne 'avb-test-report/1' -or $rep.reportStatus -ne 'COMPLETE' -or $null -eq $run -or $run.evidenceClass -ne $d.evidenceClass -or $run.evidenceClass -eq 'ci' -or
         $null -ne $run.ci -or $run.acceptanceRule -ne 'ALL_REQUIRED_FAILURES_BLOCK' -or $run.configuration -ne 'Debug' -or $run.suite -ne 'FxBudget' -or
