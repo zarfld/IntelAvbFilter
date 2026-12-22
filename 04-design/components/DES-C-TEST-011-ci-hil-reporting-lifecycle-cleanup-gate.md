@@ -465,11 +465,23 @@ HIL deployment provenance are reused.
 - `upstream`: for a HIL run under CI, the CI run and attempt it was authorized from (`HIL_UPSTREAM_RUN_ID`,
   `HIL_UPSTREAM_RUN_ATTEMPT`). The HIL run has its own `ci` run id. The deployment record and `hil-run-identity.json` (staged,
   installed and ImagePath SHA-256) stay the deployment evidence; the run record refers to the same values.
-- `Join-AvbRunEvidence` consolidates normal CI and HIL-CI: the CI leg is CI evidence of hardware-independent scope, the HIL
-  leg CI evidence of hardware scope, of the same source revision and configuration, whose upstream run and attempt are the CI
-  leg's run and attempt, and whose identified staged driver is the installed one. Then it is `FINAL` and keeps both scopes
-  apart (`Scopes.HardwareIndependent`, `Scopes.Hardware`); without the HIL leg it is `PRELIMINARY`; anything else is
-  `INELIGIBLE` with every reason (TC-REPORT-05). The driver SHA-256 is verified on the HIL leg only.
+- `Compare-AvbRunProvenance` checks the provenance of one CI/HIL pair: the CI leg is CI evidence of hardware-independent
+  scope, the HIL leg CI evidence of hardware scope, of the same source revision and configuration, whose upstream run and
+  attempt are the CI leg's run and attempt, and whose identified staged driver is the installed one. Then it is `MATCHED` and
+  keeps both scopes apart (`Scopes.HardwareIndependent`, `Scopes.Hardware`); without the HIL leg it is `PRELIMINARY`;
+  anything else is `INELIGIBLE` with every reason. The driver SHA-256 is verified on the HIL leg only.
+- `Join-AvbRunEvidence` consolidates the legs of one revision (operator 2026-12-22): each leg is a run provenance with what
+  the run observed itself (`ConvertTo-AvbEvidenceLeg`: overall verdict, report status, exit code, executed items, from its
+  results document). It is `FINAL` only when every condition holds - matching provenance alone is never `FINAL`:
+  - provenance: every HIL leg is `MATCHED` with the CI leg of its configuration;
+  - completeness: every leg's report is `COMPLETE`, has an exit code and executed at least one item;
+  - configurations: every required configuration (Debug, Release) has its CI leg and both HIL suites (HardwareUnit,
+    HardwareIntegration);
+  - verdicts: every leg's own overall verdict is `PASSED`; each is listed apart (`Verdicts`), none is aggregated away.
+  Otherwise the status is `INELIGIBLE` (provenance), `PRELIMINARY` (no HIL leg yet), `INCOMPLETE` (a leg, a configuration,
+  an execution or a coverage gap missing) or `NOT_PASSING` (a verdict), with every reason; `Provenance` says `MATCHED`,
+  `PRELIMINARY` or `INELIGIBLE` on its own (TC-REPORT-05). The consolidation reports the evidence: the acceptance decision
+  stays with the workflow (`hil.yml` hil-acceptance), and no status verifies a requirement (#443).
 
 The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
 

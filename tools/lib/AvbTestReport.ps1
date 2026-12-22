@@ -500,13 +500,13 @@ function Save-AvbJsonAtomic {
     } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
 }
 
-# Consolidation of normal CI and HIL-CI evidence of one authorized revision (#578 AC6, design 6.5 and 9.1; operator
+# Provenance of one pair of normal CI and HIL-CI evidence of one authorized revision (#578 AC6, design 6.5 and 9.1; operator
 # 2026-12-22). The CI leg is CI evidence of hardware-independent scope (no driver); the HIL leg is CI evidence of hardware
 # scope from its own workflow run, whose upstream run and attempt are the CI leg's run and attempt, of the same source
-# revision and configuration, with an identified staged driver that is the installed one. FINAL keeps the two scopes apart
+# revision and configuration, with an identified staged driver that is the installed one. MATCHED keeps the two scopes apart
 # (Scopes.HardwareIndependent, Scopes.Hardware); PRELIMINARY while the HIL leg is missing; otherwise INELIGIBLE with every
-# reason. No status here says VERIFIED for a requirement (#443).
-function Join-AvbRunEvidence {
+# reason. MATCHED is provenance only: Join-AvbRunEvidence decides whether the evidence is FINAL.
+function Compare-AvbRunProvenance {
     param($Ci, $Hil)
     $no = { param([string[]]$Why) [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = $Why; Scopes = $null; Revision = $null } }
     if (-not $Ci) { return & $no @('CI leg missing') }
@@ -525,6 +525,71 @@ function Join-AvbRunEvidence {
     elseif ($d.installedSha256 -cne $d.stagedSha256) { $reasons += "installed driver $(if ($d.installedSha256) { $d.installedSha256 } else { 'not identified' }) is not the staged $($d.stagedSha256)" }
     if ($reasons) { return & $no $reasons }
     $leg = { param($r) [pscustomobject]@{ runId = "$($r.ci.runId)/$($r.ci.runAttempt)"; suite = $r.suite; configuration = $r.configuration; driver = $r.driver } }
-    return [pscustomobject]@{ Status = 'FINAL'; Reasons = @(); Revision = $Ci.sourceRevision
+    return [pscustomobject]@{ Status = 'MATCHED'; Reasons = @(); Revision = $Ci.sourceRevision
                               Scopes = [pscustomobject]@{ HardwareIndependent = (& $leg $Ci); Hardware = (& $leg $Hil) } }
+}
+
+# One leg of a consolidation: the run provenance (Get-AvbRunProvenance) and what the run itself observed - its overall verdict,
+# report status, exit code and the number of executed items - from its results document (-Document), or given.
+function ConvertTo-AvbEvidenceLeg {
+    param($Document, $Run, [string]$Overall, [string]$ReportStatus, $ExitCode, [int]$Executed)
+    if ($Document) {
+        $rep = if ($Document.PSObject.Properties['report']) { $Document.report } else { $null }
+        return [pscustomobject]@{ Run = $(if ($rep) { $rep.run } else { $null }); Overall = [string]$Document.overall; ReportStatus = $(if ($rep) { [string]$rep.reportStatus } else { $null })
+                                  ExitCode = $Document.exitCode; Executed = [int]$Document.executedCount }
+    }
+    return [pscustomobject]@{ Run = $Run; Overall = $Overall; ReportStatus = $ReportStatus; ExitCode = $ExitCode; Executed = $Executed }
+}
+
+# Consolidation of normal CI and HIL-CI evidence of one authorized revision (operator 2026-12-22): FINAL only when every
+# condition holds, never because provenance matches:
+#   provenance     every HIL leg pairs with the CI leg of its configuration (Compare-AvbRunProvenance MATCHED);
+#   completeness   every leg's report is COMPLETE, it has an exit code and executed at least one item;
+#   configurations every required configuration has its CI leg and every required HIL suite;
+#   verdicts       every leg's own overall verdict is PASSED; each stays listed apart (Verdicts), none is aggregated away.
+# Status: INELIGIBLE (provenance), PRELIMINARY (no HIL leg yet), INCOMPLETE (a leg, a configuration, an execution or a
+# coverage gap missing), NOT_PASSING (a verdict), FINAL. Provenance: MATCHED, PRELIMINARY or INELIGIBLE. Every reason is
+# kept. This is a report of the evidence: the acceptance decision stays with the workflow (hil.yml hil-acceptance), and no
+# status here says VERIFIED for a requirement (#443).
+function Join-AvbRunEvidence {
+    param([object[]]$Ci = @(), [object[]]$Hil = @(), [string[]]$RequiredConfigurations = @('Debug', 'Release'),
+          [string[]]$RequiredHilSuites = @('HardwareUnit', 'HardwareIntegration'))
+    $ciL = @($Ci | Where-Object { $_ }); $hilL = @($Hil | Where-Object { $_ })
+    $out = { param([string]$Status, [string]$Prov, [string[]]$Why, $Cfgs = @(), $Verdicts = @(), $Rev = $null)
+        [pscustomobject]@{ Status = $Status; Provenance = $Prov; Reasons = @($Why); Configurations = @($Cfgs); Verdicts = @($Verdicts); Revision = $Rev } }
+    if (-not $ciL) { return & $out 'INELIGIBLE' 'INELIGIBLE' @('CI leg missing') }
+    if (-not $hilL) {
+        $p = Compare-AvbRunProvenance -Ci $ciL[0].Run -Hil $null
+        return & $out $p.Status $p.Status $p.Reasons
+    }
+    $inel = @(); $incomplete = @(); $notPassing = @(); $cfgs = @(); $rev = $null
+    foreach ($cfg in $RequiredConfigurations) {
+        $c = @($ciL | Where-Object { $_.Run.configuration -ceq $cfg })
+        $h = @($hilL | Where-Object { $_.Run.configuration -ceq $cfg })
+        if (-not $c) { $incomplete += "${cfg}: CI leg missing" }
+        foreach ($s in $RequiredHilSuites) { if (-not @($h | Where-Object { $_.Run.suite -ceq $s })) { $incomplete += "${cfg}: HIL $s missing" } }
+        if (-not $c) { continue }
+        $hw = @()
+        foreach ($x in $h) {
+            $p = Compare-AvbRunProvenance -Ci $c[0].Run -Hil $x.Run
+            if ($p.Status -ceq 'MATCHED') { $hw += $p.Scopes.Hardware; $hi = $p.Scopes.HardwareIndependent; $rev = $p.Revision }
+            else { $inel += @($p.Reasons | ForEach-Object { "$cfg $($x.Run.suite): $_" }) }
+        }
+        if ($hw) { $cfgs += [pscustomobject]@{ Configuration = $cfg; Scopes = [pscustomobject]@{ HardwareIndependent = $hi; Hardware = $hw } } }
+    }
+    $verdicts = @()
+    foreach ($pair in @(@($ciL | ForEach-Object { , @('CI', $_) }) + @($hilL | ForEach-Object { , @('HIL', $_) }))) {
+        $l = $pair[1]; $name = "$($pair[0]) $($l.Run.configuration) $($l.Run.suite)"
+        if ($l.ReportStatus -cne 'COMPLETE') { $incomplete += "$name report $(if ($l.ReportStatus) { $l.ReportStatus } else { 'missing' })" }
+        if ($null -eq $l.ExitCode) { $incomplete += "$name exit code missing" }
+        if ($l.Executed -le 0) { $incomplete += "$name no test executed" }
+        $verdicts += "$name $(if ($l.Overall) { $l.Overall } else { 'missing' })"
+        if ($l.Overall -cne 'PASSED') {
+            if ($l.Overall -in @('INCOMPLETE', 'IN_PROGRESS', 'INTERRUPTED') -or -not $l.Overall) { $incomplete += "$name overall $(if ($l.Overall) { $l.Overall } else { 'missing' })" }
+            else { $notPassing += "$name overall $($l.Overall)" }
+        }
+    }
+    $prov = if ($inel) { 'INELIGIBLE' } else { 'MATCHED' }
+    $status = if ($inel) { 'INELIGIBLE' } elseif ($incomplete) { 'INCOMPLETE' } elseif ($notPassing) { 'NOT_PASSING' } else { 'FINAL' }
+    return & $out $status $prov @($inel + $incomplete + $notPassing) $cfgs $verdicts $rev
 }

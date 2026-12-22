@@ -571,27 +571,72 @@ Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invoca
     # two verification scopes apart; every mismatch is a reason.
     $S = 'C' * 64; $S2 = 'D' * 64
     $ci = Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc123' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'gh' -AdapterTypes $policy -GitHub $gh -RunId '9001/1'
-    $hilOf = { param([string]$Rev = 'abc123', [string]$Cfg = 'Debug', [string]$UpRun = '9001', [string]$UpAttempt = '1', [string]$Staged = $S, [string]$Installed = $S)
-        Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE' -SourceRevision $Rev -Configuration $Cfg -Suite 'HardwareUnit' -RunnerHost 'hil' -AdapterTypes $policy `
+    $hilOf = { param([string]$Rev = 'abc123', [string]$Cfg = 'Debug', [string]$UpRun = '9001', [string]$UpAttempt = '1', [string]$Staged = $S, [string]$Installed = $S, [string]$Suite = 'HardwareUnit')
+        Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE' -SourceRevision $Rev -Configuration $Cfg -Suite $Suite -RunnerHost 'hil' -AdapterTypes $policy `
             -GitHub ([ordered]@{ runId = '7001'; runAttempt = '1'; workflow = 'hil' }) -Upstream ([ordered]@{ runId = $UpRun; runAttempt = $UpAttempt }) `
             -StagedDriverSha256 $Staged -InstalledDriverSha256 $Installed -RunId '7001/1' }
     $hil = & $hilOf
     Expect ((& $drv $hil) -ceq "HARDWARE|REQUIRED|$S|$S|True" -and $hil.upstream.runId -eq '9001' -and $hil.upstream.runAttempt -eq '1') "HIL leg: $(& $drv $hil), upstream $($hil.upstream | ConvertTo-Json -Compress)"
-    $j = { param($c, $h) $x = Join-AvbRunEvidence -Ci $c -Hil $h; "$($x.Status):$(@($x.Reasons) -join ',')" }
+    # The provenance of one CI/HIL pair: MATCHED, PRELIMINARY or INELIGIBLE with every reason.  MATCHED is provenance only -
+    # never a consolidation status of its own (operator 2026-12-22).
+    $j = { param($c, $h) $x = Compare-AvbRunProvenance -Ci $c -Hil $h; "$($x.Status):$(@($x.Reasons) -join ',')" }
     $got = @((& $j $ci $hil), (& $j $ci $null), (& $j $local $hil), (& $j $ci (& $hilOf -Cfg 'Release')), (& $j $ci (& $hilOf -UpAttempt '2')),
              (& $j $ci (& $hilOf -UpRun '9002')), (& $j $ci (& $hilOf -Rev 'abc124')), (& $j $ci (& $hilOf -Installed $S2)), (& $j $ci (& $hilOf -Staged ''))
              (& $j $hil $hil), (& $j $ci $ci))
-    $want = 'FINAL:', 'PRELIMINARY:HIL leg missing', 'INELIGIBLE:CI leg is local evidence', 'INELIGIBLE:configuration Debug/Release',
+    $want = 'MATCHED:', 'PRELIMINARY:HIL leg missing', 'INELIGIBLE:CI leg is local evidence', 'INELIGIBLE:configuration Debug/Release',
             'INELIGIBLE:upstream run attempt 1/2', 'INELIGIBLE:upstream run 9001/9002', 'INELIGIBLE:sourceRevision abc123/abc124',
             "INELIGIBLE:installed driver $S2 is not the staged $S", 'INELIGIBLE:staged driver not identified',
             'INELIGIBLE:CI leg scope HARDWARE (expected HARDWARE_INDEPENDENT)', 'INELIGIBLE:HIL leg scope HARDWARE_INDEPENDENT (expected HARDWARE)'
-    for ($k = 0; $k -lt $want.Count; $k++) { Expect ($got[$k] -ceq $want[$k]) "consolidation ${k}:`
+    for ($k = 0; $k -lt $want.Count; $k++) { Expect ($got[$k] -ceq $want[$k]) "provenance ${k}:`
              got  $($got[$k])`
              want $($want[$k])" }
-    $fin = Join-AvbRunEvidence -Ci $ci -Hil $hil
-    $sc = '{0}/{1}/{2}|{3}/{4}/{5}|{6}' -f $fin.Scopes.HardwareIndependent.runId, $fin.Scopes.HardwareIndependent.suite, $fin.Scopes.HardwareIndependent.driver.applicability,
-        $fin.Scopes.Hardware.runId, $fin.Scopes.Hardware.suite, $fin.Scopes.Hardware.driver.installedSha256, $fin.Revision
-    Expect ($sc -ceq "9001/1/Unit/NOT_APPLICABLE|7001/1/HardwareUnit/$S|abc123") "FINAL scopes: $sc"
+    $pm = Compare-AvbRunProvenance -Ci $ci -Hil $hil
+    $sc = '{0}/{1}/{2}|{3}/{4}/{5}|{6}' -f $pm.Scopes.HardwareIndependent.runId, $pm.Scopes.HardwareIndependent.suite, $pm.Scopes.HardwareIndependent.driver.applicability,
+        $pm.Scopes.Hardware.runId, $pm.Scopes.Hardware.suite, $pm.Scopes.Hardware.driver.installedSha256, $pm.Revision
+    Expect ($sc -ceq "9001/1/Unit/NOT_APPLICABLE|7001/1/HardwareUnit/$S|abc123") "matched scopes: $sc"
+
+    # Consolidation of the revision (operator 2026-12-22): FINAL only when, besides matching provenance of every pair, the
+    # execution is complete (report COMPLETE, an exit code, a test executed), every required configuration has its CI leg and
+    # both HIL suites, and every leg's own verdict is PASSED.  Matching provenance alone is never FINAL: it gives INCOMPLETE or
+    # NOT_PASSING with every reason, and Provenance MATCHED.  The acceptance decision stays hil.yml's; no status here verifies
+    # a requirement (#443).
+    $leg = { param($Run, [string]$Overall = 'PASSED', [string]$Status = 'COMPLETE', $Exit = 0, [int]$Executed = 3)
+        ConvertTo-AvbEvidenceLeg -Run $Run -Overall $Overall -ReportStatus $Status -ExitCode $Exit -Executed $Executed }
+    $ciOf = { param([string]$Cfg) Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc123' -Configuration $Cfg -Suite 'Unit' -RunnerHost 'gh' -AdapterTypes $policy -GitHub $gh -RunId '9001/1' }
+    $ciLegs = @((& $leg (& $ciOf 'Debug')), (& $leg (& $ciOf 'Release')))
+    $hilLegs = { param([hashtable]$Change = @{})   # key 'Cfg Suite' -> scriptblock that returns the changed leg, or $null to drop it
+        $all = @(foreach ($cf in 'Debug', 'Release') { foreach ($su in 'HardwareUnit', 'HardwareIntegration') {
+            $k = "$cf $su"
+            if ($Change.ContainsKey($k)) { & $Change[$k] $cf $su } else { & $leg (& $hilOf -Cfg $cf -Suite $su) }
+        } })
+        , @($all | Where-Object { $_ }) }
+    $jn = { param($Ci, $Hil) $x = Join-AvbRunEvidence -Ci $Ci -Hil $Hil; "$($x.Status)|$($x.Provenance):$(@($x.Reasons) -join ',')" }
+    $cases = [ordered]@{
+        'complete and passing' = @((& $jn $ciLegs (& $hilLegs)), 'FINAL|MATCHED:')
+        'a HIL verdict FAILED' = @((& $jn $ciLegs (& $hilLegs @{ 'Release HardwareIntegration' = { param($cf, $su) & $leg (& $hilOf -Cfg $cf -Suite $su) 'FAILED' 'COMPLETE' 1 } })),
+                                  'NOT_PASSING|MATCHED:HIL Release HardwareIntegration overall FAILED')
+        'a CI verdict FAILED' = @((& $jn @((& $leg (& $ciOf 'Debug') 'FAILED' 'COMPLETE' 1), $ciLegs[1]) (& $hilLegs)), 'NOT_PASSING|MATCHED:CI Debug Unit overall FAILED')
+        'a configuration without HIL' = @((& $jn $ciLegs (& $hilLegs @{ 'Release HardwareUnit' = { $null }; 'Release HardwareIntegration' = { $null } })),
+                                         'INCOMPLETE|MATCHED:Release: HIL HardwareUnit missing,Release: HIL HardwareIntegration missing')
+        'a configuration without CI' = @((& $jn @($ciLegs[0]) (& $hilLegs)), 'INCOMPLETE|MATCHED:Release: CI leg missing')
+        'a run still in progress' = @((& $jn $ciLegs (& $hilLegs @{ 'Debug HardwareUnit' = { param($cf, $su) & $leg (& $hilOf -Cfg $cf -Suite $su) 'IN_PROGRESS' 'IN_PROGRESS' $null } })),
+                                     'INCOMPLETE|MATCHED:HIL Debug HardwareUnit report IN_PROGRESS,HIL Debug HardwareUnit exit code missing,HIL Debug HardwareUnit overall IN_PROGRESS')
+        'nothing executed' = @((& $jn $ciLegs (& $hilLegs @{ 'Debug HardwareIntegration' = { param($cf, $su) & $leg (& $hilOf -Cfg $cf -Suite $su) 'PASSED' 'COMPLETE' 0 0 } })),
+                              'INCOMPLETE|MATCHED:HIL Debug HardwareIntegration no test executed')
+        'a coverage gap' = @((& $jn $ciLegs (& $hilLegs @{ 'Release HardwareUnit' = { param($cf, $su) & $leg (& $hilOf -Cfg $cf -Suite $su) 'INCOMPLETE' 'COMPLETE' 1 } })),
+                            'INCOMPLETE|MATCHED:HIL Release HardwareUnit overall INCOMPLETE')
+        'no HIL leg' = @((& $jn $ciLegs @()), 'PRELIMINARY|PRELIMINARY:HIL leg missing')
+        'a provenance mismatch' = @((& $jn $ciLegs (& $hilLegs @{ 'Release HardwareUnit' = { param($cf, $su) & $leg (& $hilOf -Cfg $cf -Suite $su -Installed $S2) } })),
+                                   "INELIGIBLE|INELIGIBLE:Release HardwareUnit: installed driver $S2 is not the staged $S")
+    }
+    foreach ($ck in $cases.Keys) { Expect ($cases[$ck][0] -ceq $cases[$ck][1]) "consolidation, ${ck}:`
+             got  $($cases[$ck][0])`
+             want $($cases[$ck][1])" }
+    $fin = Join-AvbRunEvidence -Ci $ciLegs -Hil (& $hilLegs)
+    $sc = @($fin.Configurations | ForEach-Object { '{0}:{1}/{2}' -f $_.Configuration, $_.Scopes.HardwareIndependent.runId, (@($_.Scopes.Hardware | ForEach-Object { $_.suite }) -join '+') }) -join ' '
+    $vd = @($fin.Verdicts) -join ','
+    Expect ($sc -ceq 'Debug:9001/1/HardwareUnit+HardwareIntegration Release:9001/1/HardwareUnit+HardwareIntegration' -and $fin.Revision -ceq 'abc123') "FINAL scopes: $sc, revision $($fin.Revision)"
+    Expect ($vd -ceq 'CI Debug Unit PASSED,CI Release Unit PASSED,HIL Debug HardwareUnit PASSED,HIL Debug HardwareIntegration PASSED,HIL Release HardwareUnit PASSED,HIL Release HardwareIntegration PASSED') "FINAL verdicts kept per leg: $vd"
 }
 
 Invoke-Case 'TC-REPORT-06' 'a process that passed testcases and then timed out: passes kept, the timeout an error in every view, no credit for the missing results' {
