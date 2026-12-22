@@ -778,6 +778,85 @@ Invoke-Case 'TC-REPORT-07' 'capability-based SKIP_UNSUPPORTED beside a passing c
     Expect ($md -match '\| \[#990003\][^\r\n]*\| 1 \| 0 \| 1 \| 0 \| 0 \| 0 \|') "traceability row of #990003 not PASS 1 / FAIL 0 / SKIP 1 / ERROR 0:`n$md"
 }
 
+Invoke-Case 'TC-REPORT-08' 'the evidence consumers: date-selected logs take their testcases from the results documents beside them; uncovered logs stay labelled text' {
+    # WP2 consumers (operator order 2026-12-22, design 3.4): tools/test/pre-commit-update-evidence.ps1 and
+    # tools/test/Capture-RunEvidence.ps1 convert with -ResultsDir.  The selection of logs stays as it is (date-based,
+    # latest per executable; #533 AC5); every selected log that a results document in that directory reports gets its
+    # testcases from that invocation report, so a timeout after passes is an error there too; a log no document reports
+    # stays LEGACY_TEXT, labelled; a killed run's running item (IN_PROGRESS document, report.inFlight) is an error from its
+    # journal, never a text PASS; two documents that report one invocation differently stop the conversion.
+    $dir = Join-Path $Tmp 'tc08'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $mkLog = { param([string]$Stem, [string]$Ts, [string[]]$Lines) $p = Join-Path $dir "$Stem.exe_$Ts.log"; Set-Content -LiteralPath $p -Value $Lines -Encoding UTF8; $p }
+    $mkJournal = { param([string]$Stem, [string]$Ts, [bool]$Exited)
+        $j = Join-Path $dir "$Stem.journal_$Ts.jsonl"; $er = New-AvbTestReport -Program $Stem -JournalPath $j -Origin 'executor'
+        Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $Stem; planned = @() })
+        if ($Exited) { Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $null; budgetExceeded = $false }) }
+        $j }
+    $run = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'fixture' -RunId 'tc08'
+    $mkRec = { param([string]$Stem, [string]$Verdict, [string]$Log, [string[]]$Lines) [ordered]@{ name = "$Stem.exe"; entry = $Stem; verdict = $Verdict; status = $Verdict; executed = $true; check = $false
+                                                                                                    exitCode = $(if ($Verdict -eq 'PASSED') { 0 } else { $null }); logPath = $Log; testcases = (Get-AvbTestcaseVerdicts -Lines $Lines) } }
+    # A: passes, then TIMEOUT (the fixture of TC-REPORT-06); B: a clean PASS; both reported by one COMPLETE document.
+    $cA = @(Get-Content -LiteralPath (Join-Path $RepoRoot 'tests/unit/ci/fixtures/report/legacy-timeout.console.txt'))
+    $lA = & $mkLog 'fx_timeout' '20261222_100000' $cA
+    $jA = Join-Path $dir 'fx_timeout.journal_20261222_100000.jsonl'; Copy-Item -LiteralPath (Join-Path $RepoRoot 'tests/unit/ci/fixtures/report/legacy-timeout.jsonl') -Destination $jA
+    $iA = Get-AvbInvocationReport -Entry 'fx_timeout' -JournalPath $jA -ProcessId 4242 -RunnerProcessId 4343 -ConsoleLines $cA
+    $cB = @('  [PASS] TC-B-001: ok'); $lB = & $mkLog 'fx_pass' '20261222_100100' $cB; $jB = & $mkJournal 'fx_pass' '20261222_100100' $true
+    $iB = Get-AvbInvocationReport -Entry 'fx_pass' -JournalPath $jB -ProcessId 0 -RunnerProcessId $PID -ConsoleLines $cB
+    Save-AvbJsonAtomic -Path (Join-Path $dir 'results-Unit-Debug-20261222_100000_000.json') -Value ([ordered]@{ schema = 'avb-runner-results/1'; overall = 'FAILED'; exitCode = 1; executedCount = 2
+        records = @((& $mkRec 'fx_timeout' 'FAILED(TIMEOUT)' $lA $cA), (& $mkRec 'fx_pass' 'PASSED' $lB $cB)); report = (ConvertTo-AvbReportSection -Run $run -Invocations @($iA, $iB) -Status 'COMPLETE') })
+    # An earlier log of the same executable on that date with a FAIL: not selected (latest per executable).
+    # (The selection orders by LastWriteTime, unchanged; the earlier log is made older.)
+    $lE = & $mkLog 'fx_pass' '20261222_090000' @('  [FAIL] TC-B-001: earlier run'); (Get-Item -LiteralPath $lE).LastWriteTime = (Get-Item -LiteralPath $lB).LastWriteTime.AddHours(-1)
+    # C: no document reports it; an old document without report section names it (before #592): it stays text.
+    $cC = @('  [PASS] TC-C-001: ok'); $lC = & $mkLog 'fx_legacy' '20261222_100200' $cC
+    Save-AvbJsonAtomic -Path (Join-Path $dir 'results-Unit-Debug-20261201_000000_000.json') -Value ([ordered]@{ overall = 'PASSED'; exitCode = 0; records = @((& $mkRec 'fx_legacy' 'PASSED' $lC $cC)) })
+    # D: running when its runner was killed: the document stays IN_PROGRESS and names it in report.inFlight.
+    $cD = @('  [PASS] TC-D-001: ok so far'); $lD = & $mkLog 'fx_killed' '20261222_100300' $cD; $jD = & $mkJournal 'fx_killed' '20261222_100300' $false
+    $secD = ConvertTo-AvbReportSection -Run $run -Invocations @() -Status 'IN_PROGRESS' -InFlight ([ordered]@{ entry = 'fx_killed'; program = 'fx_killed.exe'; journal = $jD; startedUtc = '2026-12-22T10:03:00Z' })
+    Save-AvbJsonAtomic -Path (Join-Path $dir 'results-Unit-Debug-20261222_100300_000.json') -Value ([ordered]@{ schema = 'avb-runner-results/1'; overall = 'IN_PROGRESS'; exitCode = $null; executedCount = 0; records = @(); report = $secD })
+
+    $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
+    $runConv = { param([string]$D, [string]$Name)
+        $o = Join-Path $D "junit-$Name.xml"
+        $p = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $D "$Name-out.txt") -RedirectStandardError (Join-Path $D "$Name-err.txt") -ArgumentList (
+            "-NoProfile -ExecutionPolicy Bypass -File `"$Convert`" -LogsDir `"$D`" -RunDate 20261222 -OutputFile `"$o`" -ResultsDir `"$D`"")
+        $null = $p.Handle; $p.WaitForExit()
+        @{ Exit = $p.ExitCode; Xml = $(if (Test-Path -LiteralPath $o) { [xml](Get-Content -LiteralPath $o -Raw) }); Out = "$(Get-Content -LiteralPath (Join-Path $D "$Name-out.txt") -Raw)"; Err = ("$(Get-Content -LiteralPath (Join-Path $D "$Name-err.txt") -Raw)" -replace '\s+', ' ') } }
+    $r = & $runConv $dir 'consumer'
+    Expect ($r.Exit -eq 1 -and -not $r.Err.Trim()) "converter exit $($r.Exit) (expected 1: execution errors), stderr: $($r.Err)"
+    if ($r.Xml) {
+        $suites = @($r.Xml.testsuites.testsuite)
+        $view = @($suites | ForEach-Object { $s = $_
+            $src = @($s.properties.property | Where-Object { $_.name -eq 'resultsDocument' } | ForEach-Object { $_.value })
+            '{0}|{1}|doc={2}|{3}' -f $s.name, @($s.properties.property | Where-Object { $_.name -eq 'reportModel' } | ForEach-Object { $_.value })[0], ($src -join ','),
+                (@($s.SelectNodes('testcase') | ForEach-Object { '{0}={1}' -f $_.name, $(if ($_.SelectSingleNode('error')) { 'error' } elseif ($_.SelectSingleNode('failure')) { 'failure' } elseif ($_.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' }) }) -join ',') }) -join ' / '
+        $want = 'fx_killed|LEGACY_TEXT|doc=results-Unit-Debug-20261222_100300_000.json|TC-D-001 #1=pass,(process)=error,(evidence)=error' +
+                ' / fx_legacy|LEGACY_TEXT|doc=|TC-C-001: ok=pass' +
+                ' / fx_pass|LEGACY_TEXT|doc=results-Unit-Debug-20261222_100000_000.json|TC-B-001 #1=pass' +
+                ' / fx_timeout|LEGACY_TEXT|doc=results-Unit-Debug-20261222_100000_000.json|TC-OBS-001 #1=pass,TC-OBS-002 #1=pass,TC-OBS-003=error,TC-OBS-004=error,(process)=error,(evidence)=error'
+        Expect ($view -ceq $want) "suites:`n             got  $view`n             want $want"
+        Expect ($r.Out -match 'LEGACY_TEXT' -and $r.Out -match 'fx_legacy') "the console does not name the log read as text: $($r.Out)"
+    } else { Expect $false "no JUnit; stderr: $($r.Err)" }
+    # Two documents that report one invocation differently: the conversion stops (exit 1, both named, no JUnit).
+    $dir2 = Join-Path $Tmp 'tc08b'; New-Item -ItemType Directory -Path $dir2 -Force | Out-Null
+    Copy-Item -LiteralPath $lB, $jB -Destination $dir2
+    Copy-Item -LiteralPath (Join-Path $dir 'results-Unit-Debug-20261222_100000_000.json') -Destination (Join-Path $dir2 'results-Unit-Debug-20261222_100000_000.json')
+    $iB2 = $iB | ConvertTo-Json -Depth 20 | ConvertFrom-Json; $iB2.Outcome = 'ERROR'
+    Save-AvbJsonAtomic -Path (Join-Path $dir2 'results-Unit-Debug-20261222_110000_000.json') -Value ([ordered]@{ schema = 'avb-runner-results/1'; overall = 'FAILED'; exitCode = 1; executedCount = 1
+        records = @((& $mkRec 'fx_pass' 'FAILED' (Join-Path $dir2 (Split-Path $lB -Leaf)) $cB)); report = (ConvertTo-AvbReportSection -Run $run -Invocations @($iB2) -Status 'COMPLETE') })
+    $r2 = & $runConv $dir2 'conflict'
+    Expect ($r2.Exit -eq 1 -and $null -eq $r2.Xml -and ($r2.Err + $r2.Out) -match 'fx_pass\.journal_20261222_100100\.jsonl' -and ($r2.Err + $r2.Out) -match 'results-Unit-Debug-20261222_110000_000\.json') `
+        "contradicting documents: exit $($r2.Exit), JUnit written $($null -ne $r2.Xml), output: $($r2.Err) $($r2.Out)"
+    # STATIC: both consumers convert with -ResultsDir (the hook: the repository's logs directory; the capture: the log's
+    # own directory and exactly that log).  Behaviour above; the scripts stage files or write test-evidence/runs and are not
+    # run here.
+    $hook = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\pre-commit-update-evidence.ps1'))
+    Expect ($hook -match "& \`$converter -ResultsDir \(Join-Path \`$repoRoot 'logs'\)") 'STATIC: pre-commit-update-evidence.ps1 does not convert with -ResultsDir <repo>\logs'
+    $cap = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\test\Capture-RunEvidence.ps1'))
+    Expect ($cap -match '-LogFiles @\(\$logItem\.FullName\)' -and $cap -match '-ResultsDir \$logItem\.DirectoryName' -and $cap -match 'junit_errors') 'STATIC: Capture-RunEvidence.ps1 does not convert its log with -ResultsDir <log directory> or does not record the errors'
+}
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

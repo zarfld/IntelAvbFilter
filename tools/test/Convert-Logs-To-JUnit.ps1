@@ -70,7 +70,16 @@ param(
     # own.  Only the runner's own record lines (gates, coverage gaps, checks) are still read as log text.  Without it every
     # log is read as text: LEGACY_TEXT, a compatibility input that cannot see execution errors.
     [Parameter(Mandatory=$false)]
-    [string]$ResultsJson = ""
+    [string]$ResultsJson = "",
+
+    # A directory of results documents (results-*.json, as every run writes them) for the evidence consumers
+    # (pre-commit-update-evidence.ps1, Capture-RunEvidence.ps1; WP2, operator 2026-12-22).  The logs are selected as
+    # without it (date-based latest per executable, or -LogFiles); each selected log that a document there reports gets
+    # its testcases from that invocation report, a running item of a killed run (IN_PROGRESS document, report.inFlight)
+    # is built from its journal, and a log no document reports is read as text, labelled LEGACY_TEXT.  Two documents
+    # that report one selected invocation differently stop the conversion.  Not together with -ResultsJson.
+    [Parameter(Mandatory=$false)]
+    [string]$ResultsDir = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +87,11 @@ $ErrorActionPreference = 'Stop'
 # Canonical verdict vocabulary shared with Parse-TestResults.ps1 and Run-Tests-CI.ps1.
 . (Join-Path $PSScriptRoot '..\lib\TestVerdict.ps1')   # shared verdict vocabulary (library; tools/lib)
 $resultsDoc = $null
+if ($ResultsJson -and $ResultsDir) { Write-Error "-ResultsJson and -ResultsDir exclude each other (one run's document, or the documents beside selected logs)"; exit 1 }
+if ($ResultsDir) {
+    . (Join-Path $PSScriptRoot '..\lib\AvbTestReport.ps1')
+    if (-not (Test-Path -LiteralPath $ResultsDir -PathType Container)) { Write-Error "Results directory not found: $ResultsDir"; exit 1 }
+}
 if ($ResultsJson) {
     . (Join-Path $PSScriptRoot '..\lib\AvbTestReport.ps1')   # the shared report projections (Get-AvbReportTestcases)
     if (-not (Test-Path -LiteralPath $ResultsJson -PathType Leaf)) { Write-Error "Results document not found: $ResultsJson"; exit 1 }
@@ -405,19 +419,70 @@ function New-AvbReportSuite {
               Model = $(if ($Invocation.Model) { [string]$Invocation.Model } else { 'avb-test-report/1' }) }
 }
 
-$invByJournal = @{}; $extraInvocations = @(); $recordByLog = @{}
-if ($resultsDoc) {
-    foreach ($i in @($resultsDoc.report.invocations)) {
+$invByJournal = @{}; $extraInvocations = @(); $recordByLog = @{}; $docByJournal = @{}
+# The invocations of one results document, by journal file name; $Selected (journal names of the selected logs) limits
+# a directory of documents to what this conversion shows.  Returns the conflicts: one selected invocation that another
+# document reports differently.
+function Add-AvbDocumentInvocations {
+    param($Doc, [string]$DocName, [hashtable]$Selected)
+    $conflicts = @(); $covers = $false; $extra = @()
+    foreach ($i in @($Doc.report.invocations)) {
         if (-not $i) { continue }
         $state = if ($i.PSObject.Properties['Process'] -and $i.Process) { $i.Process.state } else { $null }
         # An executed invocation: its record's log is <stem>.exe_<ts>.log beside its journal <stem>.journal_<ts>.jsonl.
-        if ($state -and $i.Journal) { $invByJournal[[System.IO.Path]::GetFileName([string]$i.Journal)] = $i }
+        if ($state -and $i.Journal) {
+            $jn = [System.IO.Path]::GetFileName([string]$i.Journal)
+            if ($Selected -and -not $Selected.ContainsKey($jn)) { continue }
+            $covers = $true
+            if ($invByJournal.ContainsKey($jn) -and ($invByJournal[$jn] | ConvertTo-Json -Depth 20 -Compress) -cne ($i | ConvertTo-Json -Depth 20 -Compress)) {
+                $conflicts += "$jn is reported differently by $($docByJournal[$jn]) and $DocName"; continue
+            }
+            if (-not $invByJournal.ContainsKey($jn)) { $invByJournal[$jn] = $i; $docByJournal[$jn] = $DocName }
+        }
         # Invocations the runner keeps no record of: not started after a -FailFast stop or an interruption, or running when
         # the run was interrupted.  Every other one has a record whose log is converted below.
         $disp = if ($i.PSObject.Properties['Dispatch'] -and $i.Dispatch) { $i.Dispatch } else { $null }
-        if (($disp -and $disp.state -eq 'NOT_DISPATCHED' -and $disp.disposition -in @('RUN_STOPPED', 'RUN_INTERRUPTED')) -or $state -eq 'INTERRUPTED') { $extraInvocations += $i }
+        if (($disp -and $disp.state -eq 'NOT_DISPATCHED' -and $disp.disposition -in @('RUN_STOPPED', 'RUN_INTERRUPTED')) -or $state -eq 'INTERRUPTED') { $extra += $i }
     }
-    foreach ($r in @($resultsDoc.records)) { if ($r -and $r.PSObject.Properties['logPath'] -and $r.logPath -and -not $recordByLog.ContainsKey([string]$r.logPath)) { $recordByLog[[string]$r.logPath] = $r } }
+    # The item a killed runner left running (IN_PROGRESS document): no report in the document, so its own journal is
+    # read - no process record, so an error of the execution, never a PASS from its log text.
+    $fl = if ($Doc.report.PSObject.Properties['inFlight']) { $Doc.report.inFlight } else { $null }
+    if ($Selected -and $fl -and $fl.journal) {
+        $jn = [System.IO.Path]::GetFileName([string]$fl.journal)
+        if ($Selected.ContainsKey($jn) -and -not $invByJournal.ContainsKey($jn)) {
+            $covers = $true
+            $jp = Join-Path $ResultsDir $jn
+            $runnerPid = 0
+            if (Test-Path -LiteralPath $jp) { foreach ($ln in [System.IO.File]::ReadAllLines($jp)) { try { $o = $ln | ConvertFrom-Json; if ($o.origin.type -eq 'executor') { $runnerPid = [int]$o.origin.pid; break } } catch { } } }
+            $inv = Get-AvbInvocationReport -Entry ([string]$fl.entry) -JournalPath $jp -ProcessId 0 -RunnerProcessId $runnerPid -ConsoleLines @(Get-Content -LiteralPath $Selected[$jn] -ErrorAction SilentlyContinue)
+            $invByJournal[$jn] = $inv; $docByJournal[$jn] = $DocName
+        }
+    }
+    # Records only of a document that reports something shown here (or of the one document of the run).
+    if ($covers -or -not $Selected) {
+        foreach ($r in @($Doc.records)) { if ($r -and $r.PSObject.Properties['logPath'] -and $r.logPath -and -not $recordByLog.ContainsKey([string]$r.logPath)) { $recordByLog[[string]$r.logPath] = $r } }
+        $script:extraInvocations += $extra
+    }
+    return $conflicts   # unrolled: none adds nothing to the caller's list
+}
+if ($resultsDoc) {
+    $null = Add-AvbDocumentInvocations -Doc $resultsDoc -DocName ([System.IO.Path]::GetFileName($ResultsJson)) -Selected $null
+} elseif ($ResultsDir) {
+    # The journal names of the selected logs, and the documents beside them that have a report section.
+    $sel = @{}
+    foreach ($log in @($targetLogs)) { if ($log.Name -match '^(.+)\.exe_(\d{8}_\d{6})\.log$') { $sel["$($Matches[1]).journal_$($Matches[2]).jsonl"] = $log.FullName } }
+    $noReport = @(); $unreadable = @(); $conflicts = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $ResultsDir -File -Filter 'results-*.json' | Sort-Object Name)) {
+        $d = $null; try { $d = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { $unreadable += $f.Name; continue }
+        if (-not $d -or -not $d.PSObject.Properties['report'] -or -not $d.report) { $noReport += $f.Name; continue }
+        $conflicts += @(Add-AvbDocumentInvocations -Doc $d -DocName $f.Name -Selected $sel)
+    }
+    if ($conflicts.Count) { Write-Error "Results documents contradict each other for selected logs (no JUnit written): $($conflicts -join '; ')"; exit 1 }
+    Write-Host ("[INFO] Results documents in {0}: {1} of {2} selected log(s) reported by a document{3}{4}" -f $ResultsDir, $invByJournal.Count, $sel.Count,
+                $(if ($noReport.Count) { "; $($noReport.Count) document(s) without report section (before #592)" } else { '' }),
+                $(if ($unreadable.Count) { "; unreadable: $($unreadable -join ', ')" } else { '' })) -ForegroundColor Cyan
+    $textOnly = @($sel.Keys | Where-Object { -not $invByJournal.ContainsKey($_) } | ForEach-Object { [System.IO.Path]::GetFileName($sel[$_]) } | Sort-Object)
+    if ($textOnly.Count) { Write-Host "[LEGACY_TEXT] No results document reports these logs: their testcases are read from log text, which cannot see execution errors: $($textOnly -join ', ')" -ForegroundColor Yellow }
 } else {
     Write-Host "[LEGACY_TEXT] No results document: testcases are read from log text, a compatibility input for unmigrated producers. Execution errors (timeouts, crashes, missing planned results) are not visible in this view." -ForegroundColor Yellow
 }
@@ -432,12 +497,13 @@ $totalPass = 0; $totalFail = 0; $totalSkip = 0
 
 $allSuites = @(foreach ($log in $targetLogs) {
     $suite = $null
-    if ($resultsDoc -and $log.Name -match '^(.+)\.exe_(\d{8}_\d{6})\.log$') {
+    if (($resultsDoc -or $ResultsDir) -and $log.Name -match '^(.+)\.exe_(\d{8}_\d{6})\.log$') {
         $stem = $Matches[1]; $journalName = "$stem.journal_$($Matches[2]).jsonl"
         if ($invByJournal.ContainsKey($journalName)) {
             $lines = @(Get-Content -LiteralPath $log.FullName -ErrorAction SilentlyContinue)
             $suite = New-AvbReportSuite -Name $stem -LogFile $log.Name -Lines $lines -Invocation $invByJournal[$journalName] `
                          -RunTime ([Math]::Max(0, (($log.LastWriteTime) - ($log.CreationTime)).TotalSeconds))
+            $suite.ResultsDocument = $docByJournal[$journalName]
         }
     }
     if (-not $suite) {
@@ -445,7 +511,7 @@ $allSuites = @(foreach ($log in $targetLogs) {
         if ($suite) {
             # Log text: the runner's own record line (gate, coverage gap, check), or the output of a program without report.
             $rec = $recordByLog[$log.FullName]; if (-not $rec) { $rec = $recordByLog[[string]$log] }
-            $suite.Model = if ($resultsDoc -and -not ($rec -and $rec.executed)) { 'RUNNER_RECORD' } else { 'LEGACY_TEXT' }
+            $suite.Model = if (($resultsDoc -and -not ($rec -and $rec.executed)) -or ($ResultsDir -and $rec -and -not $rec.executed)) { 'RUNNER_RECORD' } else { 'LEGACY_TEXT' }
         }
     }
     if ($suite) { $suite }
@@ -514,6 +580,7 @@ foreach ($suite in $suites) {
     # Where the testcases come from: the canonical report's model (avb-test-record/1, LEGACY_TEXT), RUNNER_RECORD (the
     # runner's own record line) or LEGACY_TEXT without a results document.
     if ($suite.Model) { [void]$sb.AppendLine('      <property name="reportModel" value="' + (EscapeXml $suite.Model) + '"/>') }
+    if ($suite.ResultsDocument) { [void]$sb.AppendLine('      <property name="resultsDocument" value="' + (EscapeXml $suite.ResultsDocument) + '"/>') }
     [void]$sb.AppendLine('      <property name="run_date" value="' + $RunDate + '"/>')
     if ($Configuration) { [void]$sb.AppendLine('      <property name="configuration" value="' + (EscapeXml $Configuration) + '"/>') }
     if ($SuiteName)     { [void]$sb.AppendLine('      <property name="suite" value="' + (EscapeXml $SuiteName) + '"/>') }
