@@ -850,7 +850,7 @@ function Write-AvbResultsJson {
 function Get-AvbRunReportProvenance {
     param([string]$EvidenceClass, $Source)
     if ($null -eq $script:AvbAdapterPolicy) {
-        $script:AvbAdapterPolicy = if ($script:RegistryRead -and $script:RegistryRead.Registry) { Get-AvbAdapterTypes -Registry $script:RegistryRead.Registry } else { [pscustomobject]@{ Present = $false; Sha256 = $null } }
+        $script:AvbAdapterPolicy = if ($script:RegistryRead -and $script:RegistryRead.Registry) { Get-AvbAdapterTypesDigest -Registry $script:RegistryRead.Registry } else { [pscustomobject]@{ Present = $false; Sha256 = $null } }
     }
     $gh = if ($EvidenceClass -eq 'ci') { @{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; workflow = $env:GITHUB_WORKFLOW } } else { $null }
     $runId = if ($gh) { "$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)" } else { "$EvidenceClass/$($env:COMPUTERNAME)/$($script:AvbRunStartedUtc)" }

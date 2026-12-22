@@ -551,20 +551,29 @@ function Test-AvbTestRegistry($Registry) {
 #   Types       @{ Id; Priority; Devices (@{ Symbol; DeviceId '0x125C' }) } in their order
 #   Problems    device symbols the header does not define
 # Reporting data only: no test selection and no verdict reads it.
+# Present and Sha256 alone (Get-AvbAdapterTypesDigest): what every run records in its provenance (#444 AC7, #592), from the
+# parsed section only.  The device header is read only to resolve the types; a run's provenance never depends on it, so a
+# results document is never lost to a file the recorded fields do not use (CI run 51137189500, TEST-VERDICT-008).
+function Get-AvbAdapterTypesDigest {
+    param([Parameter(Mandatory)]$Registry)
+    $q = $Registry.PSObject.Properties['adapterTypes']
+    if ($null -eq $q) { return [pscustomobject]@{ Present = $false; Sha256 = $null } }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($q.Value | ConvertTo-Json -Depth 10 -Compress))) } finally { $sha.Dispose() }
+    return [pscustomobject]@{ Present = $true; Sha256 = (-join ($bytes | ForEach-Object { $_.ToString('x2') })) }
+}
 function Get-AvbAdapterTypes {
     param([Parameter(Mandatory)]$Registry, [string]$PciIdsPath = (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'include\intel_pci_ids.h'))
     $r = [pscustomobject]@{ Present = $false; Sha256 = $null; Classes = @(); Types = @(); Problems = @() }
-    $q = $Registry.PSObject.Properties['adapterTypes']
-    if ($null -eq $q) { return $r }
-    $section = $q.Value
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($section | ConvertTo-Json -Depth 10 -Compress))) } finally { $sha.Dispose() }
+    $dg = Get-AvbAdapterTypesDigest -Registry $Registry
+    if (-not $dg.Present) { return $r }
+    $section = $Registry.adapterTypes
     $symbols = @{}
     foreach ($line in [System.IO.File]::ReadAllLines($PciIdsPath)) {
         if ($line -cmatch '^\s*#define\s+(INTEL_DEV_[A-Z0-9_]+)\s+0x([0-9A-Fa-f]{4})U?\b') { $symbols[$Matches[1]] = '0x' + $Matches[2].ToUpperInvariant() }
     }
     $r.Present = $true
-    $r.Sha256 = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    $r.Sha256 = $dg.Sha256
     $r.Classes = @(foreach ($c in @($section.priorityClasses)) { [pscustomobject]@{ Id = [string]$c.id; FailureMakesCiRed = [bool]$c.failureMakesCiRed } })
     $problems = @()
     $r.Types = @(foreach ($t in @($section.types)) {

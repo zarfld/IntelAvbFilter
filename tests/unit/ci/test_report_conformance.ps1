@@ -509,6 +509,10 @@ Invoke-Case 'TC-REPORT-04' 'one canonical report per invocation; JUnit and count
 Invoke-Case 'TC-REPORT-05' 'run provenance, atomic persistence after each invocation, CI and HIL consolidation of one run' {
     . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
     $policy = Get-AvbAdapterTypes -Registry (Read-AvbTestRegistry).Registry
+    # What a run records (Get-AvbRunReportProvenance): the digest of the section, the same hash as the resolved policy,
+    # computed without the device header (CI run 51137189500: a missing header must not cost the results document).
+    $dg = Get-AvbAdapterTypesDigest -Registry (Read-AvbTestRegistry).Registry
+    Expect ($dg.Present -and $dg.Sha256 -and $dg.Sha256 -ceq $policy.Sha256) "adapterTypes digest '$($dg.Sha256)' differs from the resolved policy hash '$($policy.Sha256)'"
     $gh = [ordered]@{ runId = '9001'; runAttempt = '1'; workflow = 'ci' }
     # Local evidence never carries CI fields; a CI leg needs its run.
     $local = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc123' -SourceDirty $false -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'H' -AdapterTypes $policy -GitHub $gh -RunId 'local-1'
@@ -731,6 +735,47 @@ Invoke-Case 'TC-REPORT-06' 'a process that passed testcases and then timed out: 
     $x2 = if (Test-Path -LiteralPath $out2) { [xml](Get-Content -LiteralPath $out2 -Raw) } else { $null }
     $m2 = if ($x2) { & $prop @($x2.testsuites.testsuite)[0] 'reportModel' } else { '<no JUnit>' }
     Expect ($m2 -ceq 'LEGACY_TEXT' -and ([string](Get-Content -LiteralPath $cout2 -Raw)) -match 'LEGACY_TEXT') "legacy conversion: reportModel '$m2'; console does not name LEGACY_TEXT"
+}
+
+Invoke-Case 'TC-REPORT-07' 'capability-based SKIP_UNSUPPORTED beside a passing check stays a skip: no error, converter exit 0, requirement verified' {
+    # CI run 51137189500 (PR #600, 0dec908), TEST-VERDICT-008: a program that passes on one adapter and reports
+    # SKIP_UNSUPPORTED (ntstatus 0xC00000BB) for the adapter without the capability must stay green in every view.
+    $dir = Join-Path $Tmp 'tc07'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $stem = 'test_fake.ps1'; $ts = '20261222_183300'
+    $journal = Join-Path $dir "$stem.journal_$ts.jsonl"; $log = Join-Path $dir "$stem.exe_$ts.log"
+    $er = New-AvbTestReport -Program $stem -JournalPath $journal -Origin 'executor'
+    Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = "ps1:$stem"; planned = @() })
+    Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $null; budgetExceeded = $false })
+    $console = @('  Verifies: #990003 (fixture requirement of TC-REPORT-07)', '  [PASS] TC-RUN-008/adapter:0: ok',
+                 '  [SKIP_UNSUPPORTED] TC-RUN-008B/adapter:1: ntstatus=0xC00000BB did=0x1533 lacks capability')
+    Set-Content -LiteralPath $log -Value $console -Encoding UTF8
+    $inv = Get-AvbInvocationReport -Entry "ps1:$stem" -JournalPath $journal -ProcessId 0 -ConsoleLines $console
+    $got = '{0}|{1}|{2}|problems={3}' -f $inv.Model, $inv.Outcome, (@($inv.Cases | ForEach-Object { '{0}:{1}' -f $_.tc, $_.verdict }) -join ','), (@($inv.Problems) -join '; ')
+    Expect ($got -ceq 'LEGACY_TEXT|PASSED|TC-RUN-008:PASS,TC-RUN-008B:SKIP_UNSUPPORTED|problems=') "report: $got"
+    $run = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision 'abc' -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'fixture' -RunId 'tc07'
+    $rec = [ordered]@{ name = $stem; entry = "ps1:$stem"; verdict = 'PASSED'; status = 'PASSED'; executed = $true; check = $false; exitCode = 0; logPath = $log
+                       testcases = (Get-AvbTestcaseVerdicts -Lines $console) }
+    $docPath = Join-Path $dir 'results.json'
+    Save-AvbJsonAtomic -Path $docPath -Value ([ordered]@{ schema = 'avb-runner-results/1'; overall = 'PASSED'; exitCode = 0; executedCount = 1; records = @($rec)
+                                                           report = (ConvertTo-AvbReportSection -Run $run -Invocations @($inv) -Status 'IN_PROGRESS') })
+    $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
+    $out = Join-Path $dir 'junit-Unit-Debug-20261222.xml'
+    $p = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir 'c.txt') -RedirectStandardError (Join-Path $dir 'e.txt') -ArgumentList (
+        "-NoProfile -ExecutionPolicy Bypass -File `"$Convert`" -LogsDir `"$dir`" -RunDate 20261222 -OutputFile `"$out`" -Configuration Debug -SuiteName Unit -LogFiles `"$log`" -ResultsJson `"$docPath`"")
+    $null = $p.Handle; $p.WaitForExit()
+    $cerr = "$(Get-Content -LiteralPath (Join-Path $dir 'e.txt') -Raw)"
+    Expect ($p.ExitCode -eq 0 -and -not $cerr.Trim()) "converter exit $($p.ExitCode), stderr: $cerr"
+    if (Test-Path -LiteralPath $out) {
+        $x = [xml](Get-Content -LiteralPath $out -Raw)
+        $s = @($x.testsuites.testsuite)[0]
+        $got = '{0}/{1}/{2}/{3}' -f $s.tests, $s.failures, $s.errors, $s.skipped
+        Expect ($got -ceq '2/0/0/1') "JUnit tests/failures/errors/skipped $got, expected 2/0/0/1"
+        $sk = $s.SelectSingleNode("testcase[skipped]")
+        Expect ($null -ne $sk -and $sk.SelectSingleNode('skipped').GetAttribute('message') -match 'SKIP_UNSUPPORTED.*0xC00000BB') 'SKIP_UNSUPPORTED is not a labelled skip carrying its ntstatus'
+    } else { Expect $false "no JUnit; stderr: $cerr" }
+    $md = [string](Get-Content -LiteralPath (Join-Path $dir 'traceability-summary-20261222.md') -Raw -ErrorAction SilentlyContinue)
+    Expect ($md -match '\| \[#990003\][^\r\n]*\| 1 \| 0 \| 1 \| 0 \| 0 \| 0 \|') "traceability row of #990003 not PASS 1 / FAIL 0 / SKIP 1 / ERROR 0:`n$md"
 }
 
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue

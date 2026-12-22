@@ -1055,6 +1055,74 @@ exit 0
 } catch { $b50 += "exception: $($_.Exception.Message)" }
 finally { if ($fx50) { & $kill50 } }
 tc_check 'TEST-LOCALSUITES-050-an-interrupted-run-is-reported-and-a-killed-run-leaves-in-progress-evidence' ($b50.Count -eq 0) ($b50 -join ' ### ')
+# --- 051 (#592, CI run 51137189500 on PR #600, TEST-VERDICT-008): PASS beside a capability-based SKIP_UNSUPPORTED stays green
+# under the CI context, from short (8.3) paths --------------------------------------------------------------------------------
+# The scenario of TEST-VERDICT-008 (CI-only: it starts Run-Tests-CI.ps1) through the shared executor in the fixture tree,
+# without the CI runner: execution context 'ci', a GitHub Actions environment (its GITHUB_ENV a fixture file, run and
+# attempt fixture values), an external ps1 fake that prints a PASS for adapter 0 and SKIP_UNSUPPORTED (ntstatus 0xC00000BB)
+# for adapter 1 and exits 0, named by the 8.3 short path as %TEMP% is on GitHub-hosted Windows runners (C:\Users\RUNNER~1),
+# its logs directory likewise.  Expected in every view: record PASSED, run PASSED and exit 0, the invocation report PASSED
+# with complete evidence, JUnit 2 tests / 0 failures / 0 errors / 1 skipped.
+$b51 = @()
+try {
+    # The sandbox TEST-VERDICT-008 builds, file for file (the converter, the libraries it copies, the lifecycle stub, the real
+    # registry), with the fixture runner below in place of Run-Tests-CI.ps1; nothing else of the repository.
+    $fx51 = Join-Path $Tmp 'fx51-sandbox-of-test-verdict-008'
+    foreach ($d in 'tools\test', 'tools\lib', 'tests') { New-Item -ItemType Directory -Path (Join-Path $fx51 $d) -Force | Out-Null }
+    Copy-Item (Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1') (Join-Path $fx51 'tools\test\Convert-Logs-To-JUnit.ps1')
+    foreach ($f in 'TestVerdict', 'NativeExit', 'SourceDigest', 'ArtifactProvenance', 'AvbTestExecution', 'AvbTestReport', 'HilLock', 'PhcRestoration', 'AvbTestRegistry') {
+        Copy-Item (Join-Path $RepoRoot "tools\lib\$f.ps1") (Join-Path $fx51 "tools\lib\$f.ps1") }
+    Copy-Item (Join-Path $RepoRoot 'tests\Registry.json') (Join-Path $fx51 'tests\Registry.json')
+    "function Get-AvbLifecycleSnapshot { return `$null }`r`nfunction Write-LifecycleDiff { param(`$Before, `$After, `$Label) return `$false }" | Set-Content (Join-Path $fx51 'tools\lib\Lib-AvbLifecycle.ps1') -Encoding UTF8
+    $long51 = Join-Path $Tmp 'fx51-external-fixture-directory'
+    New-Item -ItemType Directory -Path (Join-Path $long51 'logs') -Force | Out-Null
+    $short51 = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($long51).ShortPath
+    $fake51 = Join-Path $short51 'test_fake.ps1'; $logs51 = Join-Path $short51 'logs'; $ghEnv51 = Join-Path $long51 'github-env.txt'
+    @("Write-Host '  [PASS] TC-RUN-008/adapter:0: ok'", "Write-Host '  [SKIP_UNSUPPORTED] TC-RUN-008B/adapter:1: ntstatus=0xC00000BB did=0x1533 lacks capability'", 'exit 0') |
+        Set-Content -LiteralPath $fake51 -Encoding UTF8
+    @'
+param([string]$Fake, [string]$Logs, [string]$GhEnv)
+foreach ($k in 'AVB_HIL_EXPECTED_REVISION', 'AVB_TEST_SANDBOX', 'AVB_HIL_TARGET_DID', 'GITHUB_EVENT_NAME', 'GITHUB_SHA', 'GITHUB_STEP_SUMMARY', 'HIL_UPSTREAM_RUN_ID') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+$env:GITHUB_ACTIONS = 'true'; $env:GITHUB_ENV = $GhEnv; $env:GITHUB_RUN_ID = '51137189500'; $env:GITHUB_RUN_ATTEMPT = '1'; $env:GITHUB_WORKFLOW = 'fixture 051'; $env:GITHUB_JOB = 'fixture'
+$ErrorActionPreference = 'Stop'
+$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot 'tools\lib\AvbTestExecution.ps1') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+$o = @{ Configuration = 'Debug'; Suite = 'Unit'; Tests = @('ps1:' + $Fake.Replace('\', '/')); FailFast = $false; TestTimeoutSeconds = 60; LogsDir = $Logs; ResultsJson = ''
+        LocalDiagnostic = $false; EnforceProvenance = $false; ExecutionContext = 'ci'; Producer = 'tests/unit/ci/test_local_suites.ps1 fixture 051' }
+$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o
+exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })
+'@ | Set-Content (Join-Path $fx51 'run-ci-context.ps1') -Encoding UTF8
+    # As TEST-VERDICT-008 starts its runner: a wrapper calls the fixture runner with '&' by the short path of its tree (so
+    # the executor library is loaded from that path), and exits with its exit code.
+    $tree51 = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($fx51).ShortPath
+    if ($short51 -ceq $long51 -or $tree51 -ceq $fx51) { $b51 += "no 8.3 short names here ($short51, $tree51): the short-path part of this check is not exercised" }
+    $wrap51 = Join-Path $long51 'wrapper.ps1'
+    @("& '$(Join-Path $tree51 'run-ci-context.ps1')' -Fake '$fake51' -Logs '$logs51' -GhEnv '$ghEnv51'", 'exit $LASTEXITCODE') | Set-Content -LiteralPath $wrap51 -Encoding UTF8
+    $ErrorActionPreference = 'Continue'
+    $out51 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File $wrap51 2>&1 | Out-String
+    $ec51 = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    $resF = @(Get-ChildItem -LiteralPath $long51 -Recurse -File -Filter 'results-*.json' -ErrorAction SilentlyContinue)
+    $d51 = if ($resF.Count -eq 1) { Get-Content -LiteralPath $resF[0].FullName -Raw | ConvertFrom-Json } else { $null }
+    $tail51 = (($out51 -split "`r?`n") | Where-Object { $_ -match 'FAIL|ERROR|BLOCKED|INCOMPLETE|PASSED|Overall|exception' } | Select-Object -Last 12) -join ' | '
+    if ($ec51 -ne 0 -or $out51 -notmatch 'test_fake\.ps1 PASSED') { $b51 += "runner exit $ec51 (expected 0), 'test_fake.ps1 PASSED' $(if ($out51 -match 'test_fake\.ps1 PASSED') { 'present' } else { 'missing' }); output: $tail51" }
+    if ($null -eq $d51) { $b51 += "results documents found: $($resF.Count) (expected 1)" }
+    else {
+        $rec51 = @(@($d51.records) | ForEach-Object { '{0}={1}{2}' -f $_.name, $_.verdict, $(if ($_.check) { '(check)' } else { '' }) }) -join ','
+        if ($d51.overall -ne 'PASSED' -or $d51.exitCode -ne 0 -or $rec51 -cne 'test_fake.ps1=PASSED') { $b51 += "results document: overall $($d51.overall), exit $($d51.exitCode), records [$rec51]" }
+        $i51 = @(if ($d51.PSObject.Properties['report']) { @($d51.report.invocations) })
+        $g51 = @($i51 | ForEach-Object { '{0}|{1}|complete={2}|problems={3}' -f $_.Model, $_.Outcome, $_.EvidenceComplete, (@($_.Problems) -join '; ') }) -join ' / '
+        if ($g51 -cne 'LEGACY_TEXT|PASSED|complete=True|problems=') { $b51 += "invocation report: $g51" }
+        if ($d51.evidenceClass -ne 'ci') { $b51 += "evidence class '$($d51.evidenceClass)', expected ci (GitHub Actions environment)" }
+    }
+    $j51 = @(Get-ChildItem -LiteralPath $long51 -Recurse -File -Filter 'junit-*.xml' -ErrorAction SilentlyContinue)
+    if ($j51.Count -ne 1) { $b51 += "JUnit files: $($j51.Count) (expected 1)" }
+    else {
+        $x51 = [xml](Get-Content -LiteralPath $j51[0].FullName -Raw)
+        $c51 = '{0}/{1}/{2}/{3}' -f $x51.testsuites.tests, $x51.testsuites.failures, $x51.testsuites.errors, @($x51.SelectNodes('//testcase[skipped]')).Count
+        if ($c51 -cne '2/0/0/1') { $b51 += "JUnit tests/failures/errors/skipped $c51, expected 2/0/0/1: $(@($x51.SelectNodes('//testcase') | ForEach-Object { $_.name + '=' + $(if ($_.error) { 'error:' + $_.error.message } elseif ($_.failure) { 'failure' } elseif ($_.skipped) { 'skipped' } else { 'pass' }) }) -join ', ')" }
+    }
+} catch { $b51 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-051-pass-beside-skip-unsupported-stays-green-under-the-ci-context-from-short-paths' ($b51.Count -eq 0) ($b51 -join ' ### ')
 # --- 046 (#486, Q 2026-12-15): a Python test reports one testcase per test function through the executor and JUnit ---
 # tests/status-generator/test_generate_readme_status.py and the generator it tests (scripts/generate-readme-status.py),
 # copied unchanged into a fixture tree with its own registry, run by the real executor (Invoke-AvbTestRun, as Run-Tests.ps1
