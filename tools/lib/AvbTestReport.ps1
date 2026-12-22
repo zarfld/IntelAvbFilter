@@ -454,7 +454,10 @@ function Get-AvbRunProvenance {
     return [ordered]@{
         runId = $RunId; evidenceClass = $EvidenceClass; scope = $Scope; sourceRevision = $SourceRevision; sourceDirty = $SourceDirty
         configuration = $Configuration; suite = $Suite; host = $RunnerHost; driver = $driver
-        ci = $(if ($isCi) { [ordered]@{ runId = [string]$GitHub['runId']; runAttempt = [string]$GitHub['runAttempt']; workflow = [string]$GitHub['workflow'] } } else { $null })
+        # job and matrixOs: which job of the run and which matrix OS produced the document (Option A, operator 2026-12-22),
+        # so a consolidation can tell the legs of one configuration apart; empty where the run has no such value.
+        ci = $(if ($isCi) { [ordered]@{ runId = [string]$GitHub['runId']; runAttempt = [string]$GitHub['runAttempt']; workflow = [string]$GitHub['workflow']
+                                        job = [string]$GitHub['job']; matrixOs = [string]$GitHub['matrixOs'] } } else { $null })
         upstream = $(if ($Upstream) { [ordered]@{ runId = [string]$Upstream['runId']; runAttempt = [string]$Upstream['runAttempt'] } } else { $null })
         adapterTypes = [ordered]@{ present = [bool]($AdapterTypes -and $AdapterTypes.Present); sha256 = $(if ($AdapterTypes) { $AdapterTypes.Sha256 } else { $null }) }
         acceptanceRule = $script:AvbAcceptanceRule
@@ -531,14 +534,20 @@ function Compare-AvbRunProvenance {
 
 # One leg of a consolidation: the run provenance (Get-AvbRunProvenance) and what the run itself observed - its overall verdict,
 # report status, exit code and the number of executed items - from its results document (-Document), or given.
+# Source names where the document was found (artifact/file), MatrixOs the matrix OS of a CI leg (run.ci.matrixOs), Cleanup
+# the document's cleanupCounts (independent of every verdict; $null when the document has none).
 function ConvertTo-AvbEvidenceLeg {
-    param($Document, $Run, [string]$Overall, [string]$ReportStatus, $ExitCode, [int]$Executed)
+    param($Document, $Run, [string]$Overall, [string]$ReportStatus, $ExitCode, [int]$Executed, [string]$Source = '')
+    $prop = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     if ($Document) {
-        $rep = if ($Document.PSObject.Properties['report']) { $Document.report } else { $null }
-        return [pscustomobject]@{ Run = $(if ($rep) { $rep.run } else { $null }); Overall = [string]$Document.overall; ReportStatus = $(if ($rep) { [string]$rep.reportStatus } else { $null })
-                                  ExitCode = $Document.exitCode; Executed = [int]$Document.executedCount }
+        $rep = & $prop $Document 'report'
+        $r = & $prop $rep 'run'
+        return [pscustomobject]@{ Run = $r; Overall = [string](& $prop $Document 'overall'); ReportStatus = $(if ($rep) { [string](& $prop $rep 'reportStatus') } else { $null })
+                                  ExitCode = (& $prop $Document 'exitCode'); Executed = [int](& $prop $Document 'executedCount'); Source = $Source
+                                  MatrixOs = [string](& $prop (& $prop $r 'ci') 'matrixOs'); Cleanup = (& $prop $Document 'cleanupCounts') }
     }
-    return [pscustomobject]@{ Run = $Run; Overall = $Overall; ReportStatus = $ReportStatus; ExitCode = $ExitCode; Executed = $Executed }
+    return [pscustomobject]@{ Run = $Run; Overall = $Overall; ReportStatus = $ReportStatus; ExitCode = $ExitCode; Executed = $Executed; Source = $Source
+                              MatrixOs = [string](& $prop (& $prop $Run 'ci') 'matrixOs'); Cleanup = $null }
 }
 
 # Consolidation of normal CI and HIL-CI evidence of one authorized revision (operator 2026-12-22): FINAL only when every
@@ -547,49 +556,113 @@ function ConvertTo-AvbEvidenceLeg {
 #   completeness   every leg's report is COMPLETE, it has an exit code and executed at least one item;
 #   configurations every required configuration has its CI leg and every required HIL suite;
 #   verdicts       every leg's own overall verdict is PASSED; each stays listed apart (Verdicts), none is aggregated away.
-# Status: INELIGIBLE (provenance), PRELIMINARY (no HIL leg yet), INCOMPLETE (a leg, a configuration, an execution or a
-# coverage gap missing), NOT_PASSING (a verdict), FINAL. Provenance: MATCHED, PRELIMINARY or INELIGIBLE. Every reason is
-# kept. This is a report of the evidence: the acceptance decision stays with the workflow (hil.yml hil-acceptance), and no
-# status here says VERIFIED for a requirement (#443).
+# With -RequiredCiSuites (and -RequiredCiMatrix) every CI leg is required by configuration, suite and matrix OS (Option A,
+# operator 2026-12-22): each must be one document of its own - never the first CI document of a configuration for all.
+# With -Upstream @{ runId; runAttempt; revision } (the authorized CI run): a CI document of another run or attempt is
+# unrelated (Unrelated; never counted, never fills a leg); one of the authorized run with another revision contradicts it.
+# Evidence defects - two documents for one leg, a contradicting revision, an exit code that contradicts the document's own
+# overall - make the association ambiguous: INELIGIBLE, and that leg's verdicts are not read.
+# Status: INELIGIBLE (provenance or an evidence defect), INCOMPLETE (a leg, a configuration, an execution or a coverage gap
+# missing), NOT_PASSING (a verdict), PRELIMINARY (no HIL leg yet, CI complete and passing), FINAL. Provenance: MATCHED,
+# PRELIMINARY or INELIGIBLE. The verdicts stay apart: Functional (each leg's overall), Execution (completeness), Evidence
+# (provenance and association), Cleanup (each HIL leg's cleanup results - reported, never a status: the cleanup gate is
+# WP3). Every reason is kept. This is a report of the evidence: the acceptance decision stays with the workflow (hil.yml
+# hil-acceptance), and no status here says VERIFIED for a requirement (#443).
 function Join-AvbRunEvidence {
     param([object[]]$Ci = @(), [object[]]$Hil = @(), [string[]]$RequiredConfigurations = @('Debug', 'Release'),
-          [string[]]$RequiredHilSuites = @('HardwareUnit', 'HardwareIntegration'))
-    $ciL = @($Ci | Where-Object { $_ }); $hilL = @($Hil | Where-Object { $_ })
-    $out = { param([string]$Status, [string]$Prov, [string[]]$Why, $Cfgs = @(), $Verdicts = @(), $Rev = $null)
-        [pscustomobject]@{ Status = $Status; Provenance = $Prov; Reasons = @($Why); Configurations = @($Cfgs); Verdicts = @($Verdicts); Revision = $Rev } }
-    if (-not $ciL) { return & $out 'INELIGIBLE' 'INELIGIBLE' @('CI leg missing') }
-    if (-not $hilL) {
-        $p = Compare-AvbRunProvenance -Ci $ciL[0].Run -Hil $null
-        return & $out $p.Status $p.Status $p.Reasons
+          [string[]]$RequiredHilSuites = @('HardwareUnit', 'HardwareIntegration'), [string[]]$RequiredCiSuites = @(), [string[]]$RequiredCiMatrix = @(),
+          [System.Collections.IDictionary]$Upstream = $null)
+    $ciAll = @($Ci | Where-Object { $_ }); $hilAll = @($Hil | Where-Object { $_ })
+    $out = { param([string]$Status, [string]$Prov, [string[]]$Why, $Cfgs = @(), $Verdicts = @(), $Rev = $null, $Execution = @(), $Evidence = @(), $Cleanup = @(), $Unrelated = @())
+        [pscustomobject]@{ Status = $Status; Provenance = $Prov; Reasons = @($Why); Configurations = @($Cfgs); Verdicts = @($Verdicts); Functional = @($Verdicts)
+                           Execution = @($Execution); Evidence = @($Evidence); Cleanup = @($Cleanup); Unrelated = @($Unrelated); Revision = $Rev } }
+    if (-not $ciAll) { return & $out 'INELIGIBLE' 'INELIGIBLE' @('CI leg missing') -Evidence @('CI leg missing') }
+    $name = { param([string]$Kind, $l) "$Kind $($l.Run.configuration) $($l.Run.suite)" + $(if ($l.MatrixOs) { " $($l.MatrixOs)" } else { '' }) }
+    $evidence = @(); $unrelated = @(); $inel = @(); $incomplete = @(); $notPassing = @()
+    # CI documents of the authorized run only; the rest is unrelated, a revision contradiction an evidence defect.
+    $ciL = @()
+    foreach ($l in $ciAll) {
+        if ($Upstream) {
+            $want = "$($Upstream['runId'])/$($Upstream['runAttempt'])"
+            $rid = if ($l.Run -and $l.Run.ci) { "$($l.Run.ci.runId)/$($l.Run.ci.runAttempt)" } else { '' }
+            if (-not $rid) { $unrelated += "$($l.Source): no CI run provenance"; continue }
+            if ($rid -cne $want) { $unrelated += "$($l.Source): run $rid, not the authorized $want"; continue }
+            if ($Upstream['revision'] -and [string]$l.Run.sourceRevision -cne [string]$Upstream['revision']) {
+                $evidence += "$(& $name 'CI' $l): revision $($l.Run.sourceRevision) contradicts the authorized $($Upstream['revision']) of run $want"
+                $l | Add-Member -NotePropertyName Defect -NotePropertyValue $true -Force
+            }
+        }
+        $ciL += $l
     }
-    $inel = @(); $incomplete = @(); $notPassing = @(); $cfgs = @(); $rev = $null
+    # One document per leg; an exit code must agree with the document's own overall.
+    $exitAgrees = { param($l)
+        if ($null -eq $l.ExitCode) { return $true }
+        if ($l.Overall -ceq 'IN_PROGRESS') { return $false }
+        if ($l.Overall -notin @('PASSED', 'NO_TESTS', 'FAILED', 'INCOMPLETE', 'NOT_VERIFIED', 'INTERRUPTED')) { return $true }
+        return (([int]$l.ExitCode -eq 0) -eq ($l.Overall -in @('PASSED', 'NO_TESTS'))) }
+    $usable = @()
+    foreach ($set in @(@('CI', $ciL), @('HIL', $hilAll))) {
+        $kind = $set[0]
+        foreach ($g in @(@($set[1]) | Where-Object { $_ } | Group-Object { & $name $kind $_ })) {
+            if ($g.Count -gt 1) { $evidence += "$($g.Name): $($g.Count) documents ($(@($g.Group | ForEach-Object { $_.Source }) -join ', '))"; continue }
+            $l = $g.Group[0]
+            if ($l.PSObject.Properties['Defect']) { continue }
+            if (-not (& $exitAgrees $l)) { $evidence += "$($g.Name): exit code $($l.ExitCode) contradicts overall $($l.Overall)"; continue }
+            $usable += , @($kind, $l)
+        }
+    }
+    # Every required leg: CI per configuration (and suite and matrix OS), HIL per configuration and suite once a HIL leg exists.
+    $cfgs = @(); $rev = $null
     foreach ($cfg in $RequiredConfigurations) {
         $c = @($ciL | Where-Object { $_.Run.configuration -ceq $cfg })
-        $h = @($hilL | Where-Object { $_.Run.configuration -ceq $cfg })
-        if (-not $c) { $incomplete += "${cfg}: CI leg missing" }
+        if ($RequiredCiSuites) {
+            foreach ($su in $RequiredCiSuites) { foreach ($os in @($(if ($RequiredCiMatrix) { $RequiredCiMatrix } else { '' }))) {
+                if (-not @($c | Where-Object { $_.Run.suite -ceq $su -and [string]$_.MatrixOs -ceq $os })) { $incomplete += "${cfg}: CI $su$(if ($os) { " $os" }) missing" }
+            } }
+        } elseif (-not $c) { $incomplete += "${cfg}: CI leg missing" }
+        if (-not $hilAll) { continue }
+        $h = @($hilAll | Where-Object { $_.Run.configuration -ceq $cfg })
         foreach ($s in $RequiredHilSuites) { if (-not @($h | Where-Object { $_.Run.suite -ceq $s })) { $incomplete += "${cfg}: HIL $s missing" } }
-        if (-not $c) { continue }
-        $hw = @()
-        foreach ($x in $h) {
-            $p = Compare-AvbRunProvenance -Ci $c[0].Run -Hil $x.Run
-            if ($p.Status -ceq 'MATCHED') { $hw += $p.Scopes.Hardware; $hi = $p.Scopes.HardwareIndependent; $rev = $p.Revision }
-            else { $inel += @($p.Reasons | ForEach-Object { "$cfg $($x.Run.suite): $_" }) }
+        $cu = @($usable | Where-Object { $_[0] -eq 'CI' -and $_[1].Run.configuration -ceq $cfg } | ForEach-Object { $_[1] })
+        if (-not $cu) { continue }
+        $hw = @(); $hi = $null
+        foreach ($x in @($usable | Where-Object { $_[0] -eq 'HIL' -and $_[1].Run.configuration -ceq $cfg } | ForEach-Object { $_[1] })) {
+            # Every CI leg of the configuration against this HIL leg (all share run, attempt, revision and configuration).
+            $why = @(); $m = $null
+            foreach ($cl in $cu) { $p = Compare-AvbRunProvenance -Ci $cl.Run -Hil $x.Run; if ($p.Status -ceq 'MATCHED') { if (-not $m) { $m = $p } } else { $why += $p.Reasons } }
+            if ($why) { $inel += @($why | Select-Object -Unique | ForEach-Object { "$cfg $($x.Run.suite): $_" }) }
+            elseif ($m) { $hw += $m.Scopes.Hardware; if (-not $hi) { $hi = $m.Scopes.HardwareIndependent }; $rev = $m.Revision }
         }
         if ($hw) { $cfgs += [pscustomobject]@{ Configuration = $cfg; Scopes = [pscustomobject]@{ HardwareIndependent = $hi; Hardware = $hw } } }
     }
-    $verdicts = @()
-    foreach ($pair in @(@($ciL | ForEach-Object { , @('CI', $_) }) + @($hilL | ForEach-Object { , @('HIL', $_) }))) {
-        $l = $pair[1]; $name = "$($pair[0]) $($l.Run.configuration) $($l.Run.suite)"
-        if ($l.ReportStatus -cne 'COMPLETE') { $incomplete += "$name report $(if ($l.ReportStatus) { $l.ReportStatus } else { 'missing' })" }
-        if ($null -eq $l.ExitCode) { $incomplete += "$name exit code missing" }
-        if ($l.Executed -le 0) { $incomplete += "$name no test executed" }
-        $verdicts += "$name $(if ($l.Overall) { $l.Overall } else { 'missing' })"
+    if (-not $hilAll) {   # CI provenance alone (local evidence, wrong scope) still disqualifies
+        foreach ($cl in @($usable | Where-Object { $_[0] -eq 'CI' } | ForEach-Object { $_[1] })) {
+            $p = Compare-AvbRunProvenance -Ci $cl.Run -Hil $null
+            if ($p.Status -ceq 'INELIGIBLE') { $inel += @($p.Reasons) }
+        }
+        $inel = @($inel | Select-Object -Unique)
+    }
+    # Execution and functional verdicts of each usable leg; cleanup apart.
+    $verdicts = @(); $cleanup = @()
+    foreach ($u in $usable) {
+        $l = $u[1]; $n = & $name $u[0] $l
+        if ($l.ReportStatus -cne 'COMPLETE') { $incomplete += "$n report $(if ($l.ReportStatus) { $l.ReportStatus } else { 'missing' })" }
+        if ($null -eq $l.ExitCode) { $incomplete += "$n exit code missing" }
+        if ($l.Executed -le 0) { $incomplete += "$n no test executed" }
+        $verdicts += "$n $(if ($l.Overall) { $l.Overall } else { 'missing' })"
         if ($l.Overall -cne 'PASSED') {
-            if ($l.Overall -in @('INCOMPLETE', 'IN_PROGRESS', 'INTERRUPTED') -or -not $l.Overall) { $incomplete += "$name overall $(if ($l.Overall) { $l.Overall } else { 'missing' })" }
-            else { $notPassing += "$name overall $($l.Overall)" }
+            if ($l.Overall -in @('INCOMPLETE', 'IN_PROGRESS', 'INTERRUPTED') -or -not $l.Overall) { $incomplete += "$n overall $(if ($l.Overall) { $l.Overall } else { 'missing' })" }
+            else { $notPassing += "$n overall $($l.Overall)" }
+        }
+        if ($u[0] -eq 'HIL') {
+            $cc = $l.Cleanup
+            $cv = if ($null -eq $cc) { 'NOT_RECORDED' } elseif ([int]$cc.FAILED -gt 0) { 'FAILED' } elseif ([int]$cc.NOT_VERIFIED + [int]$cc.NOT_ATTEMPTED -gt 0) { 'NOT_VERIFIED' } elseif ([int]$cc.SUCCESS -gt 0) { 'SUCCESS' } else { 'NOT_REQUIRED' }
+            $cleanup += "$n $cv"
         }
     }
-    $prov = if ($inel) { 'INELIGIBLE' } else { 'MATCHED' }
-    $status = if ($inel) { 'INELIGIBLE' } elseif ($incomplete) { 'INCOMPLETE' } elseif ($notPassing) { 'NOT_PASSING' } else { 'FINAL' }
-    return & $out $status $prov @($inel + $incomplete + $notPassing) $cfgs $verdicts $rev
+    $why = @($evidence + $inel + $incomplete + $notPassing)
+    if (-not $hilAll) { $why += 'HIL leg missing' }
+    $prov = if ($inel) { 'INELIGIBLE' } elseif (-not $hilAll) { 'PRELIMINARY' } else { 'MATCHED' }
+    $status = if ($evidence -or $inel) { 'INELIGIBLE' } elseif ($incomplete) { 'INCOMPLETE' } elseif ($notPassing) { 'NOT_PASSING' } elseif (-not $hilAll) { 'PRELIMINARY' } else { 'FINAL' }
+    return & $out $status $prov $why $cfgs $verdicts $rev -Execution $incomplete -Evidence @($evidence + $inel) -Cleanup $cleanup -Unrelated $unrelated
 }

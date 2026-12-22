@@ -857,6 +857,90 @@ Invoke-Case 'TC-REPORT-08' 'the evidence consumers: date-selected logs take thei
     Expect ($cap -match '-LogFiles @\(\$logItem\.FullName\)' -and $cap -match '-ResultsDir \$logItem\.DirectoryName' -and $cap -match 'junit_errors') 'STATIC: Capture-RunEvidence.ps1 does not convert its log with -ResultsDir <log directory> or does not record the errors'
 }
 
+Invoke-Case 'TC-REPORT-09' 'consolidation checks every required CI and HIL leg: missing, duplicate, contradictory and unrelated documents; independent verdicts' {
+    # Option A (operator 2026-12-22): the CI Unit and Integration jobs upload their results documents; hil.yml consolidates
+    # them with this run's HIL documents.  Every required leg is checked - CI per configuration, suite and matrix OS, HIL
+    # per configuration and suite - never only the first CI document of a configuration.  A document of another run or
+    # attempt is unrelated (listed, never counted); two documents for one leg, a document of the authorized run with
+    # another revision, or an exit code that contradicts the document's own overall are evidence defects (INELIGIBLE).
+    # Functional, execution, cleanup and evidence verdicts stay apart; cleanup never changes the status (single cleanup
+    # gate, WP3).  Nothing is inferred from a workflow conclusion: a leg exists only as a document.
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    $policy = Get-AvbAdapterTypesDigest -Registry (Read-AvbTestRegistry).Registry
+    $S = 'E' * 64; $rev = 'f' * 40; $rev2 = 'e' * 40
+    $doc = { param([string]$Kind, [string]$Cfg, [string]$Suite, [string]$Os = '', [string]$Overall = 'PASSED', $Exit = 0, [string]$Status = 'COMPLETE', [int]$Executed = 3,
+                   [string]$Run = '777', [string]$Attempt = '2', [string]$Rev = $rev, [string]$UpAttempt = '2', [int]$CleanFailed = 0, [string]$Started = '2026-12-22T10:00:00Z')
+        $r = if ($Kind -eq 'CI') {
+            Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision $Rev -Configuration $Cfg -Suite $Suite -RunnerHost 'gh' -AdapterTypes $policy -RunId "$Run/$Attempt" `
+                -GitHub ([ordered]@{ runId = $Run; runAttempt = $Attempt; workflow = 'ci'; job = $(if ($Suite -eq 'Unit') { 'unit-tests' } else { 'integration-tests' }); matrixOs = $Os })
+        } else {
+            Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE' -SourceRevision $Rev -Configuration $Cfg -Suite $Suite -RunnerHost 'hil' -AdapterTypes $policy -RunId '8800/1' `
+                -GitHub ([ordered]@{ runId = '8800'; runAttempt = '1'; workflow = 'hil'; job = 'hil' }) -Upstream ([ordered]@{ runId = $Run; runAttempt = $UpAttempt }) -StagedDriverSha256 $S -InstalledDriverSha256 $S
+        }
+        [ordered]@{ schema = 'avb-runner-results/1'; suite = $Suite; configuration = $Cfg; startedUtc = $Started; overall = $Overall; exitCode = $Exit; executedCount = $Executed
+                    cleanupCounts = [ordered]@{ SUCCESS = $(if ($Kind -eq 'HIL') { 3 } else { 0 }); FAILED = $CleanFailed; NOT_VERIFIED = 0; NOT_ATTEMPTED = 0; NOT_REQUIRED = 0 }
+                    report = [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = $Status; run = $r } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
+    $ciLegs = { param([hashtable]$Change = @{})   # key 'Cfg Suite Os' -> scriptblock returning the leg(s), or $null to drop it
+        , @(@(foreach ($cf in 'Debug', 'Release') { foreach ($su in 'Unit', 'Integration') { foreach ($os in 'windows-latest', 'windows-2022') {
+            $k = "$cf $su $os"
+            if ($Change.ContainsKey($k)) { & $Change[$k] $cf $su $os } else { ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os) -Source "traceability-$($su.ToLower())-$os-$cf/results-$su-$cf.json" }
+        } } }) | Where-Object { $_ }) }
+    $hilLegs = { param([hashtable]$Change = @{})
+        , @(@(foreach ($cf in 'Debug', 'Release') { foreach ($su in 'HardwareUnit', 'HardwareIntegration') {
+            $k = "$cf $su"
+            if ($Change.ContainsKey($k)) { & $Change[$k] $cf $su } else { ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su) -Source "hil-evidence-$cf/$su/results-$su-$cf.json" }
+        } }) | Where-Object { $_ }) }
+    $join = { param($Ci, $Hil) Join-AvbRunEvidence -Ci $Ci -Hil $Hil -RequiredCiSuites 'Unit', 'Integration' -RequiredCiMatrix 'windows-latest', 'windows-2022' `
+                                   -Upstream @{ runId = '777'; runAttempt = '2'; revision = $rev } }
+    $jn = { param($Ci, $Hil) $x = & $join $Ci $Hil; "$($x.Status)|$(@($x.Reasons) -join ',')" }
+    $src = { param($cf, $su, $os) "traceability-$($su.ToLower())-$os-$cf/results-$su-$cf.json" }
+    $cases = [ordered]@{
+        'complete and passing' = @((& $jn (& $ciLegs) (& $hilLegs)), 'FINAL|')
+        'a CI Integration leg missing' = @((& $jn (& $ciLegs @{ 'Release Integration windows-2022' = { $null } }) (& $hilLegs)), 'INCOMPLETE|Release: CI Integration windows-2022 missing')
+        'a CI Unit leg missing' = @((& $jn (& $ciLegs @{ 'Debug Unit windows-latest' = { $null } }) (& $hilLegs)), 'INCOMPLETE|Debug: CI Unit windows-latest missing')
+        # An additional document of attempt 1: unrelated, listed apart, not counted (the leg stays the attempt-2 document).
+        'an additional CI document of another attempt' = @((& $jn (& $ciLegs @{ 'Debug Unit windows-latest' = { param($cf, $su, $os)
+                (ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os) -Source (& $src $cf $su $os)),
+                (ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Attempt '1') -Source 'old/results-Unit-Debug.json') } }) (& $hilLegs)), 'FINAL|')
+        # The only document of a leg is of attempt 1: unrelated, so the leg is missing - never filled by it.
+        'a leg only from another attempt' = @((& $jn (& $ciLegs @{ 'Release Unit windows-2022' = { param($cf, $su, $os) ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Attempt '1') -Source 'old/x.json' } }) (& $hilLegs)),
+                                             'INCOMPLETE|Release: CI Unit windows-2022 missing')
+        'two documents for one leg' = @((& $jn (& $ciLegs @{ 'Debug Integration windows-2022' = { param($cf, $su, $os)
+                (ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os) -Source 'a/results-Integration-Debug.json'),
+                (ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Started '2026-12-22T10:05:00Z') -Source 'b/results-Integration-Debug.json') } }) (& $hilLegs)),
+                                       'INELIGIBLE|CI Debug Integration windows-2022: 2 documents (a/results-Integration-Debug.json, b/results-Integration-Debug.json)')
+        'a document of the authorized run with another revision' = @((& $jn (& $ciLegs @{ 'Release Unit windows-latest' = { param($cf, $su, $os) ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Rev $rev2) -Source 'r.json' } }) (& $hilLegs)),
+                                                                    "INELIGIBLE|CI Release Unit windows-latest: revision $rev2 contradicts the authorized $rev of run 777/2")
+        'an exit code contradicting the overall' = @((& $jn (& $ciLegs @{ 'Debug Unit windows-2022' = { param($cf, $su, $os) ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Exit 1) -Source 'e.json' } }) (& $hilLegs)),
+                                                    'INELIGIBLE|CI Debug Unit windows-2022: exit code 1 contradicts overall PASSED')
+        'a HIL exit code contradicting the overall' = @((& $jn (& $ciLegs) (& $hilLegs @{ 'Release HardwareUnit' = { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -Overall 'FAILED' -Exit 0) -Source 'h.json' } })),
+                                                       'INELIGIBLE|HIL Release HardwareUnit: exit code 0 contradicts overall FAILED')
+        'a HIL leg of another upstream attempt' = @((& $jn (& $ciLegs) (& $hilLegs @{ 'Debug HardwareIntegration' = { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -UpAttempt '1') -Source 'u.json' } })),
+                                                   'INELIGIBLE|Debug HardwareIntegration: upstream run attempt 2/1')
+        'a CI leg FAILED' = @((& $jn (& $ciLegs @{ 'Release Integration windows-latest' = { param($cf, $su, $os) ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Overall 'FAILED' -Exit 1) -Source 'f.json' } }) (& $hilLegs)),
+                             'NOT_PASSING|CI Release Integration windows-latest overall FAILED')
+        'no HIL leg, CI complete' = @((& $jn (& $ciLegs) @()), 'PRELIMINARY|HIL leg missing')
+        'no HIL leg, a CI leg missing' = @((& $jn (& $ciLegs @{ 'Debug Integration windows-latest' = { $null } }) @()), 'INCOMPLETE|Debug: CI Integration windows-latest missing,HIL leg missing')
+    }
+    foreach ($ck in $cases.Keys) { Expect ($cases[$ck][0] -ceq $cases[$ck][1]) "consolidation, ${ck}:`
+             got  $($cases[$ck][0])`
+             want $($cases[$ck][1])" }
+    # Unrelated documents are named apart, with their run.
+    $u = & $join (& $ciLegs @{ 'Debug Unit windows-latest' = { param($cf, $su, $os) (ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os) -Source (& $src $cf $su $os)),
+                                                                                       (ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Run '776' -Attempt '1') -Source 'old/results-Unit-Debug.json') } }) (& $hilLegs)
+    Expect ((@($u.Unrelated) -join ',') -ceq 'old/results-Unit-Debug.json: run 776/1, not the authorized 777/2') "unrelated: $(@($u.Unrelated) -join ',')"
+    # Independent verdicts: a failed cleanup of a passing HIL leg is reported apart and changes no status; functional and
+    # execution verdicts per leg, evidence defects apart.
+    $c = & $join (& $ciLegs) (& $hilLegs @{ 'Debug HardwareUnit' = { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -CleanFailed 1) -Source 'c.json' } })
+    Expect ($c.Status -ceq 'FINAL' -and (@($c.Cleanup) -join ',') -ceq 'HIL Debug HardwareUnit FAILED,HIL Debug HardwareIntegration SUCCESS,HIL Release HardwareUnit SUCCESS,HIL Release HardwareIntegration SUCCESS') `
+        "cleanup apart: status $($c.Status), cleanup $(@($c.Cleanup) -join ',')"
+    Expect (@($c.Functional).Count -eq 12 -and @($c.Functional)[0] -ceq 'CI Debug Unit windows-latest PASSED' -and @($c.Execution).Count -eq 0 -and @($c.Evidence).Count -eq 0) `
+        "functional $(@($c.Functional) -join ','); execution $(@($c.Execution) -join ','); evidence $(@($c.Evidence) -join ',')"
+    $e = & $join (& $ciLegs @{ 'Debug Unit windows-2022' = { param($cf, $su, $os) ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Exit 1) -Source 'e.json' } }) (& $hilLegs @{ 'Release HardwareUnit' = { $null } })
+    Expect ((@($e.Evidence) -join ',') -ceq 'CI Debug Unit windows-2022: exit code 1 contradicts overall PASSED' -and (@($e.Execution) -join ',') -ceq 'Release: HIL HardwareUnit missing') `
+        "evidence $(@($e.Evidence) -join ','); execution $(@($e.Execution) -join ',')"
+}
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

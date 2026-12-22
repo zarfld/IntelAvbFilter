@@ -852,7 +852,9 @@ function Get-AvbRunReportProvenance {
     if ($null -eq $script:AvbAdapterPolicy) {
         $script:AvbAdapterPolicy = if ($script:RegistryRead -and $script:RegistryRead.Registry) { Get-AvbAdapterTypesDigest -Registry $script:RegistryRead.Registry } else { [pscustomobject]@{ Present = $false; Sha256 = $null } }
     }
-    $gh = if ($EvidenceClass -eq 'ci') { @{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; workflow = $env:GITHUB_WORKFLOW } } else { $null }
+    # job and matrix OS identify the CI leg of a configuration (Option A): GITHUB_JOB, and AVB_CI_MATRIX_OS which the CI
+    # Unit and Integration jobs set from matrix.os (GitHub exposes no matrix value to a step otherwise).
+    $gh = if ($EvidenceClass -eq 'ci') { @{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; workflow = $env:GITHUB_WORKFLOW; job = $env:GITHUB_JOB; matrixOs = $env:AVB_CI_MATRIX_OS } } else { $null }
     $runId = if ($gh) { "$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)" } else { "$EvidenceClass/$($env:COMPUTERNAME)/$($script:AvbRunStartedUtc)" }
     # Driver identity by verification scope (design 6.5, operator 2026-12-22): a hardware suite names the staged driver of the
     # deploy-staging manifest (HIL_STAGED_DRIVER_SHA256, set by hil.yml authorize; absent outside HIL) and the installed one

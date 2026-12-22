@@ -1095,7 +1095,7 @@ try {
     @'
 param([string]$Fake, [string]$Logs, [string]$GhEnv)
 foreach ($k in 'AVB_HIL_EXPECTED_REVISION', 'AVB_TEST_SANDBOX', 'AVB_HIL_TARGET_DID', 'GITHUB_EVENT_NAME', 'GITHUB_SHA', 'GITHUB_STEP_SUMMARY', 'HIL_UPSTREAM_RUN_ID') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
-$env:GITHUB_ACTIONS = 'true'; $env:GITHUB_ENV = $GhEnv; $env:GITHUB_RUN_ID = '51137189500'; $env:GITHUB_RUN_ATTEMPT = '1'; $env:GITHUB_WORKFLOW = 'fixture 051'; $env:GITHUB_JOB = 'fixture'
+$env:GITHUB_ACTIONS = 'true'; $env:GITHUB_ENV = $GhEnv; $env:GITHUB_RUN_ID = '51137189500'; $env:GITHUB_RUN_ATTEMPT = '1'; $env:GITHUB_WORKFLOW = 'fixture 051'; $env:GITHUB_JOB = 'unit-tests'; $env:AVB_CI_MATRIX_OS = 'windows-2022'
 $ErrorActionPreference = 'Stop'
 $exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot 'tools\lib\AvbTestExecution.ps1') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
 $o = @{ Configuration = 'Debug'; Suite = 'Unit'; Tests = @('ps1:' + $Fake.Replace('\', '/')); FailFast = $false; TestTimeoutSeconds = 60; LogsDir = $Logs; ResultsJson = ''
@@ -1125,6 +1125,10 @@ exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })
         $g51 = @($i51 | ForEach-Object { '{0}|{1}|complete={2}|problems={3}' -f $_.Model, $_.Outcome, $_.EvidenceComplete, (@($_.Problems) -join '; ') }) -join ' / '
         if ($g51 -cne 'LEGACY_TEXT|PASSED|complete=True|problems=') { $b51 += "invocation report: $g51" }
         if ($d51.evidenceClass -ne 'ci') { $b51 += "evidence class '$($d51.evidenceClass)', expected ci (GitHub Actions environment)" }
+        # The CI leg identity the consolidation needs (Option A): run, attempt, job and matrix OS in the report's run.
+        $ci51 = if ($d51.PSObject.Properties['report'] -and $d51.report.run -and $d51.report.run.ci) { $d51.report.run.ci } else { $null }
+        $id51 = if ($ci51) { '{0}/{1}|{2}|{3}' -f $ci51.runId, $ci51.runAttempt, $(if ($ci51.PSObject.Properties['job']) { $ci51.job }), $(if ($ci51.PSObject.Properties['matrixOs']) { $ci51.matrixOs }) } else { '-' }
+        if ($id51 -cne '51137189500/1|unit-tests|windows-2022') { $b51 += "report.run.ci identity '$id51', expected '51137189500/1|unit-tests|windows-2022' (run/attempt|job|matrix OS)" }
     }
     $j51 = @(Get-ChildItem -LiteralPath $long51 -Recurse -File -Filter 'junit-*.xml' -ErrorAction SilentlyContinue)
     if ($j51.Count -ne 1) { $b51 += "JUnit files: $($j51.Count) (expected 1)" }
