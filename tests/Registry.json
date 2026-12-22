@@ -16801,5 +16801,93 @@
         }
       ]
     }
-  ]
+  ],
+  "adapterTypes": {
+    "priorityClasses": [
+      {
+        "id": "P0",
+        "failureMakesCiRed": true
+      },
+      {
+        "id": "P1",
+        "failureMakesCiRed": false
+      },
+      {
+        "id": "P2",
+        "failureMakesCiRed": false
+      }
+    ],
+    "types": [
+      {
+        "id": "I226",
+        "priority": "P0",
+        "devices": [
+          "INTEL_DEV_I226_LM",
+          "INTEL_DEV_I226_V",
+          "INTEL_DEV_I226_IT"
+        ]
+      },
+      {
+        "id": "I210",
+        "priority": "P0",
+        "devices": [
+          "INTEL_DEV_I210_AT",
+          "INTEL_DEV_I210_AT2",
+          "INTEL_DEV_I210_FIBER",
+          "INTEL_DEV_I210_IS",
+          "INTEL_DEV_I210_IT",
+          "INTEL_DEV_I210_CS",
+          "INTEL_DEV_I210_FLASHLESS",
+          "INTEL_DEV_I210_FLASHLESS2"
+        ]
+      },
+      {
+        "id": "I350",
+        "priority": "P1",
+        "devices": [
+          "INTEL_DEV_I350_T4",
+          "INTEL_DEV_I350_F2",
+          "INTEL_DEV_I350_F4",
+          "INTEL_DEV_I350_T2",
+          "INTEL_DEV_I350_DA4"
+        ]
+      },
+      {
+        "id": "E610",
+        "priority": "P1",
+        "devices": []
+      },
+      {
+        "id": "I217",
+        "priority": "P2",
+        "devices": [
+          "INTEL_DEV_I217_LM",
+          "INTEL_DEV_I217_V"
+        ]
+      },
+      {
+        "id": "I219",
+        "priority": "P2",
+        "devices": [
+          "INTEL_DEV_I219_LM_A0",
+          "INTEL_DEV_I219_V_A0",
+          "INTEL_DEV_I219_LM_A1",
+          "INTEL_DEV_I219_V_A1",
+          "INTEL_DEV_I219_LM",
+          "INTEL_DEV_I219_V",
+          "INTEL_DEV_I219_LM3",
+          "INTEL_DEV_I219_LM4",
+          "INTEL_DEV_I219_V4",
+          "INTEL_DEV_I219_LM5",
+          "INTEL_DEV_I219_V5",
+          "INTEL_DEV_I219_D0",
+          "INTEL_DEV_I219_D1",
+          "INTEL_DEV_I219_D2",
+          "INTEL_DEV_I219_LM_DC7",
+          "INTEL_DEV_I219_V6",
+          "INTEL_DEV_I219_LM6"
+        ]
+      }
+    ]
+  }
 }

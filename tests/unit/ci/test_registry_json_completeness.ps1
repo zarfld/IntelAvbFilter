@@ -3177,6 +3177,24 @@ if (-not (Get-Command Update-AvbTestRegistry -ErrorAction SilentlyContinue) -or 
         $w10 = & $throws { Update-AvbTestRegistry -Path $c10 -ProgramId $tid -Update { param($rec) $rec.reason = 'x' } } 'is invalid and is not edited'
         if ($w10) { $edBad += "E10 invalid file: $w10" }
         if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($c10)) -cne [Convert]::ToBase64String($b10)) { $edBad += 'E10 invalid file: it was changed' }
+        # E12 the root section adapterTypes (DES-C-TEST-011 section 9.2) is set as a whole: programs and suites stay unchanged;
+        # an invalid section is refused and the file stays unchanged
+        # both paths: a copy that has the section (replaced) and one without it (added)
+        $sec = [ordered]@{ priorityClasses = @([ordered]@{ id = 'HI'; failureMakesCiRed = $true }); types = @([ordered]@{ id = 'TA'; priority = 'HI'; devices = @('INTEL_DEV_I226_V') }) }
+        $bare = (Read-AvbTestRegistry -Path $RegistryPath).Registry; $null = $bare.PSObject.Properties.Remove('adapterTypes')
+        $c12n = Join-Path $edDir 'e12n.json'; [System.IO.File]::WriteAllText($c12n, (ConvertTo-AvbTestRegistryJson -Model $bare -NewLine $edNl), (New-Object System.Text.UTF8Encoding($false)))
+        foreach ($c12 in @((& $newCopy 'e12.json'), $c12n)) {
+            $u12 = $null; try { $u12 = Update-AvbTestRegistry -Path $c12 -AdapterTypes $sec } catch { $edBad += "E12 adapterTypes ($(Split-Path -Leaf $c12)): refused: $($_.Exception.Message)" }
+            if (-not $u12) { continue }
+            $m12 = (Read-AvbTestRegistry -Path $c12).Registry
+            if (-not $u12.Changed -or $null -eq $m12.PSObject.Properties['adapterTypes'] -or (& $cjs $m12.adapterTypes) -cne (& $cjs $sec)) { $edBad += "E12 adapterTypes ($(Split-Path -Leaf $c12)): section not written as given (changed=$($u12.Changed))" }
+            if ((& $cjs $m12.programs) -cne (& $cjs $R.programs) -or (& $cjs $m12.suites) -cne (& $cjs $R.suites)) { $edBad += "E12 adapterTypes ($(Split-Path -Leaf $c12)): programs or suites changed" }
+        }
+        $c12b = & $newCopy 'e12b.json'
+        $bad = [ordered]@{ priorityClasses = $sec.priorityClasses; types = @($sec.types[0], [ordered]@{ id = 'TB'; priority = 'HI'; devices = @('INTEL_DEV_I226_V') }) }
+        $w12 = & $throws { Update-AvbTestRegistry -Path $c12b -AdapterTypes $bad } 'is invalid'
+        if ($w12) { $edBad += "E12 invalid adapterTypes: $w12" }
+        if (-not (& $same $c12b)) { $edBad += 'E12 invalid adapterTypes: the prior file was replaced' }
         if ((& $leftovers) -ne 0) { $edBad += "temporary files left behind: $(& $leftovers)" }
         # E11 the update operation carries no registration data of its own: no program id, runnerKey or suite id of the
         # registry appears as a string literal in the editor functions
@@ -3991,6 +4009,107 @@ if ($selfCheck) {
     Write-Check 'reader-arguments' $ra
     Write-Check 'reader-suite-name-case' $rs
     Write-Check 'reader-derived-once' $rd
+
+    # DES-C-TEST-011 (#591), on the same synthetic registry, every case from a fresh read:
+    # reader-test-cases     traceability.testCases of a program (section 9.1, decision Q6): each { id, testIssue } once per
+    #                       program, testIssue an issue number or null; an invocation's testCaseIds name only those ids; no
+    #                       issueRefs repeat a TEST issue of testCases.  Valid data gives no finding, each defect one naming
+    #                       its record.
+    # reader-adapter-types  the root section adapterTypes (section 9.2): priority classes with failureMakesCiRed, types with
+    #                       a known priority and device symbols, no device under two types; resolved against
+    #                       include/intel_pci_ids.h with the section hash every run records (#444 AC7); an unknown device is
+    #                       an unknown type, treated like the first (highest) priority class.
+    $rt = @(); $ry = @()
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("avb-registry-contract-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    $findings = { param($m) $t = Test-AvbTestRegistry $m; @(@($t['registry-schema']) + @($t['registry-identities'])) }
+    $part = 'cases'   # an exception fails the check whose part was running
+    try {
+        [System.IO.File]::WriteAllText($tmp, $contractJson, (New-Object System.Text.UTF8Encoding($false)))
+        $withCases = { param($m)
+            $p = $m.programs[1]
+            $p | Add-Member -NotePropertyName traceability -NotePropertyValue ([pscustomobject]@{ testCases = @([pscustomobject]@{ id = 'TC-B-001'; testIssue = 588 }, [pscustomobject]@{ id = 'TC-B-002'; testIssue = $null }) })
+            $p.invocations[0].traceability | Add-Member -NotePropertyName testCaseIds -NotePropertyValue @('TC-B-001')
+            $m }
+        $m = & $withCases (Read-AvbTestRegistry -Path $tmp).Registry
+        $f = @(& $findings $m)
+        if ($f.Count) { $rt += "valid testCases reported: $($f -join ' | ')" }
+        $caseDefects = [ordered]@{
+            'duplicate id'          = @({ param($m) $m.programs[1].traceability.testCases[1].id = 'TC-B-001' }, "program 'contract_alpha'", 'TC-B-001')
+            'unknown testCaseIds'   = @({ param($m) $m.programs[1].invocations[0].traceability.testCaseIds = @('TC-B-009') }, "invocation 'contract_alpha --case TC-B --verbose'", 'TC-B-009')
+            'issueRefs repeats'     = @({ param($m) $m.programs[1].invocations[0].traceability.issueRefs = @(486, 588) }, "invocation 'contract_alpha --case TC-B --verbose'", '588')
+            'issueRefs repeats #N'  = @({ param($m) $m.programs[1].traceability | Add-Member -NotePropertyName issueRefs -NotePropertyValue @('#588') }, "program 'contract_alpha'", '#588')
+            'testIssue no number'   = @({ param($m) $m.programs[1].traceability.testCases[0].testIssue = '588' }, "program 'contract_alpha'", 'testIssue')
+            'extra property'        = @({ param($m) $m.programs[1].traceability.testCases[0] | Add-Member -NotePropertyName requirement -NotePropertyValue 578 }, "program 'contract_alpha'", 'requirement')
+            'testCases not array'   = @({ param($m) $m.programs[1].traceability.testCases = 'TC-B-001' }, "program 'contract_alpha'", 'testCases')
+            'testCaseIds no cases'  = @({ param($m) $m.programs[0].invocations[0].traceability | Add-Member -NotePropertyName testCaseIds -NotePropertyValue @('TC-Z-001') }, "invocation 'ps1:tests/unit/ci/contract_zeta.ps1'", 'TC-Z-001')
+        }
+        foreach ($k in $caseDefects.Keys) {
+            $m = & $withCases (Read-AvbTestRegistry -Path $tmp).Registry; & $caseDefects[$k][0] $m
+            $f = @(& $findings $m)
+            if (-not @($f | Where-Object { $_.Contains($caseDefects[$k][1]) -and $_.Contains($caseDefects[$k][2]) })) { $rt += "${k}: no finding names $($caseDefects[$k][1]) and '$($caseDefects[$k][2])' (findings: $(if ($f.Count) { $f -join ' | ' } else { 'none' }))" }
+        }
+
+        $part = 'types'
+        $withTypes = { param($m)
+            $m | Add-Member -NotePropertyName adapterTypes -NotePropertyValue ([pscustomobject]@{
+                priorityClasses = @([pscustomobject]@{ id = 'HI'; failureMakesCiRed = $true }, [pscustomobject]@{ id = 'LO'; failureMakesCiRed = $false })
+                types = @([pscustomobject]@{ id = 'TA'; priority = 'HI'; devices = @('INTEL_DEV_I226_V', 'INTEL_DEV_I226_LM') },
+                          [pscustomobject]@{ id = 'TB'; priority = 'LO'; devices = @('INTEL_DEV_I219_V') },
+                          [pscustomobject]@{ id = 'TC'; priority = 'LO'; devices = @() }) })
+            $m }
+        $m = & $withTypes (Read-AvbTestRegistry -Path $tmp).Registry
+        $f = @(& $findings $m)
+        if ($f.Count) { $ry += "valid adapterTypes reported: $($f -join ' | ')" }
+        $pol = Get-AvbAdapterTypes -Registry $m
+        if (@($pol.Problems).Count) { $ry += "valid adapterTypes not resolved: $($pol.Problems -join ' | ')" }
+        if ($pol.Sha256 -notmatch '^[0-9a-f]{64}$') { $ry += "section hash '$($pol.Sha256)'" }
+        $look = { param($did) $t = Get-AvbAdapterTypeOf -Policy $pol -DeviceId $did; "$did=$($t.Type)/$($t.Priority)/$($t.Known)/$($t.FailureMakesCiRed)" }
+        $got = @('0x125C', '0x125B', '0x15B8', '0x1539' | ForEach-Object { & $look $_ }) -join ' '
+        $want = '0x125C=TA/HI/True/True 0x125B=TA/HI/True/True 0x15B8=TB/LO/True/False 0x1539=/HI/False/True'
+        if ($got -cne $want) { $ry += "device lookup: '$got', expected '$want'" }
+        if ((@($pol.Types | ForEach-Object { "$($_.Id):$(@($_.Devices).Count)" }) -join ' ') -cne 'TA:2 TB:1 TC:0') { $ry += "types: $(@($pol.Types | ForEach-Object { "$($_.Id):$(@($_.Devices).Count)" }) -join ' ')" }
+        # The hash follows the data: a moved priority, an added and a removed type each give another hash; a reread the same.
+        $h0 = $pol.Sha256
+        if ((Get-AvbAdapterTypes -Registry (& $withTypes (Read-AvbTestRegistry -Path $tmp).Registry)).Sha256 -cne $h0) { $ry += 'the same section gives another hash' }
+        foreach ($change in @({ param($m) $m.adapterTypes.types[1].priority = 'HI' }, { param($m) $m.adapterTypes.types = @($m.adapterTypes.types[0], $m.adapterTypes.types[1]) },
+                              { param($m) $m.adapterTypes.types += [pscustomobject]@{ id = 'TD'; priority = 'LO'; devices = @('INTEL_DEV_I217_V') } })) {
+            $m = & $withTypes (Read-AvbTestRegistry -Path $tmp).Registry; & $change $m
+            if ((Get-AvbAdapterTypes -Registry $m).Sha256 -ceq $h0) { $ry += "changed section kept the hash: $change" }
+        }
+        $typeDefects = [ordered]@{
+            'device under two types'  = @({ param($m) $m.adapterTypes.types[1].devices = @('INTEL_DEV_I226_V') }, 'INTEL_DEV_I226_V')
+            'unknown priority'        = @({ param($m) $m.adapterTypes.types[1].priority = 'P9' }, 'P9')
+            'duplicate type'          = @({ param($m) $m.adapterTypes.types[1].id = 'TA' }, "'TA'")
+            'duplicate class'         = @({ param($m) $m.adapterTypes.priorityClasses[1].id = 'HI' }, "'HI'")
+            'flag no boolean'         = @({ param($m) $m.adapterTypes.priorityClasses[0].failureMakesCiRed = 'yes' }, 'failureMakesCiRed')
+            'device no symbol'        = @({ param($m) $m.adapterTypes.types[0].devices = @('0x125C') }, '0x125C')
+            'extra property'          = @({ param($m) $m.adapterTypes | Add-Member -NotePropertyName adapters -NotePropertyValue @() }, "'adapters'")
+        }
+        foreach ($k in $typeDefects.Keys) {
+            $m = & $withTypes (Read-AvbTestRegistry -Path $tmp).Registry; & $typeDefects[$k][0] $m
+            $f = @(& $findings $m)
+            if (-not @($f | Where-Object { $_.Contains('adapterTypes') -and $_.Contains($typeDefects[$k][1]) })) { $ry += "${k}: no finding names adapterTypes and $($typeDefects[$k][1]) (findings: $(if ($f.Count) { $f -join ' | ' } else { 'none' }))" }
+        }
+        $m = & $withTypes (Read-AvbTestRegistry -Path $tmp).Registry; $m.adapterTypes.types[2].devices = @('INTEL_DEV_NO_SUCH')
+        $pol = Get-AvbAdapterTypes -Registry $m
+        if (-not @($pol.Problems | Where-Object { $_.Contains('INTEL_DEV_NO_SUCH') })) { $ry += "unknown symbol not reported: $($pol.Problems -join ' | ')" }
+    } catch {
+        $why = "not evaluated: $($_.Exception.Message) at $(($_.ScriptStackTrace -split "`n")[0])"
+        if ($part -eq 'types') { $ry += $why } else { $rt += $why }
+    }
+    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
+    Write-Check 'reader-test-cases' $rt
+    Write-Check 'reader-adapter-types' $ry
+
+    # registry-adapter-types: the section of tests/Registry.json itself resolves against include/intel_pci_ids.h.  Which
+    # types and priorities it holds is the operator's data (#444 comment 7215474575); no test repeats it.
+    $rr = @()
+    try {
+        $real = Read-AvbTestRegistry
+        if ($null -eq $real.Registry -or $null -eq $real.Registry.PSObject.Properties['adapterTypes']) { $rr += 'tests/Registry.json has no adapterTypes section' }
+        else { $pol = Get-AvbAdapterTypes -Registry $real.Registry; $rr += @($pol.Problems) }
+    } catch { $rr += "not evaluated: $($_.Exception.Message)" }
+    Write-Check 'registry-adapter-types' $rr
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

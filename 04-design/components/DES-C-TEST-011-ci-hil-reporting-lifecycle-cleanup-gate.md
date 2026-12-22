@@ -601,7 +601,8 @@ requirement counts as verified (#585). Without #443 no report says VERIFIED for 
   - The list is on the program, not the invocation, so a case used by several invocations is written once. An invocation that
     runs only some cases lists their IDs in `testCaseIds`, without repeating the issue.
   - The requirement is not stored. It comes from the `Verifies` line of the TEST issue.
-  - The reader rejects a duplicate ID in one program and an unknown ID in `testCaseIds`.
+  - The reader rejects a duplicate ID in one program and an unknown ID in `testCaseIds` (implemented in WP2, check
+    `reader-test-cases`). No program carries `testCases` yet; they are filled when a program is migrated (section 11.5).
   - `issueRefs` stays for defects and other links. It must not repeat a TEST issue that is in `testCases`.
   - 62 programs also carry free-text build properties (`Issue`, `Requirement`, `TestCases` as a plain count). No tool was found
     that reads them. They are removed when the program is migrated, after their content has been compared.
@@ -667,8 +668,15 @@ The names and the device lists in the example are illustrative; the real values 
 - **Coverage report:** for each listed type, per configuration: verified, failed or not verified. A type without hardware
   on the host is not verified and does not make CI red.
 - **Never for test selection.** Tests and the runner do not read this section to choose adapters or verdicts.
-- **Registry contract:** the reader (#552, `AvbTestRegistry.ps1`) accepts only the root keys `schemaVersion`, `suites`,
-  `programs` today. The new section needs a reader change and a test of its own, in WP2.
+- **Registry contract** (implemented in WP2): the reader (#552, `AvbTestRegistry.ps1`) accepts the optional root section
+  and checks its closed schema, unique class and type IDs, known priorities, device symbols and no device under two types.
+  `Get-AvbAdapterTypes` resolves the symbols against `include/intel_pci_ids.h` and returns the section's SHA-256;
+  `Get-AvbAdapterTypeOf` gives the type of one device ID. The priority classes are listed from highest to lowest; an
+  unknown device is treated like the first class. `Update-AvbTestRegistry -AdapterTypes` writes the section. Checks:
+  `reader-adapter-types`, `registry-adapter-types` and editor case E12 of `test_registry_json_completeness.ps1`.
+- **Gaps in the device source:** `include/intel_pci_ids.h` defines no E610 device. The E610 type is therefore recorded with
+  an empty device list; an E610 found on a host is reported as unknown type until its IDs are added to the header, which is
+  a driver header change outside WP2. `INTEL_DEV_I211_AT` and the I225 symbols are in no type; they are unclassified.
 - **CI effect:** reporting reads the section from WP2 on. The red or not-red effect per class takes effect with the #444
   implementation (Milestone 4). Until then every required failure stays red.
 - P1 failures do not make CI red (operator decision S1, 2026-12-21).

@@ -96,8 +96,8 @@ function Read-AvbTestRegistry {
 function Test-AvbTestRegistry($Registry) {
     $res = [ordered]@{ 'registry-schema' = [System.Collections.Generic.List[string]]::new(); 'registry-identities' = [System.Collections.Generic.List[string]]::new() }
     $schema = @{
-        root = @('schemaVersion', 'suites', 'programs'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder', 'budgetReservePercent')
-        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs', 'testParameters')
+        root = @('schemaVersion', 'suites', 'programs', 'adapterTypes'); suite = @('id', 'defaultTimeoutSeconds', 'derivedFrom', 'fullRunOrder', 'budgetReservePercent')
+        executable = @('id', 'kind', 'artifact', 'build', 'invocations', 'supportingFiles', 'diagnosticOptions', 'traceability'); script = @('id', 'kind', 'script', 'invocations', 'supportingFiles', 'operatorInputs', 'testParameters', 'traceability')
         diagnostic = @('argument', 'usage', 'reason', 'traceability')
         source = @('id', 'kind', 'path', 'role', 'consumer', 'reason', 'traceability', 'invocations', 'operatorInputs', 'testParameters'); consumer = @('path', 'relation'); supporting = @('path', 'reason')
         operator = @('input', 'class', 'reason', 'traceability')
@@ -106,6 +106,8 @@ function Test-AvbTestRegistry($Registry) {
         invocation = @('id', 'runnerKey', 'arguments', 'suiteMemberships', 'executionPolicy', 'informationalMemberships', 'traceability')
         membership = @('suiteId', 'disposition', 'order', 'reason', 'spelling'); policy = @('safetyClass', 'fixedTimeoutSeconds', 'perAdapterTimeout')
         info = @('setId', 'order'); traceability = @('issueRefs')
+        programTraceability = @('issueRefs', 'testCases'); testCase = @('id', 'testIssue'); invocationTraceability = @('issueRefs', 'testCaseIds')
+        adapterTypes = @('priorityClasses', 'types'); priorityClass = @('id', 'failureMakesCiRed'); adapterType = @('id', 'priority', 'devices')
     }
     $dispositions = @('scheduled', 'coverage-gap', 'attended-only')
     $operatorClasses = @('OperatorInput', 'LabEquipment', 'HardwareRegisterInput', 'FixtureInput')
@@ -286,7 +288,7 @@ function Test-AvbTestRegistry($Registry) {
             continue
         }
         else {
-            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions', 'operatorInputs', 'testParameters') })))
+            $queue.Add([object[]]@($p, $kind, "program '$pid_'", [string[]]@($schema[$kind] | Where-Object { $_ -cnotin @('supportingFiles', 'diagnosticOptions', 'operatorInputs', 'testParameters', 'traceability') })))
             $q = $null; if ($isObj -and $kind -eq 'script') { $q = $pr['operatorInputs'] }
             if ($null -ne $q) { & $checkOperatorInputs $q.Value "program '$pid_'" }
             # a PowerShell test script's own test parameters (#486 Increment 8, G0b): the rules of a program-source record's;
@@ -410,7 +412,97 @@ function Test-AvbTestRegistry($Registry) {
             $q = $null; if ($vObj) { $q = $vr['informationalMemberships'] }
             foreach ($m in @(if ($null -ne $q) { $q.Value } else { $null })) { $queue.Add([object[]]@($m, 'info', "$w informational membership", [string[]]$schema['info'])) }
             $q = $null; if ($vObj) { $q = $vr['traceability'] }; $x = if ($null -ne $q) { $q.Value } else { $null }
-            $queue.Add([object[]]@($x, 'traceability', "$w traceability", [string[]]$schema['traceability']))
+            $queue.Add([object[]]@($x, 'invocationTraceability', "$w traceability", [string[]]@('issueRefs')))
+        }
+    }
+    # --- test cases (DES-C-TEST-011 section 9.1, decision Q6) ---------------------------------------------------------
+    # traceability.testCases of an executable or script record: each { id, testIssue } once, testIssue the one TEST issue
+    # of the case or null (unmapped).  An invocation that runs only some cases lists their ids in traceability.testCaseIds.
+    # issueRefs keep defects and other links and never repeat a TEST issue of testCases.  The requirement is not stored: it
+    # is the Verifies line of the TEST issue.
+    $caseFindings = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in $programs) {
+        if ($p -isnot $pso -or [string](Get-P $p 'kind') -notin @('executable', 'script')) { continue }
+        $w = "program '$(Get-P $p 'id')'"
+        $known = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal); $testIssues = @()
+        $tr = $p.PSObject.Properties['traceability']
+        if ($null -ne $tr) {
+            $queue.Add([object[]]@($tr.Value, 'programTraceability', "$w traceability", [string[]]@('testCases')))
+            $tcp = $null; if ($tr.Value -is $pso) { $tcp = $tr.Value.PSObject.Properties['testCases'] }
+            if ($null -ne $tcp -and ($tcp.Value -isnot [System.Array] -or $tcp.Value.Count -eq 0)) { $queue.Add("$w traceability: testCases must be a non-empty array") }
+            elseif ($null -ne $tcp) {
+                foreach ($c in $tcp.Value) {
+                    $queue.Add([object[]]@($c, 'testCase', "$w test case", [string[]]$schema['testCase']))
+                    if ($c -isnot $pso) { continue }
+                    $cq = $c.PSObject.Properties['id']; $cid = if ($null -ne $cq) { $cq.Value } else { $null }
+                    if ($cid -isnot [string] -or -not $cid.Trim()) { $queue.Add("$w test case: id must be a non-empty string") }
+                    elseif (-not $known.Add($cid)) { $caseFindings.Add("${w}: test case '$cid' listed twice") }
+                    $iq = $c.PSObject.Properties['testIssue']; $iv = if ($null -ne $iq) { $iq.Value } else { $null }
+                    if ($null -ne $iv -and -not (($iv -is [int] -or $iv -is [long]) -and $iv -gt 0)) { $queue.Add("$w test case '$cid': testIssue must be an issue number or null, not '$iv'") }
+                    elseif ($null -ne $iv) { $testIssues += [string]$iv }
+                }
+            }
+            $rq = $null; if ($tr.Value -is $pso) { $rq = $tr.Value.PSObject.Properties['issueRefs'] }
+            # an issue reference is a number or '#N'
+            foreach ($ref in @(if ($null -ne $rq) { $rq.Value })) { if ($testIssues -contains ([string]$ref).TrimStart('#')) { $caseFindings.Add("${w}: issueRefs repeat TEST issue $ref of its testCases") } }
+        }
+        foreach ($v in @(Get-P $p 'invocations')) {
+            if ($v -isnot $pso) { continue }
+            $vt = Get-P $v 'traceability'; if ($vt -isnot $pso) { continue }
+            $wv = "invocation '$(Get-P $v 'id')'"
+            $idq = $vt.PSObject.Properties['testCaseIds']
+            if ($null -ne $idq -and ($idq.Value -isnot [System.Array] -or $idq.Value.Count -eq 0)) { $queue.Add("$wv traceability: testCaseIds must be a non-empty array") }
+            elseif ($null -ne $idq) {
+                foreach ($i in $idq.Value) { if ($i -isnot [string] -or -not $known.Contains($i)) { $caseFindings.Add("${wv}: testCaseIds names '$i', which is no test case of $w") } }
+            }
+            $rq = $vt.PSObject.Properties['issueRefs']
+            foreach ($ref in @(if ($null -ne $rq) { $rq.Value })) { if ($testIssues -contains ([string]$ref).TrimStart('#')) { $caseFindings.Add("${wv}: issueRefs repeat TEST issue $ref of the testCases of $w") } }
+        }
+    }
+    # --- adapter types (DES-C-TEST-011 section 9.2, #444) -------------------------------------------------------------
+    # Optional root section adapterTypes { priorityClasses [ { id, failureMakesCiRed } ], types [ { id, priority, devices } ] }:
+    # classes listed from the highest to the lowest, each type with one known class and device symbols of
+    # include/intel_pci_ids.h (resolved by Get-AvbAdapterTypes), no device under two types.  Reporting data only: it selects
+    # no test and changes no verdict.
+    $typeFindings = [System.Collections.Generic.List[string]]::new()
+    $atq = $null; if ($Registry -is $pso) { $atq = $Registry.PSObject.Properties['adapterTypes'] }
+    if ($null -ne $atq) {
+        $at = $atq.Value
+        $queue.Add([object[]]@($at, 'adapterTypes', 'adapterTypes', [string[]]$schema['adapterTypes']))
+        $classIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        $pcq = $null; $tyq = $null; if ($at -is $pso) { $pcq = $at.PSObject.Properties['priorityClasses']; $tyq = $at.PSObject.Properties['types'] }
+        if ($null -ne $pcq -and ($pcq.Value -isnot [System.Array] -or $pcq.Value.Count -eq 0)) { $queue.Add('adapterTypes: priorityClasses must be a non-empty array') }
+        elseif ($null -ne $pcq) {
+            foreach ($c in $pcq.Value) {
+                $queue.Add([object[]]@($c, 'priorityClass', 'adapterTypes priority class', [string[]]$schema['priorityClass']))
+                if ($c -isnot $pso) { continue }
+                $cid = Get-P $c 'id'
+                if ($cid -isnot [string] -or -not $cid.Trim()) { $queue.Add('adapterTypes priority class: id must be a non-empty string') }
+                elseif (-not $classIds.Add($cid)) { $typeFindings.Add("adapterTypes: priority class '$cid' declared twice") }
+                $fq = $c.PSObject.Properties['failureMakesCiRed']
+                if ($null -ne $fq -and $fq.Value -isnot [bool]) { $queue.Add("adapterTypes priority class '$cid': failureMakesCiRed must be true or false, not '$($fq.Value)'") }
+            }
+        }
+        if ($null -ne $tyq -and $tyq.Value -isnot [System.Array]) { $queue.Add('adapterTypes: types must be an array') }
+        elseif ($null -ne $tyq) {
+            $typeIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal); $owner = @{}
+            foreach ($t in $tyq.Value) {
+                $queue.Add([object[]]@($t, 'adapterType', 'adapterTypes type', [string[]]$schema['adapterType']))
+                if ($t -isnot $pso) { continue }
+                $tid = Get-P $t 'id'
+                if ($tid -isnot [string] -or -not $tid.Trim()) { $queue.Add('adapterTypes type: id must be a non-empty string'); $tid = '' }
+                elseif (-not $typeIds.Add($tid)) { $typeFindings.Add("adapterTypes: type '$tid' declared twice") }
+                $prq = $t.PSObject.Properties['priority']
+                if ($null -ne $prq -and -not $classIds.Contains([string]$prq.Value)) { $typeFindings.Add("adapterTypes type '$tid': priority '$($prq.Value)' is no priority class") }
+                $dq = $t.PSObject.Properties['devices']
+                if ($null -ne $dq -and $dq.Value -isnot [System.Array]) { $queue.Add("adapterTypes type '$tid': devices must be an array of device symbols") }
+                elseif ($null -ne $dq) {
+                    foreach ($d in $dq.Value) {
+                        if ($d -isnot [string] -or $d -cnotmatch '^INTEL_DEV_[A-Z0-9_]+$') { $queue.Add("adapterTypes type '$tid': device '$d' is no INTEL_DEV_ symbol of include/intel_pci_ids.h"); continue }
+                        if ($owner.ContainsKey($d)) { $typeFindings.Add("adapterTypes: device '$d' is listed under type '$($owner[$d])' and type '$tid'") } else { $owner[$d] = $tid }
+                    }
+                }
+            }
         }
     }
     # --- closed schema ---------------------------------------------------------------------------------------------
@@ -431,8 +523,59 @@ function Test-AvbTestRegistry($Registry) {
         foreach ($id in $firstSeen) { if ($count[$id] -gt 1) { $res['registry-identities'].Add("duplicate $($spec[0]) '$id'") } }
     }
     foreach ($s in $suites) { foreach ($d in @(Get-P $s 'derivedFrom')) { if ($null -ne $d -and $suiteIds -cnotcontains [string]$d) { $res['registry-identities'].Add("suite '$(Get-P $s 'id')' derives from undefined suite '$d'") } } }
-    foreach ($list in $fullRunFindings, $memberFindings, $collisionFindings, $artifactFindings) { foreach ($f in $list) { $res['registry-identities'].Add($f) } }
+    foreach ($list in $fullRunFindings, $memberFindings, $collisionFindings, $artifactFindings, $caseFindings, $typeFindings) { foreach ($f in $list) { $res['registry-identities'].Add($f) } }
     return $res
+}
+
+# The adapter type section of a VALID parsed model (DES-C-TEST-011 section 9.2, #444), resolved against the device
+# symbols of include/intel_pci_ids.h, the single source of device IDs.  Result:
+#   Present     $false when the model has no adapterTypes section (then nothing else is set)
+#   Sha256      hash of the section as parsed (compact JSON), recorded by every run (#444 AC7)
+#   Classes     priority classes in their order, highest first: @{ Id; FailureMakesCiRed }
+#   Types       @{ Id; Priority; Devices (@{ Symbol; DeviceId '0x125C' }) } in their order
+#   Problems    device symbols the header does not define
+# Reporting data only: no test selection and no verdict reads it.
+function Get-AvbAdapterTypes {
+    param([Parameter(Mandatory)]$Registry, [string]$PciIdsPath = (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'include\intel_pci_ids.h'))
+    $r = [pscustomobject]@{ Present = $false; Sha256 = $null; Classes = @(); Types = @(); Problems = @() }
+    $q = $Registry.PSObject.Properties['adapterTypes']
+    if ($null -eq $q) { return $r }
+    $section = $q.Value
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($section | ConvertTo-Json -Depth 10 -Compress))) } finally { $sha.Dispose() }
+    $symbols = @{}
+    foreach ($line in [System.IO.File]::ReadAllLines($PciIdsPath)) {
+        if ($line -cmatch '^\s*#define\s+(INTEL_DEV_[A-Z0-9_]+)\s+0x([0-9A-Fa-f]{4})U?\b') { $symbols[$Matches[1]] = '0x' + $Matches[2].ToUpperInvariant() }
+    }
+    $r.Present = $true
+    $r.Sha256 = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    $r.Classes = @(foreach ($c in @($section.priorityClasses)) { [pscustomobject]@{ Id = [string]$c.id; FailureMakesCiRed = [bool]$c.failureMakesCiRed } })
+    $problems = @()
+    $r.Types = @(foreach ($t in @($section.types)) {
+        $devs = @(foreach ($d in @($t.devices)) {
+            if ($symbols.ContainsKey([string]$d)) { [pscustomobject]@{ Symbol = [string]$d; DeviceId = $symbols[[string]$d] } }
+            else { $problems += "adapterTypes type '$($t.id)': device symbol '$d' is not defined in $PciIdsPath" }
+        })
+        [pscustomobject]@{ Id = [string]$t.id; Priority = [string]$t.priority; Devices = $devs }
+    })
+    $r.Problems = $problems
+    return $r
+}
+
+# The adapter type of one PCI device ID ('0x125C') under a resolved section (Get-AvbAdapterTypes).  Known $false: no type
+# lists the device; it is reported as an unknown type and treated like the first (highest) priority class, as is every
+# device when there is no section.
+function Get-AvbAdapterTypeOf {
+    param([Parameter(Mandatory)]$Policy, [Parameter(Mandatory)][string]$DeviceId)
+    $did = '0x' + ([Convert]::ToUInt16(($DeviceId -replace '^0[xX]', ''), 16)).ToString('X4')
+    $top = @($Policy.Classes)[0]
+    foreach ($t in @($Policy.Types)) {
+        if (@($t.Devices | Where-Object { $_.DeviceId -ceq $did }).Count) {
+            $c = @($Policy.Classes | Where-Object { $_.Id -ceq $t.Priority })[0]
+            return [pscustomobject]@{ DeviceId = $did; Type = $t.Id; Known = $true; Priority = $t.Priority; FailureMakesCiRed = $c.FailureMakesCiRed }
+        }
+    }
+    return [pscustomobject]@{ DeviceId = $did; Type = $null; Known = $false; Priority = $(if ($top) { $top.Id } else { $null }); FailureMakesCiRed = $(if ($top) { $top.FailureMakesCiRed } else { $true }) }
 }
 
 # The selection of one suite from a VALID parsed model (Read-AvbTestRegistry without problems; the caller refuses an
@@ -945,7 +1088,8 @@ function Write-AvbTestRegistryJsonValue {
 # id, ordinal) and optionally -RunnerKey (one invocation of that program).  -Update receives that record only and changes
 # it in place: no other record is reachable from it, so every unrelated value and the order of all records are preserved
 # by construction (and checked: the same record objects, in the same order).  -NewProgram adds one program record instead
-# (the target), after the program -AfterProgramId or at the end.  The update carries no registration data of its own:
+# (the target), after the program -AfterProgramId or at the end.  -AdapterTypes sets the root section adapterTypes as a
+# whole (DES-C-TEST-011 section 9.2); no program or suite is reachable from it.  The update carries no registration data of its own:
 # every value comes from the caller.  Sequence: read and validate the current file (an invalid file is never edited);
 # apply; validate the whole model with the reader's validator (cross-references, required metadata); serialize
 # deterministically (ConvertTo-AvbTestRegistryJson, the file's own line break); write a temporary file beside it, re-read
@@ -953,10 +1097,10 @@ function Write-AvbTestRegistryJsonValue {
 # result.  Any failure throws with the findings and leaves the prior file unchanged.  An update that changes nothing
 # writes nothing.  Returns Path, Target, Changed.
 function Update-AvbTestRegistry {
-    param([string]$Path = (Get-AvbTestRegistryPath), [string]$ProgramId, [string]$RunnerKey, [scriptblock]$Update, $NewProgram, [string]$AfterProgramId)
+    param([string]$Path = (Get-AvbTestRegistryPath), [string]$ProgramId, [string]$RunnerKey, [scriptblock]$Update, $NewProgram, [string]$AfterProgramId, $AdapterTypes)
     $fail = { param([string]$Why) throw "Update-AvbTestRegistry: $Why (the registry file $Path is unchanged)" }
     $flat = { param($Problems) @(foreach ($k in @($Problems.Keys)) { foreach ($m in @($Problems[$k])) { "${k}: $m" } }) }
-    if (($null -ne $NewProgram) -eq [bool]$ProgramId) { & $fail 'give exactly one target: -ProgramId (with -Update) or -NewProgram' }
+    if ([int]($null -ne $NewProgram) + [int][bool]$ProgramId + [int]($null -ne $AdapterTypes) -ne 1) { & $fail 'give exactly one target: -ProgramId (with -Update), -NewProgram or -AdapterTypes' }
     if ($ProgramId -and $null -eq $Update) { & $fail '-ProgramId needs -Update' }
     $before = Read-AvbTestRegistry -Path $Path
     $bp = @(& $flat $before.Problems)
@@ -965,7 +1109,11 @@ function Update-AvbTestRegistry {
     $nl = if ($oldText.Contains("`r`n")) { "`r`n" } else { "`n" }
     $model = $before.Registry
     $programs = @($model.programs); $suitesRef = $model.suites
-    if ($null -ne $NewProgram) {
+    if ($null -ne $AdapterTypes) {
+        $target = 'adapterTypes'; $expect = $programs
+        if ($null -ne $model.PSObject.Properties['adapterTypes']) { $model.adapterTypes = $AdapterTypes }
+        else { $model | Add-Member -NotePropertyName adapterTypes -NotePropertyValue $AdapterTypes }
+    } elseif ($null -ne $NewProgram) {
         $np = if ($NewProgram -is [System.Collections.IDictionary]) { [pscustomobject]$NewProgram } else { $NewProgram }
         $tid = [string]$np.id; $target = "program '$tid' (new)"
         if (@($programs | Where-Object { [string]$_.id -ceq $tid }).Count) { & $fail "program '$tid' exists already" }
