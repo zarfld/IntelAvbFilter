@@ -999,6 +999,10 @@ if ($Clause -eq 'TestExecutable' -and $Name -match '(?i)\.ps1$') {
 . ([scriptblock]::Create($body.Extent.Text.Substring(1, $body.Extent.Text.Length - 2)))
 'RESULTS ' + ((@($script:testResults | ForEach-Object { "$($_.Name)=$($_.Status)" })) -join ' / ')
 'RUNS ' + ((@($script:LocalRuns | ForEach-Object { "$($_.Suite):$($_.Exit)" })) -join ' / ')
+# The shared report of this call (#592): every invocation of its results documents, model and outcome.
+'REPORT ' + ((@(Get-ChildItem -LiteralPath $ReportDir -Filter 'results-*.json' -Recurse -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+    $d = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+    if ($d.PSObject.Properties['report']) { @($d.report.invocations) | ForEach-Object { "$($_.Entry)=$($_.Model)/$($_.Outcome)" } } else { "$($_.Name)=<no report>" } })) -join ' / ')
 exit 0
 '@
     $runProbe = { param([string]$Root, [string]$Clause, [string]$Name, [string]$TestArgs, [string]$Suite)
@@ -1024,14 +1028,17 @@ exit 0
     $fx42 = New-AvbFxTree 'fx42'
     if (Test-Path -LiteralPath (Join-Path $fx42 'tools\test\Run-Tests-CI.ps1')) { $b42 += '(c) the fixture contains Run-Tests-CI.ps1' }
     $ord42 = Join-Path $fx42 'tests\fx\order.log'
-    foreach ($c in @(@('TestExecutable', 'fx_args.ps1', '-Acceptance', 'SCRIPT [-Acceptance]', 'ps1:tests/fx/fx_args.ps1 -Acceptance [Unit]=PASSED', 'Unit:0'),
-                     @('TestExecutable', 'fx_args.ps1', '-Label "two words"', 'SCRIPT [-Label]|[two words]', 'ps1:tests/fx/fx_args.ps1 -Label "two words" [Unit]=PASSED', 'Unit:0'),
-                     @('TestExecutable', 'fx_args.ps1', '-NotRegistered', '', 'ps1:tests/fx/fx_args.ps1 -NotRegistered=BLOCKED(UNREGISTERED)', ''),
-                     @('Suite', '', '', 'EXE [--variant]|[a] / EXE [--variant]|[b]', 'suite [Unit]=PASSED', 'Unit:0'))) {
+    # Last element: the shared report of the call (#592): fx_args reports by its records (a migrated test), fx_argv as text.
+    foreach ($c in @(@('TestExecutable', 'fx_args.ps1', '-Acceptance', 'SCRIPT [-Acceptance]', 'ps1:tests/fx/fx_args.ps1 -Acceptance [Unit]=PASSED', 'Unit:0', 'ps1:tests/fx/fx_args.ps1 -Acceptance=avb-test-record/1/PASSED'),
+                     @('TestExecutable', 'fx_args.ps1', '-Label "two words"', 'SCRIPT [-Label]|[two words]', 'ps1:tests/fx/fx_args.ps1 -Label "two words" [Unit]=PASSED', 'Unit:0', 'ps1:tests/fx/fx_args.ps1 -Label "two words"=avb-test-record/1/PASSED'),
+                     @('TestExecutable', 'fx_args.ps1', '-NotRegistered', '', 'ps1:tests/fx/fx_args.ps1 -NotRegistered=BLOCKED(UNREGISTERED)', '', ''),
+                     @('Suite', '', '', 'EXE [--variant]|[a] / EXE [--variant]|[b]', 'suite [Unit]=PASSED', 'Unit:0', 'fx_argv --variant a=LEGACY_TEXT/PASSED / fx_argv --variant b=LEGACY_TEXT/PASSED'))) {
         Remove-Item -LiteralPath $ord42 -ErrorAction SilentlyContinue
         $o = if ($c[0] -eq 'Suite') { & $runProbe $fx42 'Suite' '' '' 'Unit' } else { & $runProbe $fx42 $c[0] $c[1] $c[2] '' }
         $started = (@(if (Test-Path -LiteralPath $ord42) { Get-Content -LiteralPath $ord42 }) -join ' / ')
         $res = & $line42 $o 'RESULTS'; $runs = & $line42 $o 'RUNS'
+        $rep42 = & $line42 $o 'REPORT'
+        if ($rep42 -cne $c[6]) { $b42 += "(c) $($c[0]) '$($c[1]) $($c[2])': report [$rep42], expected [$($c[6])]; $((@($o) | Where-Object { $_ -match 'report could not be built|REPORT_ERROR' } | Select-Object -First 2) -join ' | ')" }
         if ($started -cne $c[3] -or $res -cne $c[4] -or $runs -cne $c[5]) {
             $b42 += "(c) $($c[0]) '$($c[1]) $($c[2])': started [$started], results [$res], runs [$runs]; expected [$($c[3])], [$($c[4])], [$($c[5])]; $(if ($c[0] -eq 'TestExecutable') { (& $line42 $o 'PATHS') + '; ' })$((@($o) | Where-Object { $_ -match 'FAIL|BLOCKED|threw|Exception' } | Select-Object -First 3) -join ' | ')" }
     }
@@ -1536,10 +1543,16 @@ return (Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $cm
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = 'powershell.exe'; $psi.Arguments = (@($all | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
         $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $sw = [System.Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToUniversalTime()
         $p = [System.Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync(); $p.WaitForExit()
         $left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($fx41) } | ForEach-Object { "$($_.ProcessId) $($_.Name)" })
         $cap = @(Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1)
+        # Evidence of each call in the outer transcript (the fixture is deleted afterwards; 2026-12-22 one call took 24 min
+        # after its test had ended): wall clock of the call, the test's own START/END lines, the last transcript line.
+        $tl = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Where-Object { $_.Trim() } })
+        $se = @($tl | Where-Object { $_ -match '^\[\d\d:\d\d:\d\d\.\d{3}Z\] (START|END) ' }) -join ' | '
+        Write-Host ("      [041 {0}] call {1:HH:mm:ss.fff}Z-{2:HH:mm:ss.fff}Z ({3:N1} s), exit {4}; test: {5}; transcript ends: {6}" -f $Name, $t0, (Get-Date).ToUniversalTime(),
+                    $sw.Elapsed.TotalSeconds, $p.ExitCode, $(if ($se) { $se } else { '<no START/END line>' }), $(if ($tl.Count) { $tl[-1].Trim() } else { '<no transcript>' }))
         return @{ Exit = $p.ExitCode; Out = $o.Result + "`n" + $e.Result; Seconds = $sw.Elapsed.TotalSeconds; Left = $left
                   Order = @(if (Test-Path -LiteralPath (Join-Path $fx41 'tests\fx\order.log')) { Get-Content -LiteralPath (Join-Path $fx41 'tests\fx\order.log') })
                   Long = @(if (Test-Path -LiteralPath (Join-Path $fx41 'tests\fx\fx-long.log')) { Get-Content -LiteralPath (Join-Path $fx41 'tests\fx\fx-long.log') })
