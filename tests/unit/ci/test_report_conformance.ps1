@@ -1016,6 +1016,55 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
     Expect ($out -match '(?i)diagnostic' -and $out -match 'dbgview_fx_cap\.exe_20261222_100500\.log') "the console does not name the DbgView capture as a diagnostic log: $out"
 }
 
+# TC-HIL-POLICY-01 (#444 AC1, AC2; design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
+Invoke-Case 'TC-HIL-POLICY-01' 'per-adapter view: every physical adapter with family, identity, capabilities, configuration and its own verdicts; nothing assigned by guess; no priority read' {
+    $p = Invoke-Producer 'policy01' @'
+$a0 = New-AvbReportAdapter -Index 0 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid 0x00060080060000A0
+$a1 = New-AvbReportAdapter -Index 1 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid 0x00060080060000A1
+$b0 = New-AvbReportAdapter -Index 2 -VendorId 0x8086 -DeviceId 0x1533 -Capabilities 0x41 -NetLuid 0x00060080060000B0
+$a2 = New-AvbReportAdapter -Index 3 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid 0x00060080060000A2
+$r = New-AvbTestReport -Program 'fixture_policy01'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-P-001' -Adapter $a0; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-P-001' -Adapter $a1; Complete-AvbReportCase $r -Verdict FAIL -Reason 'mismatch'
+Start-AvbReportCase $r -Tc 'TC-P-002' -Adapter $b0; Complete-AvbReportCase $r -Verdict SKIP_UNSUPPORTED -Reason 'capability absent'
+Start-AvbReportCase $r -Tc 'TC-P-003'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-P-004' -Adapter $a2; Complete-AvbReportCase $r -Verdict PASS
+Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
+exit (Complete-AvbTestReport $r)
+'@
+    $iA0 = 'PCI\VEN_8086&DEV_125B\A0'; $iA1 = 'PCI\VEN_8086&DEV_125B\A1'; $iB0 = 'PCI\VEN_8086&DEV_1533\B0'
+    $iA2 = 'PCI\VEN_8086&DEV_125B\A2'; $iA2b = 'PCI\VEN_8086&DEV_125B\A2B'; $iC0 = 'PCI\VEN_8086&DEV_15F3\C0'
+    $map = @{ '0x00060080060000A0' = @($iA0); '0x00060080060000A1' = @($iA1); '0x00060080060000B0' = @($iB0); '0x00060080060000A2' = @($iA2, $iA2b) }
+    $j = Read-AvbTestJournal -Path $p.Journal -ProcessId $p.ProcessId -AdapterInstances $map
+    Expect $j.Complete "evidence not complete: $($j.Problems -join '; ')"
+    $pnp = { param([string]$Inst) [pscustomobject]@{ InstanceId = $Inst; Did = ''; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = $Inst } }
+    $ck = { param([int]$I, [string]$Did, [string]$Luid, [uint32]$Caps, [string]$Inst) [pscustomobject]@{ Index = $I; Did = $Did; Luid = $Luid; Capabilities = $Caps; InstanceId = $Inst } }
+    $hw = ConvertTo-AvbHardwareObservation -Phase 'start' -State @{ Ok = $true; Error = ''; ClockOk = $true; ClockError = ''; InstancesByLuid = $map
+        Adapters = @((& $pnp $iA0), (& $pnp $iA1), (& $pnp $iB0), (& $pnp $iA2), (& $pnp $iA2b), (& $pnp $iC0))
+        Clock = @((& $ck 0 '0x125B' '0x00060080060000A0' 0x1C3 $iA0), (& $ck 1 '0x125B' '0x00060080060000A1' 0x1C3 $iA1), (& $ck 2 '0x1533' '0x00060080060000B0' 0x41 $iB0), (& $ck 3 '0x125B' '0x00060080060000A2' 0x1C3 '')) }
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    $policy = Get-AvbAdapterTypes -Registry (Read-AvbTestRegistry).Registry
+    $v = ConvertTo-AvbAdapterView -Invocations @([pscustomobject]@{ Entry = 'fixture_policy01'; Cases = $j.Cases }) -Hardware $hw -Policy $policy -Configuration 'Debug'
+    # One row per entry of the hardware observation, in its order and with its identity words: driver entries (by index),
+    # then the PnP adapters no driver entry claims.  Two adapters of one family stay apart by their instance.
+    $rows = @($v.adapters | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $_.instance, $_.did, $_.family, $_.capabilities, $_.identity, $_.identityReason, $_.configuration, (@($_.testcases | ForEach-Object { "$($_.tc) #$($_.repeat)=$($_.verdict)" }) -join ',') }) -join ' / '
+    $want = "$iA0|0x125B|I226|0x000001C3|VERIFIED||Debug|TC-P-001 #1=PASS" +
+            " / $iA1|0x125B|I226|0x000001C3|VERIFIED||Debug|TC-P-001 #1=FAIL" +
+            " / $iB0|0x1533|I210|0x00000041|VERIFIED||Debug|TC-P-002 #1=SKIP_UNSUPPORTED" +
+            " / |0x125B|I226|0x000001C3|UNRESOLVED|AMBIGUOUS ($iA2, $iA2b)|Debug|" +
+            " / $iA2|0x125B|I226||UNRESOLVED|AMBIGUOUS_CANDIDATE (0x00060080060000A2)|Debug|" +
+            " / $iA2b|0x125B|I226||UNRESOLVED|AMBIGUOUS_CANDIDATE (0x00060080060000A2)|Debug|" +
+            " / $iC0|0x15F3|UNKNOWN||UNRESOLVED|NOT_ENUMERATED|Debug|"
+    Expect ($rows -ceq $want) "adapters:`n             got  $rows`n             want $want"
+    $un = @($v.unattributed | ForEach-Object { "$($_.tc) #$($_.repeat)=$($_.verdict) ($($_.reason))" }) -join ' / '
+    $wantUn = "TC-P-003 #1=PASS (NO_ADAPTER) / TC-P-004 #1=PASS (AMBIGUOUS ($iA2, $iA2b))"
+    Expect ($un -ceq $wantUn) "unattributed:`n             got  $un`n             want $wantUn"
+    # AC2: the view reads no priority and judges nothing; the test's own verdicts stay as reported.
+    $keys = @($v.Keys) + @(@($v.adapters) | ForEach-Object { @($_.Keys) }) | Select-Object -Unique
+    Expect (@($keys | Where-Object { $_ -match '(?i)priority|failureMakesCiRed|verdict$|coverage|overall' }).Count -eq 0) "the view carries a judging or priority key: $($keys -join ',')"
+}
+
 # TC-HIL-POLICY-05 (#444 AC6 first part, design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-05' 'present hardware: every Intel adapter found, with driver identity and capabilities; identity only VERIFIED for one instance; nothing judged' {
     # The runner's observation (Get-AvbHilState): PnP adapters plus the driver's GET_ADAPTER_IDENTITY entries (NET_LUID, DID,

@@ -214,6 +214,42 @@ function ConvertTo-AvbHardwareObservation {
                        adapters = @($out) }
 }
 
+# The per-adapter view of one run (#444 AC1, AC2; design 9.2): one row per entry of a hardware observation
+# (ConvertTo-AvbHardwareObservation), in its order and with its identity words, plus the family (the adapter type whose
+# device list holds the DID in a resolved adapterTypes section, Get-AvbAdapterTypes; UNKNOWN when no type lists it), the run
+# configuration and the testcase results of the row.  A result belongs to a row only through a VERIFIED identity naming the
+# row's instance; every other result is unattributed with its reason: NO_ADAPTER, the identity reason of the case, or
+# NOT_OBSERVED (<instance>) when its verified instance is not in the observation.  A case's further adapters (observer
+# roles) are not the adapter under test and get no row result.  Report only: verdicts stay the tests' own; no priority
+# class is read, nothing is judged or credited here.
+function ConvertTo-AvbAdapterView {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations, [Parameter(Mandatory = $true)]$Hardware, [Parameter(Mandatory = $true)]$Policy,
+          [string]$Configuration)
+    $norm = { param([string]$Did) if ($Did -match '^(0[xX])?[0-9A-Fa-f]{1,4}$') { '0x' + ([Convert]::ToUInt16(($Did -replace '^0[xX]', ''), 16)).ToString('X4') } else { $null } }
+    $family = @{}
+    foreach ($t in @($Policy.Types)) { foreach ($d in @($t.Devices)) { if ($d) { $family[(& $norm ([string]$d.DeviceId))] = [string]$t.Id } } }
+    $rows = [System.Collections.Generic.List[object]]::new(); $byInst = @{}
+    foreach ($a in @($Hardware.adapters)) {
+        $did = & $norm ([string]$a.did)
+        $r = [ordered]@{ instance = $a.instance; did = $a.did; family = $(if (-not $did) { $null } elseif ($family.ContainsKey($did)) { $family[$did] } else { 'UNKNOWN' })
+                         capabilities = $a.capabilities; identity = $a.identity; identityReason = $a.identityReason; configuration = $Configuration
+                         testcases = [System.Collections.Generic.List[object]]::new() }
+        $rows.Add($r)
+        if ($a.identity -eq 'VERIFIED' -and $a.instance) { $byInst[[string]$a.instance] = $r }
+    }
+    $unattributed = [System.Collections.Generic.List[object]]::new()
+    foreach ($i in $Invocations) {
+        foreach ($c in @($i.Cases)) {
+            $tc = [ordered]@{ invocation = $i.Entry; tc = $c.tc; repeat = $c.repeat; verdict = $c.verdict }
+            if ($c.adapter -and $c.identity -eq 'VERIFIED' -and $byInst.ContainsKey([string]$c.instance)) { $byInst[[string]$c.instance].testcases.Add($tc); continue }
+            $tc.reason = if (-not $c.adapter) { 'NO_ADAPTER' } elseif ($c.identity -eq 'VERIFIED') { "NOT_OBSERVED ($($c.instance))" } else { [string]$c.identityReason }
+            $unattributed.Add($tc)
+        }
+    }
+    foreach ($r in $rows) { $r.testcases = @($r.testcases) }
+    return [ordered]@{ kind = 'adapter-view'; phase = $Hardware.phase; configuration = $Configuration; adapters = @($rows); unattributed = @($unattributed) }
+}
+
 # Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
 # never changes a reported verdict. NotRun lists the planned cases without a result.
 # AdapterInstances is the runner's map NET_LUID -> PnP instance ids. A case's adapter is VERIFIED only when its NET_LUID maps
