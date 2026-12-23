@@ -172,8 +172,9 @@ function Resolve-AvbReportAdapter {
 # The present hardware at one point of a session (#444 AC6 first part, design 9.2): every Intel adapter the runner's
 # observation (Get-AvbHilState) found - the driver's GET_ADAPTER_IDENTITY entries (NET_LUID, DID, capabilities) and the
 # Intel PnP adapters - with the identity rule above.  It shows what was there; it judges nothing (no verdict, no coverage).
-# A PnP adapter that no driver entry claims is NOT_ENUMERATED; one of several instances of one NET_LUID is
-# AMBIGUOUS_CANDIDATE; without a readable driver enumeration it is ENUMERATION_NOT_OBSERVED and "enumerated" stays unknown.
+# A PnP adapter that no driver entry claims is NOT_ENUMERATED - only when every driver entry is placed; while an entry has
+# no NET_LUID or no PnP match it is NOT_ASSIGNED.  One of several instances of one NET_LUID is AMBIGUOUS_CANDIDATE; without a
+# readable driver enumeration it is ENUMERATION_NOT_OBSERVED.  Except for NOT_ENUMERATED, "enumerated" stays unknown.
 # A capability mask the observation did not report stays $null: never guessed from the DID.
 function ConvertTo-AvbHardwareObservation {
     param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('start', 'end')][string]$Phase)
@@ -182,7 +183,7 @@ function ConvertTo-AvbHardwareObservation {
     $map = & $get $State 'InstancesByLuid'; if ($null -eq $map) { $map = @{} }
     $pnp = @{}; foreach ($p in @(& $get $State 'Adapters')) { if ($p) { $pnp[[string]$p.InstanceId] = $p } }
     $clockOk = [bool](& $get $State 'ClockOk')
-    $out = [System.Collections.Generic.List[object]]::new(); $claimed = @{}; $candidate = @{}
+    $out = [System.Collections.Generic.List[object]]::new(); $claimed = @{}; $candidate = @{}; $unplaced = 0
     $pnpFields = { param($e, $p) foreach ($f in 'PnpStatus', 'Problem', 'AdminStatus', 'MediaStatus', 'FilterBound') { $e[$f.Substring(0, 1).ToLowerInvariant() + $f.Substring(1)] = $(if ($p) { $p.$f } else { $null }) } }
     if ($clockOk) {
         foreach ($c in @(& $get $State 'Clock' | Where-Object { $_ } | Sort-Object { [int]$_.Index })) {
@@ -194,12 +195,14 @@ function ConvertTo-AvbHardwareObservation {
             & $pnpFields $e $(if ($id.instance) { $pnp[$id.instance] })
             $out.Add($e)
             if ($id.instance) { $claimed[$id.instance] = $true }
-            elseif ($id.luid -and $map.ContainsKey($id.luid)) { foreach ($i in @($map[$id.luid])) { $candidate[[string]$i] = $id.luid } }
+            elseif ([string]$id.identityReason -like 'AMBIGUOUS*') { foreach ($i in @($map[$id.luid])) { $candidate[[string]$i] = $id.luid } }
+            else { $unplaced++ }   # NO_LUID / NOT_FOUND: this entry may be any unassigned PnP adapter
         }
     }
     $rest = [string[]]@($pnp.Keys | Where-Object { -not $claimed.ContainsKey($_) }); [Array]::Sort($rest, [StringComparer]::Ordinal)
     foreach ($inst in $rest) {
-        $why = if (-not $clockOk) { 'ENUMERATION_NOT_OBSERVED' } elseif ($candidate.ContainsKey($inst)) { "AMBIGUOUS_CANDIDATE ($($candidate[$inst]))" } else { 'NOT_ENUMERATED' }
+        $why = if (-not $clockOk) { 'ENUMERATION_NOT_OBSERVED' } elseif ($candidate.ContainsKey($inst)) { "AMBIGUOUS_CANDIDATE ($($candidate[$inst]))" }
+               elseif ($unplaced -gt 0) { "NOT_ASSIGNED ($unplaced driver entr$(if ($unplaced -eq 1) { 'y' } else { 'ies' }) without a PnP instance)" } else { 'NOT_ENUMERATED' }
         $e = [ordered]@{ luid = $null; did = (& $didOf $inst); capabilities = $null; instance = $inst; identity = 'UNRESOLVED'; identityReason = $why
                          enumeratedByDriver = $(if ($why -eq 'NOT_ENUMERATED') { $false } else { $null }) }
         & $pnpFields $e $pnp[$inst]

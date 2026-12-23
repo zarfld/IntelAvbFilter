@@ -1046,6 +1046,14 @@ Invoke-Case 'TC-HIL-POLICY-05' 'present hardware: every Intel adapter found, wit
     $gotB = @($b.adapters | ForEach-Object { & $row $_ }) -join ' / '
     Expect ($b.driverEnumeration.ok -eq $false -and $b.driverEnumeration.error -ceq 'open \\.\IntelAvbFilter failed (Win32 2)' -and $b.phase -ceq 'end') "B: driverEnumeration $($b.driverEnumeration | ConvertTo-Json -Compress)"
     Expect ($gotB -ceq "|0x125B||$i1|UNRESOLVED|ENUMERATION_NOT_OBSERVED||Up") "B adapters: got $gotB"
+    # C: a driver entry without NET_LUID may be any unassigned PnP adapter: none of them is called NOT_ENUMERATED.
+    $stC = @{ Ok = $true; Error = ''; ClockOk = $true; ClockError = ''; Adapters = @((& $pnp $i1 'Up' 'True'), (& $pnp $i3 'Up' 'True'))
+              Clock = @([pscustomobject]@{ Index = 0; Did = '0x125B'; Luid = ''; Capabilities = [uint32]0xC3 }); InstancesByLuid = @{} }
+    $gotC = @((ConvertTo-AvbHardwareObservation -State $stC -Phase 'start').adapters | ForEach-Object { & $row $_ }) -join ' / '
+    $wantC = "|0x125B|0x000000C3||UNRESOLVED|NO_LUID|True|" +
+             " / |0x125B||$i1|UNRESOLVED|NOT_ASSIGNED (1 driver entry without a PnP instance)||Up" +
+             " / |0x15F3||$i3|UNRESOLVED|NOT_ASSIGNED (1 driver entry without a PnP instance)||Up"
+    Expect ($gotC -ceq $wantC) "C adapters:`n             got  $gotC`n             want $wantC"
 }
 
 } finally { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
