@@ -1016,6 +1016,57 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
     Expect ($out -match '(?i)diagnostic' -and $out -match 'dbgview_fx_cap\.exe_20261222_100500\.log') "the console does not name the DbgView capture as a diagnostic log: $out"
 }
 
+# TC-REPORT-12 (#592 F5; design 6.3, 6.4, 9.3; #530 AC2/AC3, #531 AC2/AC3 record part, #566 connectivity record): the
+# executor's advisory records. A diagnostic record (DbgView, Driver Verifier) and a connectivity record (a reference to a
+# #562 network recovery record) are shown in every view and change nothing: no testcase, no count, no outcome, no evidence
+# problem - not even when malformed (named apart as an advisory problem). A connectivity record never copies a verdict.
+Invoke-Case 'TC-REPORT-12' 'diagnostic and connectivity records are visible in every view and never a testcase, a count, an outcome or an evidence problem' {
+    $p = Invoke-Producer 'advisory' @'
+$r = New-AvbTestReport -Program 'fixture_advisory'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-ADV-001'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-ADV-002'; Complete-AvbReportCase $r -Verdict FAIL -Reason 'mismatch'
+Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
+exit (Complete-AvbTestReport $r)
+'@
+    Expect ($p.ExitCode -eq 1) "producer exit code $($p.ExitCode), expected 1"
+    $run = New-AvbTestReport -Program 'fixture_advisory' -JournalPath $p.Journal -Origin executor
+    Write-AvbObservation $run 'process' ([ordered]@{ exitCode = $p.ExitCode; state = 'EXITED'; treeEnded = $true; budgetExceeded = $false })   # as the runner records it
+    $plain = Join-Path (Split-Path $p.Journal) 'plain.jsonl'; Copy-Item -LiteralPath $p.Journal -Destination $plain
+    Write-AvbDiagnosticRecord $run -Tool DBGVIEW -Requested $true -Available $true -Started $true -State INCOMPLETE -Reason 'capture process ended early' -File 'logs\dbgview_x.log'
+    Write-AvbDiagnosticRecord $run -Tool DRIVER_VERIFIER -Requested $true -Available $false -Started $false -State UNAVAILABLE -Reason 'verifier query not permitted'
+    Write-AvbConnectivityReference $run -RecordPath 'logs\hil-netrec\incident-1.json' -RecordSha256 ('AB' * 32) -RecordId 'incident-1'
+    # Malformed advisory records, written past the writers: named as advisory problems, never as evidence problems.
+    Write-AvbObservation $run 'diagnostic' ([ordered]@{ tool = 'DBGVIEW'; state = 'CAPTURED' })
+    Write-AvbObservation $run 'connectivity' ([ordered]@{ reference = [ordered]@{ path = 'logs\hil-netrec\incident-2.json' }; verdict = 'RECOVERED' })
+    $base = Get-AvbInvocationReport -Entry 'fixture_advisory' -JournalPath $plain -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $adv = Get-AvbInvocationReport -Entry 'fixture_advisory' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ',' }
+    Expect ((& $tcs $adv) -ceq (& $tcs $base) -and (& $tcs $adv) -ceq 'TC-ADV-001 #1=pass,TC-ADV-002 #1=failure') "testcases: $(& $tcs $adv) (without advisory records: $(& $tcs $base))"
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    Expect ((& $cnt $adv) -ceq (& $cnt $base)) "counts $(& $cnt $adv), without advisory records $(& $cnt $base)"
+    Expect ($adv.Outcome -ceq $base.Outcome -and $adv.Outcome -ceq 'FAILED' -and $adv.EvidenceComplete -and (@($adv.Problems) -join ';') -ceq (@($base.Problems) -join ';')) "outcome $($adv.Outcome) complete $($adv.EvidenceComplete) problems $(@($adv.Problems) -join '; ')"
+    $dg = @($adv.Diagnostics | ForEach-Object { "$($_.tool)|$($_.requested)|$($_.available)|$($_.started)|$($_.state)|$($_.reason)|$($_.file)" }) -join ' / '
+    Expect ($dg -ceq 'DBGVIEW|True|True|True|INCOMPLETE|capture process ended early|logs\dbgview_x.log / DRIVER_VERIFIER|True|False|False|UNAVAILABLE|verifier query not permitted|') "diagnostics: $dg"
+    $cn = @($adv.Connectivity | ForEach-Object { "$($_.path)|$($_.sha256)|$($_.id)" }) -join ' / '
+    Expect ($cn -ceq "logs\hil-netrec\incident-1.json|$('AB' * 32)|incident-1") "connectivity references: $cn"
+    $ap = @($adv.AdvisoryProblems) -join ' / '
+    Expect ($ap -match "diagnostic record .*state 'CAPTURED'" -and $ap -match 'connectivity record .*copies a verdict \(verdict\)') "advisory problems: $ap"
+    # JUnit: the same testcases, the records as properties.
+    $x = [xml](ConvertTo-AvbJUnitXml -Invocations @($adv) -Suite 'fx' -EvidenceClass 'local')
+    $names = @($x.testsuites.testsuite.testcase | ForEach-Object { $_.name }) -join ','
+    Expect ($names -ceq 'TC-ADV-001 #1,TC-ADV-002 #1') "JUnit testcases: $names"
+    $pv = @{}; foreach ($q in @($x.testsuites.testsuite.testcase)[0].properties.property) { $pv[$q.name] = $q.value }
+    Expect ($pv['diagnostics'] -ceq 'DBGVIEW=INCOMPLETE,DRIVER_VERIFIER=UNAVAILABLE' -and $pv['connectivity'] -ceq 'logs\hil-netrec\incident-1.json') "JUnit properties: diagnostics '$($pv['diagnostics'])' connectivity '$($pv['connectivity'])'"
+    # The writers keep the contract: COMPLETE needs a started capture; INCOMPLETE and UNAVAILABLE need a reason; a connectivity
+    # record has no field for a verdict.
+    $threw = { param([scriptblock]$S) try { & $S; $false } catch { $true } }
+    Expect (& $threw { Write-AvbDiagnosticRecord $run -Tool DBGVIEW -Requested $true -Available $true -Started $false -State COMPLETE }) 'COMPLETE without a started capture was written'
+    Expect (& $threw { Write-AvbDiagnosticRecord $run -Tool DBGVIEW -Requested $true -Available $true -Started $true -State INCOMPLETE }) 'INCOMPLETE without a reason was written'
+    $cp = @((Get-Command Write-AvbConnectivityReference).Parameters.Keys | Where-Object { $_ -match '(?i)verdict|result|outcome|state|conclusion' })
+    Expect ($cp.Count -eq 0) "the connectivity writer takes a verdict-like parameter: $($cp -join ',')"
+}
+
 # TC-HIL-POLICY-01 (#444 AC1, AC2; design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-01' 'per-adapter view: every physical adapter with family, identity, capabilities, configuration and its own verdicts; nothing assigned by guess; no priority read' {
     $p = Invoke-Producer 'policy01' @'

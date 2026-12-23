@@ -139,6 +139,58 @@ function Write-AvbObservation {
     Write-AvbReportRecord $Report $Kind $Fields
 }
 
+# Advisory records of the executor (design 6.3, 6.4, 9.3). They are shown in every view and change nothing: never a
+# testcase, never counted, never an outcome, an exit code or an evidence problem (#530 AC2, #531 AC2, #533).
+$script:AvbDiagnosticTools = @('DBGVIEW', 'DRIVER_VERIFIER')
+$script:AvbDiagnosticStates = @('COMPLETE', 'INCOMPLETE', 'UNAVAILABLE')
+$script:AvbVerdictLikeFields = @('verdict', 'result', 'outcome', 'state', 'conclusion')
+
+# One DbgView capture or Driver Verifier query (#530 AC3, #531 AC3). COMPLETE needs an available tool and a started capture;
+# INCOMPLETE (#517: the capture ended early) and UNAVAILABLE need their reason. File: a reference, never raw content.
+function Write-AvbDiagnosticRecord {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('DBGVIEW', 'DRIVER_VERIFIER')][string]$Tool,
+          [Parameter(Mandatory = $true)][bool]$Requested, [Parameter(Mandatory = $true)][bool]$Available, [Parameter(Mandatory = $true)][bool]$Started,
+          [Parameter(Mandatory = $true)][ValidateSet('COMPLETE', 'INCOMPLETE', 'UNAVAILABLE')][string]$State, [string]$Reason, [string]$File)
+    if ($State -eq 'COMPLETE' -and -not ($Available -and $Started)) { throw "Write-AvbDiagnosticRecord: $Tool COMPLETE needs an available tool and a started capture" }
+    if ($State -ne 'COMPLETE' -and -not $Reason) { throw "Write-AvbDiagnosticRecord: $Tool $State needs its reason" }
+    Write-AvbObservation $Report 'diagnostic' ([ordered]@{ tool = $Tool; requested = $Requested; available = $Available; started = $Started; state = $State
+                                                           reason = (ConvertTo-AvbReportText $(if ($Reason) { $Reason })); file = (ConvertTo-AvbReportText $(if ($File) { $File })) })
+}
+
+# A reference to a #562 network recovery record (#566 connectivity record): where it is and its hash - never a copy of
+# its verdict, which stays the owner's (WP0 #590).
+function Write-AvbConnectivityReference {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$RecordPath, [string]$RecordSha256, [string]$RecordId)
+    Write-AvbObservation $Report 'connectivity' ([ordered]@{ reference = [ordered]@{ path = $RecordPath; sha256 = $(if ($RecordSha256) { $RecordSha256.ToUpperInvariant() } else { $null })
+                                                                                     id = $(if ($RecordId) { $RecordId } else { $null }) } })
+}
+
+# The advisory records of one journal's runner observations: valid diagnostic records, valid connectivity references and
+# the problems of the others, which stay advisory problems (never evidence problems of the invocation).
+function Get-AvbAdvisoryRecords {
+    param([object[]]$Observations = @())
+    $r = [pscustomobject]@{ Diagnostics = @(); Connectivity = @(); Problems = @() }
+    $n = 0
+    foreach ($o in @($Observations | Where-Object { $_ -and $_.kind -in 'diagnostic', 'connectivity' })) {
+        $n++
+        $has = { param([string]$f) [bool]$o.PSObject.Properties[$f] }
+        if ($o.kind -eq 'diagnostic') {
+            $tool = if (& $has 'tool') { [string]$o.tool } else { '' }; $state = if (& $has 'state') { [string]$o.state } else { '' }
+            if ($script:AvbDiagnosticTools -cnotcontains $tool -or $script:AvbDiagnosticStates -cnotcontains $state) {
+                $r.Problems += "diagnostic record ${n}: tool '$tool' state '$state' is not one of $($script:AvbDiagnosticTools -join '/') with $($script:AvbDiagnosticStates -join '/')"; continue
+            }
+            $r.Diagnostics += [pscustomobject]@{ tool = $tool; requested = $(if (& $has 'requested') { $o.requested }); available = $(if (& $has 'available') { $o.available })
+                                                 started = $(if (& $has 'started') { $o.started }); state = $state; reason = $(if (& $has 'reason') { $o.reason }); file = $(if (& $has 'file') { $o.file }) }
+        } else {
+            $copied = @($script:AvbVerdictLikeFields | Where-Object { & $has $_ })
+            if ($copied) { $r.Problems += "connectivity record ${n}: copies a verdict ($($copied -join ', ')); only a reference is kept"; continue }
+            if (-not (& $has 'reference') -or -not $o.reference -or -not $o.reference.PSObject.Properties['path'] -or -not $o.reference.path) { $r.Problems += "connectivity record ${n}: no reference path"; continue }
+            $r.Connectivity += [pscustomobject]@{ path = [string]$o.reference.path; sha256 = $o.reference.sha256; id = $o.reference.id }
+        }
+    }
+    return $r
+}
+
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
 # 0 = otherwise (as read by AvbTestExecution.ps1). Init and cleanup outcomes do not enter it.
 function Get-AvbReportExitCode {
@@ -425,6 +477,7 @@ function Get-AvbInvocationReport {
     param([Parameter(Mandatory = $true)][string]$Entry, [Parameter(Mandatory = $true)][string]$JournalPath, [Parameter(Mandatory = $true)][int]$ProcessId,
           [int]$RunnerProcessId = $PID, [string[]]$ConsoleLines = @(), [hashtable]$AdapterInstances = @{})
     $j = Read-AvbTestJournal -Path $JournalPath -ProcessId $ProcessId -RunnerProcessId $RunnerProcessId -AdapterInstances $AdapterInstances
+    $adv = Get-AvbAdvisoryRecords -Observations @($j.Observations)   # diagnostic and connectivity records: shown, never judged
     $proc = @($j.Observations | Where-Object { $_.kind -eq 'process' })
     $process = if ($proc) { $proc[-1] } else { [pscustomobject]@{ state = $null; exitCode = $null; treeEnded = $null; budgetExceeded = $null } }
     # The executor's last dispatch record: STARTED, or NOT_DISPATCHED with the disposition and reason (operator decisions D2
@@ -439,7 +492,8 @@ function Get-AvbInvocationReport {
                    elseif (-not $script:AvbDispatchDispositions.Contains([string]$dispatch.disposition)) { $problems += "unknown dispatch disposition '$($dispatch.disposition)'"; 'ERROR' }
                    else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
         return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
-                                  Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
+                                  Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
+                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems }
     }
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
@@ -473,7 +527,8 @@ function Get-AvbInvocationReport {
                elseif ($classes -notcontains 'pass') { 'SKIPPED' } else { 'PASSED' }
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
                               Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
-                              Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath }
+                              Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
+                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems }
 }
 
 # The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per
@@ -486,6 +541,9 @@ function Get-AvbReportTestcases {
         $props = [ordered]@{ reportModel = $i.Model }
         if (@($i.Init).Count) { $props.init = @($i.Init | ForEach-Object { $_.outcome }) -join ',' }
         if (@($i.Cleanup).Count) { $props.cleanup = @($i.Cleanup | ForEach-Object { $_.outcome }) -join ',' }
+        if ($i.PSObject.Properties['Diagnostics'] -and @($i.Diagnostics).Count) { $props.diagnostics = @($i.Diagnostics | ForEach-Object { "$($_.tool)=$($_.state)" }) -join ',' }
+        if ($i.PSObject.Properties['Connectivity'] -and @($i.Connectivity).Count) { $props.connectivity = @($i.Connectivity | ForEach-Object { $_.path }) -join ',' }
+        if ($i.PSObject.Properties['AdvisoryProblems'] -and @($i.AdvisoryProblems).Count) { $props.advisoryProblems = @($i.AdvisoryProblems) -join '; ' }
         foreach ($c in @($i.Cases)) {
             $p = [ordered]@{}; foreach ($k in $props.Keys) { $p[$k] = $props[$k] }
             $where = ''
