@@ -833,7 +833,10 @@ function Write-AvbResultsJson {
         buildManifest = $(if ($script:BuildManifest) { [ordered]@{ ok = $script:BuildManifest.Ok; path = $script:BuildManifest.Path; error = $script:BuildManifest.Error } } else { $null })
         driverIdentity = [ordered]@{ source = 'environment (HIL_DRIVER_*), not verified by this runner'; version = $env:HIL_DRIVER_VERSION; sha256 = $env:HIL_DRIVER_SHA256 }
         # Present hardware at session start and end as the runner observed it (#444 AC6, #592 F3); null without a hardware path.
-        hardware = $(if ($script:HwObsStart) { [ordered]@{ sessionStart = $script:HwObsStart; sessionEnd = $script:HwObsEnd } } else { $null })
+        # The adapter view and family coverage of the session start (#444 AC1/AC6 reporting part, #592 F4); without a resolved
+        # adapterTypes policy both are null and viewError names why. A report: no priority read, no acceptance derived.
+        hardware = ConvertTo-AvbHardwareSection -Start $script:HwObsStart -End $script:HwObsEnd -Invocations @($script:AvbInvocationReports) `
+                       -Policy $(if ($script:HwObsStart) { (Get-AvbRunAdapterTypes).Policy }) -PolicyError $(if ($script:HwObsStart) { (Get-AvbRunAdapterTypes).Error }) -Configuration $Configuration
         installedDriver = $script:InstalledDriver
         adapters = $adapters; stateHalt = $script:stateHalt
         machineSafety = $(if ($script:HilSafetyState) { [ordered]@{ path = $script:HilSafetyPath; stateAtStart = $script:HilSafetyState.State; why = $script:HilSafetyState.Why } } else { $null })
@@ -850,6 +853,17 @@ function Write-AvbResultsJson {
     }
     Save-AvbJsonAtomic -Path $script:ResultsJsonPath -Value $doc
     return $script:ResultsJsonPath
+}
+
+# The resolved adapterTypes policy of the Registry this run read (Get-AvbAdapterTypes, which also reads include\intel_pci_ids.h),
+# resolved once per run for the hardware section's views. A failure to resolve it is kept as Error, never replaced by an
+# empty policy (CI run 51137189500: a missing header must not cost the results document, nor be hidden).
+function Get-AvbRunAdapterTypes {
+    if ($null -eq $script:AvbAdapterTypesResolved) {
+        $script:AvbAdapterTypesResolved = if (-not ($script:RegistryRead -and $script:RegistryRead.Registry)) { [pscustomobject]@{ Policy = $null; Error = 'the runner read no Registry' } }
+            else { try { [pscustomobject]@{ Policy = (Get-AvbAdapterTypes -Registry $script:RegistryRead.Registry); Error = '' } } catch { [pscustomobject]@{ Policy = $null; Error = $_.Exception.Message } } }
+    }
+    return $script:AvbAdapterTypesResolved
 }
 
 # Provenance of this run for the report (Get-AvbRunProvenance): the CI block only for CI evidence; the driver is the installed
@@ -1955,6 +1969,7 @@ function Start-AvbTestRun {
     $script:HilBaseline         = $null
     $script:HwObsStart          = $null   # hardware observation at session start / end (results document 'hardware', #592 F3)
     $script:HwObsEnd            = $null
+    $script:AvbAdapterTypesResolved = $null   # resolved adapterTypes policy for the hardware section's views (#592 F4)
     $script:HilBaselineMissing  = ''      # non-empty: the runner baseline is not observable (why); no halt (#458), restoration NOT_VERIFIED
     $script:UnderGitHubActions  = ($env:GITHUB_ACTIONS -eq 'true')
     # #458: AVB_HIL_AUTHORIZE_UNSAFE is no input of the dispatch decision (Unsafe is no execution veto).  A wrapper or an
