@@ -1016,6 +1016,38 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
     Expect ($out -match '(?i)diagnostic' -and $out -match 'dbgview_fx_cap\.exe_20261222_100500\.log') "the console does not name the DbgView capture as a diagnostic log: $out"
 }
 
+# TC-HIL-POLICY-05 (#444 AC6 first part, design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
+Invoke-Case 'TC-HIL-POLICY-05' 'present hardware: every Intel adapter found, with driver identity and capabilities; identity only VERIFIED for one instance; nothing judged' {
+    # The runner's observation (Get-AvbHilState): PnP adapters plus the driver's GET_ADAPTER_IDENTITY entries (NET_LUID, DID,
+    # capabilities) mapped to PnP instances by NET_LUID.  A: one adapter verified, one whose NET_LUID names two instances,
+    # one PnP adapter the driver does not enumerate (disabled).  B: the driver enumeration could not be read.
+    $pnp = { param([string]$Inst, [string]$Admin, [string]$Fb) [pscustomobject]@{ InstanceId = $Inst; Did = ''; PnpStatus = 'OK'; Problem = 0; AdminStatus = $Admin; MediaStatus = 'Up'; FilterBound = $Fb; Name = "n-$Inst" } }
+    $i1 = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\1'; $i2 = 'PCI\VEN_8086&DEV_1533&SUBSYS_00008086&REV_03\2'
+    $i2b = 'PCI\VEN_8086&DEV_1533&SUBSYS_00008086&REV_03\2B'; $i3 = 'PCI\VEN_8086&DEV_15F3&SUBSYS_00008086&REV_03\3'
+    $stA = @{ Ok = $true; Error = ''; ClockOk = $true; ClockError = ''
+              Adapters = @((& $pnp $i1 'Up' 'True'), (& $pnp $i2 'Up' 'True'), (& $pnp $i2b 'Up' 'True'), (& $pnp $i3 'Down' 'True'))
+              Clock = @([pscustomobject]@{ Index = 0; Did = '0x125B'; Luid = '0x0006008006000000'; Capabilities = [uint32]0xC3; InstanceId = $i1 },
+                        [pscustomobject]@{ Index = 1; Did = '0x1533'; Luid = '0x0006008007000000'; Capabilities = [uint32]0x41; InstanceId = '' })
+              InstancesByLuid = @{ '0x0006008006000000' = @($i1); '0x0006008007000000' = @($i2, $i2b) } }
+    $a = ConvertTo-AvbHardwareObservation -State $stA -Phase 'start'
+    $row = { param($x) '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $x.luid, $x.did, $x.capabilities, $x.instance, $x.identity, $x.identityReason, $x.enumeratedByDriver, $x.adminStatus }
+    $got = @($a.adapters | ForEach-Object { & $row $_ }) -join ' / '
+    $want = "0x0006008006000000|0x125B|0x000000C3|$i1|VERIFIED||True|Up" +
+            " / 0x0006008007000000|0x1533|0x00000041||UNRESOLVED|AMBIGUOUS ($i2, $i2b)|True|" +
+            " / |0x1533||$i2|UNRESOLVED|AMBIGUOUS_CANDIDATE (0x0006008007000000)||Up" +
+            " / |0x1533||$i2b|UNRESOLVED|AMBIGUOUS_CANDIDATE (0x0006008007000000)||Up" +
+            " / |0x15F3||$i3|UNRESOLVED|NOT_ENUMERATED|False|Down"
+    Expect ($got -ceq $want) "adapters:`n             got  $got`n             want $want"
+    Expect ($a.kind -ceq 'hardware' -and $a.phase -ceq 'start' -and $a.driverEnumeration.ok -eq $true -and $a.observedUtc -match '^\d{4}-\d{2}-\d{2}T') "A: header kind/phase/driverEnumeration/observedUtc: $($a | ConvertTo-Json -Depth 2 -Compress)"
+    Expect (-not ($a.Keys -contains 'verdict') -and -not ($a.Keys -contains 'coverage')) 'the hardware observation judges something (verdict/coverage key)'
+    # B: driver enumeration not readable: the PnP adapters are still listed; no capability is invented.
+    $stB = @{ Ok = $true; Error = ''; ClockOk = $false; ClockError = 'open \\.\IntelAvbFilter failed (Win32 2)'; Adapters = @((& $pnp $i1 'Up' 'Unknown')); Clock = @(); InstancesByLuid = @{} }
+    $b = ConvertTo-AvbHardwareObservation -State $stB -Phase 'end'
+    $gotB = @($b.adapters | ForEach-Object { & $row $_ }) -join ' / '
+    Expect ($b.driverEnumeration.ok -eq $false -and $b.driverEnumeration.error -ceq 'open \\.\IntelAvbFilter failed (Win32 2)' -and $b.phase -ceq 'end') "B: driverEnumeration $($b.driverEnumeration | ConvertTo-Json -Compress)"
+    Expect ($gotB -ceq "|0x125B||$i1|UNRESOLVED|ENUMERATION_NOT_OBSERVED||Up") "B adapters: got $gotB"
+}
+
 } finally { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

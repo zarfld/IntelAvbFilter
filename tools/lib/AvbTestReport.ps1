@@ -169,6 +169,48 @@ function Resolve-AvbReportAdapter {
     $Adapter | Add-Member -Force -NotePropertyName identityReason -NotePropertyValue $reason
 }
 
+# The present hardware at one point of a session (#444 AC6 first part, design 9.2): every Intel adapter the runner's
+# observation (Get-AvbHilState) found - the driver's GET_ADAPTER_IDENTITY entries (NET_LUID, DID, capabilities) and the
+# Intel PnP adapters - with the identity rule above.  It shows what was there; it judges nothing (no verdict, no coverage).
+# A PnP adapter that no driver entry claims is NOT_ENUMERATED; one of several instances of one NET_LUID is
+# AMBIGUOUS_CANDIDATE; without a readable driver enumeration it is ENUMERATION_NOT_OBSERVED and "enumerated" stays unknown.
+# A capability mask the observation did not report stays $null: never guessed from the DID.
+function ConvertTo-AvbHardwareObservation {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('start', 'end')][string]$Phase)
+    $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $didOf = { param([string]$Inst) if ($Inst -match 'DEV_([0-9A-Fa-f]{4})') { '0x' + $Matches[1].ToUpperInvariant() } else { $null } }
+    $map = & $get $State 'InstancesByLuid'; if ($null -eq $map) { $map = @{} }
+    $pnp = @{}; foreach ($p in @(& $get $State 'Adapters')) { if ($p) { $pnp[[string]$p.InstanceId] = $p } }
+    $clockOk = [bool](& $get $State 'ClockOk')
+    $out = [System.Collections.Generic.List[object]]::new(); $claimed = @{}; $candidate = @{}
+    $pnpFields = { param($e, $p) foreach ($f in 'PnpStatus', 'Problem', 'AdminStatus', 'MediaStatus', 'FilterBound') { $e[$f.Substring(0, 1).ToLowerInvariant() + $f.Substring(1)] = $(if ($p) { $p.$f } else { $null }) } }
+    if ($clockOk) {
+        foreach ($c in @(& $get $State 'Clock' | Where-Object { $_ } | Sort-Object { [int]$_.Index })) {
+            $id = [pscustomobject]@{ luid = [string](& $get $c 'Luid') }
+            Resolve-AvbReportAdapter $id $map
+            $caps = & $get $c 'Capabilities'
+            $e = [ordered]@{ luid = $id.luid; did = [string](& $get $c 'Did'); capabilities = $(if ($null -ne $caps) { '0x{0:X8}' -f [uint32]$caps } else { $null })
+                             instance = $id.instance; identity = $id.identity; identityReason = $id.identityReason; enumeratedByDriver = $true }
+            & $pnpFields $e $(if ($id.instance) { $pnp[$id.instance] })
+            $out.Add($e)
+            if ($id.instance) { $claimed[$id.instance] = $true }
+            elseif ($id.luid -and $map.ContainsKey($id.luid)) { foreach ($i in @($map[$id.luid])) { $candidate[[string]$i] = $id.luid } }
+        }
+    }
+    $rest = [string[]]@($pnp.Keys | Where-Object { -not $claimed.ContainsKey($_) }); [Array]::Sort($rest, [StringComparer]::Ordinal)
+    foreach ($inst in $rest) {
+        $why = if (-not $clockOk) { 'ENUMERATION_NOT_OBSERVED' } elseif ($candidate.ContainsKey($inst)) { "AMBIGUOUS_CANDIDATE ($($candidate[$inst]))" } else { 'NOT_ENUMERATED' }
+        $e = [ordered]@{ luid = $null; did = (& $didOf $inst); capabilities = $null; instance = $inst; identity = 'UNRESOLVED'; identityReason = $why
+                         enumeratedByDriver = $(if ($why -eq 'NOT_ENUMERATED') { $false } else { $null }) }
+        & $pnpFields $e $pnp[$inst]
+        $out.Add($e)
+    }
+    return [ordered]@{ kind = 'hardware'; phase = $Phase; observedUtc = (Get-Date).ToUniversalTime().ToString('o')
+                       pnpEnumeration = [ordered]@{ ok = [bool](& $get $State 'Ok'); error = [string](& $get $State 'Error') }
+                       driverEnumeration = [ordered]@{ ok = $clockOk; error = [string](& $get $State 'ClockError') }
+                       adapters = @($out) }
+}
+
 # Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
 # never changes a reported verdict. NotRun lists the planned cases without a result.
 # AdapterInstances is the runner's map NET_LUID -> PnP instance ids. A case's adapter is VERIFIED only when its NET_LUID maps
