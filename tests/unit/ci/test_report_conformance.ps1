@@ -1065,6 +1065,54 @@ exit (Complete-AvbTestReport $r)
     Expect (@($keys | Where-Object { $_ -match '(?i)priority|failureMakesCiRed|verdict$|coverage|overall' }).Count -eq 0) "the view carries a judging or priority key: $($keys -join ',')"
 }
 
+# TC-HIL-POLICY-02 (#444 AC6 reporting part, AC1 third bullet; design 9.2; operator decision D1 2026-12-23: a #588 case).
+Invoke-Case 'TC-HIL-POLICY-02' 'family coverage: every declared family verified, failed or not verified; a pass credits only a verified adapter, a failure is never hidden; nothing judged by priority' {
+    $p = Invoke-Producer 'policy02' @'
+$x = @{}
+foreach ($d in @(@('a0', 0, 0x125B, 0x00060080060000A0), @('b0', 1, 0x1533, 0x00060080060000B0), @('b1', 2, 0x1533, 0x00060080060000B1),
+                 @('d0', 3, 0x153A, 0x00060080060000D0), @('e0', 4, 0x15B7, 0x00060080060000E0), @('f0', 5, 0x1521, 0))) {
+    $x[$d[0]] = New-AvbReportAdapter -Index $d[1] -VendorId 0x8086 -DeviceId $d[2] -Capabilities 0x1 -NetLuid $d[3] }
+$r = New-AvbTestReport -Program 'fixture_policy02'
+Write-AvbReportInit $r -Outcome SUCCESS
+foreach ($c in @(@('TC-F-001', 'a0', 'PASS'), @('TC-F-002', 'b0', 'PASS'), @('TC-F-002', 'b1', 'FAIL'), @('TC-F-003', 'd0', 'SKIP_UNSUPPORTED'),
+                 @('TC-F-004', 'e0', 'PASS'), @('TC-F-005', 'f0', 'PASS'))) {
+    Start-AvbReportCase $r -Tc $c[0] -Adapter $x[$c[1]]; Complete-AvbReportCase $r -Verdict $c[2] -Reason $(if ($c[2] -ne 'PASS') { 'fixture' } else { $null }) }
+Start-AvbReportCase $r -Tc 'TC-F-009'; Complete-AvbReportCase $r -Verdict FAIL -Reason 'shared'
+Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
+exit (Complete-AvbTestReport $r)
+'@
+    # Synthetic instances. b1's NET_LUID is not in the map (NOT_FOUND), f0 has none (NO_LUID); C0 (I225, no declared type)
+    # is a PnP adapter no driver entry claims.
+    $inst = @{ a0 = 'PCI\VEN_8086&DEV_125B\A0'; b0 = 'PCI\VEN_8086&DEV_1533\B0'; d0 = 'PCI\VEN_8086&DEV_153A\D0'; e0 = 'PCI\VEN_8086&DEV_15B7\E0'; c0 = 'PCI\VEN_8086&DEV_15F3\C0' }
+    $map = @{ '0x00060080060000A0' = @($inst.a0); '0x00060080060000B0' = @($inst.b0); '0x00060080060000D0' = @($inst.d0); '0x00060080060000E0' = @($inst.e0) }
+    $j = Read-AvbTestJournal -Path $p.Journal -ProcessId $p.ProcessId -AdapterInstances $map
+    Expect $j.Complete "evidence not complete: $($j.Problems -join '; ')"
+    $pnp = { param([string]$I) [pscustomobject]@{ InstanceId = $I; Did = ''; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = $I } }
+    $ck = { param([int]$I, [string]$Did, [string]$Luid, [string]$Inst) [pscustomobject]@{ Index = $I; Did = $Did; Luid = $Luid; Capabilities = [uint32]1; InstanceId = $Inst } }
+    $hw = ConvertTo-AvbHardwareObservation -Phase 'start' -State @{ Ok = $true; Error = ''; ClockOk = $true; ClockError = ''; InstancesByLuid = $map
+        Adapters = @(foreach ($k in 'a0', 'b0', 'd0', 'e0', 'c0') { & $pnp $inst[$k] })
+        Clock = @((& $ck 0 '0x125B' '0x00060080060000A0' $inst.a0), (& $ck 1 '0x1533' '0x00060080060000B0' $inst.b0), (& $ck 2 '0x1533' '0x00060080060000B1' ''),
+                  (& $ck 3 '0x153A' '0x00060080060000D0' $inst.d0), (& $ck 4 '0x15B7' '0x00060080060000E0' $inst.e0), (& $ck 5 '0x1521' '' '')) }
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    $policy = Get-AvbAdapterTypes -Registry (Read-AvbTestRegistry).Registry
+    $v = ConvertTo-AvbAdapterView -Invocations @([pscustomobject]@{ Entry = 'fixture_policy02'; Cases = $j.Cases }) -Hardware $hw -Policy $policy -Configuration 'Release'
+    $cov = ConvertTo-AvbFamilyCoverage -View $v -Policy $policy
+    Expect ($cov.kind -ceq 'family-coverage' -and $cov.configuration -ceq 'Release') "header: $($cov.kind) / $($cov.configuration)"
+    # Declared families in Registry order, then families seen but not declared. Columns: state | reason | adapters seen |
+    # adapters with VERIFIED identity | attributed pass/fail/skip | unattributed pass/fail/skip (DID known, instance not).
+    $got = @($cov.families | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}/{6}/{7}|{8}/{9}/{10}' -f $_.family, $_.state, $_.reason, $_.adapters, $_.verifiedAdapters,
+              $_.attributed.passed, $_.attributed.failed, $_.attributed.skipped, $_.unattributed.passed, $_.unattributed.failed, $_.unattributed.skipped }) -join ' / '
+    $want = 'I226|VERIFIED||1|1|1/0/0|0/0/0 / I210|FAILED||2|1|1/0/0|0/1/0 / I350|NOT_VERIFIED|NO_ATTRIBUTED_PASS|1|0|0/0/0|1/0/0' +
+            ' / E610|NOT_VERIFIED|NOT_PRESENT|0|0|0/0/0|0/0/0 / I217|NOT_VERIFIED|NO_ATTRIBUTED_PASS|1|1|0/0/1|0/0/0 / I219|VERIFIED||1|1|1/0/0|0/0/0' +
+            ' / UNKNOWN|NOT_VERIFIED|NO_ATTRIBUTED_PASS|1|0|0/0/0|0/0/0'
+    Expect ($got -ceq $want) "families:`n             got  $got`n             want $want"
+    # A result of no adapter belongs to no family; it stays in the view's unattributed list.
+    Expect (@($v.unattributed | Where-Object { $_.tc -eq 'TC-F-009' -and $_.reason -eq 'NO_ADAPTER' -and $_.verdict -eq 'FAIL' }).Count -eq 1) 'the failure without an adapter is not listed as unattributed NO_ADAPTER'
+    # AC2: no priority class is read or reported.
+    $keys = @($cov.Keys) + @(@($cov.families) | ForEach-Object { @($_.Keys) }) | Select-Object -Unique
+    Expect (@($keys | Where-Object { $_ -match '(?i)priority|failureMakesCiRed|gate|blocking' }).Count -eq 0) "the coverage carries a priority or gate key: $($keys -join ',')"
+}
+
 # TC-HIL-POLICY-05 (#444 AC6 first part, design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-05' 'present hardware: every Intel adapter found, with driver identity and capabilities; identity only VERIFIED for one instance; nothing judged' {
     # The runner's observation (Get-AvbHilState): PnP adapters plus the driver's GET_ADAPTER_IDENTITY entries (NET_LUID, DID,

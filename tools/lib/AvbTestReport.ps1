@@ -243,11 +243,50 @@ function ConvertTo-AvbAdapterView {
             $tc = [ordered]@{ invocation = $i.Entry; tc = $c.tc; repeat = $c.repeat; verdict = $c.verdict }
             if ($c.adapter -and $c.identity -eq 'VERIFIED' -and $byInst.ContainsKey([string]$c.instance)) { $byInst[[string]$c.instance].testcases.Add($tc); continue }
             $tc.reason = if (-not $c.adapter) { 'NO_ADAPTER' } elseif ($c.identity -eq 'VERIFIED') { "NOT_OBSERVED ($($c.instance))" } else { [string]$c.identityReason }
+            $tc.did = $(if ($c.adapter) { $c.adapter.did } else { $null })
             $unattributed.Add($tc)
         }
     }
     foreach ($r in $rows) { $r.testcases = @($r.testcases) }
     return [ordered]@{ kind = 'adapter-view'; phase = $Hardware.phase; configuration = $Configuration; adapters = @($rows); unattributed = @($unattributed) }
+}
+
+# Family coverage of one adapter view (#444 AC6 reporting part, design 9.2): every family the adapterTypes section declares,
+# in its order, then each family the view shows that it does not declare (UNKNOWN). Per family: adapters seen, adapters
+# with a VERIFIED identity, the attributed results (rows of the view) and the unattributed ones whose DID belongs to the
+# family. State: FAILED when any result of the family fails, attributed or not (a failure is never hidden); VERIFIED when
+# none fails and an attributed result passed; otherwise NOT_VERIFIED with NOT_PRESENT (no adapter seen) or
+# NO_ATTRIBUTED_PASS. A skip never verifies, an unattributed pass never credits. A report: no priority class is read, no
+# gate or CI result is derived here.
+function ConvertTo-AvbFamilyCoverage {
+    param([Parameter(Mandatory = $true)]$View, [Parameter(Mandatory = $true)]$Policy)
+    $norm = { param([string]$Did) if ($Did -match '^(0[xX])?[0-9A-Fa-f]{1,4}$') { '0x' + ([Convert]::ToUInt16(($Did -replace '^0[xX]', ''), 16)).ToString('X4') } else { $null } }
+    $familyOfDid = @{}
+    foreach ($t in @($Policy.Types)) { foreach ($d in @($t.Devices)) { if ($d) { $familyOfDid[(& $norm ([string]$d.DeviceId))] = [string]$t.Id } } }
+    $fam = [ordered]@{}
+    $entry = { param([string]$F) if (-not $fam.Contains($F)) {
+        $fam[$F] = [ordered]@{ family = $F; state = $null; reason = $null; adapters = 0; verifiedAdapters = 0
+                               attributed = [ordered]@{ passed = 0; failed = 0; skipped = 0 }; unattributed = [ordered]@{ passed = 0; failed = 0; skipped = 0 } } }
+        $fam[$F] }
+    $count = { param($bucket, [string]$Verdict) switch (Get-AvbVerdictClass $Verdict) { 'pass' { $bucket.passed++ } 'skipped' { $bucket.skipped++ } default { $bucket.failed++ } } }
+    foreach ($t in @($Policy.Types)) { [void](& $entry ([string]$t.Id)) }
+    foreach ($r in @($View.adapters)) {
+        if (-not $r.family) { continue }
+        $e = & $entry ([string]$r.family); $e.adapters++
+        if ($r.identity -eq 'VERIFIED') { $e.verifiedAdapters++ }
+        foreach ($tc in @($r.testcases)) { & $count $e.attributed $tc.verdict }
+    }
+    foreach ($tc in @($View.unattributed)) {
+        $did = & $norm ([string]$tc.did); if (-not $did) { continue }
+        $e = & $entry $(if ($familyOfDid.ContainsKey($did)) { $familyOfDid[$did] } else { 'UNKNOWN' })
+        & $count $e.unattributed $tc.verdict
+    }
+    foreach ($e in $fam.Values) {
+        if ($e.attributed.failed -or $e.unattributed.failed) { $e.state = 'FAILED' }
+        elseif ($e.attributed.passed) { $e.state = 'VERIFIED' }
+        else { $e.state = 'NOT_VERIFIED'; $e.reason = $(if ($e.adapters -eq 0) { 'NOT_PRESENT' } else { 'NO_ATTRIBUTED_PASS' }) }
+    }
+    return [ordered]@{ kind = 'family-coverage'; configuration = $View.configuration; families = @($fam.Values) }
 }
 
 # Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
