@@ -455,6 +455,9 @@ jobs:
       contents: read
       checks: write
       pull-requests: write
+    env:
+      # #592 D3: the results document records the matrix OS (and GITHUB_JOB) of its leg; hil.yml consolidates per leg.
+      AVB_CI_MATRIX_OS: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -734,7 +737,10 @@ jobs:
         with:
           name: traceability-unit-${{ matrix.os }}-${{ matrix.config }}
           # Current run only (logs/ is gitignored); test-evidence/ holds COMMITTED historical summaries.
-          path: logs/traceability-summary-*.md
+          # #592 Option A: with the runner's results documents (completed or partial - if always()); hil.yml consolidates them.
+          path: |
+            logs/traceability-summary-*.md
+            logs/results-*.json
           if-no-files-found: ignore
 
       - name: Report test status
@@ -1002,6 +1008,9 @@ jobs:
       contents: read
       checks: write
       pull-requests: write
+    env:
+      # #592 D3: the results document records the matrix OS (and GITHUB_JOB) of its leg; hil.yml consolidates per leg.
+      AVB_CI_MATRIX_OS: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -1199,7 +1208,10 @@ jobs:
         with:
           name: traceability-integration-${{ matrix.os }}-${{ matrix.config }}
           # Current run only (logs/ is gitignored); never the committed test-evidence/ summaries.
-          path: logs/traceability-summary-*.md
+          # #592 Option A: with the runner's results documents (completed or partial - if always()); hil.yml consolidates them.
+          path: |
+            logs/traceability-summary-*.md
+            logs/results-*.json
           if-no-files-found: ignore
 
       - name: Validate integration test status
