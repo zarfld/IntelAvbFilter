@@ -963,7 +963,7 @@ Invoke-Case 'TC-REPORT-10' 'the consolidation evaluator names the documents it c
     }
 }
 
-Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never a testcase; explicit verdicts, legacy summaries and latest-per-executable stay (#533)' {
+Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never a testcase, a log without results is an error, never a skip; explicit verdicts, legacy summaries and latest-per-executable stay (#533)' {
     # #533 AC1, AC3, AC4, AC5, AC8 through the real converter on the path the pre-commit hook uses (date discovery,
     # -ResultsDir).  Run-Tests-Elevated -CaptureDbgView names its capture dbgview_<TestName>_<ts>.log with a .capture.json
     # beside it, so dbgview_<x>.exe_<ts>.log matches the test-log pattern.  Today such a capture becomes a testsuite with a
@@ -977,6 +977,10 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
     $lO = & $mkLog 'fx_verdicts.exe_20261222_090000.log' @('  [FAIL] TC-V-001: earlier run')   # same date, older: not selected
     (Get-Item -LiteralPath $lO).LastWriteTime = (Get-Item -LiteralPath $lV).LastWriteTime.AddHours(-1)
     $null = & $mkLog 'fx_summary.exe_20261222_100200.log' @('Running checks', 'Total: 3  Passed: 3  Failed: 0  Skipped: 0')
+    # #533 AC2 (operator decision B, 2026-12-23): a test log without any recognized verdict or summary (avb_i226_test
+    # prints register dumps only) is one error entry "<name> (no recognized result)" naming its log - never SKIP or PASS,
+    # never a functional failure.
+    $null = & $mkLog 'fx_noresult.exe_20261222_100300.log' @('Intel I226 Test Tool', '   I226_TAS_CTRL (0x08600): 0x00000000', '     TAS Enabled: NO')
 
     $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
     $o = Join-Path $dir 'junit-historical.xml'
@@ -989,10 +993,12 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
         $xml = [xml](Get-Content -LiteralPath $o -Raw)
         $view = @(@($xml.testsuites.testsuite) | Sort-Object { [string]$_.name } | ForEach-Object { $s = $_
             '{0}:{1}' -f $s.name, (@($s.SelectNodes('testcase') | ForEach-Object {
-                $id = if ([string]$_.name -match '^(TC-[A-Z0-9-]+)') { $Matches[1] } elseif ([string]$_.name -match '\(overall\)$') { '(overall)' } else { [string]$_.name }
+                $id = if ([string]$_.name -match '^(TC-[A-Z0-9-]+)') { $Matches[1] } elseif ([string]$_.name -match '(\((overall|no recognized result)\))$') { $Matches[1] } else { [string]$_.name }
                 '{0}={1}' -f $id, $(if ($_.SelectSingleNode('error')) { 'error' } elseif ($_.SelectSingleNode('failure')) { 'failure' } elseif ($_.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' }) }) -join ',') }) -join ' / '
-        $want = 'fx_summary:(overall)=pass / fx_verdicts:TC-V-001=pass,TC-V-002=failure,TC-V-003=skipped'
+        $want = 'fx_noresult:(no recognized result)=error / fx_summary:(overall)=pass / fx_verdicts:TC-V-001=pass,TC-V-002=failure,TC-V-003=skipped'
         Expect ($view -ceq $want) "suites:`n             got  $view`n             want $want"
+        $nr = @($xml.SelectNodes("//testcase[contains(@name,'fx_noresult')]/error"))
+        Expect ($nr.Count -eq 1 -and [string]$nr[0].message -match 'fx_noresult\.exe_20261222_100300\.log') "the no-result entry does not name its log: $(@($nr | ForEach-Object { $_.message }) -join ' | ')"
     } else { Expect $false "no JUnit; stdout: $out stderr: $err" }
     # The capture is kept for analysis and named as a diagnostic log, never deleted or silently dropped.
     Expect ((Test-Path -LiteralPath $cap) -and (Test-Path -LiteralPath "$cap.capture.json")) 'the DbgView capture or its metadata was removed'

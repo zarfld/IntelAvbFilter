@@ -83,6 +83,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Set only by date discovery (the historical evidence path, #533); the formal -LogFiles / -ResultsJson modes keep $false.
+$script:HistoricalDiscovery = $false
 
 # Canonical verdict vocabulary shared with Parse-TestResults.ps1 and Run-Tests-CI.ps1.
 . (Join-Path $PSScriptRoot '..\lib\TestVerdict.ps1')   # shared verdict vocabulary (library; tools/lib)
@@ -142,6 +144,8 @@ if ($resultsDoc) {
     if ($RunDate -eq "") { $RunDate = Get-Date -Format 'yyyyMMdd' }
     Write-Host "[INFO] Using $($targetLogs.Count) listed log(s) of this run (no date discovery)" -ForegroundColor Cyan
 } else {
+# The historical evidence path (date discovery, #533): only actual results and recognized summaries become testcases.
+$script:HistoricalDiscovery = $true
 $allTestLogs = Get-ChildItem $logsPath -Filter "*.exe_*.log" |
     Where-Object { $_.Name -notmatch "^full_test_suite|^test_logs" } |
     Sort-Object Name
@@ -380,6 +384,18 @@ function Parse-TestLog {
         $overallFailed  = ($failedTests -gt 0) -or ($allText -match '(?i)TESTS?\s+FAILED(?![:\s]*\d)')
         $overallSkipped = ($totalTests -eq 0 -and $passedTests -eq 0 -and $failedTests -eq 0)
         $msg = if ($overallFailed) { "$failedTests test(s) failed - see $($LogFile.Name)" } else { '' }
+        if ($overallSkipped -and -not $overallFailed -and $script:HistoricalDiscovery) {
+            # #533 AC2 (operator decision B, 2026-12-23): no recognized verdict and no summary is neither a SKIP nor a PASS.
+            # One error entry naming the log keeps the test visible; it is no functional failure.
+            $testCases.Add(@{
+                Name    = "${testName} (no recognized result)"
+                Verdict = 'ERROR'
+                Failed  = $false
+                Skipped = $false
+                Error   = $true
+                FailMsg = "no recognized testcase verdict or test summary in $($LogFile.Name) (LEGACY_TEXT): not passed, not skipped"
+            })
+        } else {
         $testCases.Add(@{
             Name    = "${testName} (overall)"
             Verdict = if ($overallFailed) { 'FAIL' } elseif ($overallSkipped) { 'SKIP' } else { 'PASS' }
@@ -387,6 +403,7 @@ function Parse-TestLog {
             Skipped = $overallSkipped
             FailMsg = $msg
         })
+        }
     }
 
     # Extract Verifies/Implements refs from the log content
