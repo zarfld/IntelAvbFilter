@@ -146,6 +146,13 @@ $allTestLogs = Get-ChildItem $logsPath -Filter "*.exe_*.log" |
     Where-Object { $_.Name -notmatch "^full_test_suite|^test_logs" } |
     Sort-Object Name
 
+# #533: a DbgView capture is a diagnostic log, never a test result.  Run-Tests-Elevated -CaptureDbgView names it
+# dbgview_<TestName>_<ts>.log (Get-AvbElevatedDbgViewLog) and writes <log>.capture.json beside it, so a capture of an .exe
+# matches the pattern above.  It stays in logs/ for analysis and is named here; it gets no testsuite and no testcase.
+$diagnosticLogs = @($allTestLogs | Where-Object { $_.Name -match '^dbgview_' -or (Test-Path -LiteralPath "$($_.FullName).capture.json") })
+$diagnosticNames = @($diagnosticLogs | ForEach-Object { $_.FullName })
+$allTestLogs = @($allTestLogs | Where-Object { $diagnosticNames -notcontains $_.FullName })
+
 if ($allTestLogs.Count -eq 0) {
     Write-Warning "No test log files found in: $logsPath"
     exit 0
@@ -179,6 +186,9 @@ foreach ($log in $runLogs) {
 $targetLogs = $latestByTest.Values | Sort-Object Name
 
 Write-Host "[INFO] Found $($targetLogs.Count) test log(s) for date $RunDate" -ForegroundColor Cyan
+foreach ($d in @($diagnosticLogs | Where-Object { $_.Name -match "_${RunDate}_\d{6}\.log$" })) {
+    Write-Host "[INFO] Diagnostic log kept for analysis, not a test result (#533): $($d.Name)" -ForegroundColor Cyan
+}
 }
 
 # ------------------------------------------------------------------

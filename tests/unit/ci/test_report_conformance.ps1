@@ -963,6 +963,42 @@ Invoke-Case 'TC-REPORT-10' 'the consolidation evaluator names the documents it c
     }
 }
 
+Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never a testcase; explicit verdicts, legacy summaries and latest-per-executable stay (#533)' {
+    # #533 AC1, AC3, AC4, AC5, AC8 through the real converter on the path the pre-commit hook uses (date discovery,
+    # -ResultsDir).  Run-Tests-Elevated -CaptureDbgView names its capture dbgview_<TestName>_<ts>.log with a .capture.json
+    # beside it, so dbgview_<x>.exe_<ts>.log matches the test-log pattern.  Today such a capture becomes a testsuite with a
+    # synthetic "(overall)" SKIP (test-evidence/hardware-results-latest.xml of 2026-10-12: 129 of them).
+    $dir = Join-Path $Tmp 'tc11'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $mkLog = { param([string]$Name, [string[]]$Lines) $p = Join-Path $dir $Name; Set-Content -LiteralPath $p -Value $Lines -Encoding UTF8; $p }
+    $cap = & $mkLog 'dbgview_fx_cap.exe_20261222_100500.log' @('[\\FIXTURE]', "00000001`t10:05:00.001`tSystem`t[0004:0001]IntelAvbFilter: AvbInit", "00000002`t10:05:00.002`tSystem`t[0004:0001]IntelAvbFilter: ready")
+    Set-Content -LiteralPath "$cap.capture.json" -Value '{"requested":true,"bytes":120}' -Encoding UTF8
+    $lV = & $mkLog 'fx_verdicts.exe_20261222_100100.log' @('  [PASS] TC-V-001: ok', '  [FAIL] TC-V-002: bad', '  [SKIP] TC-V-003: link down')
+    $lO = & $mkLog 'fx_verdicts.exe_20261222_090000.log' @('  [FAIL] TC-V-001: earlier run')   # same date, older: not selected
+    (Get-Item -LiteralPath $lO).LastWriteTime = (Get-Item -LiteralPath $lV).LastWriteTime.AddHours(-1)
+    $null = & $mkLog 'fx_summary.exe_20261222_100200.log' @('Running checks', 'Total: 3  Passed: 3  Failed: 0  Skipped: 0')
+
+    $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
+    $o = Join-Path $dir 'junit-historical.xml'
+    $p = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir 'out.txt') -RedirectStandardError (Join-Path $dir 'err.txt') -ArgumentList (
+        "-NoProfile -ExecutionPolicy Bypass -File `"$Convert`" -LogsDir `"$dir`" -RunDate 20261222 -OutputFile `"$o`" -ResultsDir `"$dir`"")
+    $null = $p.Handle; $p.WaitForExit()
+    $out = "$(Get-Content -LiteralPath (Join-Path $dir 'out.txt') -Raw)"; $err = ("$(Get-Content -LiteralPath (Join-Path $dir 'err.txt') -Raw)" -replace '\s+', ' ')
+    Expect ($p.ExitCode -eq 1 -and -not $err.Trim()) "converter exit $($p.ExitCode) (expected 1: TC-V-002 failed), stderr: $err"
+    if (Test-Path -LiteralPath $o) {
+        $xml = [xml](Get-Content -LiteralPath $o -Raw)
+        $view = @(@($xml.testsuites.testsuite) | Sort-Object { [string]$_.name } | ForEach-Object { $s = $_
+            '{0}:{1}' -f $s.name, (@($s.SelectNodes('testcase') | ForEach-Object {
+                $id = if ([string]$_.name -match '^(TC-[A-Z0-9-]+)') { $Matches[1] } elseif ([string]$_.name -match '\(overall\)$') { '(overall)' } else { [string]$_.name }
+                '{0}={1}' -f $id, $(if ($_.SelectSingleNode('error')) { 'error' } elseif ($_.SelectSingleNode('failure')) { 'failure' } elseif ($_.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' }) }) -join ',') }) -join ' / '
+        $want = 'fx_summary:(overall)=pass / fx_verdicts:TC-V-001=pass,TC-V-002=failure,TC-V-003=skipped'
+        Expect ($view -ceq $want) "suites:`n             got  $view`n             want $want"
+    } else { Expect $false "no JUnit; stdout: $out stderr: $err" }
+    # The capture is kept for analysis and named as a diagnostic log, never deleted or silently dropped.
+    Expect ((Test-Path -LiteralPath $cap) -and (Test-Path -LiteralPath "$cap.capture.json")) 'the DbgView capture or its metadata was removed'
+    Expect ($out -match '(?i)diagnostic' -and $out -match 'dbgview_fx_cap\.exe_20261222_100500\.log') "the console does not name the DbgView capture as a diagnostic log: $out"
+}
+
 } finally { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))
