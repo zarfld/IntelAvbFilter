@@ -964,7 +964,7 @@ Invoke-Case 'TC-REPORT-10' 'the consolidation evaluator names the documents it c
 }
 
 Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never a testcase, a log without results is an error, never a skip; explicit verdicts, legacy summaries and latest-per-executable stay (#533)' {
-    # #533 AC1, AC3, AC4, AC5, AC8 through the real converter on the path the pre-commit hook uses (date discovery,
+    # #533 AC1 to AC8 through the real converter on the path the pre-commit hook uses (date discovery,
     # -ResultsDir).  Run-Tests-Elevated -CaptureDbgView names its capture dbgview_<TestName>_<ts>.log with a .capture.json
     # beside it, so dbgview_<x>.exe_<ts>.log matches the test-log pattern.  Today such a capture becomes a testsuite with a
     # synthetic "(overall)" SKIP (test-evidence/hardware-results-latest.xml of 2026-10-12: 129 of them).
@@ -973,7 +973,12 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
     $mkLog = { param([string]$Name, [string[]]$Lines) $p = Join-Path $dir $Name; Set-Content -LiteralPath $p -Value $Lines -Encoding UTF8; $p }
     $cap = & $mkLog 'dbgview_fx_cap.exe_20261222_100500.log' @('[\\FIXTURE]', "00000001`t10:05:00.001`tSystem`t[0004:0001]IntelAvbFilter: AvbInit", "00000002`t10:05:00.002`tSystem`t[0004:0001]IntelAvbFilter: ready")
     Set-Content -LiteralPath "$cap.capture.json" -Value '{"requested":true,"bytes":120}' -Encoding UTF8
-    $lV = & $mkLog 'fx_verdicts.exe_20261222_100100.log' @('  [PASS] TC-V-001: ok', '  [FAIL] TC-V-002: bad', '  [SKIP] TC-V-003: link down')
+    # #533 AC6: metadata in the forms the real logs print it (logs of 2026-12-16); reported as observed in this log, never
+    # taken from the machine converting it.  AC7: a log without metadata (fx_summary) is still reported.
+    $sha = '1419714284548B1033FB821DE83D8DC0A1790E9EF1B78390930DAEB4A0B0123'.PadRight(64, '0')
+    $lV = & $mkLog 'fx_verdicts.exe_20261222_100100.log' @('  [EVIDENCE] driver version 1.2 flags=0x0001 (Debug build)',
+        "  [EVIDENCE] loaded driver image: C:\WINDOWS\System32\DriverStore\FileRepository\intelavbfilter.inf_amd64_f60942a8592f1fba\IntelAvbFilter.sys sha256=$sha",
+        '  Device: VID=0x8086 DID=0x125B', '  [PASS] TC-V-001: ok', '  [FAIL] TC-V-002: bad', '  [SKIP] TC-V-003: link down')
     $lO = & $mkLog 'fx_verdicts.exe_20261222_090000.log' @('  [FAIL] TC-V-001: earlier run')   # same date, older: not selected
     (Get-Item -LiteralPath $lO).LastWriteTime = (Get-Item -LiteralPath $lV).LastWriteTime.AddHours(-1)
     $null = & $mkLog 'fx_summary.exe_20261222_100200.log' @('Running checks', 'Total: 3  Passed: 3  Failed: 0  Skipped: 0')
@@ -997,6 +1002,12 @@ Invoke-Case 'TC-REPORT-11' 'historical evidence path: a DbgView capture is never
                 '{0}={1}' -f $id, $(if ($_.SelectSingleNode('error')) { 'error' } elseif ($_.SelectSingleNode('failure')) { 'failure' } elseif ($_.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' }) }) -join ',') }) -join ' / '
         $want = 'fx_noresult:(no recognized result)=error / fx_summary:(overall)=pass / fx_verdicts:TC-V-001=pass,TC-V-002=failure,TC-V-003=skipped'
         Expect ($view -ceq $want) "suites:`n             got  $view`n             want $want"
+        $meta = @(@($xml.testsuites.testsuite) | Sort-Object { [string]$_.name } | ForEach-Object { $s = $_
+            '{0}:{1}' -f $s.name, (@($s.properties.property | Where-Object { [string]$_.name -match '^(observed_|execution_started$)' } | ForEach-Object { '{0}={1}' -f $_.name, $_.value }) -join ',') }) -join ' / '
+        $wantMeta = 'fx_noresult:execution_started=2026-12-22T10:03:00' +
+                    ' / fx_summary:execution_started=2026-12-22T10:02:00' +
+                    " / fx_verdicts:execution_started=2026-12-22T10:01:00,observed_driver_version=1.2,observed_build_configuration=Debug,observed_driver_image_sha256=$sha,observed_adapters=8086:125B"
+        Expect ($meta -ceq $wantMeta) "observed metadata:`n             got  $meta`n             want $wantMeta"
         $nr = @($xml.SelectNodes("//testcase[contains(@name,'fx_noresult')]/error"))
         Expect ($nr.Count -eq 1 -and [string]$nr[0].message -match 'fx_noresult\.exe_20261222_100300\.log') "the no-result entry does not name its log: $(@($nr | ForEach-Object { $_.message }) -join ' | ')"
     } else { Expect $false "no JUnit; stdout: $out stderr: $err" }

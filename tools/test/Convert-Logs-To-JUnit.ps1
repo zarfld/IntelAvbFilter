@@ -409,7 +409,27 @@ function Parse-TestLog {
     # Extract Verifies/Implements refs from the log content
     $tracing = Get-TraceabilityFromLines -Lines $lines
 
+    # #533 AC6/AC7: historical metadata as observed in THIS log (forms printed by the tests, logs of 2026-12-16), never read
+    # from the machine that converts it; a value missing from the log is simply absent.  Several values in one log are all
+    # listed.  No source-revision form occurs in the test logs, so none is reported.
+    $observed = [ordered]@{}
+    if ($script:HistoricalDiscovery) {
+        $uniq = { param([string[]]$Patterns) @(foreach ($rx in $Patterns) { foreach ($m in [regex]::Matches($allText, $rx)) { $m.Groups[1].Value } }) | Select-Object -Unique }
+        if ($LogFile.Name -match '\.exe_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$') {
+            $observed['execution_started'] = '{0}-{1}-{2}T{3}:{4}:{5}' -f $Matches[1], $Matches[2], $Matches[3], $Matches[4], $Matches[5], $Matches[6]
+        }
+        $v = @(& $uniq @('(?i)\bdriver version\s*[:=]?\s*(\d+\.\d+(?:\.\d+){0,2})', '(?i)\bloaded driver (\d+\.\d+(?:\.\d+){0,2}) flags'))
+        if ($v.Count) { $observed['observed_driver_version'] = $v -join ', ' }
+        $v = @(& $uniq @('\((Debug|Release) build\)', '-> (Debug|Release) build'))
+        if ($v.Count) { $observed['observed_build_configuration'] = $v -join ', ' }
+        $v = @(& $uniq @('(?i)loaded driver image: [^\r\n]*?\bsha256=([0-9A-F]{64})\b'))
+        if ($v.Count) { $observed['observed_driver_image_sha256'] = $v -join ', ' }
+        $v = @(& $uniq @('VID=0x(8086 DID=0x[0-9A-Fa-f]{4})', '\[Adapter\d+\[VEN_(8086:DEV_[0-9A-Fa-f]{4})\]\]') | ForEach-Object { ($_ -replace ' DID=0x|:DEV_', ':').ToUpperInvariant() } | Select-Object -Unique)
+        if ($v.Count) { $observed['observed_adapters'] = $v -join ', ' }
+    }
+
     return @{
+        Observed       = $observed
         Name           = $testName
         Total          = [Math]::Max($totalTests, $testCases.Count)
         Passed         = $passedTests
@@ -613,6 +633,7 @@ foreach ($suite in $suites) {
     if ($SuiteName)     { [void]$sb.AppendLine('      <property name="suite" value="' + (EscapeXml $SuiteName) + '"/>') }
     [void]$sb.AppendLine('      <property name="verification" value="' + $(if ($OptionalVerification) { 'optional' } else { 'mandatory' }) + '"/>')
     if ($RunIdentity) { foreach ($k in @($RunIdentity.Keys)) { [void]$sb.AppendLine('      <property name="' + (EscapeXml ([string]$k)) + '" value="' + (EscapeXml ([string]$RunIdentity[$k])) + '"/>') } }
+    if ($suite.ContainsKey('Observed') -and $suite.Observed) { foreach ($k in @($suite.Observed.Keys)) { [void]$sb.AppendLine('      <property name="' + (EscapeXml ([string]$k)) + '" value="' + (EscapeXml ([string]$suite.Observed[$k])) + '"/>') } }
     foreach ($n in $suite.VerifiesNums) {
         [void]$sb.AppendLine('      <property name="verifies" value="' + $ghBase + $n + '"/>')
     }
