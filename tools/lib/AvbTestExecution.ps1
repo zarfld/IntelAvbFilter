@@ -389,7 +389,7 @@ public static class AvbHilIoctl {
     }
     try {
         $ret = [uint32]0
-        # AVB_ADAPTER_IDENTITY_REQUEST (48 bytes): version@0 index@4 net_luid@8 if_index@16 count@20 vendor@24 device@26 mac@32 status@40
+        # AVB_ADAPTER_IDENTITY_REQUEST (48 bytes): version@0 index@4 net_luid@8 if_index@16 count@20 vendor@24 device@26 capabilities@28 mac@32 status@40
         $idents = @(); $count = 1
         for ($i = 0; $i -lt $count; $i++) {
             $q = New-Object byte[] 48
@@ -404,7 +404,8 @@ public static class AvbHilIoctl {
             $st = [System.BitConverter]::ToUInt32($q, 40)
             if ($st -ne 0) { $res.Error = ("GET_ADAPTER_IDENTITY({0}) status 0x{1:X8} (adapter count {2}; enumeration changed while observing)" -f $i, $st, $count); return $res }
             $idents += [pscustomobject]@{ Index = $i; LuidValue = [System.BitConverter]::ToUInt64($q, 8); IfIndex = [System.BitConverter]::ToUInt32($q, 16)
-                                          Didv = [System.BitConverter]::ToUInt16($q, 26); Mac = (@($q[32..37] | ForEach-Object { '{0:X2}' -f $_ }) -join '-') }
+                                          Didv = [System.BitConverter]::ToUInt16($q, 26); Mac = (@($q[32..37] | ForEach-Object { '{0:X2}' -f $_ }) -join '-')
+                                          Caps = [System.BitConverter]::ToUInt32($q, 28) }   # the driver's cached INTEL_CAP_* mask (read-only, src/device.c)
         }
         $dupLuid = @($idents | Group-Object LuidValue | Where-Object { $_.Count -gt 1 })
         if ($dupLuid.Count -gt 0) { $res.Error = "GET_ADAPTER_IDENTITY: NET_LUID reported for more than one adapter ($(($dupLuid | ForEach-Object { '0x{0:X16}' -f [uint64]$_.Name }) -join ', '))"; return $res }
@@ -474,6 +475,8 @@ public static class AvbHilIoctl {
                 [void][AvbHilIoctl]::CloseHandle($hb)
             }
         }
+        # The capability mask of each entry as GET_ADAPTER_IDENTITY reported it (#592 F3, the hardware observation).
+        foreach ($e in $entries) { $e | Add-Member -Force -NotePropertyName Capabilities -NotePropertyValue (@($idents | Where-Object { $_.Index -eq $e.Index })[0].Caps) }
         $res.Entries = $entries
         $res.Ok = $true
     } finally {
@@ -513,6 +516,8 @@ function Get-AvbHilSandboxState {
                                  Registers = (Get-AvbHilRegs $c); RegistersError = $(if ($c.PSObject.Properties['Registers']) { '' } else { 'sandbox: no snapshot registers' }) }
         # Optional identity (as the hardware observer reports it): Luid, InstanceId.  Absent = enumeration position only.
         foreach ($idField in 'Luid', 'InstanceId') { if ($c.PSObject.Properties[$idField]) { $sc | Add-Member -NotePropertyName $idField -NotePropertyValue ([string]$c.$idField) } }   # not $f: QPC frequency above
+        # Optional Capabilities: the INTEL_CAP_* mask as GET_ADAPTER_IDENTITY reports it.  Absent = not reported.
+        if ($c.PSObject.Properties['Capabilities']) { $sc | Add-Member -NotePropertyName Capabilities -NotePropertyValue ([uint32]$c.Capabilities) }
         $sc
     })
     return $st
@@ -827,6 +832,8 @@ function Write-AvbResultsJson {
         source = $(if ($src) { [ordered]@{ ok = $src.Ok; revision = $src.Revision; dirty = $src.Dirty; mode = $src.Mode; digest = $src.Digest; error = $src.Error } } else { $null })
         buildManifest = $(if ($script:BuildManifest) { [ordered]@{ ok = $script:BuildManifest.Ok; path = $script:BuildManifest.Path; error = $script:BuildManifest.Error } } else { $null })
         driverIdentity = [ordered]@{ source = 'environment (HIL_DRIVER_*), not verified by this runner'; version = $env:HIL_DRIVER_VERSION; sha256 = $env:HIL_DRIVER_SHA256 }
+        # Present hardware at session start and end as the runner observed it (#444 AC6, #592 F3); null without a hardware path.
+        hardware = $(if ($script:HwObsStart) { [ordered]@{ sessionStart = $script:HwObsStart; sessionEnd = $script:HwObsEnd } } else { $null })
         installedDriver = $script:InstalledDriver
         adapters = $adapters; stateHalt = $script:stateHalt
         machineSafety = $(if ($script:HilSafetyState) { [ordered]@{ path = $script:HilSafetyPath; stateAtStart = $script:HilSafetyState.State; why = $script:HilSafetyState.Why } } else { $null })
@@ -1362,6 +1369,7 @@ function Invoke-HilBaseline {
     }
     $b = Get-AvbHilState
     $script:HilBaseline = $b
+    $script:HwObsStart = ConvertTo-AvbHardwareObservation -State $b -Phase 'start'   # present hardware (#444 AC6, #592 F3)
     if (-not $b.Ok) {
         Add-HilFailureRecord -Display 'HIL-BASELINE' -Status 'INFRA_FAILURE' -Stem 'TC-INFRA-STATE' `
             -Line "[INFRA_FAILURE] TC-INFRA-STATE-000: adapter state not observable at baseline: $($b.Error)"
@@ -1945,6 +1953,8 @@ function Start-AvbTestRun {
     $script:HilTargets          = @()     # exact-target DIDs ('0x125B') for Mutating:Target entries
     $script:HilSupported        = @{}
     $script:HilBaseline         = $null
+    $script:HwObsStart          = $null   # hardware observation at session start / end (results document 'hardware', #592 F3)
+    $script:HwObsEnd            = $null
     $script:HilBaselineMissing  = ''      # non-empty: the runner baseline is not observable (why); no halt (#458), restoration NOT_VERIFIED
     $script:UnderGitHubActions  = ($env:GITHUB_ACTIONS -eq 'true')
     # #458: AVB_HIL_AUTHORIZE_UNSAFE is no input of the dispatch decision (Unsafe is no execution veto).  A wrapper or an
@@ -2640,11 +2650,14 @@ function Complete-AvbTestRun {
     $script:AvbItem = $null
 
     # End of suite: compare with the ORIGINAL session baseline (detects changes that escaped per-test cleanup).
+    $script:endState = $null
     if ($IsHardwareSuite -and $HilSession) {
         $script:endState = Get-AvbHilState
         $script:cmpE = Compare-AvbHilState $HilSession.baseline $endState
         Invoke-HilSessionCheck -Cmp $cmpE -Phase 'end' -Last $endState
     }
+    # The present hardware at the end (#444 AC6, #592 F3): the session-end read when there was one, else one read of its own.
+    if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbHilState }) -Phase 'end' }
 
     # ===========================
     # Summary
