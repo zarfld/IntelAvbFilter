@@ -165,8 +165,30 @@ function Assert-HilRecInventory($Sample) {
 
 # #561 emits snapshot-completed even for a stopped job. Check the original incident,
 # collector result, manifest and actual files together, including during revalidation.
-function Read-HilRecSnapshot($Dir, $Anomaly, $Now, $WindowStart) {
+# Always close the handle before parsing. A rejected record must not block
+# subsequent appends from the observer, including the fresh capture.
+function Read-HilRecLifecycle($Dir) {
+    $reader = Open-HilRecStatus (Join-Path $Dir 'lifecycle.jsonl')
+    try { while ($null -ne ($line = $reader.ReadLine())) { $line } }
+    finally { $reader.Dispose() }
+}
+
+function Read-HilRecSnapshot($Dir, $Anomaly, $Now, $WindowStart, $Evidence = $null) {
     $ErrorActionPreference = 'Stop'
+    if ($Evidence -and $Evidence.folder) {
+        # The refresh has its own collector history. Keep checking gaps and closure
+        # on the original timeline, where observation continues during confirmation.
+        foreach ($line in (Read-HilRecLifecycle $Dir)) {
+            $event = ConvertFrom-Json -InputObject $line
+            if ($event.event -eq 'closed' -or ($event.event -eq 'recovered' -and $event.key -eq 'management-lost|host')) {
+                throw 'management incident already recovered'
+            }
+            if ($event.event -eq 'gap' -and $WindowStart -and (ConvertFrom-HilRecUtc $event.utc) -ge $WindowStart) {
+                throw 'observer sampling gap during confirmation'
+            }
+        }
+        $Dir = Join-Path $Dir $Evidence.folder
+    }
     $ij = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Dir 'incident.json')))
     $ctx = $ij.context
     $key = 'management-lost|host'
@@ -189,12 +211,18 @@ function Read-HilRecSnapshot($Dir, $Anomaly, $Now, $WindowStart) {
         -not (Get-HilNetAssessment $ctx.baseline $ij.current).Anomalies.Contains($key)) { throw 'invalid outage capture' }
 
     $opened = $false; $started = $false; $completed = $false
-    foreach ($line in [IO.File]::ReadLines((Join-Path $Dir 'lifecycle.jsonl'))) {
+    foreach ($line in (Read-HilRecLifecycle $Dir)) {
         $entry = ConvertFrom-Json -InputObject $line
         $utc = ConvertFrom-HilRecUtc $entry.utc
         if (($utc -gt $Now -and $utc -gt (Get-HilRecNow)) -or $entry.event -isnot [string] -or -not $entry.event) { throw 'invalid lifecycle event' }
         switch -CaseSensitive ($entry.event) {
+            'onset-reference' {
+                if (-not $Evidence -or -not $Evidence.folder -or $opened -or $entry.incident -cne $Anomaly.incident -or
+                    $entry.key -cne $key -or (ConvertFrom-HilRecUtc $entry.onsetUtc) -ne $onset) { throw 'invalid refresh origin' }
+                $opened = $true
+            }
             'onset' {
+                if ($Evidence -and $Evidence.folder) { throw 'refresh requires onset-reference' }
                 if ($entry.incident -cne $Anomaly.incident) { throw 'wrong incident onset' }
                 if ($entry.key -ceq $key) {
                     if ($opened -or $utc -ne $onset) { throw 'ambiguous management onset' }
@@ -203,6 +231,13 @@ function Read-HilRecSnapshot($Dir, $Anomaly, $Now, $WindowStart) {
             }
             'snapshot-started' {
                 if (-not $opened -or $started -or $utc -lt $onset -or $utc -gt $detected) { throw 'invalid collector start' }
+                if ($Evidence) {
+                    foreach ($field in 'dropped','writeFailures') {
+                        $n = Get-HilField $entry $field
+                        if (($n -isnot [int] -and $n -isnot [long]) -or $n -ne $Evidence.$field) { throw 'capture counters do not cover evidence loss' }
+                    }
+                    if ($WindowStart -and $utc -gt $WindowStart) { throw 'capture changed during confirmation' }
+                }
                 $started = $true
             }
             'snapshot-completed' {
@@ -290,7 +325,7 @@ function Test-HilRecConditions {
     if ($age -gt $StatusMaxAgeSeconds) { $res.Why = "observer status is $age seconds old"; return $res }
     foreach ($field in 'logQueue', 'logDropped', 'logWriteFailures') {
         $count = Get-HilField $st $field
-        if (($count -isnot [int] -and $count -isnot [long]) -or $count -ne 0) { $res.Why = "observer evidence not fully persisted: $field"; return $res }
+        if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or ($field -eq 'logQueue' -and $count -ne 0)) { $res.Why = "observer evidence not fully persisted: $field"; return $res }
     }
     $stall = Get-HilField $st 'logStalledSeconds'
     if (($stall -isnot [double] -and $stall -isnot [int]) -or $stall -lt 0 -or $stall -gt $LogStallToleranceSeconds -or
@@ -306,7 +341,17 @@ function Test-HilRecConditions {
     if ($AttemptIncident -and $inc -cne $AttemptIncident) { $res.Why = 'worker incident changed'; return $res }
     $id = Join-Path (Join-Path $OutDir 'incidents') $inc
     try {
-        $base = Read-HilRecSnapshot $id $mg[0] $now $WindowStart
+        $evidence = Get-HilField $st evidence
+        if ($evidence) {
+            if ($evidence.incident -cne $inc -or $evidence.ready -isnot [bool] -or -not $evidence.ready -or
+                $evidence.folder -isnot [string] -or $evidence.folder -cnotmatch '^(refresh-[0-9a-f]{32})?\z' -or
+                $evidence.dropped -isnot [int] -or $evidence.dropped -ne $st.logDropped -or
+                $evidence.writeFailures -isnot [int] -or $evidence.writeFailures -ne $st.logWriteFailures) {
+                throw 'current evidence incomplete or mismatched'
+            }
+        } elseif ($st.logDropped -or $st.logWriteFailures) { throw 'unaccounted observer evidence loss' }
+        $res.Evidence = $evidence
+        $base = Read-HilRecSnapshot $id $mg[0] $now $WindowStart $evidence
         Assert-HilRecInventory $sample
         foreach ($field in 'ipv4','defaultRoutes','adapters') {
             if ((Get-HilField $sample $field) -isnot [array] -or (Get-HilField (Get-HilField $sample measurementErrors) $field)) {
@@ -404,9 +449,6 @@ function Complete-HilRecovery {
                  elseif ($Decision -eq 'REFUSED' -and $Rec.statusBusy) { 'TRANSIENT_PRE_ACTION' }
                  elseif ($Decision -eq 'REFUSED') { 'SAFETY_REFUSAL' }
                  else { $Decision }
-    if ($Decision -eq 'REFUSED' -and $Rec.mode -eq 'execute' -and -not $Rec.statusBusy -and $Rec.dispatchIncident) {
-        $Rec.reassessUtc = (Get-HilRecNow).AddSeconds($script:HilRecoveryCooldown).ToString('o')
-    }
     $dir = Join-Path $OutDir 'recovery'
     try {
         New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
@@ -607,6 +649,7 @@ function Invoke-HilNetRecovery {
             if ($Execute) {
                 $rec.sequence = $u.Plan.sequence
                 $rec.runtime = Get-HilRuntime
+                $rec.evidence = $u.Evidence
                 $rec.transport = Get-HilField $u.Sample management
                 if ($rec.sequence -gt 1) {
                     $folder = Join-Path $folder ("attempt-" + $rec.sequence)

@@ -96,6 +96,8 @@ function Set-FixtureStatus($F, [datetime]$Utc) {
     $status = [ordered]@{ observerPid = 1; utc = $Utc.ToString('o'); lastSampleUtc = $Utc.ToString('o'); lock = 'none'; connectivityMeasured = $true
                  openAnomalies = $open; openIncidents = @($F.Incident); recoveryCandidate = [ordered]@{ eligible = $true; why = 'fixture' }
                  logQueue = $F.LogQueue; logStalledSeconds = $F.LogStalled; logDropped = $F.LogDropped; logWriteFailures = 0 }
+    if ($F.PSObject.Properties['Evidence']) { $status.evidence = $F.Evidence }
+    if ($F.PSObject.Properties['WriteFailures']) { $status.logWriteFailures = $F.WriteFailures }
     [IO.File]::WriteAllText($F.Status, ($status | ConvertTo-Json -Depth 6))
 }
 function New-LockFile([string]$Path, $Owner) { ($Owner | ConvertTo-Json -Compress) | Set-Content -LiteralPath $Path -Encoding UTF8 }
@@ -845,6 +847,45 @@ tc_scenario 'TEST-HILNETREC-091-worker-rechecks-reserved-second-target' {
         @{ Ok=$true; Settled=$true; Disabled=$true; Enabled=$true } }
     $second = Invoke-Rec $f @($blind) -Execute -PhysicalCycle $action
     @{ Ok = $first.Record.attempted -and $script:workerOK; Why = $second.Why } }
+
+# The old global counter must survive. Only a matching durable capture can cover it.
+tc_scenario 'TEST-HILNETREC-092-historical-failure-refusals-then-execute' {
+    $f = New-Fixture
+    $f | Add-Member NoteProperty WriteFailures 1
+    $attempt = { Invoke-Rec $f (@(@($Outage)*6)+@($online)) -Execute -ExpectedIncident $f.Incident -PhysicalCycle $actionSuccess }
+    $missing = & $attempt
+    $f | Add-Member NoteProperty Evidence @{incident=$f.Incident; folder=''; dropped=0; writeFailures=1; ready=$true}
+    $stale = & $attempt
+    $life = Join-Path $f.IncDir 'lifecycle.jsonl'
+    $lines = [IO.File]::ReadAllLines($life)
+    $lines[1] = '{"utc":"2026-12-18T18:29:53Z","event":"snapshot-started","dropped":0,"writeFailures":1}'
+    [IO.File]::WriteAllLines($life,$lines)
+    $ok = & $attempt
+    @{ Ok = $missing.Decision -eq 'REFUSED' -and $stale.Decision -eq 'REFUSED' -and
+        -not $missing.Record.attempted -and -not $stale.Record.attempted -and $ok.Decision -eq 'RECOVERED' -and
+        $ok.Record.attempted -and @(Get-DecisionRecords $f).Count -eq 3
+       Why = "$($missing.Why) / $($stale.Why) / $($ok.Why)" } }
+tc_scenario 'TEST-HILNETREC-093-refreshed-generation-rechecks-loss-under-lock' {
+    $f = New-Fixture
+    $folder = 'refresh-' + [guid]::NewGuid().ToString('N')
+    $sub = Join-Path $f.IncDir $folder
+    [void][IO.Directory]::CreateDirectory($sub)
+    Get-ChildItem $f.IncDir -File | Copy-Item -Destination $sub
+    $life = Join-Path $sub 'lifecycle.jsonl'
+    $lines = [IO.File]::ReadAllLines($life)
+    $lines[1] = '{"utc":"2026-12-18T18:29:53Z","event":"snapshot-started","dropped":0,"writeFailures":1}'
+    [IO.File]::WriteAllLines($life,$lines)
+    $f | Add-Member NoteProperty WriteFailures 1
+    $f | Add-Member NoteProperty Evidence @{incident=$f.Incident; folder=$folder; dropped=0; writeFailures=1; ready=$true}
+    $invalid = Invoke-Rec $f @($Outage)
+    $lines[0] = @{utc=$Outage.utc; event='onset-reference'; incident=$f.Incident; key='management-lost|host'; onsetUtc=$Outage.utc} | ConvertTo-Json -Compress
+    [IO.File]::WriteAllLines($life,$lines)
+    $blocked = Invoke-Rec $f @($Outage) -Execute -PhysicalCycle $offlineAction -OnSample {param($n) if ($n -eq 6) { $f.WriteFailures++ }}
+    $f.WriteFailures = 1
+    $ok = Invoke-Rec $f @($Outage)
+    @{ Ok = $invalid.Decision -eq 'REFUSED' -and $blocked.Decision -eq 'REFUSED' -and $blocked.Why -match 'under the lock' -and
+        -not $blocked.Record.attempted -and $blocked.Record.lockRelease.Ok -and $ok.Decision -eq 'WOULD_RECOVER'
+       Why = "$($blocked.Why) / $($ok.Why)" } }
 
 $src = [System.IO.File]::ReadAllText($Tool)
 $code = ($src -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
