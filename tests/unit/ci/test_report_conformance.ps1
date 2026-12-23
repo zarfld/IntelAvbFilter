@@ -1111,6 +1111,20 @@ exit (Complete-AvbTestReport $r)
     # AC2: no priority class is read or reported.
     $keys = @($cov.Keys) + @(@($cov.families) | ForEach-Object { @($_.Keys) }) | Select-Object -Unique
     Expect (@($keys | Where-Object { $_ -match '(?i)priority|failureMakesCiRed|gate|blocking' }).Count -eq 0) "the coverage carries a priority or gate key: $($keys -join ',')"
+    # The results document's hardware section (the runner writes it): both observations and both views of the session start.
+    # Without a resolvable adapterTypes policy the views are absent with their reason, never silently empty.
+    $inv = @([pscustomobject]@{ Entry = 'fixture_policy02'; Cases = $j.Cases })
+    $hs = ConvertTo-AvbHardwareSection -Start $hw -End $hw -Invocations $inv -Policy $policy -Configuration 'Release'
+    $states = @($hs.familyCoverage.families | ForEach-Object { "$($_.family)=$($_.state)" }) -join ','
+    Expect ($states -ceq 'I226=VERIFIED,I210=FAILED,I350=NOT_VERIFIED,E610=NOT_VERIFIED,I217=NOT_VERIFIED,I219=VERIFIED,UNKNOWN=NOT_VERIFIED' -and @($hs.adapterView.adapters).Count -eq 7 -and
+            $null -eq $hs.viewError -and $hs.sessionStart.phase -ceq 'start' -and $hs.adapterView.configuration -ceq 'Release') "section: states $states, rows $(@($hs.adapterView.adapters).Count), viewError '$($hs.viewError)'"
+    foreach ($nv in @(@{ Policy = $null; PolicyError = 'include\intel_pci_ids.h not found'; Want = 'adapterTypes policy not resolved: include\intel_pci_ids.h not found' },
+                      @{ Policy = [pscustomobject]@{ Present = $false; Types = @(); Problems = @() }; PolicyError = ''; Want = 'the Registry declares no adapterTypes section' },
+                      @{ Policy = [pscustomobject]@{ Present = $true; Types = @(); Problems = @('device symbol X undefined') }; PolicyError = ''; Want = 'adapterTypes policy not resolved: device symbol X undefined' })) {
+        $hn = ConvertTo-AvbHardwareSection -Start $hw -End $null -Invocations $inv -Policy $nv.Policy -PolicyError $nv.PolicyError -Configuration 'Release'
+        Expect ($null -eq $hn.adapterView -and $null -eq $hn.familyCoverage -and $hn.viewError -ceq $nv.Want -and $hn.sessionStart.phase -ceq 'start') "unresolved policy: viewError '$($hn.viewError)', want '$($nv.Want)'"
+    }
+    Expect ($null -eq (ConvertTo-AvbHardwareSection -Start $null -End $null -Invocations $inv -Policy $policy -Configuration 'Release')) 'a run without a hardware observation has a hardware section'
 }
 
 # TC-HIL-POLICY-05 (#444 AC6 first part, design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).

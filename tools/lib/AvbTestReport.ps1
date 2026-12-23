@@ -289,6 +289,22 @@ function ConvertTo-AvbFamilyCoverage {
     return [ordered]@{ kind = 'family-coverage'; configuration = $View.configuration; families = @($fam.Values) }
 }
 
+# The hardware section of a results document (#444 AC1/AC6, #592 F3/F4): the observations at session start and end and the
+# adapter view and family coverage of the session start. $null when the run made no hardware observation. The views need
+# a resolved adapterTypes policy (Get-AvbAdapterTypes); when there is none, or it has problems, both views are $null and
+# viewError names why - the observations are kept either way.
+function ConvertTo-AvbHardwareSection {
+    param($Start, $End, [object[]]$Invocations = @(), $Policy, [string]$PolicyError, [string]$Configuration)
+    if (-not $Start) { return $null }
+    $s = [ordered]@{ sessionStart = $Start; sessionEnd = $End; adapterView = $null; familyCoverage = $null; viewError = $null }
+    if ($PolicyError -or -not $Policy) { $s.viewError = "adapterTypes policy not resolved: $(if ($PolicyError) { $PolicyError } else { 'no policy given' })"; return $s }
+    if (-not $Policy.Present) { $s.viewError = 'the Registry declares no adapterTypes section'; return $s }
+    if (@($Policy.Problems).Count) { $s.viewError = "adapterTypes policy not resolved: $(@($Policy.Problems) -join '; ')"; return $s }
+    $s.adapterView = ConvertTo-AvbAdapterView -Invocations @($Invocations | Where-Object { $_ }) -Hardware $Start -Policy $Policy -Configuration $Configuration
+    $s.familyCoverage = ConvertTo-AvbFamilyCoverage -View $s.adapterView -Policy $Policy
+    return $s
+}
+
 # Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
 # never changes a reported verdict. NotRun lists the planned cases without a result.
 # AdapterInstances is the runner's map NET_LUID -> PnP instance ids. A case's adapter is VERIFIED only when its NET_LUID maps
