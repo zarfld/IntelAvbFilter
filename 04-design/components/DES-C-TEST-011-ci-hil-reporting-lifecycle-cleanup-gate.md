@@ -160,13 +160,13 @@ step named.
 
 | Consumer | Reads today | Used by | Step |
 |---|---|---|---|
-| `tools/test/Convert-Logs-To-JUnit.ps1` | Logs, by file name; with `-ResultsJson` the results document | Runner, `Capture-RunEvidence.ps1`, the pre-commit hook | WP2 (D1, done for the runner): JUnit from `invocations[]`; log text only for runner records and `LEGACY_TEXT` |
+| `tools/test/Convert-Logs-To-JUnit.ps1` | Logs, by file name; with `-ResultsJson` the results document; with `-ResultsDir` the results documents beside the selected logs | Runner, `Capture-RunEvidence.ps1`, the pre-commit hook | WP2 (D1, done): JUnit from `invocations[]`; log text only for runner records and logs no document reports (`LEGACY_TEXT`, named on the console) |
 | `tools/test/Parse-TestResults.ps1`, `tools/lib/TestVerdict.ps1` | Verdict lines | The converter, the runner, five offline tests | WP2 keeps them for legacy programs; removed after WP5 |
-| `tools/test/pre-commit-update-evidence.ps1` | Latest logs | `.pre-commit-config.yaml` | WP2 (#533): builds `test-evidence/` from results documents |
-| `tools/test/Capture-RunEvidence.ps1` | One run's logs | Manual use | WP2 |
+| `tools/test/pre-commit-update-evidence.ps1` | Latest logs and the results documents in `logs/` (`-ResultsDir`) | `.pre-commit-config.yaml` | WP2 (done): execution errors from the documents; #533's own criteria (DbgView logs) stay open |
+| `tools/test/Capture-RunEvidence.ps1` | One run's log and the results documents beside it (`-ResultsDir`) | Manual use | WP2 (done): metadata names `junit_errors`, `report_model` and `results_document` |
 | `scripts/requirement_test_outcomes.py` | Traceability summary rows | `test_requirement_outcomes.ps1` | WP2 writes the rows from records; #443 later |
-| `hil.yml`, acceptance step | JUnit and results documents | Every HIL run | WP2 reads `invocations[]`; WP3 adds the gate job |
-| `ci-standards-compliance.yml`, summaries and the committed evidence | JUnit and the traceability summary | Every CI run | WP2 |
+| `hil.yml`, acceptance step | JUnit and results documents | Every HIL run | WP2 reads `invocations[]`; report-only consolidation of every CI and HIL leg (section 6.5); WP3 adds the gate job |
+| `ci-standards-compliance.yml`, summaries and the committed evidence | JUnit and the traceability summary | Every CI run | WP2: the Unit and Integration traceability artifacts also carry the results documents |
 | `ci-standards-compliance.yml`, release | Nothing | `v*` tags | #535 (section 9.4) |
 
 `scripts/generate-readme-status.py` reads only job metadata from the GitHub API and is not affected.
@@ -482,6 +482,24 @@ HIL deployment provenance are reused.
   an execution or a coverage gap missing) or `NOT_PASSING` (a verdict), with every reason; `Provenance` says `MATCHED`,
   `PRELIMINARY` or `INELIGIBLE` on its own (TC-REPORT-05). The consolidation reports the evidence: the acceptance decision
   stays with the workflow (`hil.yml` hil-acceptance), and no status verifies a requirement (#443).
+- Every required leg, not the first document of a configuration (Option A, operator 2026-12-22, TC-REPORT-09): with
+  `-RequiredCiSuites` (Unit, Integration) and `-RequiredCiMatrix` (windows-latest, windows-2022) each CI leg is a suite, matrix
+  OS (`run.ci.matrixOs`, from `AVB_CI_MATRIX_OS`; `run.ci.job` from `GITHUB_JOB`) and configuration; each HIL leg a suite and
+  configuration. With `-Upstream` (run, attempt, revision) a document of another run or attempt is `Unrelated` (listed, never
+  counted); a document of the authorized run with another revision, two documents for one leg, or an exit code that
+  contradicts the document's own overall are evidence defects (`INELIGIBLE`). Functional (`Functional`), execution
+  (`Execution`), evidence (`Evidence`) and cleanup (`Cleanup`, per HIL leg; never changes the status) are reported apart.
+  Nothing is inferred from a workflow conclusion: a leg exists only as a document.
+- Workflow (Option A): the CI Unit and Integration jobs upload their results documents in their existing
+  `traceability-unit-*` / `traceability-integration-*` artifacts (completed and partial, `if: always()`). After its
+  unchanged verdict step, `hil.yml` hil-acceptance downloads `traceability-*` of exactly the authorized upstream run and
+  checks out `tools/lib` of the trusted workflow revision (`github.workflow_sha`) into a run-unique directory; a report-only
+  step loads the evaluator only from there and only when that checkout succeeded (operator 2026-12-23: no candidate-controlled
+  evaluator code in the privileged job; the candidate's documents are data). No trusted evaluator, or a document outside
+  what it interprets (`Get-AvbEvidenceSchemaProblem`: schema `avb-runner-results/1` with report model `avb-test-report/1`;
+  TC-REPORT-10), reports `NOT_VERIFIED` with the reason. The step writes the job summary only: no output, no verdict, no
+  pre-merge gate change (TEST-HILTRUST-REAL-018, REAL-013). Pending: its first real run follows the merge (hosted pwsh on
+  Linux and the cross-run artifact download are not verified before that).
 
 The shared executor (`Invoke-AvbTestRun`, both entry points) produces it:
 
@@ -559,8 +577,10 @@ interruption (`Write-AvbRunJUnit`). With it the document is the authority:
   gets no verified credit: `scripts/requirement_test_outcomes.py` and the coverage step of `ci-standards-compliance.yml`
   count it as incomplete (not verified, never failing).
 - Console: one `[ERROR]` line per execution error and the error count in the summary; exit code 1 on any failure or error.
-- Without `-ResultsJson` (`Capture-RunEvidence.ps1`, the pre-commit hook) the converter says it reads `LEGACY_TEXT`, a
-  compatibility input that cannot see execution errors.
+- `Capture-RunEvidence.ps1` and the pre-commit hook pass `-ResultsDir`: the converter reads the results documents beside
+  the selected logs (the invocations whose journals they name, also a test still in flight) and refuses two documents that
+  contradict each other about one journal (no JUnit, exit 1; TC-REPORT-08). A log no document reports stays `LEGACY_TEXT`
+  and is named on the console: a compatibility input that cannot see execution errors.
 
 Regression example: CI run 50879362622 attempt 1 (job 157046627974, revision 7440fac), a process that passed testcases and
 then timed out (TC-REPORT-06, fixture `legacy-timeout`). The acceptance job (`hil.yml`) still reads records, JUnit and
@@ -849,6 +869,8 @@ The names and the device lists in the example are illustrative; the real values 
 - **Registry contract** (implemented in WP2): the reader (#552, `AvbTestRegistry.ps1`) accepts the optional root section
   and checks its closed schema, unique class and type IDs, known priorities, device symbols and no device under two types.
   `Get-AvbAdapterTypes` resolves the symbols against `include/intel_pci_ids.h` and returns the section's SHA-256;
+  `Get-AvbAdapterTypesDigest` returns the SHA-256 from the section alone - the run provenance uses it, so a run never depends
+  on the device header (CI run 51137189500, TEST-VERDICT-008; TC-REPORT-05);
   `Get-AvbAdapterTypeOf` gives the type of one device ID. The priority classes are listed from highest to lowest; an
   unknown device is treated like the first class. `Update-AvbTestRegistry -AdapterTypes` writes the section. Checks:
   `reader-adapter-types`, `registry-adapter-types` and editor case E12 of `test_registry_json_completeness.ps1`.
