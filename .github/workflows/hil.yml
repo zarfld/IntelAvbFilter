@@ -589,6 +589,9 @@ jobs:
               b = os.path.join(root, 'hil-evidence-%s' % cfg)
               known.add(os.path.normpath(b))
               dep_f, idf = os.path.join(b, 'deployment.json'), os.path.join(b, 'hil-run-identity.json')
+              if not os.path.isdir(b):
+                  # No bundle: the leg ended before its upload (for example a lost runner). Its deployment is unknown, not absent.
+                  not_executed.append('%s: no HIL evidence uploaded (the leg ended before its evidence upload; deployment and test state unknown)' % cfg); continue
               if not os.path.isfile(dep_f):
                   not_executed.append('%s: no deployment record (staged driver never deployed)' % cfg); continue
               with open(dep_f, encoding='utf-8-sig') as fh:

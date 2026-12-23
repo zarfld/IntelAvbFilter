@@ -1644,6 +1644,11 @@ srv.serve_forever()
             'machine needed the operator'        = @{ Mod = { param($r) Set-J $r 'hil-evidence-Debug\deployment.json' 'verdict' 'NEEDS_OPERATOR' }; Exit = 1; Why = 'Debug: deployment NEEDS_OPERATOR' }
             'no deployment record'               = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Debug\deployment.json') -Force }; Exit = 1; Why = 'no deployment record' }
             'bundle missing'                     = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Release') -Recurse -Force }; Exit = 1; Why = 'HIL acceptance: HIL_NOT_EXECUTED' }
+            # HIL run 51272118695: the Release runner lost communication during HardwareUnit after a verified deployment, so its
+            # upload never ran.  A missing bundle says nothing about the deployment: the reason names the missing evidence and
+            # never claims the staged driver was not deployed.  The verdict stays HIL_NOT_EXECUTED (#592 F1).
+            'leg lost before its upload'         = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Release') -Recurse -Force }; Matrix = 'failure'; Exit = 1
+                                                      Why = 'Release: no HIL evidence uploaded'; NotOut = 'never deployed'; Verdict = 'HIL_NOT_EXECUTED' }
             'suite never completed'              = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Debug\HardwareIntegration\results-HardwareIntegration-Debug-20261021_120000_000.json') -Force }; Exit = 1; Why = 'suite not executed to completion' }
             'suite executed nothing'             = @{ Mod = { param($r) Set-J $r 'hil-evidence-Release\HardwareUnit\results-HardwareUnit-Release-20261021_120000_000.json' 'executedCount' 0 }; Exit = 1; Why = 'no test executed' }
             'failing JUnit'                      = @{ Mod = { param($r) [System.IO.File]::WriteAllText((Join-Path $r 'hil-evidence-Release\HardwareUnit\junit-HardwareUnit-Release-20261021.xml'), $junitFail) }; Exit = 1; Why = '1 failed' }
@@ -1688,6 +1693,8 @@ srv.serve_forever()
             if ($r.Exit -ne $c.Exit -or ($c.Exit -ne 0 -and $r.Out.IndexOf($c.Why) -lt 0) -or ($c.Exit -eq 0 -and ($r.Out -notmatch 'HIL acceptance: PASSED' -or $r.Out.IndexOf('staged == installed == ImagePath file') -lt 0 -or ($c.ContainsKey('Out') -and $r.Out.IndexOf($c.Out) -lt 0)))) {
                 $x12 += "acceptance '$n': exit $($r.Exit) (expected $($c.Exit)$(if ($c.Exit) { ", '$($c.Why)'" })): $($r.Out -replace '\s+', ' ')"
             }
+            if ($c.ContainsKey('NotOut') -and $r.Out.IndexOf($c.NotOut) -ge 0) { $x12 += "acceptance '$n': output claims '$($c.NotOut)': $($r.Out -replace '\s+', ' ')" }
+            if ($c.ContainsKey('Verdict') -and $shown -ne $c.Verdict) { $x12 += "acceptance '$n': verdict '$shown', expected '$($c.Verdict)'" }
         }
     }
 } catch {
