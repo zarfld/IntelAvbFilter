@@ -528,6 +528,8 @@ function Show-Findings($F) { return (@(@($F) | Where-Object { $null -ne $_ } | F
 # ---------------------------------------------------------------------------------------------------------
 $script:Tmp = Join-Path $env:TEMP ("hiltrust_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $script:Tmp -Force | Out-Null
+# The fixture directory is removed however the run ends (exception, exit, Ctrl+C) - not only after the last check.
+try {
 $pyOk = $false; $pyWhy = 'no python on PATH'
 # The probe's stderr (ModuleNotFoundError) must not terminate the script under 'Stop' (PS 5.1 wraps native stderr in an
 # ErrorRecord): the missing parser is reported as the named failing case below, never as an unlabelled crash.
@@ -2168,7 +2170,7 @@ if ($cs18.Count -eq 1) {
 }
 tc_check 'TEST-HILTRUST-REAL-018-acceptance-reports-the-consolidation-of-every-required-ci-and-hil-leg-of-the-authorized-run-without-changing-the-verdict' ($x18.Count -eq 0) ($x18 -join ' || ')
 
-Remove-Item $script:Tmp -Recurse -Force -ErrorAction SilentlyContinue
+} finally { Remove-Item $script:Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host ""
 Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total) -ForegroundColor Cyan

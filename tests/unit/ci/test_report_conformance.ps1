@@ -15,6 +15,8 @@ $RepoRoot = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -
 $LibPath  = Join-Path $RepoRoot 'tools\lib\AvbTestReport.ps1'
 $Tmp      = Join-Path $env:TEMP ('avbreport_{0}' -f [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
+# The fixture directory is removed however the run ends (exception, exit, Ctrl+C) - not only after the last case.
+try {
 
 $script:failed = 0
 $script:why = @()
@@ -961,6 +963,6 @@ Invoke-Case 'TC-REPORT-10' 'the consolidation evaluator names the documents it c
     }
 }
 
-Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+} finally { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

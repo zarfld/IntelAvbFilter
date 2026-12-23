@@ -45,6 +45,8 @@ Write-Host "TEST-LOCALSUITES: local pre-commit HIL orchestration" -ForegroundCol
 
 $Tmp = Join-Path $env:TEMP ("localsuites_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
+# The fixture directory is removed however the run ends (exception, exit, Ctrl+C) - not only after the last check.
+try {
 
 function Import-Functions([string]$Path, [string[]]$Names) {
     $a = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
@@ -1950,7 +1952,7 @@ tc_check 'TEST-LOCALSUITES-041-real-entry-points-without-the-ci-runner-wait-for-
     Write-Host "  [INFO] TEST-LOCALSUITES-041 (acceptance mode, -Acceptance) is not part of this run; its verdict comes from the elevated acceptance run" -ForegroundColor Yellow
 }
 
-Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+} finally { Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host ""
 Write-Host ("  Summary: {0} passed, {1} failed of {2} tests ({3})" -f $passed, $failed, $total, $(if ($Acceptance) { 'acceptance mode, with TEST-LOCALSUITES-041' } else { 'default mode, without the acceptance case TEST-LOCALSUITES-041' })) -ForegroundColor Cyan
