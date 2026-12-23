@@ -290,6 +290,30 @@ if (-not $hw -or $null -eq $hw.Value) { $hwBad += 'no hardware section' } else {
 }
 tc_check 'TEST-RESULTSJSON-031-the-document-reports-the-present-hardware-at-session-start-and-end' ($hwBad.Count -eq 0) ($hwBad -join '; ')
 
+# #444 AC1/AC6 reporting part (#592 F4, TC-HIL-POLICY-01/02): the hardware section carries the adapter view and the family
+# coverage of the session start (ConvertTo-AvbHardwareSection). The sandbox's driver entries have no NET_LUID, so no identity
+# is VERIFIED and every result of these legacy-text fakes is unattributed: no family may be VERIFIED; rj_fail's DEV_1533
+# failure makes I210 FAILED, rj_pass's DEV_125B pass leaves I226 NOT_VERIFIED; families without an adapter are NOT_PRESENT.
+$vwBad = @()
+if (-not $hw -or $null -eq $hw.Value) { $vwBad += 'no hardware section' } else {
+    $av = $hw.Value.PSObject.Properties['adapterView']; $fc = $hw.Value.PSObject.Properties['familyCoverage']
+    if (-not $av -or $null -eq $av.Value) { $vwBad += "no adapter view (viewError '$($hw.Value.viewError)')" }
+    elseif ($av.Value.kind -ne 'adapter-view' -or $av.Value.configuration -ne 'Debug') { $vwBad += "adapter view kind '$($av.Value.kind)' configuration '$($av.Value.configuration)'" }
+    else {
+        $fams = @(@($av.Value.adapters) | ForEach-Object { "$($_.did)=$($_.family)/$($_.identity)" } | Sort-Object -Unique) -join ','
+        if ($fams -cne '0x125B=I226/UNRESOLVED,0x1533=I210/UNRESOLVED') { $vwBad += "adapter rows: '$fams'" }
+        if (@(@($av.Value.adapters) | Where-Object { @($_.testcases).Count }).Count) { $vwBad += 'a result is attributed to an adapter without a verified identity' }
+    }
+    if (-not $fc -or $null -eq $fc.Value) { $vwBad += 'no family coverage' } else {
+        $st = @(@($fc.Value.families) | ForEach-Object { "$($_.family)=$($_.state)" }) -join ','
+        if ($st -cne 'I226=NOT_VERIFIED,I210=FAILED,I350=NOT_VERIFIED,E610=NOT_VERIFIED,I217=NOT_VERIFIED,I219=NOT_VERIFIED') { $vwBad += "family states: '$st'" }
+        $i226 = @(@($fc.Value.families) | Where-Object { $_.family -eq 'I226' })[0]
+        if (-not $i226 -or $i226.reason -ne 'NO_ATTRIBUTED_PASS' -or $i226.unattributed.passed -lt 1) { $vwBad += "I226: $($i226 | ConvertTo-Json -Depth 3 -Compress)" }
+    }
+    if ($hw.Value.viewError) { $vwBad += "viewError '$($hw.Value.viewError)'" }
+}
+tc_check 'TEST-RESULTSJSON-032-the-hardware-section-carries-the-adapter-view-and-family-coverage' ($vwBad.Count -eq 0) ($vwBad -join '; ')
+
 # --- Run B: everything blocked - not success, zero executed --------------------------------------------------
 $rB = Invoke-Sandbox 'runB' @((Get-Entry $pNoProv))
 tc_check 'TEST-RESULTSJSON-019-all-blocked-run-is-not-success-and-reports-zero-executed' `
