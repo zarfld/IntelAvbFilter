@@ -129,9 +129,11 @@ function New-StateFile([string]$Path) {
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\RJ01'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'RJ I226' },
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_1533&SUBSYS_00008086&REV_03\RJ02'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'RJ I210' }
         )
+        # Capabilities: synthetic pass-through values (031: the document reports what the observation returned), NOT hardware
+        # observations of any adapter.
         clock = @(
-            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x18000000; Tsauxc = 0 },
-            [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0 }
+            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x18000000; Tsauxc = 0; Capabilities = 0x11111111 },
+            [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0; Capabilities = 0x22222222 }
         )
     }
     ($state | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $Path -Encoding UTF8
@@ -267,6 +269,26 @@ foreach ($p in @(@('rj_pass', $recPass, 'TC-RJ-001: ok'), @('rj_fail', $recFail,
 }
 if ((Get-LineIndex '\] (START|END  ) rj_noprov') -ge 0) { $progBad += 'rj_noprov (never started) has a START/END line' }
 tc_check 'TEST-RESULTSJSON-030-progress-start-before-and-end-with-status-after-each-started-test' ($progBad.Count -eq 0) ($progBad -join '; ')
+
+# #444 AC6 first part (#592 F3, TC-HIL-POLICY-05): the document carries the present hardware at session start and end, as
+# the runner observed it (ConvertTo-AvbHardwareObservation): the driver's entries with their capability masks and the Intel
+# PnP adapters.  rj_cleanup sets RJ02 Down during the run, so the end observation is a read of its own.  Nothing judged.
+$hwBad = @()
+$hw = $rA.Doc.PSObject.Properties['hardware']
+if (-not $hw -or $null -eq $hw.Value) { $hwBad += 'no hardware section' } else {
+    $hs = $hw.Value.sessionStart; $he = $hw.Value.sessionEnd
+    if (-not $hs -or $hs.kind -ne 'hardware' -or $hs.phase -ne 'start') { $hwBad += "sessionStart: $($hs | ConvertTo-Json -Depth 1 -Compress)" }
+    if (-not $he -or $he.kind -ne 'hardware' -or $he.phase -ne 'end') { $hwBad += "sessionEnd: $($he | ConvertTo-Json -Depth 1 -Compress)" }
+    if ($hs -and $he) {
+        $drv = @(@($hs.adapters) | Where-Object { $_.enumeratedByDriver -eq $true } | ForEach-Object { '{0}={1}' -f $_.did, $_.capabilities }) -join ','
+        if ($drv -cne '0x125B=0x11111111,0x1533=0x22222222') { $hwBad += "driver entries at start: '$drv'" }
+        $adm = { param($o) @(@($o.adapters) | Where-Object { $_.instance -like '*\RJ02' })[0].adminStatus }
+        if ((& $adm $hs) -ne 'Up' -or (& $adm $he) -ne 'Down') { $hwBad += "RJ02 admin start '$(& $adm $hs)' end '$(& $adm $he)' (expected Up -> Down)" }
+        if (@(@($hs.adapters) | Where-Object { $_.instance -like '*\RJ0[12]' }).Count -ne 2) { $hwBad += 'sessionStart does not list both PnP adapters' }
+        foreach ($k in 'verdict', 'coverage', 'overall') { if ($hw.Value.PSObject.Properties[$k] -or $hs.PSObject.Properties[$k]) { $hwBad += "hardware section judges ($k)" } }
+    }
+}
+tc_check 'TEST-RESULTSJSON-031-the-document-reports-the-present-hardware-at-session-start-and-end' ($hwBad.Count -eq 0) ($hwBad -join '; ')
 
 # --- Run B: everything blocked - not success, zero executed --------------------------------------------------
 $rB = Invoke-Sandbox 'runB' @((Get-Entry $pNoProv))
