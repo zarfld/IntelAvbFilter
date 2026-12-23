@@ -941,6 +941,26 @@ Invoke-Case 'TC-REPORT-09' 'consolidation checks every required CI and HIL leg: 
         "evidence $(@($e.Evidence) -join ','); execution $(@($e.Execution) -join ',')"
 }
 
+Invoke-Case 'TC-REPORT-10' 'the consolidation evaluator names the documents it cannot interpret instead of guessing' {
+    # Operator 2026-12-23: hil.yml loads the evaluator from the trusted workflow revision and treats the candidate's documents
+    # as data.  A document of a schema or report model this evaluator does not interpret makes the consolidation
+    # NOT_VERIFIED with its reason - never a leg, never a guess.  The evaluator states what it interprets (one place).
+    $ok = [ordered]@{ schema = 'avb-runner-results/1'; overall = 'PASSED'; report = [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = 'COMPLETE' } } | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+    $mk = { param([string]$Json) $Json | ConvertFrom-Json }
+    $cases = [ordered]@{
+        'interpretable'          = @($ok, '')
+        'other schema'           = @((& $mk '{"schema":"avb-runner-results/2","report":{"reportModel":"avb-test-report/1"}}'), "schema 'avb-runner-results/2' is not interpreted by this evaluator (avb-runner-results/1)")
+        'no schema'              = @((& $mk '{"overall":"PASSED","report":{"reportModel":"avb-test-report/1"}}'), "schema '' is not interpreted by this evaluator (avb-runner-results/1)")
+        'no report section'      = @((& $mk '{"schema":"avb-runner-results/1","overall":"PASSED"}'), 'no report section (written by a runner without the shared report)')
+        'other report model'     = @((& $mk '{"schema":"avb-runner-results/1","report":{"reportModel":"avb-test-report/9"}}'), "report model 'avb-test-report/9' is not interpreted by this evaluator (avb-test-report/1)")
+        'not an object'          = @((& $mk '[1,2]'), 'not a results document object')
+    }
+    foreach ($ck in $cases.Keys) {
+        $got = [string](Get-AvbEvidenceSchemaProblem -Document $cases[$ck][0])
+        Expect ($got -ceq $cases[$ck][1]) "schema problem, ${ck}: got '$got', want '$($cases[$ck][1])'"
+    }
+}
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

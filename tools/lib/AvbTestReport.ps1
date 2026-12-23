@@ -532,6 +532,23 @@ function Compare-AvbRunProvenance {
                               Scopes = [pscustomobject]@{ HardwareIndependent = (& $leg $Ci); Hardware = (& $leg $Hil) } }
 }
 
+# What this consolidation evaluator interprets (#592, operator 2026-12-23): results document schema -> report models.  hil.yml
+# runs the evaluator of the trusted workflow revision over the candidate's documents (data only); a document outside this set
+# makes the consolidation NOT_VERIFIED with the returned reason - never a leg, never a guess.
+$script:AvbInterpretedSchemas = [ordered]@{ 'avb-runner-results/1' = @('avb-test-report/1') }
+function Get-AvbEvidenceSchemaProblem {
+    param($Document)
+    if ($null -eq $Document -or $Document -is [System.Array] -or $Document -is [string] -or $Document -is [System.ValueType]) { return 'not a results document object' }
+    $prop = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $schema = [string](& $prop $Document 'schema')
+    if (-not $script:AvbInterpretedSchemas.Contains($schema)) { return "schema '$schema' is not interpreted by this evaluator ($(@($script:AvbInterpretedSchemas.Keys) -join ', '))" }
+    $report = & $prop $Document 'report'
+    if ($null -eq $report) { return 'no report section (written by a runner without the shared report)' }
+    $model = [string](& $prop $report 'reportModel')
+    if (@($script:AvbInterpretedSchemas[$schema]) -cnotcontains $model) { return "report model '$model' is not interpreted by this evaluator ($(@($script:AvbInterpretedSchemas[$schema]) -join ', '))" }
+    return $null
+}
+
 # One leg of a consolidation: the run provenance (Get-AvbRunProvenance) and what the run itself observed - its overall verdict,
 # report status, exit code and the number of executed items - from its results document (-Document), or given.
 # Source names where the document was found (artifact/file), MatrixOs the matrix OS of a CI leg (run.ci.matrixOs), Cleanup
