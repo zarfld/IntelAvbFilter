@@ -63,7 +63,7 @@ try {
     Import-Functions $LocalPath @('Read-AvbSuiteResults', 'Get-AvbFailureInventory', 'Get-AvbStopReason', 'Get-AvbReproductionQueue', 'Format-AvbStepResult', 'Get-AvbSafetyHalt', 'Get-AvbCleanupIncidentSummary',
                                   'Read-AvbTimedChoice', 'New-AvbUntrustedSuiteRow')
     Import-Functions $ElevPath @('ConvertTo-AvbPsLiteral', 'Get-AvbElevatedAuthorization', 'New-AvbElevatedCommand', 'Wait-AvbDbgViewStarted', 'Get-AvbDbgViewCaptureResult',
-                                 'Wait-AvbElevatedChild', 'ConvertTo-AvbLogFileName', 'Get-AvbElevatedLogFile', 'Get-AvbElevatedDbgViewLog')
+                                 'Wait-AvbElevatedChild', 'Get-AvbLongDirectoryForm', 'ConvertTo-AvbLogFileName', 'Get-AvbElevatedLogFile', 'Get-AvbElevatedDbgViewLog')
 } catch { $missing = $_.Exception.Message }
 tc_check 'TEST-LOCALSUITES-000-decision-functions-present' ($missing -eq '') $missing
 if ($missing) { Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue; Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total); exit 1 }
@@ -411,6 +411,25 @@ exit 0
         if ($null -eq $txt44)                          { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] no readable transcript at '$lf44' (child exit $code44)" }
         elseif ($txt44 -notmatch 'STAND-IN-RAN \[')    { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] the transcript lacks the stand-in's output" }
         if ($code44 -ne 0)                             { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] child exit $code44, expected 0" }
+    }
+    # The same overlong name under a logs directory given by its 8.3 short name (#592 F7; seen 2026-12-22 with TEMP =
+    # C:\Users\User\cqv\LONGNA~1: no transcript for ('t' * 300), the path 259 characters short and 281 long). The name must
+    # fit the path the file system resolves, and the transcript must be written. The 8.3 spelling is made here, not assumed.
+    $long44 = Join-Path $t44 'longname-directory-8dot3-check\logs'; New-Item -ItemType Directory -Path $long44 -Force | Out-Null
+    $short44 = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($long44).ShortPath
+    if ($short44 -notmatch '~') { $b44 += "[8.3] no short name for '$long44' on this volume: the short-path case cannot be established here" }
+    else {
+        $lfS44 = Get-AvbElevatedLogFile -LogsDir $short44 -TestName ('t' * 300) -Suite '' -Configuration 'Debug' -Full $false -Timestamp '20261215_120099'
+        $cmdS44 = New-AvbElevatedCommand -Configuration 'Debug' -TestName ('t' * 300) -TestArgs '' -TestExecutable '' -Full $false -LogFile $lfS44 -Suite '' -ResultsJson '' -RunTestsScript $rt44
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cmdS44 2>&1 | Out-Null
+        $codeS44 = $LASTEXITCODE
+        $leafS44 = Split-Path -Leaf $lfS44
+        $hitS44 = @(Get-ChildItem -LiteralPath $long44 -File | Where-Object { $_.Name -ceq $leafS44 })
+        if (-not $hitS44)                                    { $b44 += "[8.3] no transcript '$leafS44' in '$long44' (given as '$short44', child exit $codeS44)" }
+        elseif ($hitS44[0].FullName.Length -gt 259)          { $b44 += "[8.3] the resolved path is $($hitS44[0].FullName.Length) characters (> 259, MAX_PATH)" }
+        elseif ((Get-Content -LiteralPath $hitS44[0].FullName -Raw) -notmatch 'STAND-IN-RAN \[') { $b44 += '[8.3] the transcript lacks the stand-in''s output' }
+        if ((Join-Path $long44 $leafS44).Length -gt 259)     { $b44 += "[8.3] the name fits '$short44' ($($lfS44.Length) characters) but not its long form ($((Join-Path $long44 $leafS44).Length) characters)" }
+        if ($codeS44 -ne 0)                                  { $b44 += "[8.3] child exit $codeS44, expected 0" }
     }
     # An explicitly given valid -LogFile (a folder and a name with spaces) is used exactly as given.
     $ex44 = Join-Path $t44 'explicit dir\my run.log'; New-Item -ItemType Directory -Path (Split-Path $ex44) -Force | Out-Null

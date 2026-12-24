@@ -153,11 +153,26 @@ function Wait-AvbElevatedChild {
 # COM0-9, LPT0-9; '_' is put in front); the stem is shortened so the name stays within 255 characters and the path within
 # MAX_PATH (259) - the suffix (the run's timestamp and the extension) is kept whole.  The former rule kept ':' and '\', so
 # a registered script entry 'ps1:<script>' named an NTFS stream and the transcript was lost (2026-12-15 10:07/10:08).
+# The long form of a directory: each existing component as the file system names it (a search for a component matches its
+# 8.3 short name too and returns the long one); components that do not exist yet are kept as given. The MAX_PATH budget
+# below is measured on this form, because the transcript writer resolves 8.3 names (#592 F7: a name that fit
+# '...\LOCALS~3\w44\LONGNA~1\logs' at 259 characters was 295 long and no transcript was written).
+function Get-AvbLongDirectoryForm {
+    param([string]$Directory)
+    $full = [System.IO.Path]::GetFullPath($Directory)
+    if ($full -notmatch '~') { return $full }
+    $root = [System.IO.Path]::GetPathRoot($full); $cur = $root.TrimEnd('\')
+    foreach ($part in @($full.Substring($root.Length).Split('\') | Where-Object { $_ })) {
+        $hit = @(); if (Test-Path -LiteralPath ($cur + '\') -PathType Container) { $hit = @([System.IO.Directory]::GetFileSystemEntries($cur + '\', $part)) }
+        $cur = if ($hit.Count -eq 1) { $hit[0].TrimEnd('\') } else { "$cur\$part" }
+    }
+    return $cur
+}
 function ConvertTo-AvbLogFileName {
     param([string]$Directory, [string]$Stem, [string]$Suffix)
     $sfx = $Suffix -replace '[^\w.\-]', '_'
     $st  = $Stem -replace '[^\w.\-]', '_'
-    $max = [Math]::Min(255, 259 - $Directory.Length - 1) - $sfx.Length
+    $max = [Math]::Min(255, 259 - (Get-AvbLongDirectoryForm $Directory).Length - 1) - $sfx.Length
     if ($max -lt 2) { throw "ConvertTo-AvbLogFileName: the directory '$Directory' leaves no room for the log file name '$Stem$Suffix' within MAX_PATH (259)" }
     if (-not $st) { $st = '_' }
     if ($st.Length -gt $max) { $st = $st.Substring(0, $max) }
