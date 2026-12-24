@@ -571,6 +571,13 @@ function Get-AvbReportTestcases {
             [pscustomobject]@{ Invocation = $i.Entry; Name = '(process)'; Class = 'error'; Verdict = 'ERROR'; Message = "process $(if ($i.Process.state) { $i.Process.state } else { 'not recorded' })"; Properties = $props }
         } elseif ($exitProblems) {
             [pscustomobject]@{ Invocation = $i.Entry; Name = '(process)'; Class = 'failure'; Verdict = 'FAIL'; Message = ($exitProblems -join '; '); Properties = $props }
+        } elseif ($i.Model -eq 'LEGACY_TEXT' -and -not @($i.Cases).Count -and -not @($i.NotRun).Count) {
+            # An unmigrated program without a verdict line the runner recognises (design class P4): one skipped testcase, so
+            # the invocation is visible in every view without coverage credit or a changed outcome (operator decision
+            # 2026-12-24, option B; TC-REPORT-13).  A contradicting exit code is the '(process)' failure above instead.
+            $p = [ordered]@{}; foreach ($k in $props.Keys) { $p[$k] = $props[$k] }; $p.exitCode = "$($i.Process.exitCode)"
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(no recognized result)'; Class = 'skipped'; Verdict = 'NO_RESULT'
+                               Message = "LEGACY_TEXT: no verdict line recognised; exit code $($i.Process.exitCode)"; Properties = $p }
         }
         $other = @($i.Problems | Where-Object { $_ -notmatch '^exit code -?\d+ contradicts' })
         if ($other) { [pscustomobject]@{ Invocation = $i.Entry; Name = '(evidence)'; Class = 'error'; Verdict = 'ERROR'; Message = ($other -join '; '); Properties = $props } }

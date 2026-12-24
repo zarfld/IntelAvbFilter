@@ -1067,6 +1067,48 @@ exit (Complete-AvbTestReport $r)
     Expect ($cp.Count -eq 0) "the connectivity writer takes a verdict-like parameter: $($cp -join ',')"
 }
 
+# TC-REPORT-13 (#592 finalization; #533 AC2 counterpart in the canonical report; operator decision 2026-12-24: option B):
+# an unmigrated program that prints no verdict line the runner recognises (design class P4) is one skipped testcase
+# '(no recognized result)' carrying its exit code - visible in every view, no coverage credit, no changed outcome. The
+# console is the one observed on hardware: device_open_test, Debug, revision ddc0a94, 2026-12-24 07:32 (results document
+# logs/RunTests_Debug_20261224_073218/results-HardwareUnit-Debug-073220.json: record PASSED, report SKIPPED, 0 testcases).
+# A non-zero exit without verdict lines stays the '(process)' failure alone; a program with verdict lines gets no such case.
+Invoke-Case 'TC-REPORT-13' 'a program without a recognised verdict line is one skipped "(no recognized result)" testcase with its exit code; outcomes unchanged' {
+    $dir = Join-Path $Tmp 'tc13'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $console = @('========================================', 'INTEL AVB FILTER DEVICE OPEN TEST', '========================================', '',
+                 'Attempting to open device: \\.\IntelAvbFilter', '', '? SUCCESS: Device opened!', '   Handle: 0x00000000000000D0', '',
+                 'Testing basic IOCTL communication...', '? Device responds to IOCTLs (invalid function expected)', '',
+                 '========================================', 'DEVICE ACCESS WORKING - Driver Ready!', '========================================')
+    $mk = { param([string]$Name, [int]$Exit, [string[]]$Lines)
+        $journal = Join-Path $dir "$Name.journal.jsonl"
+        $er = New-AvbTestReport -Program "$Name.exe" -JournalPath $journal -Origin 'executor'
+        Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $Name; planned = @() })
+        Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = $Exit; treeEnded = $null; budgetExceeded = $false })
+        Get-AvbInvocationReport -Entry $Name -JournalPath $journal -ProcessId 0 -ConsoleLines $Lines }
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class):$($_.Verdict)" }) -join ',' }
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    $i0 = & $mk 'fx_p4_exit0' 0 $console
+    Expect ("$($i0.Model)|$($i0.Outcome)|$($i0.EvidenceComplete)|$(@($i0.Problems) -join ';')" -ceq 'LEGACY_TEXT|SKIPPED|True|') "exit 0: model/outcome/complete/problems $($i0.Model)|$($i0.Outcome)|$($i0.EvidenceComplete)|$(@($i0.Problems) -join ';')"
+    Expect ((& $tcs $i0) -ceq '(no recognized result)=skipped:NO_RESULT') "exit 0 testcases: '$(& $tcs $i0)'"
+    Expect ((& $cnt $i0) -ceq '1/0/0/1/0') "exit 0 counts tests/failures/errors/skipped/passed $(& $cnt $i0), expected 1/0/0/1/0"
+    $t0 = @(Get-AvbReportTestcases -Invocations @($i0))
+    if ($t0.Count -eq 1) {
+        Expect ("$($t0[0].Properties['exitCode'])" -ceq '0' -and $t0[0].Message -match 'no verdict line' -and $t0[0].Message -match 'exit code 0') "exit 0: exitCode property '$($t0[0].Properties['exitCode'])', message '$($t0[0].Message)'"
+    }
+    $x = [xml](ConvertTo-AvbJUnitXml -Invocations @($i0) -Suite 'fx' -EvidenceClass 'local')
+    $s = @($x.testsuites.testsuite)[0]
+    Expect (('{0}/{1}/{2}/{3}' -f $s.tests, $s.failures, $s.errors, $s.skipped) -ceq '1/0/0/1') "JUnit tests/failures/errors/skipped $('{0}/{1}/{2}/{3}' -f $s.tests, $s.failures, $s.errors, $s.skipped)"
+    $sk = $s.SelectSingleNode('testcase[skipped]')
+    Expect ($null -ne $sk -and $sk.GetAttribute('name') -match '\(no recognized result\)') 'JUnit has no skipped "(no recognized result)" testcase'
+    $i2 = & $mk 'fx_p4_exit2' 2 $console
+    Expect ((& $tcs $i2) -ceq '(no recognized result)=skipped:NO_RESULT' -and $i2.Outcome -ceq 'SKIPPED') "exit 2: outcome $($i2.Outcome) testcases '$(& $tcs $i2)'"
+    $i1 = & $mk 'fx_p4_exit1' 1 $console
+    Expect ((& $tcs $i1) -ceq '(process)=failure:FAIL' -and $i1.Outcome -ceq 'FAILED') "exit 1: outcome $($i1.Outcome) testcases '$(& $tcs $i1)', expected the (process) failure alone"
+    $iv = & $mk 'fx_p4_verdict' 0 @('  [PASS] TC-P4-001: ok')
+    Expect ((& $tcs $iv) -ceq 'TC-P4-001 #1=pass:PASS') "with a verdict line: testcases '$(& $tcs $iv)'"
+}
+
 # TC-HIL-POLICY-01 (#444 AC1, AC2; design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-01' 'per-adapter view: every physical adapter with family, identity, capabilities, configuration and its own verdicts; nothing assigned by guess; no priority read' {
     $p = Invoke-Producer 'policy01' @'
