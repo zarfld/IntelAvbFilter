@@ -6,7 +6,7 @@ phase: 04-design
 version: 1.1.0
 author: Claude Code, for Q
 date: "2026-12-21"
-status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). Nothing is implemented or hardware verified. No DES-C issue exists yet, so the number is not allocated.
+status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). WP2 (#592) is implemented on PR #600, not merged: offline tests pass, hardware observed in one Debug run only (section 6.6). Nothing is accepted. No DES-C issue exists yet, so the number is not allocated.
 baseline: master 7440fac
 traceability:
   work_package: "#591 (WP1); followed by #592 (WP2), #593 (WP3), #594 (WP4), #595 (WP5), #596 (WP6)"
@@ -590,6 +590,60 @@ init, cleanup, execution completeness, evidence and provenance, and the gate. JU
 adapter and repeat. Cleanup and baseline findings appear as properties, never as a functional failure. Timeouts and missing
 evidence appear as errors, which also covers #495.
 
+### 6.6 Implemented in WP2 (PR #600, not yet on master)
+
+State 2026-12-24 on `feat/592-test-report-records`. Offline tests pass; the hardware part was observed in one Debug run
+only (`device_open_test`, revision `ddc0a94`). Points marked **for operator review** go beyond or differ from the text
+above and are not approved yet.
+
+**Hardware section of the results document** (#444 AC1, AC2, AC6 reporting part; TC-HIL-POLICY-01, 02, 05).
+
+- `hardware.sessionStart` and `hardware.sessionEnd`: every Intel adapter found, from PnP and from the driver's read-only
+  `GET_ADAPTER_IDENTITY` (capabilities at offset 28; `ENUM_ADAPTERS` is not read-only and is not used). Identity
+  `VERIFIED` only for exactly one PnP instance.
+- `hardware.adapterView`: one row per observed adapter with family, capabilities, identity and configuration. A result is
+  assigned only through a `VERIFIED` instance; everything else is listed as unattributed with its reason.
+- `hardware.familyCoverage`: every declared family `VERIFIED`, `FAILED` or `NOT_VERIFIED` (`NOT_PRESENT`,
+  `NO_ATTRIBUTED_PASS`). A failure of a family is never hidden, also when it cannot be attributed. No priority is read.
+- `hardware.viewError` when the `adapterTypes` section cannot be resolved; the results document is still written.
+- **For operator review:** section 6.3 lists `hardware` as a journal record of the executor. It is kept in the results
+  document instead, because it belongs to the session, not to one invocation.
+
+**Advisory records** (#530, #531, #566; TC-REPORT-12). `Write-AvbDiagnosticRecord` (DbgView, Driver Verifier) and
+`Write-AvbConnectivityReference` (path, hash and ID of a #562 record, never its verdict). Both appear as properties in every
+view. A malformed one is an advisory problem, never an evidence problem. Nothing produces them on hardware yet.
+
+**Historical converter path** (#533; TC-REPORT-11). A DbgView capture (`dbgview_` prefix or `.capture.json`) is a diagnostic
+log, never a testsuite. A log without any recognised result is one error `<name> (no recognized result)` (operator decision
+AC2 = B, 2026-12-23), never SKIP or PASS. Driver, configuration, revision, adapter and time become properties only where the
+log itself states them.
+
+**Programs without a verdict line in the canonical report** (design class P4; TC-REPORT-13). One skipped testcase
+`(no recognized result)`, verdict `NO_RESULT`, with the exit code as a property: visible in every view, no coverage credit,
+outcome unchanged (operator decision P4 = B, 2026-12-24). A contradicting exit code stays the `(process)` failure.
+
+**Baseline records** (#581, #543 interface; TC-ISOLATION-IF-01 to 03, TC-CLEANUP-IF-01). Writers for `posttest`,
+`recovery-decision`, `recovery-attempt` and `baseline-final`, origin `baseline` only. The collector puts them per
+invocation into `Baseline` (Posttest, Decisions, Attempts, Final), which the results document carries beside the test's
+own cleanup record for the #543 evaluator. No recovery success is derived from an attempt, and no gate result is computed.
+The producer is WP3.
+
+- **For operator review:** a malformed or foreign-origin baseline record is a baseline problem (`Baseline.Problems`), not
+  an evidence problem of the invocation, so it never touches the functional result. The gate is expected to treat it as
+  `NOT_VERIFIED`. Section 6.4 has no row for this case.
+- **For operator review:** every recovery decision needs a reason, also `NOT_REQUIRED`. Section 6.3 says "; reason"
+  without saying whether it is optional.
+- The attempt record has the fields `action`, `ok`, `nativeResult`, `settled` and `durationMs`.
+
+**TEST issue per testcase** (#443 AC2 interface, design 9.1; TC-HIL-TRACE-IF-01). The selection index carries the
+program's `traceability.testCases`. Each testcase carries `testIssue` `#N`, or `UNMAPPED` with `testIssueReason`
+`NOT_IN_REGISTRY` or `NO_TEST_ISSUE`. The requirement is not stored. No program declares `testCases` yet, so every case
+of a real run is `UNMAPPED` until the migration.
+
+**Eligibility of consolidated evidence** (#443 AC5 interface; TC-HIL-TRACE-IF-03, with TC-REPORT-09). Driver mismatch,
+local documents, a stale or other-revision HIL document, interrupted, in-progress and missing legs are named and never
+`FINAL`. This was already the behaviour of section 6.5; the case only characterises it.
+
 ## 7. Baseline and restoration
 
 ### 7.1 When may a missing feature be skipped?
@@ -919,6 +973,7 @@ Each TEST issue has its own Registry entry and its own verdicts. They share fixt
 | #585 | #443 | New: `tests/unit/ci/test_hil_traceability.ps1` | Unit (Milestone 4) | TC-HIL-TRACE-01 to 05 |
 | #589 | #562 | Existing: `test_hil_network_observer.ps1`, `test_hil_network_recovery.ps1` | Unchanged | TC-NETREC-01 to 05 |
 | missing | #444 | Proposed TEST-HIL-POLICY-001; offline entry point, physical multi-adapter evidence | Unit, Milestone 4 | TC-HIL-POLICY-01 to 06 |
+| #588 (temporary) | #444, #581, #543, #443 | `tests/unit/ci/test_report_conformance.ps1`, until the own entry points exist (operator decisions D1, D3, F6 = B, 2026-12-23/24) | Unit | WP2 parts only, each under its own ID: TC-HIL-POLICY-01, 02, 05; TC-ISOLATION-IF-01 to 03 (#587); TC-CLEANUP-IF-01 (#586); TC-HIL-TRACE-IF-01, 03 (#585) |
 | missing | #530 | Proposed TEST-HIL-DBGVIEW-001 | Unit, plus HIL evidence | TC-HIL-DBGVIEW-01 to 04 |
 | missing | #531 | Proposed TEST-HIL-VERIFIER-001 | Unit, plus HIL evidence | TC-HIL-VERIFIER-01 to 04 |
 | missing | #535 | Proposed TEST-HIL-RELEASE-001 | Unit, plus one real promotion | TC-HIL-RELEASE-01 to 04 |
@@ -994,8 +1049,10 @@ a specific risk: on the I226, armed TAS came before undrained sends and a stalle
 | Open decisions | Q3, Q5, Q8, Q9 and Q11 may stay open until WP3, Q10 until WP5 |
 | DES-C issue | Still to be created |
 
-WP2 step 1 was started after the first approval, on the local branch `feat/592-test-report-records` (not pushed). It was
-paused for the reconciliation and resumed after the approval of 1.1.0. The index fallback of the first writer was replaced by
+WP2 step 1 was started after the first approval, on the local branch `feat/592-test-report-records`. It was
+paused for the reconciliation and resumed after the approval of 1.1.0. The branch is PR #600 (state in section 6.6).
+The operator accepts merging it while the HIL pre-merge gate is red for reasons outside WP2 (decision D4, 2026-12-24); the
+merge itself needs the operator's order. The index fallback of the first writer was replaced by
 the NET_LUID rule of section 6.3 before the branch continued.
 
 WP0 (#590) is handled by another team and is not a condition here (operator decision, 2026-12-21). WP2 can be verified
@@ -1110,6 +1167,18 @@ Scope decisions from the reconciliation (section 13). The operator approved the 
 | S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | **Approved with the design, 2026-12-21** | Approve; it belongs to #442 and #568 | – |
 | S6 | Q12 versus #581 AC4: further capability-based actions if one reset does not restore everything | **Approved with the design, 2026-12-21** | Keep Q12 now. If the pilot shows a state that a reset does not restore, decide then; the gate shows it as FAILED meanwhile | WP3 |
 
+Decisions during WP2 (operator, 2026-12-23 and 2026-12-24).
+
+| # | Decision | State | Result | Section |
+|---|---|---|---|---|
+| D1 (WP2 plan) | Home of the #444 reporting cases while TEST-HIL-POLICY-001 does not exist | **Decided 2026-12-23** | Temporarily cases of #588 | 10.1 |
+| D2 (WP2 plan) | Capabilities if no read-only query returns them | **Approved 2026-12-23**, not needed | `GET_ADAPTER_IDENTITY` returns them | 6.6 |
+| D3 (WP2 plan) | Which #586/#587/#585 cases belong to WP2 | **Approved 2026-12-23** | One schema/collector case per record kind; TC-HIL-TRACE-01 and 03 interface parts | 6.6, 10.1 |
+| D4 (WP2 plan) | Merge WP2 while the HIL pre-merge gate is red for reasons outside WP2 | **Accepted 2026-12-24** | Merge still only on the operator's order | 11.1 |
+| AC2 (#533) | A historical log without a recognised result | **Decided 2026-12-23: B** | One error `(no recognized result)` | 6.6 |
+| P4 | A program without a verdict line in the canonical report | **Decided 2026-12-24: B** | One skipped `(no recognized result)` with the exit code | 6.6 |
+| F6 | Entry point of the interface cases | **Decided 2026-12-24: B** | Temporarily cases of #588, own IDs | 10.1 |
+
 ## 13. Scope allocation
 
 Operator order of 2026-12-21: allocate every relevant open issue of Milestones 2, 3 and 4 before WP1 is complete.
@@ -1173,6 +1242,7 @@ Exit criteria of #591 and where they are met:
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
 | Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 decided |
 | Operator approval | 12 | Version 1.1.0 approved 2026-12-21. Decisions Q3, Q5 and Q8 to Q11 stay open for WP3 and WP5 |
+| WP2 deviations | 6.6 | Hardware observation in the results document, baseline problems apart, reason for every recovery decision: for operator review |
 
 No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.
