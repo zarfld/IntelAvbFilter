@@ -450,8 +450,19 @@ function Parse-TestLog {
 function ConvertFrom-AvbReportTestcase {
     param($X)
     $msg = '[{0}] {1}{2}' -f $X.Verdict, $X.Name, $(if ($X.Message) { ": $($X.Message)" } else { '' })
+    # Props: the report testcase's properties (reportModel, testIssue, cleanup, ...; #592 F8 finding 3), written after the
+    # result element of the testcase.
     return @{ Name = [string]$X.Name; Verdict = [string]$X.Verdict; Failed = ($X.Class -eq 'failure'); Skipped = ($X.Class -eq 'skipped')
-              Error = ($X.Class -eq 'error'); FailMsg = $(if ($X.Class -eq 'pass') { '' } else { $msg }) }
+              Error = ($X.Class -eq 'error'); FailMsg = $(if ($X.Class -eq 'pass') { '' } else { $msg }); Props = $X.Properties }
+}
+
+# The testsuite name of one invocation (#592 F8 finding 4): its log name plus the Registry entry's arguments, so two entries
+# of one program (modes, cases) stay two testsuites; an entry without arguments keeps the log name alone.
+function Get-AvbReportSuiteName {
+    param([string]$Stem, $Invocation)
+    $e = ([string]$Invocation.Entry).Trim(); $sp = $e.IndexOf(' ')
+    if ($sp -lt 0) { return $Stem }
+    return "$Stem $($e.Substring($sp + 1).Trim())"
 }
 
 # One testsuite of one invocation report: its testcases from Get-AvbReportTestcases (each case once, execution errors as
@@ -548,7 +559,7 @@ $allSuites = @(foreach ($log in $targetLogs) {
         $stem = $Matches[1]; $journalName = "$stem.journal_$($Matches[2]).jsonl"
         if ($invByJournal.ContainsKey($journalName)) {
             $lines = @(Get-Content -LiteralPath $log.FullName -ErrorAction SilentlyContinue)
-            $suite = New-AvbReportSuite -Name $stem -LogFile $log.Name -Lines $lines -Invocation $invByJournal[$journalName] `
+            $suite = New-AvbReportSuite -Name (Get-AvbReportSuiteName -Stem $stem -Invocation $invByJournal[$journalName]) -LogFile $log.Name -Lines $lines -Invocation $invByJournal[$journalName] `
                          -RunTime ([Math]::Max(0, (($log.LastWriteTime) - ($log.CreationTime)).TotalSeconds))
             $suite.ResultsDocument = $docByJournal[$journalName]
         }
@@ -654,16 +665,27 @@ foreach ($suite in $suites) {
         # their exact verdict + evidence text; plain SKIP stays a bare <skipped/>.
         $skipEl = if ($tc.Skipped -and $tc.FailMsg) { '<skipped message="' + (EscapeXml $tc.FailMsg) + '"/>' } else { '<skipped/>' }
         $failTy = if ($tc.ContainsKey('Verdict') -and $tc.Verdict) { ' type="' + (EscapeXml $tc.Verdict) + '"' } else { '' }
+        # The canonical report's testcase properties (#592 F8 finding 3): every non-empty one, as ConvertTo-AvbJUnitXml
+        # writes them.  Without Verifies/Implements lines they follow the result element, so <testcase ...><failure stays
+        # adjacent for the existing readers; with them they join that properties block.
+        $repProps = @(if ($tc.ContainsKey('Props') -and $null -ne $tc.Props) {
+            foreach ($k in @($tc.Props.Keys)) {
+                $v = $tc.Props[$k]; $sv = if ($v -is [System.Array]) { @($v) -join '; ' } else { [string]$v }
+                if ($sv -ne '') { '<property name="' + (EscapeXml ([string]$k)) + '" value="' + (EscapeXml $sv) + '"/>' }
+            } })
+        $rp = if ($repProps.Count) { '<properties>' + (-join $repProps) + '</properties>' } else { '' }
 
         if (-not $hasProps) {
             if ($tc.Skipped) {
-                [void]$sb.AppendLine($open + '>' + $skipEl + '</testcase>')
+                [void]$sb.AppendLine($open + '>' + $skipEl + $rp + '</testcase>')
             } elseif ($tc.Error) {
                 $msg = EscapeXml $tc.FailMsg
-                [void]$sb.AppendLine($open + '><error' + $failTy + ' message="' + $msg + '">' + $msg + '</error></testcase>')
+                [void]$sb.AppendLine($open + '><error' + $failTy + ' message="' + $msg + '">' + $msg + '</error>' + $rp + '</testcase>')
             } elseif ($tc.Failed) {
                 $msg = EscapeXml $tc.FailMsg
-                [void]$sb.AppendLine($open + '><failure' + $failTy + ' message="' + $msg + '">' + $msg + '</failure></testcase>')
+                [void]$sb.AppendLine($open + '><failure' + $failTy + ' message="' + $msg + '">' + $msg + '</failure>' + $rp + '</testcase>')
+            } elseif ($rp) {
+                [void]$sb.AppendLine($open + '>' + $rp + '</testcase>')
             } else {
                 [void]$sb.AppendLine($open + '/>')
             }
@@ -672,6 +694,7 @@ foreach ($suite in $suites) {
             [void]$sb.AppendLine('      <properties>')
             foreach ($n in $suite.VerifiesNums)   { [void]$sb.AppendLine('        <property name="verifies"   value="' + $ghBase + $n + '"/>') }
             foreach ($n in $suite.ImplementsNums) { [void]$sb.AppendLine('        <property name="implements" value="' + $ghBase + $n + '"/>') }
+            foreach ($x in $repProps)             { [void]$sb.AppendLine('        ' + $x) }
             [void]$sb.AppendLine('      </properties>')
             if ($tc.Skipped) {
                 [void]$sb.AppendLine('      ' + $skipEl)

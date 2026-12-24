@@ -1109,6 +1109,52 @@ Invoke-Case 'TC-REPORT-13' 'a program without a recognised verdict line is one s
     Expect ((& $tcs $iv) -ceq 'TC-P4-001 #1=pass:PASS') "with a verdict line: testcases '$(& $tcs $iv)'"
 }
 
+# TC-REPORT-14 (#592 F8 findings 3 and 4, operator approval 2026-12-24): the converter's JUnit, as the runner publishes it,
+# keeps each Registry entry apart and carries the testcase properties of the canonical report. One testsuite per
+# invocation, named by its log name plus the entry's arguments (two modes of one program never merge); each report
+# testcase carries its properties (reportModel, testIssue, ...) AFTER its result element, so <testcase ...><failure stays
+# adjacent for the existing readers. Synthetic fixture (no hardware observation).
+Invoke-Case 'TC-REPORT-14' 'converter JUnit: one testsuite per Registry entry (log name + arguments), report testcase properties after the result element' {
+    $dir = Join-Path $Tmp 'tc14'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $map = @{ 'TC-MODE-001' = 990201 }
+    $mk = { param([string]$Entry, [string]$Ts, [string[]]$Lines, [int]$Exit)
+        $journal = Join-Path $dir "fx_mode.journal_$Ts.jsonl"; $log = Join-Path $dir "fx_mode.exe_$Ts.log"
+        Set-Content -LiteralPath $log -Value $Lines -Encoding UTF8
+        $er = New-AvbTestReport -Program 'fx_mode.exe' -JournalPath $journal -Origin 'executor'
+        Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $Entry; planned = @() })
+        Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = $Exit; treeEnded = $true; budgetExceeded = $false })
+        $inv = Get-AvbInvocationReport -Entry $Entry -JournalPath $journal -ProcessId 0 -ConsoleLines $Lines -TestCaseIssues $map
+        $rec = [ordered]@{ name = 'fx_mode.exe'; entry = $Entry; suite = 'HardwareUnit'; configuration = 'Debug'; verdict = $(if ($Exit) { 'FAILED' } else { 'PASSED' })
+                           status = $(if ($Exit) { 'FAILED' } else { 'PASSED' }); executed = $true; check = $false; exitCode = $Exit; logPath = $log; testcases = (Get-AvbTestcaseVerdicts -Lines $Lines) }
+        return @{ Inv = $inv; Log = $log; Rec = $rec } }
+    $a = & $mk 'fx_mode --a' '20261224_120001' @('  [PASS] TC-MODE-001: ok') 0
+    $b = & $mk 'fx_mode --b' '20261224_120002' @('  [FAIL] TC-MODE-001: mismatch') 1
+    $run = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE' -SourceRevision 'abc' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'fixture' -RunId 'tc14'
+    $docPath = Join-Path $dir 'results-HardwareUnit-Debug-120000.json'
+    Save-AvbJsonAtomic -Path $docPath -Value ([ordered]@{ schema = 'avb-runner-results/1'; suite = 'HardwareUnit'; configuration = 'Debug'; overall = 'FAILED'; exitCode = 1
+                                                           records = @($a.Rec, $b.Rec); report = (ConvertTo-AvbReportSection -Run $run -Invocations @($a.Inv, $b.Inv) -Status 'COMPLETE') })
+    $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
+    $out = Join-Path $dir 'junit-HardwareUnit-Debug-20261224.xml'
+    $p = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir 'convert.txt') -RedirectStandardError (Join-Path $dir 'convert-err.txt') -ArgumentList (
+        "-NoProfile -ExecutionPolicy Bypass -Command `"& '$Convert' -LogsDir '$dir' -RunDate 20261224 -OutputFile '$out' -Configuration Debug -SuiteName HardwareUnit -LogFiles @('$($a.Log)', '$($b.Log)') -ResultsJson '$docPath'; exit `$LASTEXITCODE`"")
+    $null = $p.Handle; $p.WaitForExit()
+    if (-not (Test-Path -LiteralPath $out)) { Expect $false "no JUnit written; stderr: $([string](Get-Content -LiteralPath (Join-Path $dir 'convert-err.txt') -Raw))"; return }
+    $raw = [string](Get-Content -LiteralPath $out -Raw)
+    $xml = [xml]$raw
+    $names = @($xml.testsuites.testsuite | ForEach-Object { $_.name }) -join ' | '
+    Expect ($names -ceq 'fx_mode --a | fx_mode --b') "testsuite names: '$names', expected 'fx_mode --a | fx_mode --b' (log name + entry arguments)"
+    $prop = { param($tc, $n) @($tc.SelectNodes("properties/property[@name='$n']") | ForEach-Object { $_.GetAttribute('value') }) -join ',' }
+    $got = @($xml.testsuites.testsuite | ForEach-Object { $s = $_; @($s.testcase) | ForEach-Object { '{0}/{1}={2}|{3}' -f $s.name, $_.name, (& $prop $_ 'testIssue'), (& $prop $_ 'reportModel') } }) -join ' ; '
+    Expect ($got -ceq 'fx_mode --a/TC-MODE-001 #1=#990201|LEGACY_TEXT ; fx_mode --b/TC-MODE-001 #1=#990201|LEGACY_TEXT') "testcase properties: '$got'"
+    Expect ($raw -match '<testcase name="TC-MODE-001 #1"[^>]*><failure') 'the failing testcase does not keep <failure> directly after its opening tag'
+    $fb = $xml.SelectSingleNode("//testsuite[@name='fx_mode --b']/testcase")
+    $order = if ($fb) { @($fb.ChildNodes | ForEach-Object { $_.LocalName }) -join ',' } else { '' }
+    Expect ($order -ceq 'failure,properties') "child order of the failing testcase: '$order', expected 'failure,properties'"
+    $attrs = { param($n) '{0}/{1}/{2}/{3}' -f $n.tests, $n.failures, $n.errors, $n.skipped }
+    Expect ((& $attrs $xml.testsuites) -ceq '2/1/0/0') "JUnit totals $(& $attrs $xml.testsuites), expected 2/1/0/0"
+}
+
 # TC-ISOLATION-IF-01 (#587 interface part, temporarily a #588 case: operator decisions D1/D3 and F6 = B, 2026-12-24;
 # design 6.3, 6.4, 8): the 'posttest' record of the baseline component (#581). One entry per predicate with id, applicable,
 # required YES/NO/UNKNOWN, state HEALTHY/UNHEALTHY/NOT_VERIFIED, observed and source; an unsupported feature is
