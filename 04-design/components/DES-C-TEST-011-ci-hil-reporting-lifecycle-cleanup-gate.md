@@ -644,6 +644,17 @@ of a real run is `UNMAPPED` until the migration.
 local documents, a stale or other-revision HIL document, interrupted, in-progress and missing legs are named and never
 `FINAL`. This was already the behaviour of section 6.5; the case only characterises it.
 
+**Converter JUnit** (F8 findings 3 and 4, hardware runs of 2026-12-24 at `e9d1181`; TC-REPORT-14). A report testsuite is
+named by its log name plus the entry's arguments, so modes of one program stay apart. Each report testcase carries its
+properties (`reportModel`, `testIssue`, ...) after its result element.
+
+- **Known deviation, for operator review:** the runner's own record lines (coverage gaps, safety gates) still reach the
+  converter's JUnit as log text, so a coverage gap is a `<failure>` there while the report section counts it as an error.
+  Both are nonpassing and red, and hil.yml counts them the same. `TEST-HILGATE-035` requires the `<failure>`. Unchanged
+  by the operator's view that failure and error mean the same for acceptance (2026-12-24).
+- **Not changed (finding 2, not approved):** a failed driver health check after a program (`TC-INFRA-HEALTH`) appears only
+  in the record and the JUnit, not in the report section.
+
 ## 7. Baseline and restoration
 
 ### 7.1 When may a missing feature be skipped?
@@ -1242,7 +1253,7 @@ Exit criteria of #591 and where they are met:
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
 | Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 decided |
 | Operator approval | 12 | Version 1.1.0 approved 2026-12-21. Decisions Q3, Q5 and Q8 to Q11 stay open for WP3 and WP5 |
-| WP2 deviations | 6.6 | Hardware observation in the results document, baseline problems apart, reason for every recovery decision: for operator review |
+| WP2 deviations | 6.6 | Hardware observation in the results document, baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: for operator review |
 
 No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.
