@@ -602,10 +602,12 @@ public static class FxArgv {
 }
 '@
     Add-Type -TypeDefinition $cs -OutputAssembly (Join-Path $t 'build\tools\avb_test\x64\Debug\fx_argv.exe') -OutputType ConsoleApplication
-    $inv = { param([string]$Key, [string[]]$A, [object[]]$Suites) [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
-        executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } } }
+    $inv = { param([string]$Key, [string[]]$A, [object[]]$Suites, $Timeout = $null) [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
+        executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $Timeout; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } } }
     $in = { param([string]$S, [int]$O) [ordered]@{ suiteId = $S; disposition = 'scheduled'; order = $O } }
     # FxBudget (declared only here, 2 s default): script, executable, long script in that order; FxTimeout: one 60 s run;
+    # only fx_long runs under the 2 s default - the script and the executable carry their own 60 s budget (#592 F7: fx_args
+    # measured 0.95-0.98 s of its 2 s, and once in four runs went over it).
     # Unit: two variants of the executable (a named variant starts only itself).  No suite: two variants of the script
     # (042, 041 (a)), started only when named exactly, each with its registered vector.
     $reg = [ordered]@{ schemaVersion = 1
@@ -613,12 +615,12 @@ public static class FxArgv {
                    [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxBudget'; defaultTimeoutSeconds = 2 }, [ordered]@{ id = 'FxTimeout'; defaultTimeoutSeconds = 2 })
         programs = @(
             [ordered]@{ id = 'tests/fx/fx_args.ps1'; kind = 'script'; script = 'tests/fx/fx_args.ps1'; invocations = @(
-                (& $inv 'ps1:tests/fx/fx_args.ps1 order' @('-Label', 'two words') @((& $in 'FxBudget' 1))),
+                (& $inv 'ps1:tests/fx/fx_args.ps1 order' @('-Label', 'two words') @((& $in 'FxBudget' 1)) 60),
                 (& $inv 'ps1:tests/fx/fx_args.ps1 -Acceptance' @('-Acceptance') @()),
                 (& $inv 'ps1:tests/fx/fx_args.ps1 -Label "two words"' @('-Label', 'two words') @())) }
             [ordered]@{ id = 'fx_argv'; kind = 'executable'; artifact = [ordered]@{ id = 'fx_argv'; fileName = 'fx_argv.exe'; buildTargetId = 'fx_argv'; classification = $null }
                 build = [ordered]@{ targets = @([ordered]@{ id = 'fx_argv'; properties = [ordered]@{ Name = 'fx_argv'; Type = 'cl'; Source = 'tests/fx/fx_argv.c'; Output = 'fx_argv.exe'; Includes = ''; Description = 'TEST-LOCALSUITES fixture' } }) }
-                invocations = @((& $inv 'fx_argv --order' @('--order', 'with space') @((& $in 'FxBudget' 2))),
+                invocations = @((& $inv 'fx_argv --order' @('--order', 'with space') @((& $in 'FxBudget' 2)) 60),
                                 (& $inv 'fx_argv --variant a' @('--variant', 'a') @((& $in 'Unit' 1))),
                                 (& $inv 'fx_argv --variant b' @('--variant', 'b') @((& $in 'Unit' 2)))) }
             [ordered]@{ id = 'tests/fx/fx_long.ps1'; kind = 'script'; script = 'tests/fx/fx_long.ps1'; invocations = @(
@@ -681,6 +683,10 @@ if ($loc.Exit -ne 0 -or $loc.Records.Count -ne 3 -or @($loc.Records | Where-Obje
     $rcBad += "local policy: exit $($loc.Exit), started [$($loc.Order -join ' / ')], records $(@($loc.Records | ForEach-Object { "$($_.entry)=$($_.verdict)/$($_.exitCode)" }) -join ','), marks [$($loc.Marks -join ' | ')], test ran $([Math]::Round($dur, 1)) s; $((($loc.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 6) -join ' | ')"
 }
 $ci = Invoke-AvbFxExecutor $fx37 'FxBudget' 'ci'
+# The measured duration of every item under both policies (#592 F7: once in four runs a fixture item went just over the
+# 2 s FxBudget default). Information only: it changes no verdict of this check.
+$dur37 = { param($R) @($R.Records | ForEach-Object { "$(($_.entry -split ' ')[0] -replace '^ps1:tests/fx/', '')=$($_.durationSeconds)/$(if ($_.budget) { $_.budget.authorizedSeconds })" }) -join ', ' }
+Write-Host ('  [INFO] TEST-LOCALSUITES-037 item duration (s) / budget: local {0}; ci {1}' -f (& $dur37 $loc), (& $dur37 $ci))
 if ($ci.Exit -eq 0 -or $ci.Records.Count -ne 3 -or @($ci.Records | Where-Object { $_.entry -like '*fx_long*' -and $_.verdict -eq 'FAILED(TIMEOUT)' }).Count -ne 1 -or
     @($ci.Records | Where-Object { $_.entry -notlike '*fx_long*' -and $_.verdict -eq 'PASSED' }).Count -ne 2 -or @($ci.Marks | Where-Object { $_ -like 'END *' }).Count -ne 0) {
     $rcBad += "CI policy: exit $($ci.Exit), records $(@($ci.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','), marks [$($ci.Marks -join ' | ')]"
