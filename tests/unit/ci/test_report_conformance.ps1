@@ -1109,6 +1109,185 @@ Invoke-Case 'TC-REPORT-13' 'a program without a recognised verdict line is one s
     Expect ((& $tcs $iv) -ceq 'TC-P4-001 #1=pass:PASS') "with a verdict line: testcases '$(& $tcs $iv)'"
 }
 
+# TC-ISOLATION-IF-01 (#587 interface part, temporarily a #588 case: operator decisions D1/D3 and F6 = B, 2026-12-24;
+# design 6.3, 6.4, 8): the 'posttest' record of the baseline component (#581). One entry per predicate with id, applicable,
+# required YES/NO/UNKNOWN, state HEALTHY/UNHEALTHY/NOT_VERIFIED, observed and source; an unsupported feature is
+# applicable false with the capability as its source. The collector keeps it per invocation for the #543 evaluator and it
+# changes nothing functional: no testcase, no count, no outcome, no evidence problem. A malformed or foreign-origin record is
+# a baseline problem, named apart. Fixture values are synthetic (no hardware observation); the producer is WP3 (#593).
+Invoke-Case 'TC-ISOLATION-IF-01' 'posttest record: typed writer, validated predicates, collected per invocation, never a functional result' {
+    $p = Invoke-Producer 'posttest' @'
+$r = New-AvbTestReport -Program 'fixture_posttest'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-PT-001'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-PT-002'; Complete-AvbReportCase $r -Verdict FAIL -Reason 'mismatch'
+Write-AvbReportCleanup $r -Outcome FAILED -Required YES -Detail 'schedule still set'
+exit (Complete-AvbTestReport $r)
+'@
+    $run = New-AvbTestReport -Program 'fixture_posttest' -JournalPath $p.Journal -Origin executor
+    Write-AvbObservation $run 'process' ([ordered]@{ exitCode = $p.ExitCode; state = 'EXITED'; treeEnded = $true; budgetExceeded = $false })
+    $plain = Join-Path (Split-Path $p.Journal) 'plain.jsonl'; Copy-Item -LiteralPath $p.Journal -Destination $plain
+    $bl = New-AvbTestReport -Program 'fixture_posttest' -JournalPath $p.Journal -Origin baseline
+    Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @(
+        [ordered]@{ id = 'B4-TAS'; applicable = $true; required = 'YES'; state = 'UNHEALTHY'; observed = 'hw_mode=TSN'; source = 'TAS_QUERY_HW' }
+        [ordered]@{ id = 'B6-FP'; applicable = $false; required = 'NO'; state = 'NOT_VERIFIED'; observed = $null; source = 'capability 0x1533 lacks FP' })
+    # Written past the writer: a state outside the set, and a posttest of the executor instead of the baseline component.
+    Write-AvbObservation $bl 'posttest' ([ordered]@{ predicates = @([ordered]@{ id = 'B4-TAS'; applicable = $true; required = 'YES'; state = 'BROKEN'; observed = 'x'; source = 'y' }) })
+    Write-AvbObservation $run 'posttest' ([ordered]@{ predicates = @([ordered]@{ id = 'B1-LINK'; applicable = $true; required = 'YES'; state = 'HEALTHY'; observed = 'Up'; source = 'Get-NetAdapter' }) })
+    $base = Get-AvbInvocationReport -Entry 'fixture_posttest' -JournalPath $plain -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $inv = Get-AvbInvocationReport -Entry 'fixture_posttest' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ',' }
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    Expect ((& $tcs $inv) -ceq (& $tcs $base) -and (& $tcs $inv) -ceq 'TC-PT-001 #1=pass,TC-PT-002 #1=failure') "testcases: $(& $tcs $inv) (without baseline records: $(& $tcs $base))"
+    Expect ((& $cnt $inv) -ceq (& $cnt $base)) "counts $(& $cnt $inv), without baseline records $(& $cnt $base)"
+    Expect ($inv.Outcome -ceq $base.Outcome -and $inv.EvidenceComplete -eq $base.EvidenceComplete -and (@($inv.Problems) -join ';') -ceq (@($base.Problems) -join ';')) "outcome $($inv.Outcome) complete $($inv.EvidenceComplete) problems $(@($inv.Problems) -join '; ')"
+    Expect ((@($inv.Cleanup | ForEach-Object { $_.outcome }) -join ',') -ceq 'FAILED') "the test's own cleanup is not kept beside the posttest: $(@($inv.Cleanup | ForEach-Object { $_.outcome }) -join ',')"
+    $b = if ($inv.PSObject.Properties['Baseline']) { $inv.Baseline } else { $null }
+    Expect ($null -ne $b) 'the invocation report has no Baseline section'
+    if ($b) {
+        $pt = @($b.Posttest | ForEach-Object { @($_.predicates | ForEach-Object { "$($_.id)|$($_.applicable)|$($_.required)|$($_.state)|$($_.observed)|$($_.source)" }) -join ';' }) -join ' / '
+        Expect ($pt -ceq 'B4-TAS|True|YES|UNHEALTHY|hw_mode=TSN|TAS_QUERY_HW;B6-FP|False|NO|NOT_VERIFIED||capability 0x1533 lacks FP') "posttest records collected: $pt"
+        $bp = @($b.Problems) -join ' / '
+        Expect ($bp -match "posttest record \d+: predicate 'B4-TAS' state 'BROKEN'" -and $bp -match "posttest record \d+: origin 'executor', expected baseline") "baseline problems: $bp"
+    }
+    $threw = { param([scriptblock]$S) try { & $S; $false } catch { $true } }
+    $ok = [ordered]@{ id = 'B4-TAS'; applicable = $true; required = 'YES'; state = 'HEALTHY'; observed = 'hw_mode=OFF'; source = 'TAS_QUERY_HW' }
+    $with = { param($k, $v) $c = [ordered]@{}; foreach ($n in $ok.Keys) { $c[$n] = $ok[$n] }; $c[$k] = $v; $c }
+    Expect (& $threw { Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @((& $with 'state' 'BROKEN')) }) 'a state outside HEALTHY/UNHEALTHY/NOT_VERIFIED was written'
+    Expect (& $threw { Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @((& $with 'required' 'MAYBE')) }) 'a required value outside YES/NO/UNKNOWN was written'
+    Expect (& $threw { Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @((& $with 'id' '')) }) 'a predicate without id was written'
+    Expect (& $threw { Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @((& $with 'applicable' $false) | ForEach-Object { $_.source = $null; $_ }) }) 'applicable false without its capability evidence was written'
+    Expect (& $threw { Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @() }) 'a posttest without predicates was written'
+    Expect (& $threw { Write-AvbBaselinePredicates $run -Kind posttest -Predicates @($ok) }) 'the executor wrote a posttest (only the baseline component may)'
+}
+
+# TC-ISOLATION-IF-02 (#587 interface part, temporarily a #588 case; design 6.3, 7.5): the 'recovery-decision' record of the
+# baseline component: NOT_REQUIRED, REQUIRED or NOT_POSSIBLE, each with its reason (design 6.3 "; reason"). Collected per
+# invocation, never a functional result; malformed or foreign-origin records are baseline problems. Synthetic values.
+Invoke-Case 'TC-ISOLATION-IF-02' 'recovery-decision record: typed writer, decision with reason, collected per invocation, never a functional result' {
+    $p = Invoke-Producer 'recdecision' @'
+$r = New-AvbTestReport -Program 'fixture_recdecision'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-RD-001'; Complete-AvbReportCase $r -Verdict PASS
+Write-AvbReportCleanup $r -Outcome FAILED -Required YES -Detail 'schedule still set'
+exit (Complete-AvbTestReport $r)
+'@
+    $run = New-AvbTestReport -Program 'fixture_recdecision' -JournalPath $p.Journal -Origin executor
+    Write-AvbObservation $run 'process' ([ordered]@{ exitCode = $p.ExitCode; state = 'EXITED'; treeEnded = $true; budgetExceeded = $false })
+    $plain = Join-Path (Split-Path $p.Journal) 'plain.jsonl'; Copy-Item -LiteralPath $p.Journal -Destination $plain
+    $bl = New-AvbTestReport -Program 'fixture_recdecision' -JournalPath $p.Journal -Origin baseline
+    Write-AvbRecoveryDecision $bl -Decision REQUIRED -Reason 'B4-TAS UNHEALTHY in posttest'
+    Write-AvbRecoveryDecision $bl -Decision NOT_POSSIBLE -Reason 'no supported reset for 0x15BB'
+    Write-AvbObservation $bl 'recovery-decision' ([ordered]@{ decision = 'MAYBE'; reason = 'x' })
+    Write-AvbObservation $bl 'recovery-decision' ([ordered]@{ decision = 'REQUIRED' })
+    Write-AvbObservation $run 'recovery-decision' ([ordered]@{ decision = 'NOT_REQUIRED'; reason = 'posttest healthy' })
+    $base = Get-AvbInvocationReport -Entry 'fixture_recdecision' -JournalPath $plain -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $inv = Get-AvbInvocationReport -Entry 'fixture_recdecision' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ',' }
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    Expect ((& $tcs $inv) -ceq (& $tcs $base) -and (& $tcs $inv) -ceq 'TC-RD-001 #1=pass' -and (& $cnt $inv) -ceq (& $cnt $base)) "testcases $(& $tcs $inv) counts $(& $cnt $inv) (without: $(& $tcs $base) $(& $cnt $base))"
+    Expect ($inv.Outcome -ceq $base.Outcome -and $inv.Outcome -ceq 'PASSED' -and $inv.EvidenceComplete -and (@($inv.Problems) -join ';') -ceq (@($base.Problems) -join ';')) "outcome $($inv.Outcome) complete $($inv.EvidenceComplete) problems $(@($inv.Problems) -join '; ')"
+    $b = $inv.Baseline
+    $dc = @($b.Decisions | ForEach-Object { "$($_.decision)|$($_.reason)" }) -join ' / '
+    Expect ($dc -ceq 'REQUIRED|B4-TAS UNHEALTHY in posttest / NOT_POSSIBLE|no supported reset for 0x15BB') "decisions collected: $dc"
+    $bp = @($b.Problems) -join ' / '
+    Expect ($bp -match "recovery-decision record \d+: decision 'MAYBE'" -and $bp -match "recovery-decision record \d+: decision 'REQUIRED' without a reason" -and
+            $bp -match "recovery-decision record \d+: origin 'executor', expected baseline") "baseline problems: $bp"
+    $threw = { param([scriptblock]$S) try { & $S; $false } catch { $true } }
+    Expect (& $threw { Write-AvbRecoveryDecision $bl -Decision MAYBE -Reason 'x' }) 'a decision outside NOT_REQUIRED/REQUIRED/NOT_POSSIBLE was written'
+    Expect (& $threw { Write-AvbRecoveryDecision $bl -Decision NOT_REQUIRED -Reason '' }) 'a decision without a reason was written'
+    Expect (& $threw { Write-AvbRecoveryDecision $run -Decision NOT_REQUIRED -Reason 'posttest healthy' }) 'the executor wrote a recovery decision'
+}
+
+# TC-ISOLATION-IF-03 (#587 interface part, temporarily a #588 case; design 6.3, 7.5): the 'recovery-attempt' record: action,
+# native result (ok and the return code), settled, duration. The return code is recorded, but only the second read
+# (baseline-final) counts: the collector derives no recovery success from an attempt (TC-ISOLATION-03 "no inferred recovery
+# success"). Never a functional result; malformed or foreign-origin records are baseline problems. Synthetic values.
+Invoke-Case 'TC-ISOLATION-IF-03' 'recovery-attempt record: action, native result, settled and duration kept as written; no success inferred; never a functional result' {
+    $p = Invoke-Producer 'recattempt' @'
+$r = New-AvbTestReport -Program 'fixture_recattempt'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-RA-001'; Complete-AvbReportCase $r -Verdict FAIL -Reason 'mismatch'
+Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
+exit (Complete-AvbTestReport $r)
+'@
+    $run = New-AvbTestReport -Program 'fixture_recattempt' -JournalPath $p.Journal -Origin executor
+    Write-AvbObservation $run 'process' ([ordered]@{ exitCode = $p.ExitCode; state = 'EXITED'; treeEnded = $true; budgetExceeded = $false })
+    $plain = Join-Path (Split-Path $p.Journal) 'plain.jsonl'; Copy-Item -LiteralPath $p.Journal -Destination $plain
+    $bl = New-AvbTestReport -Program 'fixture_recattempt' -JournalPath $p.Journal -Origin baseline
+    Write-AvbRecoveryAttempt $bl -Action ADAPTER_RESET -Ok $true -NativeResult '0x00000000' -Settled $false -DurationMs 30000
+    Write-AvbRecoveryAttempt $bl -Action ADAPTER_RESET -Ok $false -NativeResult 'Win32 1168' -Settled $true -DurationMs 812
+    Write-AvbObservation $bl 'recovery-attempt' ([ordered]@{ action = ''; ok = $true; nativeResult = '0'; settled = $true; durationMs = 5 })
+    Write-AvbObservation $bl 'recovery-attempt' ([ordered]@{ action = 'ADAPTER_RESET'; ok = 'yes'; nativeResult = '0'; settled = $true; durationMs = 5 })
+    Write-AvbObservation $bl 'recovery-attempt' ([ordered]@{ action = 'ADAPTER_RESET'; ok = $true; settled = $true; durationMs = 5 })
+    Write-AvbObservation $run 'recovery-attempt' ([ordered]@{ action = 'ADAPTER_RESET'; ok = $true; nativeResult = '0'; settled = $true; durationMs = 5 })
+    $base = Get-AvbInvocationReport -Entry 'fixture_recattempt' -JournalPath $plain -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $inv = Get-AvbInvocationReport -Entry 'fixture_recattempt' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ',' }
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    Expect ((& $tcs $inv) -ceq (& $tcs $base) -and (& $tcs $inv) -ceq 'TC-RA-001 #1=failure' -and (& $cnt $inv) -ceq (& $cnt $base)) "testcases $(& $tcs $inv) counts $(& $cnt $inv) (without: $(& $tcs $base) $(& $cnt $base))"
+    Expect ($inv.Outcome -ceq $base.Outcome -and $inv.Outcome -ceq 'FAILED' -and $inv.EvidenceComplete -and (@($inv.Problems) -join ';') -ceq (@($base.Problems) -join ';')) "outcome $($inv.Outcome) complete $($inv.EvidenceComplete) problems $(@($inv.Problems) -join '; ')"
+    $b = $inv.Baseline
+    $at = @($b.Attempts | ForEach-Object { "$($_.action)|$($_.ok)|$($_.nativeResult)|$($_.settled)|$($_.durationMs)" }) -join ' / '
+    Expect ($at -ceq 'ADAPTER_RESET|True|0x00000000|False|30000 / ADAPTER_RESET|False|Win32 1168|True|812') "attempts collected: $at"
+    $derived = @($b.Attempts | ForEach-Object { @($_.PSObject.Properties.Name | Where-Object { $_ -notin 'seq', 'action', 'ok', 'nativeResult', 'settled', 'durationMs' }) })
+    Expect ($derived.Count -eq 0) "the collector adds fields to an attempt (a derived success?): $($derived -join ',')"
+    $bp = @($b.Problems) -join ' / '
+    Expect ($bp -match "recovery-attempt record \d+: no action" -and $bp -match "recovery-attempt record \d+: ok 'yes' is not true or false" -and
+            $bp -match "recovery-attempt record \d+: no native result" -and $bp -match "recovery-attempt record \d+: origin 'executor', expected baseline") "baseline problems: $bp"
+    $threw = { param([scriptblock]$S) try { & $S; $false } catch { $true } }
+    Expect (& $threw { Write-AvbRecoveryAttempt $bl -Action '' -Ok $true -NativeResult '0' -Settled $true -DurationMs 1 }) 'an attempt without an action was written'
+    Expect (& $threw { Write-AvbRecoveryAttempt $bl -Action ADAPTER_RESET -Ok $true -NativeResult '' -Settled $true -DurationMs 1 }) 'an attempt without its native result was written'
+    Expect (& $threw { Write-AvbRecoveryAttempt $bl -Action ADAPTER_RESET -Ok $true -NativeResult '0' -Settled $true -DurationMs -1 }) 'an attempt with a negative duration was written'
+    Expect (& $threw { Write-AvbRecoveryAttempt $run -Action ADAPTER_RESET -Ok $true -NativeResult '0' -Settled $true -DurationMs 1 }) 'the executor wrote a recovery attempt'
+}
+
+# TC-CLEANUP-IF-01 (#586 interface part, temporarily a #588 case; design 6.3, 6.5, 8): the 'baseline-final' record and the
+# aggregation input of the #543 evaluator. The results document carries, per invocation, the test's own cleanup, the
+# posttest, the repair records and the final predicates side by side - an unhealthy posttest repaired to a healthy final
+# state keeps the original cleanup FAILED visible (TC-CLEANUP-01). The reporting subsystem computes no gate result
+# (TC-CLEANUP-05: no gate implementation outside the evaluator, WP3 #593) and the functional result stays unchanged.
+Invoke-Case 'TC-CLEANUP-IF-01' 'baseline-final record: collected beside the original cleanup and posttest, carried by the results document, no gate computed, functional result unchanged' {
+    $p = Invoke-Producer 'final' @'
+$r = New-AvbTestReport -Program 'fixture_final'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-BF-001'; Complete-AvbReportCase $r -Verdict PASS
+Write-AvbReportCleanup $r -Outcome FAILED -Required YES -Detail 'schedule still set'
+exit (Complete-AvbTestReport $r)
+'@
+    $run = New-AvbTestReport -Program 'fixture_final' -JournalPath $p.Journal -Origin executor
+    Write-AvbObservation $run 'process' ([ordered]@{ exitCode = $p.ExitCode; state = 'EXITED'; treeEnded = $true; budgetExceeded = $false })
+    $plain = Join-Path (Split-Path $p.Journal) 'plain.jsonl'; Copy-Item -LiteralPath $p.Journal -Destination $plain
+    $bl = New-AvbTestReport -Program 'fixture_final' -JournalPath $p.Journal -Origin baseline
+    $pred = { param($st, $obs) [ordered]@{ id = 'B4-TAS'; applicable = $true; required = 'YES'; state = $st; observed = $obs; source = 'TAS_QUERY_HW' } }
+    Write-AvbBaselinePredicates $bl -Kind posttest -Predicates @((& $pred 'UNHEALTHY' 'hw_mode=TSN'))
+    Write-AvbRecoveryDecision $bl -Decision REQUIRED -Reason 'B4-TAS UNHEALTHY in posttest'
+    Write-AvbRecoveryAttempt $bl -Action ADAPTER_RESET -Ok $true -NativeResult '0x00000000' -Settled $true -DurationMs 4200
+    Write-AvbBaselinePredicates $bl -Kind baseline-final -Predicates @((& $pred 'HEALTHY' 'hw_mode=OFF'))
+    Write-AvbObservation $bl 'baseline-final' ([ordered]@{ predicates = @() })
+    Write-AvbObservation $run 'baseline-final' ([ordered]@{ predicates = @((& $pred 'HEALTHY' 'hw_mode=OFF')) })
+    $base = Get-AvbInvocationReport -Entry 'fixture_final' -JournalPath $plain -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $inv = Get-AvbInvocationReport -Entry 'fixture_final' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ',' }
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    Expect ((& $tcs $inv) -ceq (& $tcs $base) -and (& $tcs $inv) -ceq 'TC-BF-001 #1=pass' -and (& $cnt $inv) -ceq (& $cnt $base)) "testcases $(& $tcs $inv) counts $(& $cnt $inv) (without: $(& $tcs $base) $(& $cnt $base))"
+    Expect ($inv.Outcome -ceq 'PASSED' -and $base.Outcome -ceq 'PASSED' -and $inv.EvidenceComplete -and (@($inv.Problems) -join ';') -ceq (@($base.Problems) -join ';')) "outcome $($inv.Outcome) complete $($inv.EvidenceComplete) problems $(@($inv.Problems) -join '; ')"
+    $bp = @($inv.Baseline.Problems) -join ' / '
+    Expect ($bp -match "baseline-final record \d+: no predicate" -and $bp -match "baseline-final record \d+: origin 'executor', expected baseline") "baseline problems: $bp"
+    $gateLike = @(@($inv.PSObject.Properties.Name) + @($inv.Baseline.PSObject.Properties.Name) | Where-Object { $_ -match '(?i)gate|verdict|result|outcome' -and $_ -cne 'Outcome' })
+    Expect ($gateLike.Count -eq 0) "the reporting subsystem computes a gate-like result: $($gateLike -join ',')"
+    # The evaluator's input: the results document as written, read back.
+    $doc = Join-Path (Split-Path $p.Journal) 'results.json'
+    $runP = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE' -SourceRevision 'abc' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'fixture' -RunId 'cif01'
+    Save-AvbJsonAtomic -Path $doc -Value ([ordered]@{ schema = 'avb-runner-results/1'; report = (ConvertTo-AvbReportSection -Run $runP -Invocations @($inv) -Status 'COMPLETE') })
+    $ri = @((Get-Content -LiteralPath $doc -Raw | ConvertFrom-Json).report.invocations)[0]
+    $side = '{0} | pt {1} | dec {2} | att {3} | final {4}' -f (@($ri.Cleanup | ForEach-Object { "$($_.outcome)/$($_.required)" }) -join ','),
+        (@($ri.Baseline.Posttest | ForEach-Object { @($_.predicates | ForEach-Object { "$($_.id)=$($_.state)" }) -join ';' }) -join ','),
+        (@($ri.Baseline.Decisions | ForEach-Object { $_.decision }) -join ','), (@($ri.Baseline.Attempts | ForEach-Object { "$($_.action)/$($_.ok)/$($_.settled)" }) -join ','),
+        (@($ri.Baseline.Final | ForEach-Object { @($_.predicates | ForEach-Object { "$($_.id)=$($_.state)/$($_.observed)" }) -join ';' }) -join ',')
+    Expect ($side -ceq 'FAILED/YES | pt B4-TAS=UNHEALTHY | dec REQUIRED | att ADAPTER_RESET/True/True | final B4-TAS=HEALTHY/hw_mode=OFF') "results document, side by side: $side"
+}
+
 # TC-HIL-POLICY-01 (#444 AC1, AC2; design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-01' 'per-adapter view: every physical adapter with family, identity, capabilities, configuration and its own verdicts; nothing assigned by guess; no priority read' {
     $p = Invoke-Producer 'policy01' @'

@@ -191,6 +191,95 @@ function Get-AvbAdvisoryRecords {
     return $r
 }
 
+# Records of the baseline component (#581, design 6.3, 8): written after a test's process has ended, read by the #543
+# evaluator. They change nothing functional: never a testcase, a count, an outcome, an exit code or an evidence problem of
+# the invocation. A malformed or foreign-origin record is a baseline problem, named apart for the evaluator (NOT_VERIFIED).
+$script:AvbPredicateRequired = @('YES', 'NO', 'UNKNOWN')
+$script:AvbPredicateStates = @('HEALTHY', 'UNHEALTHY', 'NOT_VERIFIED')
+
+# The problems of one list of predicate entries (id, applicable, required, state, observed, source); empty when valid. An
+# unsupported feature is applicable false with the capability as its source - that is not NOT_VERIFIED.
+function Get-AvbPredicateProblems {
+    param([object[]]$Predicates = @())
+    $out = @()
+    $list = @($Predicates | Where-Object { $null -ne $_ })   # an empty JSON list reaches here as $null
+    if ($list.Count -eq 0) { return @('no predicate') }
+    foreach ($e in $list) {
+        $get = { param([string]$f) if ($e -is [System.Collections.IDictionary]) { if ($e.Contains($f)) { $e[$f] } } elseif ($e -and $e.PSObject.Properties[$f]) { $e.$f } }
+        $id = [string](& $get 'id')
+        if (-not $id) { $out += 'predicate without id'; continue }
+        $req = [string](& $get 'required'); $st = [string](& $get 'state'); $app = & $get 'applicable'
+        if ($script:AvbPredicateRequired -cnotcontains $req) { $out += "predicate '$id' required '$req' is not one of $($script:AvbPredicateRequired -join '/')" }
+        if ($script:AvbPredicateStates -cnotcontains $st) { $out += "predicate '$id' state '$st' is not one of $($script:AvbPredicateStates -join '/')" }
+        if ($app -isnot [bool]) { $out += "predicate '$id' applicable '$app' is not true or false" }
+        elseif (-not $app -and -not [string](& $get 'source')) { $out += "predicate '$id' is not applicable without the capability as its source" }
+    }
+    return $out
+}
+
+# A posttest (before any repair) or baseline-final (after the last action) record: one entry per predicate.
+function Write-AvbBaselinePredicates {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('posttest', 'baseline-final')][string]$Kind,
+          [object[]]$Predicates = @())
+    if ($Report.Origin -ne 'baseline') { throw "a $Kind record is written by the baseline component, not by origin '$($Report.Origin)'" }
+    $bad = @(Get-AvbPredicateProblems -Predicates $Predicates)
+    if ($bad) { throw "$Kind record not written: $($bad -join '; ')" }
+    Write-AvbObservation $Report $Kind ([ordered]@{ predicates = @($Predicates) })
+}
+
+$script:AvbRecoveryDecisions = @('NOT_REQUIRED', 'REQUIRED', 'NOT_POSSIBLE')
+
+# Whether the boundary needs a repair, with its reason (design 6.3, 7.5).
+function Write-AvbRecoveryDecision {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Decision, [string]$Reason)
+    if ($Report.Origin -ne 'baseline') { throw "a recovery-decision record is written by the baseline component, not by origin '$($Report.Origin)'" }
+    if ($script:AvbRecoveryDecisions -cnotcontains $Decision) { throw "recovery decision '$Decision' is not one of $($script:AvbRecoveryDecisions -join '/')" }
+    if (-not $Reason) { throw "recovery decision '$Decision' without a reason" }
+    Write-AvbObservation $Report 'recovery-decision' ([ordered]@{ decision = $Decision; reason = $Reason })
+}
+
+# One repair attempt (design 7.5): the action, its native result (ok and the return code as reported), whether the adapter
+# settled, and the duration. Only the second read (baseline-final) counts; nothing here says the repair succeeded.
+function Write-AvbRecoveryAttempt {
+    param([Parameter(Mandatory = $true)]$Report, [string]$Action, [Parameter(Mandatory = $true)][bool]$Ok, [string]$NativeResult,
+          [Parameter(Mandatory = $true)][bool]$Settled, [Parameter(Mandatory = $true)][int]$DurationMs)
+    if ($Report.Origin -ne 'baseline') { throw "a recovery-attempt record is written by the baseline component, not by origin '$($Report.Origin)'" }
+    if (-not $Action) { throw 'recovery attempt without an action' }
+    if (-not $NativeResult) { throw "recovery attempt '$Action' without its native result" }
+    if ($DurationMs -lt 0) { throw "recovery attempt '$Action' with a negative duration ($DurationMs ms)" }
+    Write-AvbObservation $Report 'recovery-attempt' ([ordered]@{ action = $Action; ok = $Ok; nativeResult = $NativeResult; settled = $Settled; durationMs = $DurationMs })
+}
+
+# The baseline records of one journal's runner observations, in journal order, and the problems of the others.
+function Get-AvbBaselineRecords {
+    param([object[]]$Observations = @())
+    $r = [pscustomobject]@{ Posttest = @(); Decisions = @(); Attempts = @(); Final = @(); Problems = @() }
+    foreach ($o in @($Observations | Where-Object { $_ -and $_.kind -in 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final' })) {
+        $at = "$($o.kind) record $($o.seq)"
+        if ($o.origin.type -ne 'baseline') { $r.Problems += "${at}: origin '$($o.origin.type)', expected baseline"; continue }
+        if ($o.kind -eq 'recovery-decision') {
+            $d = if ($o.PSObject.Properties['decision']) { [string]$o.decision } else { '' }; $why = if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' }
+            if ($script:AvbRecoveryDecisions -cnotcontains $d) { $r.Problems += "${at}: decision '$d' is not one of $($script:AvbRecoveryDecisions -join '/')"; continue }
+            if (-not $why) { $r.Problems += "${at}: decision '$d' without a reason"; continue }
+            $r.Decisions += [pscustomobject]@{ seq = $o.seq; decision = $d; reason = $why }; continue
+        }
+        if ($o.kind -eq 'recovery-attempt') {
+            $f = { param([string]$k) if ($o.PSObject.Properties[$k]) { $o.$k } }
+            if (-not [string](& $f 'action')) { $r.Problems += "${at}: no action"; continue }
+            $bad = @(foreach ($k in 'ok', 'settled') { if ((& $f $k) -isnot [bool]) { "$k '$(& $f $k)' is not true or false" } })
+            if ($null -eq (& $f 'nativeResult') -or "$(& $f 'nativeResult')" -eq '') { $bad += 'no native result' }
+            $ms = & $f 'durationMs'; if ($ms -isnot [int] -and $ms -isnot [long] -or $ms -lt 0) { $bad += "duration '$ms' is not a non-negative number of ms" }
+            if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
+            $r.Attempts += [pscustomobject]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms }; continue
+        }
+        $bad = @(Get-AvbPredicateProblems -Predicates $(if ($o.PSObject.Properties['predicates']) { @($o.predicates) } else { @() }))
+        if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
+        if ($o.kind -eq 'baseline-final') { $r.Final += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
+        else { $r.Posttest += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
+    }
+    return $r
+}
+
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
 # 0 = otherwise (as read by AvbTestExecution.ps1). Init and cleanup outcomes do not enter it.
 function Get-AvbReportExitCode {
@@ -478,6 +567,7 @@ function Get-AvbInvocationReport {
           [int]$RunnerProcessId = $PID, [string[]]$ConsoleLines = @(), [hashtable]$AdapterInstances = @{})
     $j = Read-AvbTestJournal -Path $JournalPath -ProcessId $ProcessId -RunnerProcessId $RunnerProcessId -AdapterInstances $AdapterInstances
     $adv = Get-AvbAdvisoryRecords -Observations @($j.Observations)   # diagnostic and connectivity records: shown, never judged
+    $bln = Get-AvbBaselineRecords -Observations @($j.Observations)   # posttest and baseline-final: kept for the #543 evaluator, never judged here
     $proc = @($j.Observations | Where-Object { $_.kind -eq 'process' })
     $process = if ($proc) { $proc[-1] } else { [pscustomobject]@{ state = $null; exitCode = $null; treeEnded = $null; budgetExceeded = $null } }
     # The executor's last dispatch record: STARTED, or NOT_DISPATCHED with the disposition and reason (operator decisions D2
@@ -493,7 +583,7 @@ function Get-AvbInvocationReport {
                    else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
         return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
                                   Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems }
+                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln }
     }
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
@@ -528,7 +618,7 @@ function Get-AvbInvocationReport {
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
                               Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
                               Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems }
+                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln }
 }
 
 # The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per
