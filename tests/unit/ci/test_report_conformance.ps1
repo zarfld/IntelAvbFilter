@@ -1335,6 +1335,59 @@ exit (Complete-AvbTestReport $r)
     Expect ($ownShow -match '\(process\)\|' -and $ownShow -notmatch '\|(#|UNMAPPED)') "the runner's own testcases: $ownShow"
 }
 
+# TC-HIL-TRACE-IF-03 (#585 TC-HIL-TRACE-03 interface part, temporarily a #588 case; design 9.1): ineligible evidence never
+# yields FINAL. Beside TC-REPORT-09 (missing CI legs, duplicates, revision and exit contradictions, wrong upstream attempt,
+# unrelated documents): a driver mismatch, manual (local) CI and HIL documents, a stale HIL document of an earlier upstream
+# run, a HIL leg of another revision, interrupted and in-progress HIL legs, a missing HIL leg. Each names its defect.
+# Characterization of Join-AvbRunEvidence/Compare-AvbRunProvenance (no new behaviour). Synthetic documents.
+Invoke-Case 'TC-HIL-TRACE-IF-03' 'ineligible CI/HIL evidence (driver, manual, stale, revision, interrupted, missing) is named and never FINAL' {
+    . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+    $policy = Get-AvbAdapterTypesDigest -Registry (Read-AvbTestRegistry).Registry
+    $S = 'E' * 64; $D = 'D' * 64; $rev = 'f' * 40; $rev2 = 'e' * 40
+    $doc = { param([string]$Kind, [string]$Cfg, [string]$Suite, [string]$Os = '', [string]$Overall = 'PASSED', $Exit = 0, [string]$Status = 'COMPLETE',
+                   [string]$Class = 'ci', [string]$Rev = $rev, [string]$UpRun = '777', [string]$Installed = $S)
+        $r = if ($Kind -eq 'CI') {
+            Get-AvbRunProvenance -EvidenceClass $Class -Scope 'HARDWARE_INDEPENDENT' -SourceRevision $Rev -Configuration $Cfg -Suite $Suite -RunnerHost 'gh' -AdapterTypes $policy -RunId '777/2' `
+                -GitHub ([ordered]@{ runId = '777'; runAttempt = '2'; workflow = 'ci'; job = $(if ($Suite -eq 'Unit') { 'unit-tests' } else { 'integration-tests' }); matrixOs = $Os })
+        } else {
+            Get-AvbRunProvenance -EvidenceClass $Class -Scope 'HARDWARE' -SourceRevision $Rev -Configuration $Cfg -Suite $Suite -RunnerHost 'hil' -AdapterTypes $policy -RunId '8800/1' `
+                -GitHub ([ordered]@{ runId = '8800'; runAttempt = '1'; workflow = 'hil'; job = 'hil' }) -Upstream ([ordered]@{ runId = $UpRun; runAttempt = '2' }) -StagedDriverSha256 $S -InstalledDriverSha256 $Installed
+        }
+        [ordered]@{ schema = 'avb-runner-results/1'; suite = $Suite; configuration = $Cfg; overall = $Overall; exitCode = $Exit; executedCount = 3
+                    cleanupCounts = [ordered]@{ SUCCESS = 0; FAILED = 0; NOT_VERIFIED = 0; NOT_ATTEMPTED = 0; NOT_REQUIRED = 0 }
+                    report = [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = $Status; run = $r } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
+    $legs = { param([string]$Kind, [hashtable]$Change = @{})
+        , @(@(foreach ($cf in 'Debug', 'Release') {
+            if ($Kind -eq 'CI') { foreach ($su in 'Unit', 'Integration') { foreach ($os in 'windows-latest', 'windows-2022') { $k = "$cf $su $os"
+                if ($Change.ContainsKey($k)) { & $Change[$k] $cf $su $os } else { ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os) -Source "ci/$k.json" } } } }
+            else { foreach ($su in 'HardwareUnit', 'HardwareIntegration') { $k = "$cf $su"
+                if ($Change.ContainsKey($k)) { & $Change[$k] $cf $su } else { ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su) -Source "hil/$k.json" } } }
+        }) | Where-Object { $_ }) }
+    $jn = { param($Ci, $Hil) $x = Join-AvbRunEvidence -Ci $Ci -Hil $Hil -RequiredCiSuites 'Unit', 'Integration' -RequiredCiMatrix 'windows-latest', 'windows-2022' -Upstream @{ runId = '777'; runAttempt = '2'; revision = $rev }
+        "$($x.Status)|$(@($x.Reasons) -join ',')" }
+    $ok = & $jn (& $legs 'CI') (& $legs 'HIL')
+    Expect ($ok -ceq 'FINAL|') "baseline of this case is not FINAL: $ok"
+    $hilAt = { param([string]$Key, [scriptblock]$Make) & $jn (& $legs 'CI') (& $legs 'HIL' @{ $Key = $Make }) }
+    $cases = [ordered]@{
+        'driver mismatch'        = @((& $hilAt 'Release HardwareUnit' { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -Installed $D) -Source 'd.json' }),
+                                     "^INELIGIBLE\|.*Release HardwareUnit: installed driver $D is not the staged $S")
+        'manual HIL document'    = @((& $hilAt 'Debug HardwareIntegration' { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -Class 'local') -Source 'm.json' }),
+                                     '^INELIGIBLE\|.*Debug HardwareIntegration: HIL leg is local evidence')
+        'stale HIL document'     = @((& $hilAt 'Debug HardwareUnit' { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -UpRun '776') -Source 's.json' }),
+                                     '^INELIGIBLE\|.*Debug HardwareUnit: upstream run 777/776')
+        'HIL of another revision' = @((& $hilAt 'Release HardwareIntegration' { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -Rev $rev2) -Source 'r.json' }),
+                                     "^INELIGIBLE\|.*Release HardwareIntegration: sourceRevision $rev/$rev2")
+        'interrupted HIL leg'    = @((& $hilAt 'Debug HardwareUnit' { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -Overall 'INTERRUPTED' -Exit 1 -Status 'INTERRUPTED') -Source 'i.json' }),
+                                     '^(INCOMPLETE|NOT_PASSING)\|.*HIL Debug HardwareUnit report INTERRUPTED')
+        'in-progress HIL leg'    = @((& $hilAt 'Release HardwareUnit' { param($cf, $su) ConvertTo-AvbEvidenceLeg -Document (& $doc 'HIL' $cf $su -Overall 'IN_PROGRESS' -Exit $null -Status 'IN_PROGRESS') -Source 'p.json' }),
+                                     '^(INCOMPLETE|NOT_PASSING|INELIGIBLE)\|.*HIL Release HardwareUnit (report IN_PROGRESS|exit code missing)')
+        'missing HIL leg'        = @((& $hilAt 'Release HardwareIntegration' { param($cf, $su) $null }), '^INCOMPLETE\|.*Release: HIL HardwareIntegration missing')
+        'manual CI document'     = @((& $jn (& $legs 'CI' @{ 'Debug Unit windows-latest' = { param($cf, $su, $os) ConvertTo-AvbEvidenceLeg -Document (& $doc 'CI' $cf $su $os -Class 'local') -Source 'mc.json' } }) (& $legs 'HIL')),
+                                     '^(INELIGIBLE|INCOMPLETE)\|.*(CI leg is local evidence|Debug: CI Unit windows-latest missing)')
+    }
+    foreach ($k in $cases.Keys) { Expect ($cases[$k][0] -match $cases[$k][1] -and $cases[$k][0] -notmatch '^FINAL') "${k}: $($cases[$k][0])`n             want /$($cases[$k][1])/" }
+}
+
 # TC-HIL-POLICY-01 (#444 AC1, AC2; design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-01' 'per-adapter view: every physical adapter with family, identity, capabilities, configuration and its own verdicts; nothing assigned by guess; no priority read' {
     $p = Invoke-Producer 'policy01' @'
