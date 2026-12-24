@@ -12,8 +12,9 @@
 # last revision that kept one, extracted once from its git blob - as a preservation reference (every target and property
 # unchanged and in order, additions reported as DELTA lines); the suite entries likewise from
 # tests/unit/ci/fixtures/runner-suites-pre-migration.json - the suite lists of Run-Tests-CI.ps1 at 4edc941, the last
-# revision that kept them, extracted once from its git blob - as a preservation reference (every membership unchanged,
-# additions reported as DELTA lines); the per-test policy (safety classes, fixed and per-adapter timeouts, artifact
+# revision that kept them, extracted once from its git blob - as an informational reference only (owner decision
+# Q 2026-12-24: the testcase suite-membership-parity is excluded; every membership difference is a DELTA line, never a
+# finding); the per-test policy (safety classes, fixed and per-adapter timeouts, artifact
 # classifications, the informational hardware list, each entry's issue references) likewise from
 # tests/unit/ci/fixtures/runner-policy-pre-migration.json - the tables of Run-Tests-CI.ps1 at e21acaf, the last revision
 # that kept them, extracted once from its git blob - as a preservation reference (a changed or lost policy fails, an added
@@ -1407,7 +1408,7 @@ function Compare-BuildTargetPreservation($Programs, $Targets) {
 function Invoke-RegistryChecks($R, $Validation) {
     $res = [ordered]@{}
     foreach ($id in 'registry-schema', 'registry-identities', 'registry-dispatch-paths', 'build-targets-parity', 'artifact-classification-parity',
-                    'invocations-complete', 'invocation-arguments', 'suite-membership-parity', 'execution-policy-parity', 'informational-parity',
+                    'invocations-complete', 'invocation-arguments', 'execution-policy-parity', 'informational-parity',
                     'traceability-parity', 'suite-declarations-parity') { $res[$id] = New-Object System.Collections.Generic.List[string] }
     # --- closed schema, identities and references: the shared reader's validation -----------------------------------
     foreach ($id in 'registry-schema', 'registry-identities') { foreach ($m in @($Validation[$id])) { if ($null -ne $m) { $res[$id].Add($m) } } }
@@ -1488,12 +1489,12 @@ function Invoke-RegistryChecks($R, $Validation) {
         if (-not $RunnerQuotesArguments) { foreach ($a in $act) { if (-not [string]$a -or [string]$a -match '[\s"]') { $res['invocation-arguments'].Add("${k}: argument '$a' cannot be passed by the runner's command line") } } }
         $actM = @(foreach ($m in @(Get-P $v 'suiteMemberships')) { if ($m) { "{0}|{1}|{2}|{3}|{4}" -f (Get-P $m 'suiteId'), (Get-P $m 'disposition'), (Get-P $m 'order'), (Get-P $m 'spelling'), (Get-P $m 'reason') } })
         $expM = @(if ($B.Members.ContainsKey($k)) { $B.Members[$k] })
-        if (-not $B.SuitesExact) {
-            # Preservation: every reference membership unchanged; an added membership is a delta.
-            $lost = @($expM | Where-Object { $actM -cnotcontains $_ }); $added = @($actM | Where-Object { $expM -cnotcontains $_ })
-            if ($lost.Count) { $res['suite-membership-parity'].Add("${k}: memberships [$(@($actM | Sort-Object) -join '; ')] lost or changed [$($lost -join '; ')] (reference: $($B.SuitesSource))") }
-            foreach ($m in $added) { $script:SuiteDeltas += "${k}: membership $m added" }
-        } elseif ((@($actM | Sort-Object) -join "`n") -cne (@($expM | Sort-Object) -join "`n")) { $res['suite-membership-parity'].Add("${k}: memberships [$(@($actM | Sort-Object) -join '; ')] differ from the runner's [$(@($expM | Sort-Object) -join '; ')]") }
+        # Suite memberships are no longer compared with the frozen pre-migration reference (owner decision Q 2026-12-24:
+        # the testcase suite-membership-parity is excluded; the Registry is the SSOT since #486 and its memberships are
+        # edited there).  A difference from the reference is reported as a DELTA line only, never as a finding.
+        $lost = @($expM | Where-Object { $actM -cnotcontains $_ }); $added = @($actM | Where-Object { $expM -cnotcontains $_ })
+        foreach ($m in $lost) { $script:SuiteDeltas += "${k}: reference membership $m changed or removed" }
+        foreach ($m in $added) { $script:SuiteDeltas += "${k}: membership $m added" }
         $pol = Get-P $v 'executionPolicy'
         $es = if ($B.Safety.ContainsKey($k)) { $B.Safety[$k] } else { $null }
         if (-not $B.PolicyExact -and $null -eq $es -and $null -ne (Get-P $pol 'safetyClass')) { $script:PolicyDeltas += "${k}: safety class '$(Get-P $pol 'safetyClass')' added" }
@@ -1873,11 +1874,6 @@ if ($selfCheck -and $script:failed -eq 0) {
             param($r)   # join the first invocation that has two or more arguments into one argument
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.arguments).Count -ge 2 })[0]
             $v.arguments = @((@($v.arguments) -join ' ')); return [string]$v.runnerKey } },
-        @{ Name = 'hardware-suite-assignment'; Expect = @('suite-membership-parity'); Mutate = {
-            param($r)   # move the first scheduled HardwareIntegration invocation into HardwareUnit, after its last entry
-            $last = @($r.programs | ForEach-Object { @($_.invocations) } | ForEach-Object { @($_.suiteMemberships) } | Where-Object { $_.suiteId -eq 'HardwareUnit' -and $_.disposition -eq 'scheduled' } | ForEach-Object { [int]$_.order } | Measure-Object -Maximum).Maximum
-            $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -eq 'HardwareIntegration' -and $_.disposition -eq 'scheduled' }).Count -eq 1 -and @($_.suiteMemberships).Count -eq 1 })[0]
-            $v.suiteMemberships[0].suiteId = 'HardwareUnit'; $v.suiteMemberships[0].order = $last + 1; return [string]$v.runnerKey } },
         # Against a suite preservation reference an added invocation is a delta, so only the path rule rejects it there.
         @{ Name = 'dispatcher-as-test-script'; Expect = @(@('registry-dispatch-paths') + @(if ($B.SuitesExact) { 'invocations-complete' })); Mutate = {
             param($r)   # register the local entry point as a Unit test script (the path rule and exact runner tables reject it)
@@ -2041,7 +2037,7 @@ if ($selfCheck -and $script:failed -eq 0) {
             $r.suites += [pscustomobject]@{ id = 'OptMix'; defaultTimeoutSeconds = 45; derivedFrom = @('Unit', 'OptProbe') }
             $v = @($r.programs | ForEach-Object { @($_.invocations) } | Where-Object { @($_.suiteMemberships | Where-Object { $_.suiteId -eq 'Unit' -and $_.disposition -eq 'scheduled' }).Count -gt 0 })[0]
             $v.suiteMemberships = @(@($v.suiteMemberships) + [pscustomobject]@{ suiteId = 'OptProbe'; disposition = 'scheduled'; order = 1 }); return 'OptMix' } },
-        @{ Name = 'mandatory-suite-removed'; Expect = @('suite-declarations-parity', 'suite-membership-parity'); Mutate = {
+        @{ Name = 'mandatory-suite-removed'; Expect = @('suite-declarations-parity'); Mutate = {
             param($r)   # drop the HardwareIntegration declaration and every membership in it
             $r.suites = @($r.suites | Where-Object { $_.id -ne 'HardwareIntegration' })
             foreach ($v in @($r.programs | ForEach-Object { @($_.invocations) })) { $v.suiteMemberships = @($v.suiteMemberships | Where-Object { $_.suiteId -ne 'HardwareIntegration' }) }

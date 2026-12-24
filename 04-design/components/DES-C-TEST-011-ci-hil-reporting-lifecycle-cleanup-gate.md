@@ -98,7 +98,7 @@ what it printed in up to six recorded runs, taken from the results documents and
 | P2 | As P1, plus several verdict lines without an ID | 12 | 1 | 0 | 0 | 13 |
 | P3 | Verdict lines without any ID | 14 | 5 | 0 | 0 | 19 |
 | P4 | No verdict line the runner recognises | 44 | 4 | 0 | 0 | 48 |
-| P5 | No recorded run found | 2 | 8 | 5 | 25 | 40 |
+| P5 | No recorded run found | 2 | 8 | 8 | 22 | 40 |
 
 **These counts are still preliminary.**
 

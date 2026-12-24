@@ -5332,10 +5332,10 @@
           "arguments": [],
           "suiteMemberships": [
             {
-              "suiteId": "HardwareIntegration",
-              "disposition": "coverage-gap",
-              "order": 1,
-              "reason": "ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-21 - VV-CORR-001 requires a 24-hour run, default --hours 24; no long-duration HIL lane exists and shortening the run would change its acceptance criterion; #317 Track E"
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 79,
+              "reason": "attended (owner decision Q 2026-12-24): VV-CORR-001 requires a 24-hour run, default --hours 24, executed in full by an attended run of this suite; shortening the run would change its acceptance criterion; #317 Track E"
             }
           ],
           "executionPolicy": {
@@ -8556,10 +8556,10 @@
           "arguments": [],
           "suiteMemberships": [
             {
-              "suiteId": "HardwareIntegration",
-              "disposition": "coverage-gap",
-              "order": 2,
-              "reason": "Unsafe: TC-S3-002 calls SetSuspendState, host S3 transition; no unattended wake facility such as an RTC wake timer or remote power control, and no recovery path if the host does not resume"
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 80,
+              "reason": "attended (owner decision Q 2026-12-24): TC-S3-002 calls SetSuspendState, host S3 transition, and the operator wakes the host; TC-S3-003..005 measure after that wake; there is no unattended wake facility"
             }
           ],
           "executionPolicy": {
@@ -10328,10 +10328,10 @@
           "arguments": [],
           "suiteMemberships": [
             {
-              "suiteId": "HardwareIntegration",
-              "disposition": "coverage-gap",
-              "order": 4,
-              "reason": "ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-29 - TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window and never triggers one itself, so unattended it can only end INCONCLUSIVE; needs an attended lane or an automated idle trigger, final verdict by Evaluate-IdleTransition.ps1, #328"
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 81,
+              "reason": "attended (owner decision Q 2026-12-24): TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window, done by the operator during an attended run of this suite; final verdict by Evaluate-IdleTransition.ps1, #328"
             }
           ],
           "executionPolicy": {

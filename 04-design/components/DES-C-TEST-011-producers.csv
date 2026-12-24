@@ -181,9 +181,9 @@ quick_diagnostics,executable,NotScheduled,,,0,P5,no,0,,,,,run once to classify,,
 taef_tests,executable,NotScheduled,HardwareIntegration,Mutating,1,P5,no,0,,,,,run once to classify,,0,0,False,True,False,False,tests/taef/AvbTaefTests.cpp
 target_time_test,executable,NotScheduled,HardwareIntegration,Mutating,1,P5,no,0,,,,,run once to classify,,0,0,False,True,False,False,tests/integration/tsn/target_time_test.c
 tas_gate_investigation,executable,NotScheduled,,,0,P5,no,0,,,,,run once to classify,,0,0,False,True,False,True,tests/diagnostic/tas_gate_investigation.c
-test_device_idle_regression,executable,NotScheduled,HardwareIntegration,ReadOnly,1,P5,no,0,,,,,run once to classify,,2,0,False,False,False,False,tests/hardware/test_device_idle_regression.c
-test_s3_sleep_wake,executable,NotScheduled,HardwareIntegration,Unsafe,1,P5,no,0,,,,,run once to classify,,6,0,True,False,False,False,tests/power/test_s3_sleep_wake.c
-test_vv_corr_001_stability,executable,NotScheduled,HardwareIntegration,ReadOnly,1,P5,no,0,,,,,run once to classify,,1,0,False,False,False,False,tests/integration/ptp_corr/test_vv_corr_001_stability.c
+test_device_idle_regression,executable,Manual,HardwareManualExecution,ReadOnly,1,P5,no,0,,,,,run once to classify,,2,0,False,False,False,False,tests/hardware/test_device_idle_regression.c
+test_s3_sleep_wake,executable,Manual,HardwareManualExecution,Unsafe,1,P5,no,0,,,,,run once to classify,,6,0,True,False,False,False,tests/power/test_s3_sleep_wake.c
+test_vv_corr_001_stability,executable,Manual,HardwareManualExecution,ReadOnly,1,P5,no,0,,,,,run once to classify,,1,0,False,False,False,False,tests/integration/ptp_corr/test_vv_corr_001_stability.c
 tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1,script,NotScheduled,,None,14,P5,no,0,,,,,run once to classify,,13,0,False,False,False,False,tests/TEST-SCRIPTS-CONSOLIDATE-001.ps1
 tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1,script,NotScheduled,,None,1,P5,no,0,,,,,run once to classify,,1,1,False,False,False,False,tests/integration/dbgview/Test-DbgViewMarkerProbe.ps1
 tests/verification/cleanup/Test-CLEANUP-ARCHIVE-001.ps1,script,NotScheduled,,None,1,P5,no,0,,,,,run once to classify,,8,0,False,False,False,True,tests/verification/cleanup/Test-CLEANUP-ARCHIVE-001.ps1

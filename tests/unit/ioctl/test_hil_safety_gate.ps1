@@ -263,9 +263,11 @@ $expectInit = @('avb_comprehensive_test', 'avb_hw_state_test_um',   # registered
 # 118 (#458, Q 2026-11-19): execution exceptions apply at testcase level - only an identified case or mode that needs
 #      interaction or a long-duration lane stays out of automatic HIL, with its reason; nothing is inferred from a program
 #      name.  UT-CORR-009 (test_ptp_phc_lifecycle) and TC-LCY-328 (test_control_device_lifecycle) are standalone cases
-#      with no such requirement: listed in an automatic suite, never a program-level gap.  The identified exceptions stay
-#      declared with their case and requirement: VV-CORR-001 (24-hour run), TC-S3-002 (S3 without an unattended wake
+#      with no such requirement: listed in an automatic suite, never a program-level gap.  The identified exceptions keep
+#      their case and requirement as the reason: VV-CORR-001 (24-hour run), TC-S3-002 (S3 without an unattended wake
 #      facility; TC-S3-003..005 measure after that wake), TC-LCY-IDLE-001 (user-initiated session lock or display-off).
+#      Owner decision Q 2026-12-24: these three are attended tests - scheduled members of HardwareManualExecution, where
+#      they are executed, no longer coverage gaps of HardwareIntegration and never listed in an automatic suite.
 $exBad = @()
 $autoListed = @($autoSuites.Values | ForEach-Object { @($hwLists[$_]) } | ForEach-Object { if ($fnKey) { ConvertTo-AvbHilEntryKey $_ } else { $_ } })
 foreach ($e in 'test_ptp_phc_lifecycle', 'test_control_device_lifecycle') {
@@ -275,9 +277,15 @@ foreach ($e in 'test_ptp_phc_lifecycle', 'test_control_device_lifecycle') {
 }
 $exWant = [ordered]@{ 'test_vv_corr_001_stability' = 'VV-CORR-001[^\r\n]*24-hour'; 'test_s3_sleep_wake' = 'TC-S3-002[^\r\n]*wake'; 'test_device_idle_regression' = 'TC-LCY-IDLE-001[^\r\n]*(session lock|display-off)' }
 foreach ($e in $exWant.Keys) {
-    $why = @($gapTables.Values | Where-Object { $null -ne $_ -and $_.Contains($e) } | ForEach-Object { [string]$_[$e] })
     if ($autoListed -contains $e) { $exBad += "${e}: identified exception is listed in an automatic suite" }
-    if ($why.Count -ne 1 -or $why[0] -notmatch $exWant[$e]) { $exBad += "${e}: exception reason does not name its case and requirement: [$($why -join ' | ')]" }
+    $asGap = @($gapTables.Keys | Where-Object { $null -ne $gapTables[$_] -and $gapTables[$_].Contains($e) })
+    if ($asGap.Count -gt 0) { $exBad += "${e}: attended test is still a coverage gap in [$($asGap -join ',')]" }
+    if ($manualKeys -notcontains $e) { $exBad += "${e}: attended test is not scheduled in HardwareManualExecution" }
+    $why = @(foreach ($p in @($SuiteRegistryRead.Registry.programs)) { foreach ($v in @($p.invocations)) {
+        if ($null -eq $v -or [string]$v.runnerKey -cne $e) { continue }
+        foreach ($m in @($v.suiteMemberships)) { if ($null -ne $m -and [string]$m.suiteId -ceq 'HardwareManualExecution' -and $m.PSObject.Properties['reason']) { [string]$m.reason } }
+    } })
+    if ($why.Count -ne 1 -or $why[0] -notmatch $exWant[$e]) { $exBad += "${e}: manual membership reason does not name its case and requirement: [$($why -join ' | ')]" }
 }
 tc_check 'TEST-HILGATE-118-exceptions-are-testcase-level-lifecycle-cases-registered-identified-exceptions-keep-their-reason' ($exBad.Count -eq 0) ($exBad -join '; ')
 tc_check 'TEST-HILGATE-038-init-registrations-retained-as-declared-gaps-and-suites-keep-readonly-entries' `
