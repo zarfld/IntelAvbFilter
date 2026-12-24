@@ -1288,6 +1288,53 @@ exit (Complete-AvbTestReport $r)
     Expect ($side -ceq 'FAILED/YES | pt B4-TAS=UNHEALTHY | dec REQUIRED | att ADAPTER_RESET/True/True | final B4-TAS=HEALTHY/hw_mode=OFF') "results document, side by side: $side"
 }
 
+# TC-HIL-TRACE-IF-01 (#585 TC-HIL-TRACE-01 interface part, temporarily a #588 case; design 9.1, decision Q6): one executable
+# with mixed TC-IDs of different TEST issues. Each case testcase carries exactly its own TEST issue from the Registry map
+# (traceability.testCases, passed per invocation); a case not in the map, or mapped to null, is UNMAPPED with its reason.
+# The requirement is not stored (it comes from the TEST issue's Verifies line, #443). The runner's own testcases carry no
+# TEST issue. A caller that passes no map gets no attribution at all - never a guessed one. Synthetic issue numbers.
+Invoke-Case 'TC-HIL-TRACE-IF-01' 'each testcase carries only its own TEST issue from the Registry map; unmapped cases are explicit; no requirement stored' {
+    $p = Invoke-Producer 'trace' @'
+$r = New-AvbTestReport -Program 'fixture_trace'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-TR-001'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-TR-002'; Complete-AvbReportCase $r -Verdict FAIL -Reason 'mismatch'
+Start-AvbReportCase $r -Tc 'TC-TR-003'; Complete-AvbReportCase $r -Verdict PASS
+Start-AvbReportCase $r -Tc 'TC-TR-004'; Complete-AvbReportCase $r -Verdict SKIP_UNSUPPORTED -Reason 'capability absent'
+Write-AvbReportCleanup $r -Outcome SUCCESS -Required YES
+exit (Complete-AvbTestReport $r)
+'@
+    $run = New-AvbTestReport -Program 'fixture_trace' -JournalPath $p.Journal -Origin executor
+    Write-AvbObservation $run 'process' ([ordered]@{ exitCode = $p.ExitCode; state = 'EXITED'; treeEnded = $true; budgetExceeded = $false })
+    $map = @{ 'TC-TR-001' = 990101; 'TC-TR-002' = 990102; 'TC-TR-004' = $null; 'TC-TR-009' = 990109 }
+    $inv = Get-AvbInvocationReport -Entry 'fixture_trace' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID -TestCaseIssues $map
+    $show = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)|$($_.Properties['testIssue'])|$($_.Properties['testIssueReason'])" }) -join ' / ' }
+    Expect ((& $show $inv) -ceq 'TC-TR-001 #1=pass|#990101| / TC-TR-002 #1=failure|#990102| / TC-TR-003 #1=pass|UNMAPPED|NOT_IN_REGISTRY / TC-TR-004 #1=skipped|UNMAPPED|NO_TEST_ISSUE') "testcases: $(& $show $inv)"
+    $req = @(Get-AvbReportTestcases -Invocations @($inv) | ForEach-Object { @($_.Properties.Keys | Where-Object { $_ -match '(?i)require|verifies' }) })
+    Expect ($req.Count -eq 0) "a requirement is stored with a testcase: $($req -join ',')"
+    $plainInv = Get-AvbInvocationReport -Entry 'fixture_trace' -JournalPath $p.Journal -ProcessId $p.ProcessId -RunnerProcessId $PID
+    $none = @(Get-AvbReportTestcases -Invocations @($plainInv) | Where-Object { $_.Properties.Contains('testIssue') -or $_.Properties.Contains('testIssueReason') })
+    Expect ($none.Count -eq 0) "without a map $($none.Count) testcases carry a TEST issue attribution"
+    $x = [xml](ConvertTo-AvbJUnitXml -Invocations @($inv) -Suite 'fx' -EvidenceClass 'local')
+    $jp = @($x.testsuites.testsuite.testcase | ForEach-Object { $tc = $_; "$($tc.name)=$(@($tc.properties.property | Where-Object { $_.name -eq 'testIssue' } | ForEach-Object { $_.value }) -join '')" }) -join ','
+    Expect ($jp -ceq 'TC-TR-001 #1=#990101,TC-TR-002 #1=#990102,TC-TR-003 #1=UNMAPPED,TC-TR-004 #1=UNMAPPED') "JUnit testIssue properties: $jp"
+    # The same attribution from the results document read back (the converter's -ResultsJson path): the map is then JSON data.
+    $docT = Join-Path (Split-Path $p.Journal) 'results-trace.json'
+    $runT = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE' -SourceRevision 'abc' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'fixture' -RunId 'tr01'
+    Save-AvbJsonAtomic -Path $docT -Value ([ordered]@{ schema = 'avb-runner-results/1'; report = (ConvertTo-AvbReportSection -Run $runT -Invocations @($inv) -Status 'COMPLETE') })
+    $back = @((Get-Content -LiteralPath $docT -Raw | ConvertFrom-Json).report.invocations)
+    $rt = try { & $show $back[0] } catch { "exception: $($_.Exception.Message)" }
+    Expect ($rt -ceq (& $show $inv)) "read back from the results document: $rt"
+    # The runner's own testcases are no cases: a program without a verdict line, and a killed one, carry no TEST issue.
+    $dir = Join-Path $Tmp 'trace-own'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $j2 = Join-Path $dir 'p4.jsonl'; $er = New-AvbTestReport -Program 'fx_p4.exe' -JournalPath $j2 -Origin 'executor'
+    Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = 'fx_p4'; planned = @() })
+    Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'TIMEOUT'; exitCode = $null; treeEnded = $true; budgetExceeded = $true })
+    $own = Get-AvbInvocationReport -Entry 'fx_p4' -JournalPath $j2 -ProcessId 0 -ConsoleLines @('no verdict here') -TestCaseIssues $map
+    $ownShow = @(Get-AvbReportTestcases -Invocations @($own) | ForEach-Object { "$($_.Name)|$($_.Properties['testIssue'])" }) -join ' / '
+    Expect ($ownShow -match '\(process\)\|' -and $ownShow -notmatch '\|(#|UNMAPPED)') "the runner's own testcases: $ownShow"
+}
+
 # TC-HIL-POLICY-01 (#444 AC1, AC2; design 9.2; operator decision D1 2026-12-23: temporarily a #588 case).
 Invoke-Case 'TC-HIL-POLICY-01' 'per-adapter view: every physical adapter with family, identity, capabilities, configuration and its own verdicts; nothing assigned by guess; no priority read' {
     $p = Invoke-Producer 'policy01' @'

@@ -2591,8 +2591,11 @@ function Invoke-AvbTestWorkItem {
 function Add-AvbInvocationReport {
     param([string]$Display, [int]$ProcessId, [string[]]$ConsoleLines = @(), [string]$Entry = $TestName)
     $map = if ($script:HilBaseline -and $script:HilBaseline.InstancesByLuid) { $script:HilBaseline.InstancesByLuid } else { @{} }
+    # The Registry's case -> TEST issue map of this entry (design 9.1, #585 interface part); none for an unregistered entry.
+    $ri = if ($script:SuiteSelection -and $Entry) { $script:SuiteSelection.Index[$Entry] } else { $null }
+    $issues = if ($ri) { $ri['TestCases'] } else { $null }
     try {
-        $r = Get-AvbInvocationReport -Entry $Entry -JournalPath $journalFile -ProcessId $ProcessId -RunnerProcessId $PID -ConsoleLines $ConsoleLines -AdapterInstances $map
+        $r = Get-AvbInvocationReport -Entry $Entry -JournalPath $journalFile -ProcessId $ProcessId -RunnerProcessId $PID -ConsoleLines $ConsoleLines -AdapterInstances $map -TestCaseIssues $issues
     } catch {
         $why = ($_.Exception.Message -replace '\s+', ' ').Trim()
         Write-Fail "$Display report could not be built from $journalFile --- $why"

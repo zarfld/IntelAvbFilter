@@ -4033,6 +4033,14 @@ if ($selfCheck) {
         $m = & $withCases (Read-AvbTestRegistry -Path $tmp).Registry
         $f = @(& $findings $m)
         if ($f.Count) { $rt += "valid testCases reported: $($f -join ' | ')" }
+        # The selection index carries the program's case -> TEST issue map for each of its invocations (#585 interface part,
+        # #592 F6): the runner hands it to the report; a case with testIssue null stays in the map as null (unmapped).
+        $ixc = (Get-AvbTestSuiteSelection -Registry $m -Suite 'Unit').Index
+        $ia = $ixc['contract_alpha --case TC-B --verbose']
+        $got = if ($null -eq $ia -or $null -eq $ia['TestCases']) { '<none>' } else { @($ia.TestCases.Keys | Sort-Object | ForEach-Object { "$_=$(if ($null -eq $ia.TestCases[$_]) { 'null' } else { $ia.TestCases[$_] })" }) -join ',' }
+        if ($got -cne 'TC-B-001=588,TC-B-002=null') { $rt += "index TestCases of contract_alpha: $got, expected TC-B-001=588,TC-B-002=null" }
+        $iz = $ixc['ps1:tests/unit/ci/contract_zeta.ps1']
+        if ($null -ne $iz -and ($null -eq $iz['TestCases'] -or $iz.TestCases.Count)) { $rt += "a program without testCases: index TestCases $(if ($null -eq $iz['TestCases']) { 'missing' } else { 'not empty' }), expected an empty map" }
         $caseDefects = [ordered]@{
             'duplicate id'          = @({ param($m) $m.programs[1].traceability.testCases[1].id = 'TC-B-001' }, "program 'contract_alpha'", 'TC-B-001')
             'unknown testCaseIds'   = @({ param($m) $m.programs[1].invocations[0].traceability.testCaseIds = @('TC-B-009') }, "invocation 'contract_alpha --case TC-B --verbose'", 'TC-B-009')

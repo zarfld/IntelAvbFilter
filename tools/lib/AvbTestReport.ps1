@@ -564,7 +564,7 @@ $script:AvbDispatchDispositions = [ordered]@{
 # never change the outcome.
 function Get-AvbInvocationReport {
     param([Parameter(Mandatory = $true)][string]$Entry, [Parameter(Mandatory = $true)][string]$JournalPath, [Parameter(Mandatory = $true)][int]$ProcessId,
-          [int]$RunnerProcessId = $PID, [string[]]$ConsoleLines = @(), [hashtable]$AdapterInstances = @{})
+          [int]$RunnerProcessId = $PID, [string[]]$ConsoleLines = @(), [hashtable]$AdapterInstances = @{}, [hashtable]$TestCaseIssues = $null)
     $j = Read-AvbTestJournal -Path $JournalPath -ProcessId $ProcessId -RunnerProcessId $RunnerProcessId -AdapterInstances $AdapterInstances
     $adv = Get-AvbAdvisoryRecords -Observations @($j.Observations)   # diagnostic and connectivity records: shown, never judged
     $bln = Get-AvbBaselineRecords -Observations @($j.Observations)   # posttest and baseline-final: kept for the #543 evaluator, never judged here
@@ -583,7 +583,7 @@ function Get-AvbInvocationReport {
                    else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
         return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
                                   Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln }
+                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues }
     }
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
@@ -618,7 +618,7 @@ function Get-AvbInvocationReport {
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
                               Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
                               Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln }
+                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues }
 }
 
 # The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per
@@ -634,8 +634,19 @@ function Get-AvbReportTestcases {
         if ($i.PSObject.Properties['Diagnostics'] -and @($i.Diagnostics).Count) { $props.diagnostics = @($i.Diagnostics | ForEach-Object { "$($_.tool)=$($_.state)" }) -join ',' }
         if ($i.PSObject.Properties['Connectivity'] -and @($i.Connectivity).Count) { $props.connectivity = @($i.Connectivity | ForEach-Object { $_.path }) -join ',' }
         if ($i.PSObject.Properties['AdvisoryProblems'] -and @($i.AdvisoryProblems).Count) { $props.advisoryProblems = @($i.AdvisoryProblems) -join '; ' }
+        # The Registry's case -> TEST issue map of the invocation (design 9.1, #585 interface part): each case carries only its
+        # own TEST issue, or UNMAPPED with the reason. The requirement is not stored here (#443). Without a map: no attribution.
+        $issues = if ($i.PSObject.Properties['TestCaseIssues']) { $i.TestCaseIssues } else { $null }
         foreach ($c in @($i.Cases)) {
             $p = [ordered]@{}; foreach ($k in $props.Keys) { $p[$k] = $props[$k] }
+            if ($null -ne $issues) {   # a hashtable from the runner, or JSON data from a results document read back
+                $id = [string]$c.tc
+                $known = if ($issues -is [System.Collections.IDictionary]) { $issues.Contains($id) } else { $null -ne $issues.PSObject.Properties[$id] }
+                $num = if (-not $known) { $null } elseif ($issues -is [System.Collections.IDictionary]) { $issues[$id] } else { $issues.PSObject.Properties[$id].Value }
+                if (-not $known) { $p.testIssue = 'UNMAPPED'; $p.testIssueReason = 'NOT_IN_REGISTRY' }
+                elseif ($null -eq $num) { $p.testIssue = 'UNMAPPED'; $p.testIssueReason = 'NO_TEST_ISSUE' }
+                else { $p.testIssue = "#$num" }
+            }
             $where = ''
             if ($c.adapter) {
                 $p.identity = $c.identity

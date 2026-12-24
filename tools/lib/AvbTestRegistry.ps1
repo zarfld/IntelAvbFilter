@@ -617,6 +617,7 @@ function Get-AvbAdapterTypeOf {
 #                 @{ RunnerKey; Kind (executable | script); Program (program id); Script (repository-relative script path, scripts
 #                 only); Arguments (string[], the argument vector exactly as registered); SafetyClass (executionPolicy.safetyClass,
 #                 $null for an invocation that needs no hardware); TestCaseIds (string[], traceability.testCaseIds);
+#                 TestCases (hashtable case id -> TEST issue number or $null, the program's traceability.testCases);
 #                 ExecutionContexts (string[], executionPolicy.executionContexts; empty when it may run in every context) }
 # Runtime (#486): one pass over the programs builds the index and, per part of the suite, the membership rows of each
 # disposition in registry order; each disposition is then sorted by order (Sort-Object, as before).
@@ -637,9 +638,16 @@ function Get-AvbTestSuiteSelection {
     $rows = @(foreach ($part in $parts) { ,@([System.Collections.Generic.List[object]]::new(), [System.Collections.Generic.List[object]]::new(), [System.Collections.Generic.List[object]]::new()) })
     $index = $result.Index
     foreach ($p in @($Registry.programs)) {
+        # The program's case -> TEST issue map (traceability.testCases, section 9.1; #585 interface part, #592 F6): one entry
+        # per case, the issue number or $null (unmapped). Empty when the program declares none.
+        $caseIssues = @{}
+        if ($p.PSObject.Properties['traceability'] -and $null -ne $p.traceability -and $p.traceability.PSObject.Properties['testCases']) {
+            foreach ($c in @($p.traceability.testCases)) { if ($null -ne $c -and $c.PSObject.Properties['id']) { $caseIssues[[string]$c.id] = $(if ($c.PSObject.Properties['testIssue']) { $c.testIssue } else { $null }) } }
+        }
         foreach ($v in @($p.invocations)) {
             if (-not ($null -ne $v)) { continue }
             $info = @{ RunnerKey = [string]$v.runnerKey; Kind = [string]$p.kind; Program = [string]$p.id; Script = $(if ([string]$p.kind -ceq 'script') { [string]$p.script } else { $null })
+                       TestCases = $caseIssues
                        Arguments = [string[]]@(foreach ($a in @($v.arguments)) { if ($null -ne $a) { ,$a } })
                        SafetyClass = $(if ($null -ne $v.executionPolicy -and $null -ne $v.executionPolicy.safetyClass) { [string]$v.executionPolicy.safetyClass } else { $null })
                        # The planned cases of this invocation (traceability.testCaseIds, #592): the dispatch record names them.
