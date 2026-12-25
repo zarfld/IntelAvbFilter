@@ -208,9 +208,11 @@ tc_check 'TEST-HILGATE-033-coverage-gaps-classified-excluded-and-justified' ($ga
 # test_s3_sleep_wake calls SetSuspendState; test_hot_plug devcon; test_lifecycle_coverage CM_Disable/Enable_DevNode).
 # #458: an entry registered in an automatic hardware suite list runs in every run of that suite, so it is not silent
 # either; the requirement is "listed or declared gap", never neither.  The class assertion is unchanged.
+# Owner decision Q 2026-12-24: a third allowed state is a scheduled member of HardwareManualExecution - the attended tests
+# (test_s3_sleep_wake, test_vv_corr_001_stability) run there in attended runs, so they are registered, never silently absent.
 $silent = @(); $wantCls = [ordered]@{ test_s3_sleep_wake = 'Unsafe'; test_vv_corr_001_stability = 'ReadOnly'; test_hot_plug = 'Unsafe'; test_lifecycle_coverage = 'Unsafe' }
 foreach ($e in $wantCls.Keys) {
-    if ($gapEntries -notcontains $e -and $hwEntries -notcontains $e) { $silent += "$e is neither listed in an automatic hardware suite nor a declared coverage gap (it would disappear from every run)" }
+    if ($gapEntries -notcontains $e -and $hwEntries -notcontains $e -and $manualKeys -notcontains $e) { $silent += "$e is neither listed in an automatic hardware suite, a declared coverage gap nor scheduled in HardwareManualExecution (it would disappear from every run)" }
     if ($registry[$e] -ne $wantCls[$e]) { $silent += "$e classified '$($registry[$e])', expected '$($wantCls[$e])'" }
 }
 tc_check 'TEST-HILGATE-043-formerly-commented-out-tests-are-declared-gaps-never-silently-absent' ($silent.Count -eq 0) ($silent -join '; ')
