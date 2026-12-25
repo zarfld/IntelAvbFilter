@@ -573,6 +573,9 @@ function Get-AvbInvocationReport {
     # The executor's last dispatch record: STARTED, or NOT_DISPATCHED with the disposition and reason (operator decisions D2
     # and D4, 2026-12-22).  Execution disposition, functional verdict, coverage and acceptance stay apart: an invocation that
     # was never started has no process and no functional result, and that is no evidence problem.
+    # The executor's hardware observations in this journal (design 6.3; operator decision 2026-12-25): kept per invocation, so
+    # the journal alone names the hardware the test ran on, even when the run's finalization never happens. Changes nothing.
+    $hwRec = @($j.Observations | Where-Object { $_.kind -eq 'hardware' })
     $disp = @($j.Observations | Where-Object { $_.kind -eq 'dispatch' })
     $dispatch = [pscustomobject]@{ state = $null; disposition = $null; reason = $null }
     if ($disp) { $d = $disp[-1]; foreach ($f in 'state', 'disposition', 'reason') { if ($d.PSObject.Properties[$f]) { $dispatch.$f = $d.$f } } }
@@ -583,7 +586,7 @@ function Get-AvbInvocationReport {
                    else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
         return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
                                   Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues }
+                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec }
     }
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
@@ -618,7 +621,7 @@ function Get-AvbInvocationReport {
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
                               Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
                               Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues }
+                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec }
 }
 
 # The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per

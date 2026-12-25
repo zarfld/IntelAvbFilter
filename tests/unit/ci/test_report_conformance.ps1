@@ -1585,6 +1585,41 @@ Invoke-Case 'TC-HIL-POLICY-05' 'present hardware: every Intel adapter found, wit
     Expect ($gotC -ceq $wantC) "C adapters:`n             got  $gotC`n             want $wantC"
 }
 
+# TC-HIL-POLICY-06 (#444 AC6, design 6.3 'hardware' record; operator decision 2026-12-25: the observation is a record of each
+# test's own journal, so it survives a run whose finalization is cancelled or fails). The executor writes the session-start
+# observation into the journal of every invocation, dispatched or not. The collector keeps it per invocation as Hardware,
+# from the journal alone (no results document), and it changes nothing: no testcase, no count, no outcome, no evidence
+# problem. Synthetic observation (no hardware value).
+Invoke-Case 'TC-HIL-POLICY-06' 'hardware observation in each test journal: kept per invocation from the journal alone, never a testcase, count, outcome or problem' {
+    $dir = Join-Path $Tmp 'pol06'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $i1 = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\1'
+    $hw = ConvertTo-AvbHardwareObservation -Phase 'start' -State @{ Ok = $true; Error = ''; ClockOk = $true; ClockError = ''; InstancesByLuid = @{ '0x0006008006000000' = @($i1) }
+        Adapters = @([pscustomobject]@{ InstanceId = $i1; Did = ''; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'n1' })
+        Clock = @([pscustomobject]@{ Index = 0; Did = '0x125B'; Luid = '0x0006008006000000'; Capabilities = [uint32]0x1FF; InstanceId = $i1 }) }
+    $mk = { param([string]$Entry, [string]$Dispatch, [string[]]$Lines)
+        $journal = Join-Path $dir "$Entry.journal.jsonl"
+        $er = New-AvbTestReport -Program "$Entry.exe" -JournalPath $journal -Origin 'executor'
+        if ($Dispatch -ceq 'STARTED') { Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $Entry; planned = @() }) }
+        else { Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = 'COVERAGE_GAP'; reason = 'fixture gap' }) }
+        Write-AvbObservation -Report $er -Kind 'hardware' -Fields $hw
+        if ($Dispatch -ceq 'STARTED') { Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $true; budgetExceeded = $false }) }
+        Get-AvbInvocationReport -Entry $Entry -JournalPath $journal -ProcessId 0 -ConsoleLines $Lines }
+    $show = { param($i) @($i.Hardware | ForEach-Object { '{0}:{1}:{2}:{3}' -f $_.phase, @($_.adapters).Count, @($_.adapters)[0].did, @($_.adapters)[0].capabilities }) -join ',' }
+    $a = & $mk 'fx_hw_run' 'STARTED' @('  [PASS] TC-HW6-001: ok')
+    Expect ((& $show $a) -ceq 'start:1:0x125B:0x000001FF') "dispatched invocation: Hardware '$(& $show $a)', expected 'start:1:0x125B:0x000001FF'"
+    Expect ("$($a.Outcome)|$($a.EvidenceComplete)|$(@($a.Problems) -join ';')" -ceq 'PASSED|True|') "dispatched: outcome/complete/problems $($a.Outcome)|$($a.EvidenceComplete)|$(@($a.Problems) -join ';')"
+    $tcs = @(Get-AvbReportTestcases -Invocations @($a) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ','
+    $c = Get-AvbReportCounts -Invocations @($a)
+    Expect ($tcs -ceq 'TC-HW6-001 #1=pass' -and ('{0}/{1}/{2}/{3}/{4}' -f $c.Tests, $c.Failures, $c.Errors, $c.Skipped, $c.Passed) -ceq '1/0/0/0/1') "testcases '$tcs', counts $($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)"
+    $g = & $mk 'fx_hw_gap' 'NOT_DISPATCHED' @()
+    Expect ((& $show $g) -ceq 'start:1:0x125B:0x000001FF' -and $g.Outcome -ceq 'ERROR' -and $g.EvidenceComplete) "not dispatched: Hardware '$(& $show $g)', outcome $($g.Outcome), complete $($g.EvidenceComplete)"
+    $plain = Join-Path $dir 'fx_hw_plain.journal.jsonl'; $er = New-AvbTestReport -Program 'fx_hw_plain.exe' -JournalPath $plain -Origin 'executor'
+    Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = 'fx_hw_plain'; planned = @() })
+    Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $true; budgetExceeded = $false })
+    $p = Get-AvbInvocationReport -Entry 'fx_hw_plain' -JournalPath $plain -ProcessId 0 -ConsoleLines @('  [PASS] TC-HW6-003: ok')
+    Expect (@($p.Hardware).Count -eq 0 -and $p.Outcome -ceq 'PASSED') "a journal without a hardware record: Hardware count $(@($p.Hardware).Count), outcome $($p.Outcome)"
+}
+
 } finally { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host "TEST-TEST-REPORT-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

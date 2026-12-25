@@ -606,8 +606,11 @@ above and are not approved yet.
 - `hardware.familyCoverage`: every declared family `VERIFIED`, `FAILED` or `NOT_VERIFIED` (`NOT_PRESENT`,
   `NO_ATTRIBUTED_PASS`). A failure of a family is never hidden, also when it cannot be attributed. No priority is read.
 - `hardware.viewError` when the `adapterTypes` section cannot be resolved; the results document is still written.
-- **For operator review:** section 6.3 lists `hardware` as a journal record of the executor. It is kept in the results
-  document instead, because it belongs to the session, not to one invocation.
+- As section 6.3 says (operator decision 2026-12-25), the executor writes the session-start observation as a `hardware`
+  record into the journal of every invocation, dispatched or not, so the journal names the hardware the test ran on even
+  when the run's finalization is cancelled or fails. The collector keeps it per invocation as `Hardware`
+  (TC-HIL-POLICY-06). The results document's `hardware` section stays the session view (observations at start and end,
+  adapter view, family coverage). The session-end observation is in the results document only.
 
 **Advisory records** (#530, #531, #566; TC-REPORT-12). `Write-AvbDiagnosticRecord` (DbgView, Driver Verifier) and
 `Write-AvbConnectivityReference` (path, hash and ID of a #562 record, never its verdict). Both appear as properties in every
@@ -1253,7 +1256,7 @@ Exit criteria of #591 and where they are met:
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
 | Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 decided |
 | Operator approval | 12 | Version 1.1.0 approved 2026-12-21. Decisions Q3, Q5 and Q8 to Q11 stay open for WP3 and WP5 |
-| WP2 deviations | 6.6 | Hardware observation in the results document, baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: for operator review |
+| WP2 deviations | 6.6 | Baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: for operator review |
 
 No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.

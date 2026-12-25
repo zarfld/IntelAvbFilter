@@ -1348,6 +1348,14 @@ function Add-AvbNotApplicable {
 # the executor's dispatch record NOT_DISPATCHED, the disposition (closed set $AvbDispatchDispositions, AvbTestReport.ps1)
 # and the reason, and its report invocation.  Execution disposition only: a runner record, where the path writes one, is
 # written by the caller as before, so verdicts, counts and the run result are unchanged.
+# The session-start hardware observation (#444 AC6, design 6.3 'hardware') as a record of this invocation's own journal
+# (operator decision 2026-12-25): the journal names the hardware the test ran on even when the run's finalization is
+# cancelled or fails.  Nothing when the run made no observation (not a hardware suite).  It changes no result.
+function Write-AvbSessionHardwareRecord {
+    param($Report)
+    if ($script:HwObsStart -and $Report) { Write-AvbObservation -Report $Report -Kind 'hardware' -Fields $script:HwObsStart }
+}
+
 function Add-AvbNotDispatched {
     param([string]$Entry, [string]$Display, [string]$Stem, [string]$Disposition, [string]$Reason)
     $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -1357,6 +1365,7 @@ function Add-AvbNotDispatched {
     $script:journalFile = $p
     $script:execReport = New-AvbTestReport -Program $Display -JournalPath $p -Origin 'executor'
     Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = $Disposition; reason = $Reason })
+    Write-AvbSessionHardwareRecord -Report $script:execReport
     Add-AvbInvocationReport -Entry $Entry -Display $Display -ProcessId 0
     if ($script:AvbItem -and $script:AvbItem.Entry -eq $Entry) { $script:AvbItem.Reported = $true }
 }
@@ -2417,6 +2426,7 @@ function Invoke-AvbTestWorkItem {
         # #560: UTC progress line right before the test starts (and END after its verdict below).
         Write-Host ("[{0}] START {1}{2}" -f (Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff"Z"'), $exeName, $(if ($testArgs) { " $testArgs" } else { '' }))
         Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $TestName; planned = @($(if ($regInv) { $regInv.TestCaseIds })) })
+        Write-AvbSessionHardwareRecord -Report $execReport
         # The document names this invocation before it starts (item 6): a killed runner leaves it IN_PROGRESS with this item.
         Save-AvbRunProgress -InFlight ([ordered]@{ entry = $TestName; program = $exeName; journal = $journalFile; startedUtc = $AvbItem.StartedUtc })
         try {
@@ -2741,6 +2751,7 @@ function Complete-AvbInterruptedRun {
                 Add-AvbInvocationReport -Entry $it.Entry -Display $exeName -ProcessId $(if ($tpid) { $tpid } else { 0 })
             } else {
                 Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $it.Entry; disposition = 'RUN_INTERRUPTED'; reason = $Why })
+                Write-AvbSessionHardwareRecord -Report $script:execReport
                 Add-AvbInvocationReport -Entry $it.Entry -Display $exeName -ProcessId 0
             }
             $it.Reported = $true
