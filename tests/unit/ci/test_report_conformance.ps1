@@ -1618,6 +1618,16 @@ Invoke-Case 'TC-HIL-POLICY-06' 'hardware observation in each test journal: kept 
     Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $true; budgetExceeded = $false })
     $p = Get-AvbInvocationReport -Entry 'fx_hw_plain' -JournalPath $plain -ProcessId 0 -ConsoleLines @('  [PASS] TC-HW6-003: ok')
     Expect (@($p.Hardware).Count -eq 0 -and $p.Outcome -ceq 'PASSED') "a journal without a hardware record: Hardware count $(@($p.Hardware).Count), outcome $($p.Outcome)"
+    # The last test that started also gets the session-end observation (operator decision 2026-12-25): both are kept, in
+    # order, and still change nothing.
+    $lastJ = Join-Path $dir 'fx_hw_last.journal.jsonl'; $er = New-AvbTestReport -Program 'fx_hw_last.exe' -JournalPath $lastJ -Origin 'executor'
+    Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = 'fx_hw_last'; planned = @() })
+    Write-AvbObservation -Report $er -Kind 'hardware' -Fields $hw
+    Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $true; budgetExceeded = $false })
+    $hwEnd = [ordered]@{}; foreach ($k in $hw.Keys) { $hwEnd[$k] = $hw[$k] }; $hwEnd.phase = 'end'
+    Write-AvbObservation -Report $er -Kind 'hardware' -Fields $hwEnd
+    $l = Get-AvbInvocationReport -Entry 'fx_hw_last' -JournalPath $lastJ -ProcessId 0 -ConsoleLines @('  [PASS] TC-HW6-004: ok')
+    Expect ((& $show $l) -ceq 'start:1:0x125B:0x000001FF,end:1:0x125B:0x000001FF' -and "$($l.Outcome)|$($l.EvidenceComplete)" -ceq 'PASSED|True') "last test: Hardware '$(& $show $l)', outcome $($l.Outcome), complete $($l.EvidenceComplete)"
 }
 
 } finally { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }

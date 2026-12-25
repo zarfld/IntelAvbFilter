@@ -1978,6 +1978,7 @@ function Start-AvbTestRun {
     $script:HilBaseline         = $null
     $script:HwObsStart          = $null   # hardware observation at session start / end (results document 'hardware', #592 F3)
     $script:HwObsEnd            = $null
+    $script:LastRunExecReport   = $null   # executor report of the last test that started: gets the session-end observation
     $script:AvbAdapterTypesResolved = $null   # resolved adapterTypes policy for the hardware section's views (#592 F4)
     $script:HilBaselineMissing  = ''      # non-empty: the runner baseline is not observable (why); no halt (#458), restoration NOT_VERIFIED
     $script:UnderGitHubActions  = ($env:GITHUB_ACTIONS -eq 'true')
@@ -2427,6 +2428,7 @@ function Invoke-AvbTestWorkItem {
         Write-Host ("[{0}] START {1}{2}" -f (Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff"Z"'), $exeName, $(if ($testArgs) { " $testArgs" } else { '' }))
         Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $TestName; planned = @($(if ($regInv) { $regInv.TestCaseIds })) })
         Write-AvbSessionHardwareRecord -Report $execReport
+        $script:LastRunExecReport = $execReport
         # The document names this invocation before it starts (item 6): a killed runner leaves it IN_PROGRESS with this item.
         Save-AvbRunProgress -InFlight ([ordered]@{ entry = $TestName; program = $exeName; journal = $journalFile; startedUtc = $AvbItem.StartedUtc })
         try {
@@ -2686,6 +2688,9 @@ function Complete-AvbTestRun {
     }
     # The present hardware at the end (#444 AC6, #592 F3): the session-end read when there was one, else one read of its own.
     if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbHilState }) -Phase 'end' }
+    # The session-end observation also in the journal of the last test that started (operator decision 2026-12-25), so it
+    # survives a failed finalization once taken.  It is a record of the whole run, not of that test, and changes no result.
+    if ($script:HwObsEnd -and $script:LastRunExecReport) { Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields $script:HwObsEnd }
 
     # ===========================
     # Summary

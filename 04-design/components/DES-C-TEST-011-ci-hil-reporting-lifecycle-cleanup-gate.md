@@ -610,7 +610,8 @@ were approved by the operator on 2026-12-25 (point 1 by implementing section 6.3
   record into the journal of every invocation, dispatched or not, so the journal names the hardware the test ran on even
   when the run's finalization is cancelled or fails. The collector keeps it per invocation as `Hardware`
   (TC-HIL-POLICY-06). The results document's `hardware` section stays the session view (observations at start and end,
-  adapter view, family coverage). The session-end observation is in the results document only.
+  adapter view, family coverage). The session-end observation is also written into the journal of the last test that
+  started (operator decision 2026-12-25), as a record of the whole run, so it survives a failed finalization once taken.
 
 **Advisory records** (#530, #531, #566; TC-REPORT-12). `Write-AvbDiagnosticRecord` (DbgView, Driver Verifier) and
 `Write-AvbConnectivityReference` (path, hash and ID of a #562 record, never its verdict). Both appear as properties in every
