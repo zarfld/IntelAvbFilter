@@ -592,9 +592,9 @@ evidence appear as errors, which also covers #495.
 
 ### 6.6 Implemented in WP2 (PR #600, not yet on master)
 
-State 2026-12-24 on `feat/592-test-report-records`. Offline tests pass; the hardware part was observed in one Debug run
-only (`device_open_test`, revision `ddc0a94`). Points marked **for operator review** go beyond or differ from the text
-above and are not approved yet.
+State 2026-12-25 on `feat/592-test-report-records`. Offline tests pass; the hardware part was observed in Debug runs of
+`device_open_test` only (revisions `ddc0a94` and `64a2860`). The points below that go beyond or differ from the text above
+were approved by the operator on 2026-12-25 (point 1 by implementing section 6.3 as written).
 
 **Hardware section of the results document** (#444 AC1, AC2, AC6 reporting part; TC-HIL-POLICY-01, 02, 05).
 
@@ -631,10 +631,10 @@ invocation into `Baseline` (Posttest, Decisions, Attempts, Final), which the res
 own cleanup record for the #543 evaluator. No recovery success is derived from an attempt, and no gate result is computed.
 The producer is WP3.
 
-- **For operator review:** a malformed or foreign-origin baseline record is a baseline problem (`Baseline.Problems`), not
+- **Approved 2026-12-25 (6.4 addition):** a malformed or foreign-origin baseline record is a baseline problem (`Baseline.Problems`), not
   an evidence problem of the invocation, so it never touches the functional result. The gate is expected to treat it as
   `NOT_VERIFIED`. Section 6.4 has no row for this case.
-- **For operator review:** every recovery decision needs a reason, also `NOT_REQUIRED`. Section 6.3 says "; reason"
+- **Approved 2026-12-25 (6.3 clarification):** every recovery decision needs a reason, also `NOT_REQUIRED`. Section 6.3 says "; reason"
   without saying whether it is optional.
 - The attempt record has the fields `action`, `ok`, `nativeResult`, `settled` and `durationMs`.
 
@@ -651,7 +651,7 @@ local documents, a stale or other-revision HIL document, interrupted, in-progres
 named by its log name plus the entry's arguments, so modes of one program stay apart. Each report testcase carries its
 properties (`reportModel`, `testIssue`, ...) after its result element.
 
-- **Known deviation, for operator review:** the runner's own record lines (coverage gaps, safety gates) still reach the
+- **Approved deviation 2026-12-25:** the runner's own record lines (coverage gaps, safety gates) still reach the
   converter's JUnit as log text, so a coverage gap is a `<failure>` there while the report section counts it as an error.
   Both are nonpassing and red, and hil.yml counts them the same. `TEST-HILGATE-035` requires the `<failure>`. Unchanged
   by the operator's view that failure and error mean the same for acceptance (2026-12-24).
@@ -1256,7 +1256,7 @@ Exit criteria of #591 and where they are met:
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
 | Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 decided |
 | Operator approval | 12 | Version 1.1.0 approved 2026-12-21. Decisions Q3, Q5 and Q8 to Q11 stay open for WP3 and WP5 |
-| WP2 deviations | 6.6 | Baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: for operator review |
+| WP2 deviations | 6.6 | Baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: approved 2026-12-25 |
 
 No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.
