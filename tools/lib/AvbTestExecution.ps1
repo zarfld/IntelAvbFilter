@@ -2588,6 +2588,14 @@ function Invoke-AvbTestWorkItem {
 [INFRA_FAILURE] TC-INFRA-HEALTH-001: $infraMsg
 "@ | Set-Content $infraLogFile -Encoding utf8
             Add-AvbResult -Name "$exeName[INFRA-HEALTH]" -Status "FAILED(INFRA)" -Exit -2 -Check -LogPath $infraLogFile
+            # #592 W2 (operator decision 2026-12-26, option A): the failure also goes into the journal of the test it followed,
+            # as an executor 'health' record, so the evidence keeps it even when the run's finalization never happens; that
+            # test's report entry is built again from its journal and shows it as one error testcase (its verdicts unchanged).
+            if ($execReport -and $journalFile) {
+                Write-AvbObservation -Report $execReport -Kind 'health' -Fields ([ordered]@{ state = 'FAILED'; check = 'TC-INFRA-HEALTH-001'; afterTest = $exeName
+                                                                                             reason = $infraMsg; log = $infraLogFile })
+                Update-AvbInvocationReport -JournalPath $journalFile
+            }
         }
 
         # Post-test adapter/PHC state integrity (#343) --- also after a timeout kill.  An item that needs no hardware has no

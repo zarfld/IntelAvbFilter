@@ -12,6 +12,7 @@
 # TEST-SENTINEL-005  IsMandatorySuite by Suite alone (not gated on -Tests)
 # TEST-SENTINEL-006  test env var scope - AVB_TEST_HEALTH_FAIL_AFTER cleared after use
 # TEST-SENTINEL-007  negative: INFRA absent from JUnit -> TEST-SENTINEL-004 FAILs
+# TEST-SENTINEL-008  the failure is a 'health' record in the fake test's journal and one entry of its report (#592 W2)
 #
 # Log isolation: writes to its own tmpDir via -LogsDir; cannot contaminate real HIL logs.
 # Fault injection: AVB_TEST_HEALTH_FAIL_AFTER is set only in the subprocess env.
@@ -253,6 +254,29 @@ if (-not $leaked) {
 } else {
     tc_fail "TEST-SENTINEL-006" ("AVB_TEST_HEALTH_FAIL_AFTER='{0}' leaked to parent env -- would contaminate HIL runs" -f $leaked)
 }
+
+# TEST-SENTINEL-008 (#592 W2, operator decision 2026-12-26 option A): the runner writes the failed health check into the
+# journal of the test it followed (executor record 'health'), and that test's report entry in the results document shows it
+# (Health) - built again from the journal, beside the test's own PASS, whose outcome stays PASSED.
+$why8 = @()
+$docs = @(Get-ChildItem -Path (Join-Path $logsDir 'results-*.json') -ErrorAction SilentlyContinue)
+if ($docs.Count -ne 1) { $why8 += "results documents in '$logsDir': $($docs.Count), expected 1" }
+else {
+    $doc = Get-Content -LiteralPath $docs[0].FullName -Raw | ConvertFrom-Json
+    $inv = @(@($doc.report.invocations) | Where-Object { [string]$_.Entry -like 'test_sentinel_fake*' })
+    if ($inv.Count -ne 1) { $why8 += "report entries of test_sentinel_fake: $($inv.Count), expected 1" }
+    else {
+        $i = $inv[0]
+        $h = @(if ($i.PSObject.Properties['Health']) { @($i.Health) | Where-Object { $_ } })
+        if ($h.Count -ne 1 -or $h[0].state -ne 'FAILED' -or $h[0].check -ne 'TC-INFRA-HEALTH-001') { $why8 += "report Health: $(ConvertTo-Json @($h) -Compress -Depth 4)" }
+        if ($i.Outcome -ne 'PASSED') { $why8 += "outcome of the fake test: $($i.Outcome), expected PASSED (its own verdicts unchanged)" }
+        $jr = @(if ($i.Journal -and (Test-Path -LiteralPath $i.Journal)) { Get-Content -LiteralPath $i.Journal | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq 'health' } })
+        if ($jr.Count -ne 1) { $why8 += "health records in the journal '$($i.Journal)': $($jr.Count), expected 1" }
+    }
+    if (-not ($doc.report.counts.Errors -ge 1)) { $why8 += "report counts Errors $($doc.report.counts.Errors): the health failure is not counted" }
+}
+if ($why8.Count -eq 0) { tc_pass "TEST-SENTINEL-008: health failure in the fake test's journal and report entry; its PASS unchanged" }
+else { tc_fail "TEST-SENTINEL-008" ($why8 -join '; ') }
 
 # Cleanup isolated workspace
 Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
