@@ -290,6 +290,21 @@ if (-not $hw -or $null -eq $hw.Value) { $hwBad += 'no hardware section' } else {
 }
 tc_check 'TEST-RESULTSJSON-031-the-document-reports-the-present-hardware-at-session-start-and-end' ($hwBad.Count -eq 0) ($hwBad -join '; ')
 
+# #592 W1 (TC-HIL-POLICY-06, operator decision 2026-12-25): the session-end observation goes into the journal of the last
+# test that started, and each invocation of the report shows the hardware records of its own journal - the report and the
+# journal agree, the last invocation included (HIL 51910632328: its journal had start,end, its report entry only start).
+$jhBad = @(); $endSeen = 0
+foreach ($inv in @($rA.Doc.report.invocations)) {
+    if (-not $inv.Journal -or -not (Test-Path -LiteralPath $inv.Journal)) { continue }
+    $jr = @([System.IO.File]::ReadAllLines($inv.Journal) | Where-Object { $_.Trim() } | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
+            Where-Object { $_ -and $_.kind -eq 'hardware' } | ForEach-Object { $_.phase }) -join ','
+    $rp = @(@($inv.Hardware) | Where-Object { $_ } | ForEach-Object { $_.phase }) -join ','
+    if ($jr -match 'end') { $endSeen++ }
+    if ($jr -cne $rp) { $jhBad += "$($inv.Entry): journal '$jr' report '$rp'" }
+}
+if ($endSeen -ne 1) { $jhBad += "session-end record in $endSeen journals (expected exactly 1: the last test that started)" }
+tc_check 'TEST-RESULTSJSON-033-each-invocation-shows-the-hardware-records-of-its-own-journal-session-end-included' ($jhBad.Count -eq 0) ($jhBad -join '; ')
+
 # #444 AC1/AC6 reporting part (#592 F4, TC-HIL-POLICY-01/02): the hardware section carries the adapter view and the family
 # coverage of the session start (ConvertTo-AvbHardwareSection). The sandbox's driver entries have no NET_LUID, so no identity
 # is VERIFIED and every result of these legacy-text fakes is unattributed: no family may be VERIFIED; rj_fail's DEV_1533

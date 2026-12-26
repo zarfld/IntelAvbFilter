@@ -2017,6 +2017,7 @@ function Start-AvbTestRun {
     $script:results      = @()
     $script:AvbResultRecords = @()
     $script:AvbInvocationReports = @()   # canonical report of every started or not dispatched invocation, in order (#592)
+    $script:AvbInvocationReportArgs = @{}   # journal -> the inputs its report entry was built from (Update-AvbInvocationReport)
     $script:AvbAdapterPolicy = $null
     $script:AvbCleanup       = @()   # one cleanup result per executed Hardware* item (Add-AvbCleanupResult), independent of verdicts
     $script:AvbRunStartedUtc = (Get-Date).ToUniversalTime().ToString('o')
@@ -2602,6 +2603,14 @@ function Invoke-AvbTestWorkItem {
 # the console and kept as an invocation that cannot pass (state REPORT_ERROR, the error as evidence problem).
 function Add-AvbInvocationReport {
     param([string]$Display, [int]$ProcessId, [string[]]$ConsoleLines = @(), [string]$Entry = $TestName)
+    if ($journalFile) { $script:AvbInvocationReportArgs[$journalFile] = @{ Display = $Display; ProcessId = $ProcessId; ConsoleLines = $ConsoleLines; Entry = $Entry } }
+    $script:AvbInvocationReports += New-AvbInvocationReportEntry -Display $Display -ProcessId $ProcessId -ConsoleLines $ConsoleLines -Entry $Entry -Journal $journalFile
+}
+
+# The report entry of one invocation from its journal (Add-AvbInvocationReport, Update-AvbInvocationReport).
+function New-AvbInvocationReportEntry {
+    param([string]$Display, [int]$ProcessId, [string[]]$ConsoleLines = @(), [string]$Entry, [string]$Journal)
+    $journalFile = $Journal
     $map = if ($script:HilBaseline -and $script:HilBaseline.InstancesByLuid) { $script:HilBaseline.InstancesByLuid } else { @{} }
     # The Registry's case -> TEST issue map of this entry (design 9.1, #585 interface part); none for an unregistered entry.
     $ri = if ($script:SuiteSelection -and $Entry) { $script:SuiteSelection.Index[$Entry] } else { $null }
@@ -2615,7 +2624,23 @@ function Add-AvbInvocationReport {
                                 Process = [pscustomobject]@{ state = 'REPORT_ERROR'; exitCode = $null; treeEnded = $null; budgetExceeded = $null }
                                 Cases = @(); NotRun = @(); Init = $null; Cleanup = $null; Observations = @(); Problems = @("report error: $why"); EvidenceComplete = $false; Journal = $journalFile }
     }
-    $script:AvbInvocationReports += $r
+    return $r
+}
+
+# Builds the report entry of an invocation again from its journal, after the executor wrote a later record into it: the
+# session-end hardware observation goes into the journal of the last test that started (operator decision 2026-12-25), after
+# that test's entry was built.  The report and the journal then agree (#592 W1; HIL 51910632328 showed start,end in the
+# journal and only start in the report).  Same inputs as the first build; a journal without one is left as it is.
+function Update-AvbInvocationReport {
+    param([string]$JournalPath)
+    if (-not $JournalPath -or -not $script:AvbInvocationReportArgs.ContainsKey($JournalPath)) { return }
+    $a = $script:AvbInvocationReportArgs[$JournalPath]
+    for ($i = $script:AvbInvocationReports.Count - 1; $i -ge 0; $i--) {
+        if ($script:AvbInvocationReports[$i].Journal -eq $JournalPath) {
+            $script:AvbInvocationReports[$i] = New-AvbInvocationReportEntry -Display $a.Display -ProcessId $a.ProcessId -ConsoleLines $a.ConsoleLines -Entry $a.Entry -Journal $JournalPath
+            return
+        }
+    }
 }
 
 # The results document after each work item (#592): overall IN_PROGRESS and exitCode null until Complete-AvbRun writes the
@@ -2690,7 +2715,10 @@ function Complete-AvbTestRun {
     if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbHilState }) -Phase 'end' }
     # The session-end observation also in the journal of the last test that started (operator decision 2026-12-25), so it
     # survives a failed finalization once taken.  It is a record of the whole run, not of that test, and changes no result.
-    if ($script:HwObsEnd -and $script:LastRunExecReport) { Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields $script:HwObsEnd }
+    if ($script:HwObsEnd -and $script:LastRunExecReport) {
+        Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields $script:HwObsEnd
+        Update-AvbInvocationReport -JournalPath $script:LastRunExecReport.Journal
+    }
 
     # ===========================
     # Summary
