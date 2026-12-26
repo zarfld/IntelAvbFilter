@@ -6,7 +6,7 @@ phase: 04-design
 version: 1.1.0
 author: Claude Code, for Q
 date: "2026-12-21"
-status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). WP2 (#592) is implemented on PR #600, not merged: offline tests pass, hardware observed in one Debug run only (section 6.6). Nothing is accepted. No DES-C issue exists yet, so the number is not allocated.
+status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). WP2 (#592) was merged to master as `7402d2f` (PR #600, 2026-12-26) and observed in master CI run 51902731574 and HIL run 51910632328, Debug only (section 6.6). Nothing is accepted. No DES-C issue exists yet, so the number is not allocated.
 baseline: master 7440fac
 traceability:
   work_package: "#591 (WP1); followed by #592 (WP2), #593 (WP3), #594 (WP4), #595 (WP5), #596 (WP6)"
@@ -590,10 +590,20 @@ init, cleanup, execution completeness, evidence and provenance, and the gate. JU
 adapter and repeat. Cleanup and baseline findings appear as properties, never as a functional failure. Timeouts and missing
 evidence appear as errors, which also covers #495.
 
-### 6.6 Implemented in WP2 (PR #600, not yet on master)
+### 6.6 Implemented in WP2 (PR #600, merged as `7402d2f`)
 
-State 2026-12-25 on `feat/592-test-report-records`. Offline tests pass; the hardware part was observed in Debug runs of
-`device_open_test` only (revisions `ddc0a94` and `64a2860`). The points below that go beyond or differ from the text above
+State 2026-12-26. The operator merged PR #600 as `7402d2f`. Before the merge, offline tests passed and the hardware part
+was observed in Debug runs of `device_open_test` (revisions `ddc0a94` and `64a2860`). Observed on master:
+
+- CI run 51902731574: every leg passed; the CI Unit results documents name each CI-only test with its cases, all PASSED.
+- HIL run 51910632328, Debug leg (both hardware suites): the results documents carry run, attempt and revision; report and
+  JUnit counts agree except the coverage gaps (errors in the report, failures in the JUnit, as approved); every journal has
+  the session-start record; the consolidation step reported INCOMPLETE (provenance MATCHED) from 8 CI and 2 HIL documents,
+  with the Release legs missing; the acceptance step named the lost Release leg as "no HIL evidence uploaded".
+- Not observed: the Release leg on hardware (its runner lost the connection, #566).
+
+The report entry of the last test missed the session-end record that its journal had (HIL 51910632328); the follow-up
+branch `fix/592-session-end-report` corrects it (hardware record paragraph below). The points below that go beyond or differ from the text above
 were approved by the operator on 2026-12-25 (point 1 by implementing section 6.3 as written).
 
 **Hardware section of the results document** (#444 AC1, AC2, AC6 reporting part; TC-HIL-POLICY-01, 02, 05).
@@ -612,6 +622,8 @@ were approved by the operator on 2026-12-25 (point 1 by implementing section 6.3
   (TC-HIL-POLICY-06). The results document's `hardware` section stays the session view (observations at start and end,
   adapter view, family coverage). The session-end observation is also written into the journal of the last test that
   started (operator decision 2026-12-25), as a record of the whole run, so it survives a failed finalization once taken.
+  The executor then builds that test's report entry again from its journal, so the report and the journal agree
+  (`fix/592-session-end-report`, TEST-RESULTSJSON-033).
 
 **Advisory records** (#530, #531, #566; TC-REPORT-12). `Write-AvbDiagnosticRecord` (DbgView, Driver Verifier) and
 `Write-AvbConnectivityReference` (path, hash and ID of a #562 record, never its verdict). Both appear as properties in every
@@ -1065,7 +1077,7 @@ a specific risk: on the I226, armed TAS came before undrained sends and a stalle
 | DES-C issue | Still to be created |
 
 WP2 step 1 was started after the first approval, on the local branch `feat/592-test-report-records`. It was
-paused for the reconciliation and resumed after the approval of 1.1.0. The branch is PR #600 (state in section 6.6).
+paused for the reconciliation and resumed after the approval of 1.1.0. The branch was PR #600, merged as `7402d2f` on 2026-12-26 (state in section 6.6).
 The operator accepts merging it while the HIL pre-merge gate is red for reasons outside WP2 (decision D4, 2026-12-24); the
 merge itself needs the operator's order. The index fallback of the first writer was replaced by
 the NET_LUID rule of section 6.3 before the branch continued.
