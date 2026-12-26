@@ -56,6 +56,7 @@ param(
     [int]$KeepIncidents = 50,        # newest incident folders kept; older closed ones are deleted
     [int]$MaxQueuedSnapshots = 3,    # incidents waiting for the collector (a snapshot runs 7 probe jobs for 24-36 s on the HIL
                                      # host); beyond that the snapshot is skipped and recorded - the incident's lifecycle is kept
+    [ValidateRange(1,86400)][int]$ReassessSeconds = 120,
     [int]$CandidateSeconds = 60,     # persistence of management outage + verified lock absence before the recovery candidate
     [int]$GapToleranceSeconds = 10,  # a sample interval longer than the planned wait + this is logged as SAMPLING GAP
     [int]$LogQueueLimit = 2000,      # unwritten log/lifecycle records kept in memory; more are dropped and reported
@@ -410,11 +411,18 @@ $script:HilFileWriter = {
                 $published.consoleDropped = $S.ConsoleDropped; $published.logLastError = $S.LastError
                 $head = $null
                 $published.logStalledSeconds = if ($S.File.TryPeek([ref]$head)) { [Math]::Round(([DateTime]::UtcNow - $head.Enq).TotalSeconds, 1) } else { 0 }
-                [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $published -Depth 5), $enc)
+                # Do not let a queued publication hide a loss after the capture began.
+            $ready = $published.logQueue -eq 0 -and $published.logDropped -eq 0 -and $published.logWriteFailures -eq 0
+            if ($published.PSObject.Properties['evidence'] -and $published.evidence) {
+                $proof = $published.evidence
+                $ready = $published.logQueue -eq 0 -and $proof.ready -and $proof.dropped -eq $S.Dropped -and $proof.writeFailures -eq $S.Failed
+                $proof.ready = $ready
+            }
+            [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $published -Depth 5), $enc)
                 if ([IO.File]::Exists($st.Path)) { [IO.File]::Replace($tmp, $st.Path, [NullString]::Value) }
                 else { [IO.File]::Move($tmp, $st.Path) }
                 $S.ReadySample = $published.samples
-                $S.ReadyIncident = if ($published.logQueue -eq 0 -and $published.logDropped -eq 0 -and $published.logWriteFailures -eq 0) { $st.ReadyIncident } else { '' }
+                $S.ReadyIncident = if ($ready) { $st.ReadyIncident } else { '' }
             } catch {
                 # Leave readiness cleared. The next sample publishes a new generation.
                 $S.LastError = $_.Exception.Message
@@ -521,6 +529,16 @@ function Complete-HilNetSnapshotJob {
     Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
     Write-HilNetLog ("snapshot saved: {0} ({1}{2})" -f $Dir, $how, $(if ($err) { "; errors: $err" } else { '' }))
     Add-HilNetLifecycle $Dir ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-completed'; outcome = $how; errors = $err })
+    # The writer dequeues only after append. A just-closed incident may still
+    # own queued lifecycle writes, including the completion queued above.
+    if ($script:HilSink) {
+        foreach ($item in $script:HilSink.File.ToArray()) {
+            if ($item.Kind -eq 'jsonl') {
+                $relative = $item.Path.Substring($IncidentsDir.Length).TrimStart('\','/')
+                $Protect += ($relative -split '[\\/]')[0]
+            }
+        }
+    }
     Get-ChildItem $IncidentsDir -Directory | Sort-Object Name | Select-Object -SkipLast $KeepIncidents | Where-Object { $Protect -notcontains $_.Name } |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     return ($how -eq 'Completed' -and -not $err)
@@ -552,6 +570,12 @@ function Get-HilNetRetryBlock([string]$Dir) {
     return ''
 }
 
+function Get-HilReassessmentUtc { [datetime]::UtcNow }
+
+function Test-HilCaptureCurrent($Capture, $Sink) {
+    return ($null -ne $Capture -and $Capture.dropped -eq $Sink.Dropped -and $Capture.writeFailures -eq $Sink.Failed)
+}
+
 function Invoke-HilNetObserver {
     $incidentsDir = Join-Path $OutDir 'incidents'
     $snapshotScript = Join-Path $PSScriptRoot 'Get-HilNetworkSnapshot.ps1'
@@ -576,26 +600,50 @@ function Invoke-HilNetObserver {
     $lock = $null; $lastLock = $null; $sample = $null; $lastUnmeasured = ''
     $candidate = $false; $candWhy = 'no management outage'; $candIncident = ''; $candSince = $null
     $completedSnapshots = @{}; $dispatched = @{}; $evaluation = $null; $lastRefusal = ''
-    $reassess = @{}
+    $nextCheck = @{}; $captures = @{}; $needsRefresh = @{}
+    $mg = $null
     $retryAfter = @{} # incident -> first completion sample; never remove this budget record
     $lostReported = 0; $lostSeen = 0
     $connMeasured = $true; $seq = 0; $cycle = 0; $samples = 0; $lastSampleAt = $null; $lastSampleUtc = ''; $maxGap = 0.0; $plannedWait = 0
     $openIncidents = { @($open.Values | ForEach-Object { $_.incident } | Select-Object -Unique) }
+    $protectedIncidents = {
+        & $openIncidents
+        $pending
+        if ($evaluation) { $evaluation.Incident }
+    }
     $toOpen = { param($Ev) foreach ($i in (& $openIncidents)) { Add-HilNetLifecycle $incidents[$i] $Ev } }
     $startSnap = {   # dot-invoked: uses the loop's variables and sets $snap
-        param([string]$IncId)
+        param([string]$IncId, [switch]$Refresh)
+        $folder = if ($Refresh) { 'refresh-' + [guid]::NewGuid().ToString('N') } else { '' }
+        $dir = $incidents[$IncId]
+        $proof = [ordered]@{ incident = $IncId; folder = $folder; dropped = $script:HilSink.Dropped
+                             writeFailures = $script:HilSink.Failed; ready = $false }
+        $captures[$IncId] = $proof
+        $completedSnapshots[$IncId] = $false
+        if ($Refresh) {
+            $dir = Join-Path $dir $folder
+            [void][IO.Directory]::CreateDirectory($dir)
+            Add-HilNetLifecycle $dir ([ordered]@{ utc = (Get-HilUtc); event = 'onset-reference'; incident = $IncId
+                key = 'management-lost|host'; onsetUtc = $mg.onsetUtc })
+            Add-HilNetLifecycle $incidents[$IncId] ([ordered]@{ utc = (Get-HilUtc); event = 'evidence-refresh'; folder = $folder })
+        }
         $mine = [ordered]@{}; foreach ($k in $open.Keys) { if ($open[$k].incident -eq $IncId) { $mine[$k] = $open[$k].detail } }
         $all = [ordered]@{}; foreach ($k in $open.Keys) { $all[$k] = $open[$k].detail }
-        $sa = @{ IncidentsDir = $incidentsDir; Dir = $incidents[$IncId]; LockPath = $LockPath; History = $history.ToArray(); Current = $sample
+        $sa = @{ IncidentsDir = $incidentsDir; Dir = $dir; LockPath = $LockPath; History = $history.ToArray(); Current = $sample
                  TimeoutSeconds = $ProbeTimeoutSeconds; RunnerRoot = $RunnerRoot
                  Reason = ("incident {0}: {1}" -f $IncId, $(if ($mine.Count) { @($mine.Keys) -join '; ' } else { 'recovered before collection' }))
                  Context = [ordered]@{ incident = $IncId; lockState = $lock.State; lockId = $lock.Id; lock = $lock.Owner; incidentAnomalies = $mine; allOpenAnomalies = $all; baseline = $baseline } }
-        Add-HilNetLifecycle $incidents[$IncId] ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-started'; lockState = $lock.State; lockId = $lock.Id })
-        $snap = @{ Job = (Start-HilNetSnapshotJob -Script $snapshotScript -Arguments $sa); Incident = $IncId; Started = (Get-Date) }
+        Add-HilNetLifecycle $dir ([ordered]@{ utc = (Get-HilUtc); event = 'snapshot-started'; dropped = $proof.dropped; writeFailures = $proof.writeFailures; lockState = $lock.State; lockId = $lock.Id })
+        $snap = @{ Job = (Start-HilNetSnapshotJob -Script $snapshotScript -Arguments $sa); Incident = $IncId; Dir = $dir; Started = (Get-Date) }
     }
     $writeStatus = {
         try {
-            $st = [ordered]@{ observerPid = $PID; runtime = $runtime; management = (Get-HilField $sample management); utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
+            $proof = $null
+            if ($mg -and $captures.ContainsKey($mg.incident)) {
+                $proof = $captures[$mg.incident]
+                $proof.ready = $completedSnapshots[$mg.incident] -and (Test-HilCaptureCurrent $proof $script:HilSink)
+            }
+            $st = [ordered]@{ evidence = $proof; observerPid = $PID; runtime = $runtime; management = (Get-HilField $sample management); utc = (Get-HilUtc); lock = $lock.State; lockId = $lock.Id; lockWhy = $lock.Why
                         samples = $samples; lastSampleUtc = $lastSampleUtc; maxSampleGapSeconds = [Math]::Round($maxGap, 1); connectivityMeasured = $connMeasured
                         openAnomalies = @(foreach ($k in $open.Keys) { $o = $open[$k]
                             [ordered]@{ key = $k; incident = $o.incident; onsetUtc = $o.onsetUtc; onsetLock = $o.onsetLock; onsetLockId = $o.onsetLockId; detail = $o.detail } })
@@ -610,7 +658,7 @@ function Invoke-HilNetObserver {
             $statusPath = Join-Path $OutDir 'status.json'
             if ($script:HilSink) {
                 # The file writer decides readiness after draining the records for this sample.
-                $ready = if ($candidate -and $candIncident -and $completedSnapshots[$candIncident]) { $candIncident } else { '' }
+                $ready = if ($candidate -and $proof -and $proof.ready) { $candIncident } else { '' }
                 $script:HilSink.Status = @{ Path = $statusPath; Text = $st; ReadyIncident = $ready }
             } else { $st | Set-Content -LiteralPath $statusPath -Encoding UTF8 }
         } catch { }
@@ -729,13 +777,17 @@ function Invoke-HilNetObserver {
                 }
             }
             $mg = if ($open.Contains('management-lost|host')) { $open['management-lost|host'] } else { $null }
+            $clock = Get-HilReassessmentUtc
+            $due = $false
             if ($mg) {
                 $candIncident = $mg.incident
-                if ($reassess.ContainsKey($candIncident) -and [datetime]::UtcNow -ge $reassess[$candIncident]) {
-                    $dispatched.Remove($candIncident)
-                    $reassess.Remove($candIncident)
-                    $retryAfter.Remove($candIncident)
-                    $candSince = $null
+                $due = -not $nextCheck.ContainsKey($candIncident) -or $clock -ge $nextCheck[$candIncident]
+                if ($due) {
+                    $nextCheck[$candIncident] = $clock.AddSeconds($ReassessSeconds)
+                    if (-not $evaluation) {
+                        $dispatched.Remove($candIncident)
+                        $retryAfter.Remove($candIncident)
+                    }
                 }
             }
             $persisting = $false
@@ -765,8 +817,8 @@ function Invoke-HilNetObserver {
             $candWhy = $why
             # --- Snapshot collector -------------------------------------------------------------------------------------
             if ($snap -and ($snap.Job.State -ne 'Running' -or ((Get-Date) - $snap.Started).TotalSeconds -gt $snapLimit)) {
-                $protect = @(& $openIncidents) + @($pending)
-                $completedSnapshots[$snap.Incident] = Complete-HilNetSnapshotJob -Job $snap.Job -Dir $incidents[$snap.Incident] -LimitSeconds $snapLimit -IncidentsDir $incidentsDir -Protect $protect
+                $protect = @(& $protectedIncidents)
+                $completedSnapshots[$snap.Incident] = Complete-HilNetSnapshotJob -Job $snap.Job -Dir $snap.Dir -LimitSeconds $snapLimit -IncidentsDir $incidentsDir -Protect $protect
                 $snap = $null
             }
             if (-not $snap -and $pending.Count -gt 0) { $next = $pending[0]; $pending.RemoveAt(0); . $startSnap $next }
@@ -775,7 +827,10 @@ function Invoke-HilNetObserver {
                 $code = $evaluation.Process.ExitCode
                 # A missing summary must not consume the outage. Only the evaluator can
                 # authorize work, after rereading the durable reservation and lock.
-                $reassess[$evaluation.Incident] = [datetime]::UtcNow.AddSeconds($script:HilRecoveryCooldown)
+                if ($due -and $evaluation.Incident -ceq $candIncident) {
+                    $dispatched.Remove($candIncident)
+                    $retryAfter.Remove($candIncident)
+                }
                 $dir = $incidents[$evaluation.Incident]
                 try {
                     $result = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $dir 'recovery-evaluation.json'))) -ErrorAction Stop
@@ -783,9 +838,15 @@ function Invoke-HilNetObserver {
                         -not $result.decision -or -not $result.why) { throw 'unmatched or incomplete evaluation record' }
                     $outcome = "$($result.decision) - $($result.why)"
                     $next = Get-HilField $result 'reassessUtc'
-                    if ($next -and $code -in 2,3) {
-                        $reassess[$evaluation.Incident] = [datetime]::Parse($next).ToUniversalTime()
-                        $outcome += "; reassess $next"
+                    if ($code -eq 3 -and $result.why -match 'snapshot evidence invalid') {
+                        $needsRefresh[$evaluation.Incident] = $true
+                    }
+                    if ($next -and $code -eq 2) {
+                        # Preserve the quicker next-adapter path for a settled attempt.
+                        # A cooldown limits actions, never observation or the periodic check.
+                        $resume = [datetime]::Parse($next).ToUniversalTime()
+                        if ($resume -le $clock) { $nextCheck[$evaluation.Incident] = $clock }
+                        else { $resumeAfter = $resume }
                     }
                     $phase = Get-HilField $result 'phase'
                     $attempted = Get-HilField $result 'attempted'
@@ -806,18 +867,31 @@ function Invoke-HilNetObserver {
                         }
                     }
                 } catch { $outcome = "evaluation result unavailable: $($_.Exception.Message)" }
+                $outcome += "; next reassessment $($nextCheck[$evaluation.Incident].ToString('o'))"
                 Write-HilNetLog "RECOVERY-EVALUATION completed: incident $($evaluation.Incident), exit $code, $outcome"
                 Add-HilNetLifecycle $dir ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-completed'; exitCode = $code; why = $outcome })
                 $evaluation.Process.Dispose(); $evaluation = $null
+            }
+            $decision = ''
+            $current = $mg -and (Test-HilCaptureCurrent $captures[$candIncident] $script:HilSink)
+            if ($due -and $mgConfirmed -and -not $evaluation -and -not $snap -and -not $pending.Count -and
+                (-not $current -or -not $completedSnapshots[$candIncident] -or $needsRefresh[$candIncident])) {
+                try {
+                    . $startSnap $candIncident -Refresh
+                    $needsRefresh.Remove($candIncident)
+                    $decision = 'collecting fresh evidence'
+                } catch {
+                    $decision = "evidence refresh failed: $($_.Exception.Message)"
+                }
             }
             # Record each change of refusal reason once. Repeating an unchanged refusal every
             # sample would keep adding work to the very evidence queue we need to drain.
             $refusal = if (-not $mg -or $dispatched.ContainsKey($candIncident)) { '' }
                        elseif (-not $candidate) { $candWhy }
-                       elseif ([datetime]::UtcNow -lt $resumeAfter) { 'persisted recovery cooldown' }
+                       elseif ($clock -lt $resumeAfter) { 'persisted recovery cooldown' }
                        elseif ($evaluation) { "evaluation still running for incident $($evaluation.Incident)" }
                        elseif (-not $completedSnapshots[$candIncident]) { 'successful snapshot not confirmed' }
-                       elseif ($script:HilSink.Dropped -or $script:HilSink.Failed) {
+                       elseif (-not $current -or $needsRefresh[$candIncident]) {
                            "evidence incomplete: dropped=$($script:HilSink.Dropped) writeFailures=$($script:HilSink.Failed)" }
                        elseif ($retryAfter.ContainsKey($candIncident) -and $script:HilSink.ReadySample -le $retryAfter[$candIncident]) {
                            'waiting for fresh status after transient pre-action refusal' }
@@ -828,6 +902,16 @@ function Invoke-HilNetObserver {
                 $refusal = Get-HilNetRetryBlock $incidents[$candIncident]
                 if ($refusal) { $dispatched[$candIncident] = $true }
             }
+            if ($mg -and $candidate -and -not $refusal -and -not $evaluation -and -not $dispatched.ContainsKey($candIncident)) {
+                try {
+                    $state = Read-HilRecoveryState $OutDir
+                    if ($state -and $state.phase -eq 'pending') { $refusal = 'outstanding recovery reservation' }
+                    elseif ($state -and $state.phase -eq 'cooldown') {
+                        $resumeAfter = [datetime]::Parse($state.updatedUtc).ToUniversalTime().AddSeconds($script:HilRecoveryCooldown)
+                        if ($clock -lt $resumeAfter) { $refusal = 'persisted recovery cooldown' }
+                    }
+                } catch { $refusal = "recovery state unavailable: $($_.Exception.Message)" }
+            }
             if ($refusal -and $lastRefusal -ne "$candIncident|$refusal") {
                 Write-HilNetLog "RECOVERY-EVALUATION refused: incident $candIncident, $refusal"
                 Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-refused'; why = $refusal })
@@ -837,14 +921,24 @@ function Invoke-HilNetObserver {
                 $dispatched[$candIncident] = $true
                 try {
                     $p = Start-HilNetRecoveryEvaluation -Incident $candIncident -OutDir $OutDir -LockPath $LockPath -Execute
+                    $decision = 'evaluator launched'
                     $evaluation = @{ Process = $p; Incident = $candIncident }
                     Write-HilNetLog "RECOVERY-EVALUATION started: incident $candIncident, pid $($p.Id), execution enabled, $candWhy"
                     Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-started'; pid = $p.Id; why = $candWhy })
                 } catch {
-                    $reassess[$candIncident] = [datetime]::UtcNow.AddSeconds($script:HilRecoveryCooldown)
-                    Write-HilNetLog "RECOVERY-EVALUATION launch failed: incident $candIncident, $($_.Exception.Message)"
+                    $decision = "launch failed: $($_.Exception.Message)"
+                    Write-HilNetLog "RECOVERY-EVALUATION launch failed: incident $candIncident, $($_.Exception.Message); next reassessment $($nextCheck[$candIncident].ToString('o'))"
                     Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-evaluation-launch-failed'; why = $_.Exception.Message })
                 }
+            }
+            if ($due) {
+                if (-not $decision) {
+                    $decision = if ($refusal) { $refusal } elseif ($evaluation) { 'evaluation in progress' } else { 'waiting for fresh evaluation' }
+                }
+                $nextUtc = $nextCheck[$candIncident].ToString('o')
+                Write-HilNetLog "RECOVERY-REASSESSMENT incident $candIncident, $decision, next $nextUtc"
+                Add-HilNetLifecycle $incidents[$candIncident] ([ordered]@{ utc = (Get-HilUtc); event = 'recovery-reassessment'
+                    decision = $decision; nextUtc = $nextUtc })
             }
             . $writeStatus
             $plannedWait = if ($lock.State -ne 'none' -or $open.Count -gt 0 -or $snap -or $pending.Count -gt 0) { $IntervalSeconds } else { $IdleSeconds }
@@ -853,7 +947,7 @@ function Invoke-HilNetObserver {
         # Only reached with -MaxCycles: let a running snapshot finish within its limit.
         if ($snap) {
             [void](Wait-Job -Job $snap.Job -Timeout ([Math]::Max(1, $snapLimit - [int]((Get-Date) - $snap.Started).TotalSeconds)))
-            [void](Complete-HilNetSnapshotJob -Job $snap.Job -Dir $incidents[$snap.Incident] -LimitSeconds $snapLimit -IncidentsDir $incidentsDir -Protect (@(& $openIncidents) + @($pending)))
+            [void](Complete-HilNetSnapshotJob -Job $snap.Job -Dir $snap.Dir -LimitSeconds $snapLimit -IncidentsDir $incidentsDir -Protect (@(& $protectedIncidents)))
             $snap = $null
         }
     } finally {

@@ -13,6 +13,12 @@ The observer and evaluator read the local runner's configured broker and authori
 
 The Windows Internet classification is separate. A reachable homepage or a link alone cannot prove runner service reachability. Missing measurements are distinct from an empty measured list. Only a previously up, routed Internet interface that is still administratively up, connected, up and routed qualifies. Use the interface GUID for identity. Start with route metric then GUID and resume after the previous target. Never enable a previously disabled interface. Do not cycle a disconnected port or depend on a particular device model.
 
+## Reassessment during a management outage
+
+Automatic recovery remains enabled by default. Use `-ReassessSeconds` to change the 120 second interval. The observer checks at onset and on the first sample at or after each deadline. Look for `RECOVERY-REASSESSMENT` in the observer log and `recovery-reassessment` in the incident lifecycle. Each check records the decision and next UTC deadline. Refusals, failed launches, missing results and unsuccessful attempts leave this schedule active while the outage persists. An active evaluator, a held or uncertain lock, an unsettled reservation or a cooldown still blocks a new intervention.
+
+`logDropped` and `logWriteFailures` count losses over the observer process lifetime. Compare them with the current incident's `evidence` in status and the persisted `snapshot-started` counters. A new loss invalidates that capture. The observer retains the original incident and collects replacement evidence in a new `refresh-<id>` directory linked to the original onset. Readiness requires a completed capture and a drained writer with unchanged counts. The evaluator rechecks the evidence during confirmation and under the lock. A historical loss stays visible after readiness returns.
+
 ## Intervention and evidence
 
 - Require completed incident capture, healthy publication, fresh evidence, confirmed persistent loss and verified lock absence. Retain the 60 s candidate period and 120 s independent confirmation window. The latter accounts for approximately two minutes before acquisition on the observed failure. Each action needs its own exclusive HIL lock, independent locked sample and final worker recheck. The controller does not terminate a runner or cancel a job.

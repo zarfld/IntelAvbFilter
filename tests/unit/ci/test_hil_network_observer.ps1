@@ -760,6 +760,85 @@ tc_scenario 'TEST-HILNETMON-057-reassess-after-settled-failure' {
     @{ Ok = $r.Evaluations.Count -eq 2 -and $r.Evaluations[1].Execute
        Why = "dispatches=$($r.Evaluations.Count)" } }
 
+# #562/#589: the 22 Dec refusal had zero drops, one older write failure.
+tc_scenario 'TEST-HILNETMON-058-historical-write-failure-multiple-refusals-then-recovery' {
+    $script:recheckClock = [datetime]::UtcNow
+    function Get-HilReassessmentUtc { $script:recheckClock }
+    $hook = { param($c)
+        $script:recheckClock = $script:recheckClock.AddSeconds(35)
+        if ($c -eq 1) { Add-HilNetLifecycle (Join-Path $script:OutDir 'missing-old-folder') @{utc=(Get-HilUtc);event='closed'} }
+        if ($script:scEvaluations.Count) { $script:scFailEvaluation = $false }
+        if ($script:scEvaluation -and -not $script:scEvaluation.HasExited) {
+            $launch = $script:scEvaluations[-1]
+            $dir = Join-Path $launch.OutDir "incidents\$($launch.Incident)"
+            $ok = $script:scEvaluations.Count -eq 4
+            @{ incident=$launch.Incident; pid=123; decision=$(if ($ok) {'RECOVERED'} else {'REFUSED'})
+               why='fixture'; attempted=$ok } | ConvertTo-Json | Set-Content (Join-Path $dir 'recovery-evaluation.json')
+            $script:scEvaluation.ExitCode = if ($ok) {0} else {3}
+            $script:scEvaluation.HasExited = $true
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    $r = Invoke-Scenario 'historical' -FailEvaluation -OnCycle $hook -Steps (@((Step $LkN $H)) + @((Step $LkN $LnM))*24 + @((Step $LkN $H)))
+    $ticks = Events $r $r.Dirs[0] 'recovery-reassessment'
+    @{ Ok = $r.Status.logWriteFailures -eq 1 -and $r.Status.logDropped -eq 0 -and
+        $r.Evaluations.Count -ge 4 -and $r.Evaluations[3].Execute -and $ticks.Count -eq 6 -and
+        ([datetime]$ticks[1].nextUtc - [datetime]$ticks[0].nextUtc).TotalSeconds -eq 140 -and
+        -not @($ticks | Where-Object { -not $_.decision -or -not $_.nextUtc }).Count -and
+        (Lines $r 'RECOVERY-EVALUATION completed: .*REFUSED').Count -ge 2 -and
+        (Lines $r 'RECOVERY-EVALUATION completed: .*RECOVERED').Count -ge 1 -and
+        (Lines $r 'EVIDENCE INCOMPLETE:').Count -ge 1
+       Why = "failures=$($r.Status.logWriteFailures) launches=$($r.Evaluations.Count) ticks=$($ticks.Count)" } }
+
+tc_scenario 'TEST-HILNETMON-059-refresh-current-loss-and-next-incident' {
+    $script:recheckClock = [datetime]::UtcNow
+    function Get-HilReassessmentUtc { $script:recheckClock }
+    $hook = { param($c)
+        $script:recheckClock = $script:recheckClock.AddSeconds(31)
+        if ($c -eq 3) { Add-HilNetLifecycle (Join-Path $script:OutDir 'missing') @{utc=(Get-HilUtc);event='gap'} }
+        if ($script:scEvaluation) { $script:scEvaluation.HasExited = $true }
+        Start-Sleep -Milliseconds 350
+    }
+    $r = Invoke-Scenario 'refresh' -OnCycle $hook -Steps (@((Step $LkN $H)) + @((Step $LkN $LnM))*9 +
+        @((Step $LkN $H)) + @((Step $LkN $LnM))*6)
+    @{ Ok = $r.Status.logWriteFailures -eq 1 -and $r.Jobs.Count -ge 3 -and $r.Dirs.Count -eq 2 -and
+        $r.Evaluations.Count -ge 2 -and $r.Evaluations[0].Cycle -gt 4 -and
+        $r.Evaluations[0].Incident -ne $r.Evaluations[-1].Incident
+       Why = "launches=$($r.Evaluations.Count) captures=$($r.Jobs.Count) failures=$($r.Status.logWriteFailures)" } }
+
+tc_scenario 'TEST-HILNETMON-060-configured-interval-even-under-lock' {
+    $script:recheckClock = [datetime]::UtcNow
+    function Get-HilReassessmentUtc { $script:recheckClock }
+    $default = (Get-Command $Observer).Parameters.ContainsKey('ReassessSeconds')
+    $ReassessSeconds = 30
+    $r = Invoke-Scenario 'ticks' -OnCycle { $script:recheckClock = $script:recheckClock.AddSeconds(15) } -Steps (
+        @((Step $LkA $H)) + @((Step $LkA $LnM))*7)
+    $ticks = Events $r $r.Dirs[0] 'recovery-reassessment'
+    @{ Ok = $default -and $r.Evaluations.Count -eq 0 -and $ticks.Count -eq 4 -and
+        ([datetime]$ticks[1].nextUtc - [datetime]$ticks[0].nextUtc).TotalSeconds -eq 30 -and $ticks[0].decision -match 'lock active'
+       Why = "ticks=$($ticks.Count) launched=$($r.Evaluations.Count)" } }
+
+tc_scenario 'TEST-HILNETMON-061-retention-preserves-queued-lifecycle' {
+    $script:held = $null
+    $hook = { param($c)
+        if ($c -eq 3) { $script:held = Lock-ScLog (Join-Path $script:OutDir 'observer.log') }
+        if ($c -eq 7) { $script:held.Dispose(); Start-Sleep -Milliseconds 400 }
+    }
+    try {
+        $r = Invoke-Scenario 'queued-retention' -Keep 1 -OnCycle $hook -Steps @(
+            (Step $LkA $H), (Step $LkA (New-ScSample -Lost 19)), (Step $LkA $H),
+            (Step $LkA $LnM), (Step $LkA $LnM), (Step $LkA $LnM), (Step $LkA $LnM))
+    } finally { if ($script:held) { $script:held.Dispose() } }
+    @{ Ok = $r.Status.logWriteFailures -eq 0 -and $r.Dirs.Count -eq 2 -and (Events $r $r.Dirs[0] 'closed').Count -eq 1
+       Why = "dirs=$($r.Dirs.Count) writeFailures=$($r.Status.logWriteFailures)" } }
+
+tc_scenario 'TEST-HILNETMON-062-retention-preserves-verification' {
+    $r = Invoke-Scenario 'verify-retention' -Keep 1 -Candidate 0 -OnCycle { Start-Sleep -Milliseconds 350 } -Steps (
+        @((Step $LkN $H)) + @((Step $LkN $LnM))*5 + @((Step $LkN $H),(Step $LkN $H)) +
+        @((Step $LkN (New-ScSample -Lost 19)))*3)
+    @{ Ok = $r.Evaluations.Count -eq 1 -and $r.Dirs.Count -eq 2
+       Why = "dirs=$($r.Dirs.Count) launches=$($r.Evaluations.Count)" } }
+
 tc_scenario 'TEST-HILNETMON-048-observer-explains-lock-refusals' {
     $r = Invoke-Scenario 'lock-refusal' -Steps @((Step $LkN $H), (Step $LkA $LnM), (Step $LkI $LnM), (Step $LkN $H))
     $d = $r.Dirs[0]
