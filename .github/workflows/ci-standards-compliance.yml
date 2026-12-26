@@ -455,6 +455,9 @@ jobs:
       contents: read
       checks: write
       pull-requests: write
+    env:
+      # #592 D3: the results document records the matrix OS (and GITHUB_JOB) of its leg; hil.yml consolidates per leg.
+      AVB_CI_MATRIX_OS: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -734,7 +737,10 @@ jobs:
         with:
           name: traceability-unit-${{ matrix.os }}-${{ matrix.config }}
           # Current run only (logs/ is gitignored); test-evidence/ holds COMMITTED historical summaries.
-          path: logs/traceability-summary-*.md
+          # #592 Option A: with the runner's results documents (completed or partial - if always()); hil.yml consolidates them.
+          path: |
+            logs/traceability-summary-*.md
+            logs/results-*.json
           if-no-files-found: ignore
 
       - name: Report test status
@@ -831,9 +837,10 @@ jobs:
               print('This is expected on runs without a self-hosted hardware runner.')
               sys.exit(0)
 
-          # Parse matrix rows: | [#N](url) | suite | test-issue-col | PASS | FAIL | SKIP |
-          # Columns: req=#N, suite=name, test_issue=[#M](url) or —, pass/fail/skip=int
-          row_re   = re.compile(r'^\| \[#(\d+)\]\([^)]+\) \| ([^|]+) \| ([^|]*) \| (\d+) \| (\d+) \| (\d+) \|')
+          # Parse matrix rows: | [#N](url) | suite | test-issue-col | PASS | FAIL | SKIP [| NOT_IMPL | INCONCL [| ERROR]] |
+          # Columns: req=#N, suite=name, test_issue=[#M](url) or —, pass/fail/skip=int; ERROR (#592 D1) = execution
+          # errors (timeout, crash, planned case without a result): no pass credit, never counted as a functional failure.
+          row_re   = re.compile(r'^\| \[#(\d+)\]\([^)]+\) \| ([^|]+) \| ([^|]*) \| (\d+) \| (\d+) \| (\d+) \|(?: (\d+) \| (\d+) \|(?: (\d+) \|)?)?')
           issue_re = re.compile(r'#(\d+)')
 
           tested      = {}   # req_num -> {pass, fail, skip}
@@ -851,11 +858,13 @@ jobs:
                           req     = m.group(1)
                           ti_col  = m.group(3)
                           p, f, s = int(m.group(4)), int(m.group(5)), int(m.group(6))
+                          e = int(m.group(9) or 0)
                           if req not in tested:
-                              tested[req] = {'pass': 0, 'fail': 0, 'skip': 0}
+                              tested[req] = {'pass': 0, 'fail': 0, 'skip': 0, 'error': 0}
                           tested[req]['pass'] += p
                           tested[req]['fail'] += f
                           tested[req]['skip'] += s
+                          tested[req]['error'] += e
                           for ti in issue_re.findall(ti_col):
                               test_issues.add(ti)
                       elif line.startswith('###') or not line.strip():
@@ -874,21 +883,23 @@ jobs:
 
           n_tested     = len(tested)
           # Pass (pure): all outcomes are passes (no skips, no fails)
-          n_pass_pure  = sum(1 for v in tested.values() if v['pass'] > 0 and v['skip'] == 0 and v['fail'] == 0)
+          n_pass_pure  = sum(1 for v in tested.values() if v['pass'] > 0 and v['skip'] == 0 and v['fail'] == 0 and v['error'] == 0)
           # Pass+Skip: at least one pass, at least one skip, no fails
           # (e.g. multi-adapter test where some adapters pass and some skip sub-cases)
-          n_pass_skip  = sum(1 for v in tested.values() if v['pass'] > 0 and v['skip'] > 0  and v['fail'] == 0)
+          n_pass_skip  = sum(1 for v in tested.values() if v['pass'] > 0 and v['skip'] > 0  and v['fail'] == 0 and v['error'] == 0)
           n_fail       = sum(1 for v in tested.values() if v['fail'] > 0)
+          # Execution error, no functional failure: not verified, whatever the passes (#592 D1)
+          n_error      = sum(1 for v in tested.values() if v['error'] > 0 and v['fail'] == 0)
           # Skip-only: no passes, no fails — all test cases for this req were skipped
-          n_skip_only  = sum(1 for v in tested.values() if v['pass'] == 0 and v['fail'] == 0)
+          n_skip_only  = sum(1 for v in tested.values() if v['pass'] == 0 and v['fail'] == 0 and v['error'] == 0)
 
           if total_reqs:
               pct = n_tested / total_reqs * 100
               print(f'Requirements Tested: {n_tested}/{total_reqs} ({pct:.0f}%)')
           else:
               print(f'Requirements with test outcomes: {n_tested} (total REQ count unavailable)')
-          print(f'  Pass: {n_pass_pure}  |  Pass+Skip: {n_pass_skip}  |  Fail: {n_fail}  |  Skip-only: {n_skip_only}')
-          print(f'  (Pass = all PASS; Pass+Skip = PASS present, some sub-cases skipped; Skip-only = no PASS evidence)')
+          print(f'  Pass: {n_pass_pure}  |  Pass+Skip: {n_pass_skip}  |  Fail: {n_fail}  |  Error (not verified): {n_error}  |  Skip-only: {n_skip_only}')
+          print(f'  (Pass = all PASS; Pass+Skip = PASS present, some sub-cases skipped; Error = an execution error such as a timeout; Skip-only = no PASS evidence)')
           print(f'  Source: traceability-unit-* + traceability-integration-* CI artifacts only.')
           print(f'  Note: committed test-evidence/hardware-results-latest.xml is NOT counted here.')
 
@@ -935,6 +946,9 @@ jobs:
           if n_fail:
               fail_list = sorted([r for r, v in tested.items() if v['fail'] > 0], key=int)
               print(f'  Failing requirements: {chr(35)+chr(44).join(fail_list)}')
+          if n_error:
+              err_list = sorted([r for r, v in tested.items() if v['error'] > 0 and v['fail'] == 0], key=int)
+              print(f'  Not verified (execution error): {chr(35)+(chr(44)+chr(35)).join(err_list)}')
 
           min_pct = int('${{ env.MIN_REQ_TEST_COVERAGE }}')
           if min_pct > 0 and total_reqs and pct < min_pct:
@@ -994,6 +1008,9 @@ jobs:
       contents: read
       checks: write
       pull-requests: write
+    env:
+      # #592 D3: the results document records the matrix OS (and GITHUB_JOB) of its leg; hil.yml consolidates per leg.
+      AVB_CI_MATRIX_OS: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -1191,7 +1208,10 @@ jobs:
         with:
           name: traceability-integration-${{ matrix.os }}-${{ matrix.config }}
           # Current run only (logs/ is gitignored); never the committed test-evidence/ summaries.
-          path: logs/traceability-summary-*.md
+          # #592 Option A: with the runner's results documents (completed or partial - if always()); hil.yml consolidates them.
+          path: |
+            logs/traceability-summary-*.md
+            logs/results-*.json
           if-no-files-found: ignore
 
       - name: Validate integration test status

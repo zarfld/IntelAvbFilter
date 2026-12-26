@@ -30,13 +30,16 @@ if (Test-Path $evidenceDir) {
         ForEach-Object { $before[$_.Name] = (Get-FileHash $_.FullName).Hash }
 }
 
-# Run the conversion (exits 1 if test failures found — we propagate that)
-& $converter
+# Run the conversion (exits 1 on test failures or execution errors - we propagate that).  The logs are selected as
+# always (latest per executable on the latest date, #533 AC5); the results documents every run writes beside them are
+# the authority for the logs they report (WP2 #592, DES-C-TEST-011 3.4): a timeout, crash, interruption or missing planned
+# result is an error there, and a log no document reports is read as text, labelled LEGACY_TEXT.
+& $converter -ResultsDir (Join-Path $repoRoot 'logs')
 $convExit = $LASTEXITCODE
 
 if ($convExit -ne 0) {
     Write-Host ""
-    Write-Host "[pre-commit] Convert-Logs-To-JUnit.ps1 exited $convExit (test failures in logs)" -ForegroundColor Red
+    Write-Host "[pre-commit] Convert-Logs-To-JUnit.ps1 exited $convExit (test failures or execution errors in the selected logs, or contradicting results documents)" -ForegroundColor Red
     exit $convExit
 }
 

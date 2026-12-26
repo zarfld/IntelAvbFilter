@@ -39,6 +39,7 @@ $script:AvbExecutionLibDir = $PSScriptRoot   # tools/lib
 . (Join-Path $PSScriptRoot 'HilLock.ps1')       # machine lock + machine-wide HIL safety record
 . (Join-Path $PSScriptRoot 'PhcRestoration.ps1') # pure PHC/QPC restoration evaluator (D1 no-mutation verification)
 . (Join-Path $PSScriptRoot 'AvbTestRegistry.ps1')
+. (Join-Path $PSScriptRoot 'AvbTestReport.ps1')  # records, collector and report projections shared by both entry points (#592)
 
 
 # ===========================
@@ -388,7 +389,7 @@ public static class AvbHilIoctl {
     }
     try {
         $ret = [uint32]0
-        # AVB_ADAPTER_IDENTITY_REQUEST (48 bytes): version@0 index@4 net_luid@8 if_index@16 count@20 vendor@24 device@26 mac@32 status@40
+        # AVB_ADAPTER_IDENTITY_REQUEST (48 bytes): version@0 index@4 net_luid@8 if_index@16 count@20 vendor@24 device@26 capabilities@28 mac@32 status@40
         $idents = @(); $count = 1
         for ($i = 0; $i -lt $count; $i++) {
             $q = New-Object byte[] 48
@@ -403,7 +404,8 @@ public static class AvbHilIoctl {
             $st = [System.BitConverter]::ToUInt32($q, 40)
             if ($st -ne 0) { $res.Error = ("GET_ADAPTER_IDENTITY({0}) status 0x{1:X8} (adapter count {2}; enumeration changed while observing)" -f $i, $st, $count); return $res }
             $idents += [pscustomobject]@{ Index = $i; LuidValue = [System.BitConverter]::ToUInt64($q, 8); IfIndex = [System.BitConverter]::ToUInt32($q, 16)
-                                          Didv = [System.BitConverter]::ToUInt16($q, 26); Mac = (@($q[32..37] | ForEach-Object { '{0:X2}' -f $_ }) -join '-') }
+                                          Didv = [System.BitConverter]::ToUInt16($q, 26); Mac = (@($q[32..37] | ForEach-Object { '{0:X2}' -f $_ }) -join '-')
+                                          Caps = [System.BitConverter]::ToUInt32($q, 28) }   # the driver's cached INTEL_CAP_* mask (read-only, src/device.c)
         }
         $dupLuid = @($idents | Group-Object LuidValue | Where-Object { $_.Count -gt 1 })
         if ($dupLuid.Count -gt 0) { $res.Error = "GET_ADAPTER_IDENTITY: NET_LUID reported for more than one adapter ($(($dupLuid | ForEach-Object { '0x{0:X16}' -f [uint64]$_.Name }) -join ', '))"; return $res }
@@ -473,6 +475,8 @@ public static class AvbHilIoctl {
                 [void][AvbHilIoctl]::CloseHandle($hb)
             }
         }
+        # The capability mask of each entry as GET_ADAPTER_IDENTITY reported it (#592 F3, the hardware observation).
+        foreach ($e in $entries) { $e | Add-Member -Force -NotePropertyName Capabilities -NotePropertyValue (@($idents | Where-Object { $_.Index -eq $e.Index })[0].Caps) }
         $res.Entries = $entries
         $res.Ok = $true
     } finally {
@@ -512,6 +516,8 @@ function Get-AvbHilSandboxState {
                                  Registers = (Get-AvbHilRegs $c); RegistersError = $(if ($c.PSObject.Properties['Registers']) { '' } else { 'sandbox: no snapshot registers' }) }
         # Optional identity (as the hardware observer reports it): Luid, InstanceId.  Absent = enumeration position only.
         foreach ($idField in 'Luid', 'InstanceId') { if ($c.PSObject.Properties[$idField]) { $sc | Add-Member -NotePropertyName $idField -NotePropertyValue ([string]$c.$idField) } }   # not $f: QPC frequency above
+        # Optional Capabilities: the INTEL_CAP_* mask as GET_ADAPTER_IDENTITY reports it.  Absent = not reported.
+        if ($c.PSObject.Properties['Capabilities']) { $sc | Add-Member -NotePropertyName Capabilities -NotePropertyValue ([uint32]$c.Capabilities) }
         $sc
     })
     return $st
@@ -562,6 +568,7 @@ function Get-AvbHilState {
         if ($e.Luid -and $byLuid.ContainsKey($e.Luid) -and @($byLuid[$e.Luid]).Count -eq 1) { $inst = @($byLuid[$e.Luid])[0] }
         $e | Add-Member -NotePropertyName InstanceId -NotePropertyValue $inst -Force
     }
+    $st.InstancesByLuid = $byLuid   # every NET_LUID with all its instances: the collector names AMBIGUOUS itself (#592)
     $st.ClockOk = $ck.Ok; $st.ClockError = $ck.Error; $st.Clock = $ck.Entries
     return $st
 }
@@ -701,6 +708,7 @@ function ConvertTo-AvbRunnerVerdict {
         'SKIPPED'                     { return 'SKIPPED' }
         'SKIPPED(INFRA)'              { return 'SKIPPED' }
         'COVERAGE-GAP'                { return 'COVERAGE-GAP' }
+        'NOT_APPLICABLE(CONTEXT)'     { return 'NOT_APPLICABLE' }      # registered for another execution context; never started (D4)
     }
     throw "Unknown runner status '$Status' - map it in ConvertTo-AvbRunnerVerdict (tools/lib/AvbTestExecution.ps1)"
 }
@@ -791,13 +799,14 @@ function Get-AvbEvidenceClass {
     return 'local'
 }
 
-# Atomic write (temp file + rename) of the results document; returns the path.
+# Atomic write of the results document (Save-AvbJsonAtomic: always the previous or the new complete document); returns
+# the path.  Written after every work item with overall IN_PROGRESS and exitCode null (#592), and once more by Complete-AvbRun.
 function Write-AvbResultsJson {
-    param([int]$ExitCode, [string]$Overall)
+    param([Nullable[int]]$ExitCode, [string]$Overall, [System.Collections.IDictionary]$InFlight = $null)
     $records = @($script:AvbResultRecords)
     $counts = [ordered]@{}
     foreach ($v in 'PASSED', 'FAILED', 'FAILED(TIMEOUT)', 'BLOCKED(PROVENANCE)', 'BLOCKED(SAFETY)', 'BLOCKED(TESTCASE)', 'SKIPPED', 'COVERAGE-GAP',
-                   'INCOMPLETE', 'INCONCLUSIVE', 'INFRA_FAILURE', 'CLEANUP_FAILED', 'INCONCLUSIVE_RESTORATION', 'FAILED_SETUP') {
+                   'INCOMPLETE', 'INCONCLUSIVE', 'INFRA_FAILURE', 'CLEANUP_FAILED', 'INCONCLUSIVE_RESTORATION', 'FAILED_SETUP', 'NOT_APPLICABLE') {
         $counts[$v] = @($records | Where-Object { $_.verdict -eq $v }).Count
     }
     # One persistent discrepancy = one incident, whatever number of independent checks observed it (Decision B).  Since
@@ -816,13 +825,18 @@ function Write-AvbResultsJson {
     }
     $doc = [ordered]@{
         schema = 'avb-runner-results/1'; producer = $script:Producer
-        suite = $Suite; configuration = $Configuration; evidenceClass = $evidence; provenanceEnforced = (-not $LocalDiagnostic); host = $env:COMPUTERNAME
+        suite = $Suite; configuration = $Configuration; executionContext = $script:ExecutionContext; evidenceClass = $evidence; provenanceEnforced = (-not $LocalDiagnostic); host = $env:COMPUTERNAME
         startedUtc = $script:AvbRunStartedUtc; finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
         github = $(if ($script:UnderGitHubActions) { [ordered]@{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; sha = $env:GITHUB_SHA
                                                                  expectedRevision = $env:AVB_HIL_EXPECTED_REVISION; workflow = $env:GITHUB_WORKFLOW } } else { $null })
         source = $(if ($src) { [ordered]@{ ok = $src.Ok; revision = $src.Revision; dirty = $src.Dirty; mode = $src.Mode; digest = $src.Digest; error = $src.Error } } else { $null })
         buildManifest = $(if ($script:BuildManifest) { [ordered]@{ ok = $script:BuildManifest.Ok; path = $script:BuildManifest.Path; error = $script:BuildManifest.Error } } else { $null })
         driverIdentity = [ordered]@{ source = 'environment (HIL_DRIVER_*), not verified by this runner'; version = $env:HIL_DRIVER_VERSION; sha256 = $env:HIL_DRIVER_SHA256 }
+        # Present hardware at session start and end as the runner observed it (#444 AC6, #592 F3); null without a hardware path.
+        # The adapter view and family coverage of the session start (#444 AC1/AC6 reporting part, #592 F4); without a resolved
+        # adapterTypes policy both are null and viewError names why. A report: no priority read, no acceptance derived.
+        hardware = ConvertTo-AvbHardwareSection -Start $script:HwObsStart -End $script:HwObsEnd -Invocations @($script:AvbInvocationReports) `
+                       -Policy $(if ($script:HwObsStart) { (Get-AvbRunAdapterTypes).Policy }) -PolicyError $(if ($script:HwObsStart) { (Get-AvbRunAdapterTypes).Error }) -Configuration $Configuration
         installedDriver = $script:InstalledDriver
         adapters = $adapters; stateHalt = $script:stateHalt
         machineSafety = $(if ($script:HilSafetyState) { [ordered]@{ path = $script:HilSafetyPath; stateAtStart = $script:HilSafetyState.State; why = $script:HilSafetyState.Why } } else { $null })
@@ -832,13 +846,48 @@ function Write-AvbResultsJson {
         cleanupCounts = $(& { $cc = [ordered]@{}; foreach ($o in 'SUCCESS', 'FAILED', 'NOT_VERIFIED', 'NOT_ATTEMPTED', 'NOT_REQUIRED') { $cc[$o] = @($script:AvbCleanup | Where-Object { $_.outcome -eq $o }).Count }; $cc })
         cleanup = @($script:AvbCleanup)
         overall = $Overall; exitCode = $ExitCode; records = $records
+        # The shared report (#592, DES-C-TEST-011 6.5): run provenance and the canonical report of every invocation so far.
+        # It reports; overall, exitCode and records above stay the acceptance (WP2 changes no aggregate behaviour).
+        report = ConvertTo-AvbReportSection -Run (Get-AvbRunReportProvenance -EvidenceClass $evidence -Source $src) -Invocations @($script:AvbInvocationReports) `
+                     -Status $(if ($Overall -in @('IN_PROGRESS', 'INTERRUPTED')) { $Overall } else { 'COMPLETE' }) -InFlight $(if ($Overall -eq 'IN_PROGRESS') { $InFlight } else { $null })
     }
-    $dir = Split-Path -Parent $script:ResultsJsonPath
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $tmp = "$($script:ResultsJsonPath).tmp-$PID"
-    ($doc | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath $tmp -Encoding UTF8
-    Move-Item -LiteralPath $tmp -Destination $script:ResultsJsonPath -Force
+    Save-AvbJsonAtomic -Path $script:ResultsJsonPath -Value $doc
     return $script:ResultsJsonPath
+}
+
+# The resolved adapterTypes policy of the Registry this run read (Get-AvbAdapterTypes, which also reads include\intel_pci_ids.h),
+# resolved once per run for the hardware section's views. A failure to resolve it is kept as Error, never replaced by an
+# empty policy (CI run 51137189500: a missing header must not cost the results document, nor be hidden).
+function Get-AvbRunAdapterTypes {
+    if ($null -eq $script:AvbAdapterTypesResolved) {
+        $script:AvbAdapterTypesResolved = if (-not ($script:RegistryRead -and $script:RegistryRead.Registry)) { [pscustomobject]@{ Policy = $null; Error = 'the runner read no Registry' } }
+            else { try { [pscustomobject]@{ Policy = (Get-AvbAdapterTypes -Registry $script:RegistryRead.Registry); Error = '' } } catch { [pscustomobject]@{ Policy = $null; Error = $_.Exception.Message } } }
+    }
+    return $script:AvbAdapterTypesResolved
+}
+
+# Provenance of this run for the report (Get-AvbRunProvenance): the CI block only for CI evidence; the driver is the installed
+# file this runner hashed (none: null); the adapter type policy of the Registry the run read, hashed once per run.
+function Get-AvbRunReportProvenance {
+    param([string]$EvidenceClass, $Source)
+    if ($null -eq $script:AvbAdapterPolicy) {
+        $script:AvbAdapterPolicy = if ($script:RegistryRead -and $script:RegistryRead.Registry) { Get-AvbAdapterTypesDigest -Registry $script:RegistryRead.Registry } else { [pscustomobject]@{ Present = $false; Sha256 = $null } }
+    }
+    # job and matrix OS identify the CI leg of a configuration (Option A): GITHUB_JOB, and AVB_CI_MATRIX_OS which the CI
+    # Unit and Integration jobs set from matrix.os (GitHub exposes no matrix value to a step otherwise).
+    $gh = if ($EvidenceClass -eq 'ci') { @{ runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; workflow = $env:GITHUB_WORKFLOW; job = $env:GITHUB_JOB; matrixOs = $env:AVB_CI_MATRIX_OS } } else { $null }
+    $runId = if ($gh) { "$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)" } else { "$EvidenceClass/$($env:COMPUTERNAME)/$($script:AvbRunStartedUtc)" }
+    # Driver identity by verification scope (design 6.5, operator 2026-12-22): a hardware suite names the staged driver of the
+    # deploy-staging manifest (HIL_STAGED_DRIVER_SHA256, set by hil.yml authorize; absent outside HIL) and the installed one
+    # this runner hashed, and under CI the upstream CI run it was authorized from; any other run is hardware-independent and
+    # names no driver.  Nothing is built, deployed or hashed for this record.
+    $hw = @{}
+    if ($IsHardwareSuite) {
+        $hw = @{ Scope = 'HARDWARE'; StagedDriverSha256 = [string]$env:HIL_STAGED_DRIVER_SHA256; InstalledDriverSha256 = $(if ($script:InstalledDriver) { [string]$script:InstalledDriver.sha256 } else { '' }) }
+        if ($EvidenceClass -eq 'ci' -and $env:HIL_UPSTREAM_RUN_ID) { $hw.Upstream = [ordered]@{ runId = $env:HIL_UPSTREAM_RUN_ID; runAttempt = $env:HIL_UPSTREAM_RUN_ATTEMPT } }
+    } else { $hw = @{ Scope = 'HARDWARE_INDEPENDENT' } }
+    return Get-AvbRunProvenance -EvidenceClass $EvidenceClass -SourceRevision $(if ($Source) { $Source.Revision }) -SourceDirty $(if ($Source) { $Source.Dirty }) `
+        -Configuration $Configuration -Suite $Suite -RunnerHost $env:COMPUTERNAME -GitHub $gh -AdapterTypes $script:AvbAdapterPolicy -RunId $runId @hw
 }
 
 # Completion of a run: results document first, then the exit code it records ($script:AvbRunExitCode; the entry point exits).
@@ -861,7 +910,8 @@ function Complete-AvbRun {
 }
 
 function Add-HilFailureRecord {
-    param([string]$Display, [string]$Status, [string]$Stem, [string]$Line, [switch]$Check, [object[]]$Incidents = @())
+    param([string]$Display, [string]$Status, [string]$Stem, [string]$Line, [switch]$Check, [object[]]$Incidents = @(),
+          [string]$Entry = '', [string]$Disposition = '', [string]$Reason = '')
     $script:failedTests++
     $script:totalTests++
     Write-Host "  $Line" -ForegroundColor Red
@@ -871,6 +921,8 @@ function Add-HilFailureRecord {
     while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Stem, $i, $ts); $i++ }
     $Line | Set-Content -LiteralPath $p -Encoding utf8
     Add-AvbResult -Name $Display -Status $Status -Exit 'N/A' -Reason $Line -LogPath $p -Lines @($Line) -Check:$Check -Incidents $Incidents
+    # A selected invocation that a gate did not start (D2): its disposition beside the record, which stays as it was.
+    if ($Disposition) { Add-AvbNotDispatched -Entry $Entry -Display $Display -Stem $Stem -Disposition $Disposition -Reason $Reason }
 }
 
 # Earlier suites of the same run or job (#458, comment 7008463710, Q 2026-11-19): their results are EVIDENCE about those
@@ -1242,7 +1294,8 @@ function Add-HilBlocked {
     # Every blocked item names its intended adapter (a fanned-out Mutating:Target item is one per exact target DID).
     $tgt = if ($script:AvbItem -and $script:AvbItem.Target) { "; intended target $($script:AvbItem.Target)" } else { '' }
     Add-HilFailureRecord -Display $Display -Status 'BLOCKED(SAFETY)' -Stem $Stem `
-        -Line ("[BLOCKED] TC-SAFETY-GATE-001: {0}: {1} --- not executed{2}" -f $Entry, $Reason, $tgt)
+        -Line ("[BLOCKED] TC-SAFETY-GATE-001: {0}: {1} --- not executed{2}" -f $Entry, $Reason, $tgt) `
+        -Entry $Entry -Disposition 'BLOCKED_SAFETY' -Reason ("{0}{1}" -f $Reason, $tgt)
 }
 
 # A declared automatic-HIL coverage gap (registry coverage-gap membership): a REQUIRED test that is not executed because its
@@ -1269,6 +1322,52 @@ function Add-HilCoverageGap {
     while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Entry, $i, $ts); $i++ }
     $line | Set-Content -LiteralPath $p -Encoding utf8
     Add-AvbResult -Name $Entry -Status 'COVERAGE-GAP' -Exit 'N/A' -Reason $Reason -LogPath $p -Lines @($line)
+    Add-AvbNotDispatched -Entry $Entry -Display $Entry -Stem $Entry -Disposition 'COVERAGE_GAP' -Reason $Reason
+}
+
+# An invocation registered for other execution contexts than this run's (executionPolicy.executionContexts; DES-C-TEST-011
+# 4.1, operator decision D4 2026-12-22): never started.  Execution disposition only - no functional verdict, no coverage
+# claim, no failure: one record NOT_APPLICABLE (not executed) and one report invocation NOT_DISPATCHED / NOT_APPLICABLE with
+# the reason, so every view names it.  Membership, order and traceability stay as registered.
+function Add-AvbNotApplicable {
+    param([string]$Entry, [string]$Display, [string]$Stem, [string[]]$Contexts)
+    $script:notApplicableTests++
+    $reason = 'registered for execution context {0}; this run is {1}' -f (@($Contexts) -join ', '), $script:ExecutionContext
+    $line = '[NOT_APPLICABLE] {0}: {1} --- not executed' -f $Entry, $reason
+    Write-Host "  NOT APPLICABLE $Display ($Entry): $reason --- not started" -ForegroundColor DarkGray
+    $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $p = Join-Path $script:logsDir ("{0}.exe_{1}.log" -f $Stem, $ts)
+    $i = 2
+    while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.exe_{2}.log" -f $Stem, $i, $ts); $i++ }
+    $line | Set-Content -LiteralPath $p -Encoding utf8
+    Add-AvbResult -Name $Display -Status 'NOT_APPLICABLE(CONTEXT)' -Exit 'N/A' -Reason $reason -LogPath $p -Lines @($line)
+    Add-AvbNotDispatched -Entry $Entry -Display $Display -Stem $Stem -Disposition 'NOT_APPLICABLE' -Reason $reason
+}
+
+# A selected invocation that is not started (operator decision D2, 2026-12-22): its own journal in the logs directory with
+# the executor's dispatch record NOT_DISPATCHED, the disposition (closed set $AvbDispatchDispositions, AvbTestReport.ps1)
+# and the reason, and its report invocation.  Execution disposition only: a runner record, where the path writes one, is
+# written by the caller as before, so verdicts, counts and the run result are unchanged.
+# The session-start hardware observation (#444 AC6, design 6.3 'hardware') as a record of this invocation's own journal
+# (operator decision 2026-12-25): the journal names the hardware the test ran on even when the run's finalization is
+# cancelled or fails.  Nothing when the run made no observation (not a hardware suite).  It changes no result.
+function Write-AvbSessionHardwareRecord {
+    param($Report)
+    if ($script:HwObsStart -and $Report) { Write-AvbObservation -Report $Report -Kind 'hardware' -Fields $script:HwObsStart }
+}
+
+function Add-AvbNotDispatched {
+    param([string]$Entry, [string]$Display, [string]$Stem, [string]$Disposition, [string]$Reason)
+    $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $p = Join-Path $script:logsDir ("{0}.journal_{1}.jsonl" -f $Stem, $ts)
+    $i = 2
+    while (Test-Path -LiteralPath $p) { $p = Join-Path $script:logsDir ("{0}~{1}.journal_{2}.jsonl" -f $Stem, $i, $ts); $i++ }
+    $script:journalFile = $p
+    $script:execReport = New-AvbTestReport -Program $Display -JournalPath $p -Origin 'executor'
+    Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $Entry; disposition = $Disposition; reason = $Reason })
+    Write-AvbSessionHardwareRecord -Report $script:execReport
+    Add-AvbInvocationReport -Entry $Entry -Display $Display -ProcessId 0
+    if ($script:AvbItem -and $script:AvbItem.Entry -eq $Entry) { $script:AvbItem.Reported = $true }
 }
 
 # Build provenance (#328 F23): test build manifest, source identity and the Run/Block decision before an artifact runs -
@@ -1293,6 +1392,7 @@ function Invoke-HilBaseline {
     }
     $b = Get-AvbHilState
     $script:HilBaseline = $b
+    $script:HwObsStart = ConvertTo-AvbHardwareObservation -State $b -Phase 'start'   # present hardware (#444 AC6, #592 F3)
     if (-not $b.Ok) {
         Add-HilFailureRecord -Display 'HIL-BASELINE' -Status 'INFRA_FAILURE' -Stem 'TC-INFRA-STATE' `
             -Line "[INFRA_FAILURE] TC-INFRA-STATE-000: adapter state not observable at baseline: $($b.Error)"
@@ -1546,7 +1646,7 @@ function Start-AvbTestRun {
     # The run's inputs, as the runner's parameters were: script scope, defaults of the former runner parameters.
     $defaults = [ordered]@{ Configuration = 'Debug'; Suite = 'Unit'; Tests = @(); FailFast = $false; TestTimeoutSeconds = 0; LogsDir = ''; ResultsJson = ''
                             PriorResultsDir = ''; HilLockWaitSeconds = 60; LocalDiagnostic = $false; EnforceProvenance = $false; Producer = ''
-                            Title = 'Test Runner'; SummaryTitle = 'Test Summary'; WaitForProcessEnd = $false; NamedInvocations = @() }
+                            Title = 'Test Runner'; SummaryTitle = 'Test Summary'; WaitForProcessEnd = $false; NamedInvocations = @(); ExecutionContext = '' }
     foreach ($k in @($Options.Keys)) { if (-not $defaults.Contains($k)) { throw "Start-AvbTestRun: unknown option '$k'" } }
     foreach ($k in @($defaults.Keys)) { Set-Variable -Scope Script -Name $k -Value $(if ($Options.ContainsKey($k)) { $Options[$k] } else { $defaults[$k] }) }
     $script:Tests = [string[]]@($script:Tests | Where-Object { $null -ne $_ })
@@ -1555,6 +1655,10 @@ function Start-AvbTestRun {
     $script:LocalDiagnostic = [switch][bool]$script:LocalDiagnostic; $script:EnforceProvenance = [switch][bool]$script:EnforceProvenance; $script:FailFast = [switch][bool]$script:FailFast
     # The entry point names itself (results document producer, lock label, banner); this library names none.
     if (-not $script:Producer) { throw 'Start-AvbTestRun: option Producer (the repository path of the calling entry point) is required' }
+    # The execution context the entry point runs in (DES-C-TEST-011 4.1, operator decision D4 2026-12-22): Run-Tests.ps1 'local',
+    # Run-Tests-CI.ps1 'ci'.  Named by the entry point, never inferred; an invocation registered for other contexts
+    # (executionPolicy.executionContexts) is reported not applicable and never started.
+    if (@('ci', 'local') -cnotcontains [string]$script:ExecutionContext) { throw "Start-AvbTestRun: option ExecutionContext ('ci' or 'local', named by the calling entry point) is required, got '$($script:ExecutionContext)'" }
     $script:ProducerLabel = [System.IO.Path]::GetFileNameWithoutExtension($script:Producer)
     $script:ProducerTitle = $script:Title
     $script:ProducerSummary = $script:SummaryTitle
@@ -1872,6 +1976,10 @@ function Start-AvbTestRun {
     $script:HilTargets          = @()     # exact-target DIDs ('0x125B') for Mutating:Target entries
     $script:HilSupported        = @{}
     $script:HilBaseline         = $null
+    $script:HwObsStart          = $null   # hardware observation at session start / end (results document 'hardware', #592 F3)
+    $script:HwObsEnd            = $null
+    $script:LastRunExecReport   = $null   # executor report of the last test that started: gets the session-end observation
+    $script:AvbAdapterTypesResolved = $null   # resolved adapterTypes policy for the hardware section's views (#592 F4)
     $script:HilBaselineMissing  = ''      # non-empty: the runner baseline is not observable (why); no halt (#458), restoration NOT_VERIFIED
     $script:UnderGitHubActions  = ($env:GITHUB_ACTIONS -eq 'true')
     # #458: AVB_HIL_AUTHORIZE_UNSAFE is no input of the dispatch decision (Unsafe is no execution veto).  A wrapper or an
@@ -1904,9 +2012,12 @@ function Start-AvbTestRun {
     $script:passedTests  = 0
     $script:failedTests  = 0
     $script:skippedTests = 0
+    $script:notApplicableTests = 0   # registered for another execution context: never started (D4)
     $script:incompleteTests = 0   # exit 0 but SKIP_NOT_IMPLEMENTED reported on mandatory verification
     $script:results      = @()
     $script:AvbResultRecords = @()
+    $script:AvbInvocationReports = @()   # canonical report of every started or not dispatched invocation, in order (#592)
+    $script:AvbAdapterPolicy = $null
     $script:AvbCleanup       = @()   # one cleanup result per executed Hardware* item (Add-AvbCleanupResult), independent of verdicts
     $script:AvbRunStartedUtc = (Get-Date).ToUniversalTime().ToString('o')
     $script:ResultsJsonPath  = if ($ResultsJson) { [System.IO.Path]::GetFullPath($ResultsJson) }
@@ -2056,6 +2167,9 @@ function Start-AvbTestRun {
             Set-Content -LiteralPath $RunMarkerPath -Encoding UTF8
     }
 
+    # Source identity of every run (#592, provenance contract, operator 2026-12-22): revision and tracked changes are recorded
+    # for each suite and each -TestName run, not only for hardware suites.  Recorded only; enforcement below stays hardware.
+    if (-not $SourceIdentity) { $script:SourceIdentity = Get-AvbSourceIdentity }
     $script:BuildManifest = $null
     if ($IsHardwareSuite) {
         $script:provConsequence = if ($LocalDiagnostic) { 'reported per item, not enforced (-LocalDiagnostic)' } else { 'every non-repository test artifact is BLOCKED' }
@@ -2107,7 +2221,7 @@ function Start-AvbTestRun {
 
 # One work item (the former body of the runner's work-item loop; 'continue' is 'return', the -FailFast stop is FailFastStop).
 function Invoke-AvbTestWorkItem {
-    param([Parameter(Mandatory)]$WorkItem)
+    param([Parameter(Mandatory)]$WorkItem, [string]$NotDispatched = '', [string]$NotDispatchedReason = '')
 
         $script:TestName  = $WorkItem.Entry
         $script:targetDid = $WorkItem.Target
@@ -2153,6 +2267,20 @@ function Invoke-AvbTestWorkItem {
         $script:AvbItem = @{ Entry = $TestName; Artifact = $exePath; Arguments = $testArgs; Target = $targetDid; Class = ''; Sha256 = $null; Provenance = $null
                              Executed = $false; ProcessExit = $null; LogPath = $null; StartedUtc = $null; DurationSeconds = $null; Output = $null; Budget = $null }
 
+        # Selected, but the run ended before it (RUN_STOPPED after a -FailFast stop, RUN_INTERRUPTED; D2 and item 6):
+        # recorded with the reason, never started, no runner record.
+        if ($NotDispatched) {
+            Write-Host "  NOT DISPATCHED $exeName ($TestName): $NotDispatched --- $NotDispatchedReason" -ForegroundColor DarkGray
+            Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition $NotDispatched -Reason $NotDispatchedReason
+            return
+        }
+
+        # An invocation registered for other execution contexts is never started here, whatever its hardware need (D4).
+        if ($regInv -and @($regInv.ExecutionContexts).Count -and @($regInv.ExecutionContexts) -cnotcontains $ExecutionContext) {
+            Add-AvbNotApplicable -Entry $TestName -Display $exeName -Stem $itemStem -Contexts @($regInv.ExecutionContexts)
+            return
+        }
+
         # #458 (comment 7008463710): an earlier driver health failure is recorded where it occurred (TC-INFRA-HEALTH-001,
         # FAILED(INFRA), #328 sentinel) and never stops this item: it executes and attempts its own setup (was: every later
         # item FAILED(INFRA) / SKIPPED(INFRA) without execution).
@@ -2189,10 +2317,14 @@ function Invoke-AvbTestWorkItem {
                 $script:failedTests++
                 $script:totalTests++
                 Add-AvbResult -Name $exeName -Status "FAILED(BUILD)" -Exit "N/A"
+                Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition 'ARTIFACT_MISSING_REQUIRED' `
+                    -Reason "binary not found at $exePath --- $(if ($IsMandatorySuite) { 'mandatory test suite' } else { 'required hardware case' })"
             } else {
                 Write-Skip "$exeName (binary not found -- not built or not applicable)"
                 $script:skippedTests++
                 Add-AvbResult -Name $exeName -Status "SKIPPED" -Exit "N/A"
+                Add-AvbNotDispatched -Entry $TestName -Display $exeName -Stem $itemStem -Disposition 'ARTIFACT_MISSING_OPTIONAL' `
+                    -Reason "binary not found at $exePath --- not built or not applicable, not required in this suite"
             }
             return
         }
@@ -2206,7 +2338,8 @@ function Invoke-AvbTestWorkItem {
             if ($prov.Action -ne 'Run') {
                 if (-not $LocalDiagnostic) {
                     Add-HilFailureRecord -Display $exeName -Status 'BLOCKED(PROVENANCE)' -Stem $itemStem `
-                        -Line ("[BLOCKED] TC-SAFETY-GATE-002: {0}: provenance: {1} --- not executed" -f $TestName, $prov.Reason)
+                        -Line ("[BLOCKED] TC-SAFETY-GATE-002: {0}: provenance: {1} --- not executed" -f $TestName, $prov.Reason) `
+                        -Entry $TestName -Disposition 'BLOCKED_PROVENANCE' -Reason "provenance: $($prov.Reason)"
                     return
                 }
                 Write-Host ("  [LOCAL_DIAGNOSTIC] TC-SAFETY-GATE-002: {0}: provenance NOT verified: {1} --- not enforced (manual local diagnostic run); result is LOCAL_DIAGNOSTIC evidence only" -f $TestName, $prov.Reason) -ForegroundColor Yellow
@@ -2237,6 +2370,13 @@ function Invoke-AvbTestWorkItem {
         $script:timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
         $script:logStem = $itemStem
         $script:logFile = Join-Path $logsDir "${logStem}.exe_${timestamp}.log"
+        # The record journal of this invocation (#592, DES-C-TEST-011 section 6), beside its log.  The executor writes into it
+        # only before the start and after the end of the test: both writers open it for writing alone, so a write while the
+        # test runs could cost the test a record.  Hence dispatch STARTED right before the start (followed by
+        # NOT_DISPATCHED if the start fails) and the process record after the end.
+        $script:journalFile = Join-Path $logsDir "${logStem}.journal_${timestamp}.jsonl"
+        $script:AvbItem.JournalPath = $journalFile
+        $script:execReport = New-AvbTestReport -Program $exeName -JournalPath $journalFile -Origin 'executor'
 
         Write-Host "`n  => $exeName$(if ($testArgs) { " $testArgs" } else { '' })$(if ($hilClass) { "  [$hilClass]" } else { '' })" -ForegroundColor Cyan
 
@@ -2286,9 +2426,14 @@ function Invoke-AvbTestWorkItem {
         # as before.
         # #560: UTC progress line right before the test starts (and END after its verdict below).
         Write-Host ("[{0}] START {1}{2}" -f (Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff"Z"'), $exeName, $(if ($testArgs) { " $testArgs" } else { '' }))
+        Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = $TestName; planned = @($(if ($regInv) { $regInv.TestCaseIds })) })
+        Write-AvbSessionHardwareRecord -Report $execReport
+        $script:LastRunExecReport = $execReport
+        # The document names this invocation before it starts (item 6): a killed runner leaves it IN_PROGRESS with this item.
+        Save-AvbRunProgress -InFlight ([ordered]@{ entry = $TestName; program = $exeName; journal = $journalFile; startedUtc = $AvbItem.StartedUtc })
         try {
-            $script:run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid `
-                       -OnStarted { $script:AvbItem.Executed = $true } -OnTimeout $onTimeout
+            $script:run = Invoke-AvbTestProcess -Path $exePath -Script:$isPsTest -ArgumentText $testArgs -TimeoutSeconds $itemTimeoutSeconds -TargetDid $targetDid -Journal $journalFile `
+                       -OnStarted { param($p) $script:AvbItem.Executed = $true; $script:AvbItem.ProcessRef = $p } -OnTimeout $onTimeout
         } catch {
             if ($script:AvbItem.Executed) { throw }
             $script:startError = ($_.Exception.Message -replace '\s+', ' ').Trim()
@@ -2297,6 +2442,9 @@ function Invoke-AvbTestWorkItem {
             Write-Fail "$exeName NOT STARTED --- the test process could not be started: $startError"
             $startLine | Set-Content -LiteralPath $logFile -Encoding utf8
             Add-AvbResult -Name $exeName -Status 'INFRA_FAILURE' -Exit 'N/A' -Reason $startLine -LogPath $logFile -Lines @($startLine)
+            Write-AvbObservation -Report $execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $TestName; disposition = 'START_FAILED'; reason = $startError })
+            Add-AvbInvocationReport -Display $exeName -ProcessId 0 -ConsoleLines @($startLine)
+            $script:AvbItem.Reported = $true
             if ($FailFast) {
                 Write-Note "-FailFast: stopping after first failure (a test process that could not be started)"
                 $script:AvbFailFastStop = $true
@@ -2316,6 +2464,19 @@ function Invoke-AvbTestWorkItem {
         $script:AvbItem.DurationSeconds = $run.DurationSeconds
         $script:AvbItem.Output = $combined
         $combined | Out-File -FilePath $logFile -Encoding utf8
+        # The process record and the canonical report of this invocation (#592).  CRASHED: an exit code in the NTSTATUS error
+        # range (0xC0000000-0xCFFFFFFF), as Windows ends a process on an unhandled exception (0xC0000005, 0xC0000409); -1 is
+        # 0xFFFFFFFF and stays EXITED.  treeEnded is observed only when a timeout ended the tree (null: not checked).
+        # budgetExceeded: the run took longer than the authorized budget, enforced or not (local executor, #480).
+        $script:procState = if ($run.TimedOut) { 'TIMEOUT' } elseif ($null -ne $run.ProcessExit -and ([int64]$run.ProcessExit -band 0xFFFFFFFFL) -ge 0xC0000000L -and ([int64]$run.ProcessExit -band 0xFFFFFFFFL) -le 0xCFFFFFFFL) { 'CRASHED' } else { 'EXITED' }
+        $script:authSec = if ($AvbItem.Budget) { $AvbItem.Budget.authorizedSeconds } else { $null }
+        Write-AvbObservation -Report $execReport -Kind 'process' -Fields ([ordered]@{
+            state = $procState; exitCode = $run.ProcessExit; treeEnded = $(if ($run.TimedOut) { [bool]$run.Termination.Ok } else { $null })
+            budgetExceeded = ([bool]$run.TimedOut -or ($null -ne $authSec -and -not [double]::IsInfinity([double]$authSec) -and [double]$run.DurationSeconds -gt [double]$authSec))
+            durationSeconds = $run.DurationSeconds })
+        $script:AvbItem.ProcessRecorded = $true
+        Add-AvbInvocationReport -Display $exeName -ProcessId $run.ProcessId -ConsoleLines @($combined -split "`r?`n")
+        $script:AvbItem.Reported = $true
         $combined -split "`n" | ForEach-Object { Write-Host "    $_" }
 
         # --- Lifecycle snapshot AFTER + diff ---
@@ -2436,46 +2597,42 @@ function Invoke-AvbTestWorkItem {
         if ($failFastStop) { $script:AvbFailFastStop = $true; return }
 }
 
-function Complete-AvbTestRun {
-
-    $script:AvbItem = $null
-
-    # End of suite: compare with the ORIGINAL session baseline (detects changes that escaped per-test cleanup).
-    if ($IsHardwareSuite -and $HilSession) {
-        $script:endState = Get-AvbHilState
-        $script:cmpE = Compare-AvbHilState $HilSession.baseline $endState
-        Invoke-HilSessionCheck -Cmp $cmpE -Phase 'end' -Last $endState
+# The canonical report of the current invocation (#592): its journal with the records of the test and of this executor,
+# or LEGACY_TEXT from the console lines when the test wrote none.  A collector error never changes the run: it is named on
+# the console and kept as an invocation that cannot pass (state REPORT_ERROR, the error as evidence problem).
+function Add-AvbInvocationReport {
+    param([string]$Display, [int]$ProcessId, [string[]]$ConsoleLines = @(), [string]$Entry = $TestName)
+    $map = if ($script:HilBaseline -and $script:HilBaseline.InstancesByLuid) { $script:HilBaseline.InstancesByLuid } else { @{} }
+    # The Registry's case -> TEST issue map of this entry (design 9.1, #585 interface part); none for an unregistered entry.
+    $ri = if ($script:SuiteSelection -and $Entry) { $script:SuiteSelection.Index[$Entry] } else { $null }
+    $issues = if ($ri) { $ri['TestCases'] } else { $null }
+    try {
+        $r = Get-AvbInvocationReport -Entry $Entry -JournalPath $journalFile -ProcessId $ProcessId -RunnerProcessId $PID -ConsoleLines $ConsoleLines -AdapterInstances $map -TestCaseIssues $issues
+    } catch {
+        $why = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        Write-Fail "$Display report could not be built from $journalFile --- $why"
+        $r = [pscustomobject]@{ Entry = $Entry; Program = $Display; Model = 'REPORT_ERROR'; Outcome = 'ERROR'
+                                Process = [pscustomobject]@{ state = 'REPORT_ERROR'; exitCode = $null; treeEnded = $null; budgetExceeded = $null }
+                                Cases = @(); NotRun = @(); Init = $null; Cleanup = $null; Observations = @(); Problems = @("report error: $why"); EvidenceComplete = $false; Journal = $journalFile }
     }
+    $script:AvbInvocationReports += $r
+}
 
-    # ===========================
-    # Summary
-    # ===========================
-    Write-Host @"
+# The results document after each work item (#592): overall IN_PROGRESS and exitCode null until Complete-AvbRun writes the
+# final document, so a run that is ended early leaves every finished invocation behind and can never read as PASSED.  A
+# failed save is named; the final write decides the run (Complete-AvbRun).
+function Save-AvbRunProgress {
+    param([System.Collections.IDictionary]$InFlight = $null)
+    if (-not $script:ResultsJsonPath) { return }
+    try { $null = Write-AvbResultsJson -ExitCode $null -Overall 'IN_PROGRESS' -InFlight $InFlight }
+    catch { Write-Fail "results JSON (in progress) could not be written: $($_.Exception.Message)" }
+}
 
-================================================================
-  $($script:ProducerSummary) -- $Suite suite ($Configuration)
-================================================================
-"@ -ForegroundColor Cyan
-
-    $results | Format-Table -AutoSize
-
-    # Rows counted as failed although no process was started (blocked, missing artifact, runner infrastructure): reported as
-    # NOT STARTED, never as executed functional failures.  Counts, overall verdict and exit code are unchanged by this split.
-    $script:runExecuted   = @($AvbResultRecords | Where-Object { $_.executed }).Count
-    $script:runNotStarted = @($AvbResultRecords | Where-Object { -not $_.executed -and -not $_.check -and $_.verdict -notin @('SKIPPED', 'COVERAGE-GAP') }).Count
-    Write-Host "  Passed : $passedTests" -ForegroundColor Green
-    Write-Host "  Failed : $failedTests$(if ($runNotStarted -gt 0) { " (of which NOT STARTED: $runNotStarted)" })" -ForegroundColor $(if ($failedTests -gt 0) { "Red" } else { "Green" })
-    Write-Host "  Incomplete (SKIP_NOT_IMPLEMENTED): $incompleteTests" -ForegroundColor $(if ($incompleteTests -gt 0) { "Red" } else { "Green" })
-    Write-Host "  Skipped: $skippedTests" -ForegroundColor DarkGray
-    if ($coverageGapTests -gt 0) {
-        Write-Host "  Coverage gaps (required, NOT executed): $coverageGapTests" -ForegroundColor Red
-    }
-    Write-Host "  Total  : $totalTests ($runExecuted executed, $runNotStarted not started)" -ForegroundColor Cyan
-    Write-Host ""
-
-    # ===========================
-    # JUnit XML report
-    # ===========================
+# The JUnit XML report of this run (tools/test/Convert-Logs-To-JUnit.ps1): at the end of a run (Complete-AvbTestRun, which saves
+# the results document first: -SaveProgress) and after an interruption (Complete-AvbInterruptedRun, from the INTERRUPTED
+# document just written), so an interrupted process and the invocations not started are visible in JUnit too (#592 D1).
+function Write-AvbRunJUnit {
+    param([switch]$SaveProgress)
     $script:junitScript = Join-Path $scriptDir 'Convert-Logs-To-JUnit.ps1'
     if (Test-Path $junitScript) {
         $script:runDateStr = Get-Date -Format 'yyyyMMdd'
@@ -2498,10 +2655,16 @@ function Complete-AvbTestRun {
         $script:junitArgs = @{ LogsDir = $logsDir; RunDate = $runDateStr; OutputFile = $junitOut
                         Configuration = $Configuration; SuiteName = $Suite; LogFiles = $runLogs; RunIdentity = $runIdentity }
         if ($IsOptionalVerification) { $junitArgs.OptionalVerification = $true }
+        # The canonical report of this run is the converter's authority (#592 D1): the document saved now holds every
+        # invocation and record, including the end-of-suite checks above (still IN_PROGRESS; Complete-AvbRun finalizes it).
+        if ($script:ResultsJsonPath) {
+            if ($SaveProgress) { Save-AvbRunProgress }
+            if (Test-Path -LiteralPath $script:ResultsJsonPath) { $junitArgs.ResultsJson = $script:ResultsJsonPath }
+        }
         Reset-AvbExitCode
         & $junitScript @junitArgs -ErrorAction SilentlyContinue
         if (-not (Test-AvbExitSuccess (Get-AvbExitCode))) {
-            Write-Note "JUnit conversion returned non-zero (may be no logs yet -- skipped tests only)"
+            Write-Note "JUnit conversion returned non-zero (failures or execution errors in the report, or no logs yet)"
         }
         if (Test-Path $junitOut) {
             Write-Ok "JUnit XML: $junitOut"
@@ -2510,6 +2673,53 @@ function Complete-AvbTestRun {
             }
         }
     }
+}
+
+function Complete-AvbTestRun {
+
+    $script:AvbItem = $null
+
+    # End of suite: compare with the ORIGINAL session baseline (detects changes that escaped per-test cleanup).
+    $script:endState = $null
+    if ($IsHardwareSuite -and $HilSession) {
+        $script:endState = Get-AvbHilState
+        $script:cmpE = Compare-AvbHilState $HilSession.baseline $endState
+        Invoke-HilSessionCheck -Cmp $cmpE -Phase 'end' -Last $endState
+    }
+    # The present hardware at the end (#444 AC6, #592 F3): the session-end read when there was one, else one read of its own.
+    if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbHilState }) -Phase 'end' }
+    # The session-end observation also in the journal of the last test that started (operator decision 2026-12-25), so it
+    # survives a failed finalization once taken.  It is a record of the whole run, not of that test, and changes no result.
+    if ($script:HwObsEnd -and $script:LastRunExecReport) { Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields $script:HwObsEnd }
+
+    # ===========================
+    # Summary
+    # ===========================
+    Write-Host @"
+
+================================================================
+  $($script:ProducerSummary) -- $Suite suite ($Configuration)
+================================================================
+"@ -ForegroundColor Cyan
+
+    $results | Format-Table -AutoSize
+
+    # Rows counted as failed although no process was started (blocked, missing artifact, runner infrastructure): reported as
+    # NOT STARTED, never as executed functional failures.  Counts, overall verdict and exit code are unchanged by this split.
+    $script:runExecuted   = @($AvbResultRecords | Where-Object { $_.executed }).Count
+    $script:runNotStarted = @($AvbResultRecords | Where-Object { -not $_.executed -and -not $_.check -and $_.verdict -notin @('SKIPPED', 'COVERAGE-GAP', 'NOT_APPLICABLE') }).Count
+    Write-Host "  Passed : $passedTests" -ForegroundColor Green
+    Write-Host "  Failed : $failedTests$(if ($runNotStarted -gt 0) { " (of which NOT STARTED: $runNotStarted)" })" -ForegroundColor $(if ($failedTests -gt 0) { "Red" } else { "Green" })
+    Write-Host "  Incomplete (SKIP_NOT_IMPLEMENTED): $incompleteTests" -ForegroundColor $(if ($incompleteTests -gt 0) { "Red" } else { "Green" })
+    Write-Host "  Skipped: $skippedTests" -ForegroundColor DarkGray
+    if ($notApplicableTests -gt 0) { Write-Host "  Not applicable ($ExecutionContext execution context, NOT executed, no coverage): $notApplicableTests" -ForegroundColor DarkGray }
+    if ($coverageGapTests -gt 0) {
+        Write-Host "  Coverage gaps (required, NOT executed): $coverageGapTests" -ForegroundColor Red
+    }
+    Write-Host "  Total  : $totalTests ($runExecuted executed, $runNotStarted not started)" -ForegroundColor Cyan
+    Write-Host ""
+
+    Write-AvbRunJUnit -SaveProgress
 
     $script:ov = Get-AvbRunOverall -IsHardwareSuite $IsHardwareSuite -Passed $passedTests -Failed $failedTests -Incomplete $incompleteTests -CoverageGaps $coverageGapTests
     if ($failedTests - $runNotStarted -gt 0) { Write-Fail "OVERALL: $($failedTests - $runNotStarted) test(s) FAILED" }
@@ -2522,6 +2732,45 @@ function Complete-AvbTestRun {
         'PASSED'       { Write-Ok "OVERALL: All $passedTests test(s) PASSED" }
     }
     Complete-AvbRun -Code $ov.Code -Overall $ov.Overall
+}
+
+# A run that ended before its last work item (item 6, operator order 2026-12-22): Ctrl+C (pipeline stop) or a runner error.
+# Only what was observed is written: the running invocation gets the process record INTERRUPTED (its pid and whether it
+# was still alive; the runner does not end it) and its report; one that had not started yet, and every later work item, is
+# NOT_DISPATCHED RUN_INTERRUPTED; the document is saved overall INTERRUPTED, exit code 1.  Lock and run marker stay as
+# before (the test process may still run).  An abrupt kill reaches none of this: the IN_PROGRESS document names the
+# running invocation (report.inFlight) and its journal has no process record.
+function Complete-AvbInterruptedRun {
+    param([string]$Why, [object[]]$Remaining = @())
+    try {
+        $it = $script:AvbItem; $running = ''
+        if ($it -and $it.JournalPath -and -not $it.Reported) {
+            $running = $it.Entry
+            if ($it.Executed) {
+                $tp = $it.ProcessRef; $tpid = $null; $alive = $null
+                if ($tp) { $tpid = $tp.Id; try { $alive = -not $tp.HasExited } catch { } }
+                if (-not $it.ProcessRecorded) {
+                    Write-AvbObservation -Report $script:execReport -Kind 'process' -Fields ([ordered]@{ state = 'INTERRUPTED'; exitCode = $null; treeEnded = $null; budgetExceeded = $null
+                                                                                                       processId = $tpid; aliveAtInterruption = $alive; reason = $Why })
+                }
+                Add-AvbInvocationReport -Entry $it.Entry -Display $exeName -ProcessId $(if ($tpid) { $tpid } else { 0 })
+            } else {
+                Write-AvbObservation -Report $script:execReport -Kind 'dispatch' -Fields ([ordered]@{ state = 'NOT_DISPATCHED'; entry = $it.Entry; disposition = 'RUN_INTERRUPTED'; reason = $Why })
+                Write-AvbSessionHardwareRecord -Report $script:execReport
+                Add-AvbInvocationReport -Entry $it.Entry -Display $exeName -ProcessId 0
+            }
+            $it.Reported = $true
+            Write-Host "  [INTERRUPTED] $running --- $Why$(if ($alive) { "; test process $tpid still running" })" -ForegroundColor Red
+        }
+        $reason = '{0}{1}; not started' -f $Why, $(if ($running) { " while $running ran" } else { '' })
+        foreach ($w in @($Remaining)) { $null = Invoke-AvbTestWorkItem -WorkItem $w -NotDispatched 'RUN_INTERRUPTED' -NotDispatchedReason $reason }
+        $script:AvbRunExitCode = 1; $script:AvbRunOverall = 'INTERRUPTED'
+        if ($script:ResultsJsonPath) { $null = Write-AvbResultsJson -ExitCode 1 -Overall 'INTERRUPTED' }
+        Write-AvbRunJUnit
+        Write-Host "[FAIL] OVERALL: INTERRUPTED --- $Why; results document: $($script:ResultsJsonPath)" -ForegroundColor Red
+    } catch {
+        try { Write-Host "[FAIL] the interrupted run could not be recorded completely: $($_.Exception.Message)" -ForegroundColor Red } catch { }
+    }
 }
 
 # State of the current run for its entry point: ExitCode ($null while the run goes on; set by an early stop of
@@ -2538,9 +2787,26 @@ function Invoke-AvbTestRun {
     param([Parameter(Mandatory)][hashtable]$Options)
     Start-AvbTestRun -Options $Options | Out-Host   # console output of the run (transcribed), never part of the outcome
     if ($null -eq $script:AvbRunExitCode) {
-        foreach ($workItem in @($script:WorkItems)) {
-            Invoke-AvbTestWorkItem -WorkItem $workItem | Out-Host
-            if ($script:AvbFailFastStop) { break }
+        # After a -FailFast stop every remaining work item is recorded NOT_DISPATCHED RUN_STOPPED, never started (D2).  A run
+        # that ends otherwise - Ctrl+C (pipeline stop) or a runner error - is reported INTERRUPTED (item 6,
+        # Complete-AvbInterruptedRun) and the error, if any, propagates as before.
+        $stoppedAfter = ''; $done = 0; $finished = $false
+        $why = 'the run was stopped (Ctrl+C or pipeline stop)'
+        try {
+            foreach ($workItem in @($script:WorkItems)) {
+                $script:AvbItem = $null
+                if ($stoppedAfter) { Invoke-AvbTestWorkItem -WorkItem $workItem -NotDispatched 'RUN_STOPPED' -NotDispatchedReason "-FailFast: the run stopped after $stoppedAfter; not started" | Out-Host }
+                else { Invoke-AvbTestWorkItem -WorkItem $workItem | Out-Host }
+                Save-AvbRunProgress | Out-Host
+                if ($script:AvbFailFastStop -and -not $stoppedAfter) { $stoppedAfter = $workItem.Entry + $(if ($workItem.Target) { "@$($workItem.Target)" } else { '' }) }
+                $done++
+            }
+            $finished = $true
+        } catch {
+            if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $why = "runner error: $(($_.Exception.Message -replace '\s+', ' ').Trim())" }
+            throw
+        } finally {
+            if (-not $finished) { Complete-AvbInterruptedRun -Why $why -Remaining @(@($script:WorkItems) | Select-Object -Skip ($done + 1)) }
         }
         Complete-AvbTestRun | Out-Host
     }

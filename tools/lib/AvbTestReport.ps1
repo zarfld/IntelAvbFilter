@@ -1,0 +1,990 @@
+# AvbTestReport.ps1 - shared test reporting: journal writer for PowerShell tests and the collector (dot-source, no side effects)
+#
+# Design: 04-design/components/DES-C-TEST-011-ci-hil-reporting-lifecycle-cleanup-gate.md, section 6 (#578, #580)
+#
+# A test appends one JSON object per line to the file named by AVB_TEST_JOURNAL (schema avb-test-record/1). Console lines are
+# display only. This component reports; it never changes hardware, a verdict or an exit code, and it evaluates no gate (#543).
+
+$script:AvbRecordSchema = 'avb-test-record/1'
+. (Join-Path $PSScriptRoot 'TestVerdict.ps1')   # the verdict vocabulary, its JUnit classes and the legacy line parser
+
+# --- Writer ---------------------------------------------------------------------------------------------------------------
+
+# Text fields as the native writer writes them: $null stays null, anything else is text ('' stays ''). A [string] parameter
+# would turn $null into ''.
+function ConvertTo-AvbReportText { param($Value) if ($null -ne $Value) { return [string]$Value } return $null }
+
+# Times as the native writer writes them: UTC, milliseconds, 'Z'.
+function Get-AvbReportUtc { return [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+
+# A phase record (init, case-end, cleanup, end) gets startUtc and durationMs from a start mark: Ms of the report's clock and
+# the Utc written at that moment. Durations come from a monotonic clock, never from the difference of two UTC times.
+function Write-AvbReportRecord {
+    param($Report, [string]$Kind, [System.Collections.IDictionary]$Fields, $Since)
+    if (-not $Report.Journal) { return }   # manual start: console only
+    $Report.Seq++
+    $Report.LastUtc = Get-AvbReportUtc
+    $Report.LastMs = $Report.Clock.ElapsedMilliseconds
+    $Timing = [ordered]@{}
+    if ($Since) { $Timing.startUtc = $Since.Utc; $Timing.durationMs = [int]($Report.LastMs - $Since.Ms) }
+    $rec = [ordered]@{ schema = $script:AvbRecordSchema; seq = $Report.Seq; utc = $Report.LastUtc; kind = $Kind
+                       origin = [ordered]@{ type = $Report.Origin; pid = $PID }; program = $Report.Program }
+    foreach ($k in $Fields.Keys) { $rec[$k] = $Fields[$k] }
+    foreach ($k in @($Timing.Keys)) { $rec[$k] = $Timing[$k] }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($rec | ConvertTo-Json -Depth 8 -Compress) + "`n")
+    try {
+        $fs = New-Object System.IO.FileStream($Report.Journal, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+    } catch {   # the test runs on; the collector finds the gap in the journal
+        if (-not $Report.WriteFailed) { Write-Host "[REPORT:WRITE_FAILED] $($Report.Journal): $($_.Exception.Message)" }
+        $Report.WriteFailed = $true
+    }
+}
+
+# Origin 'test' is the test itself. The runner opens the same journal as 'executor' or 'baseline' after the process has ended.
+function New-AvbTestReport {
+    param([Parameter(Mandatory = $true)][string]$Program, [string]$JournalPath = $env:AVB_TEST_JOURNAL,
+          [ValidateSet('test', 'executor', 'baseline')][string]$Origin = 'test')
+    if ($Origin -eq 'test') { $env:AVB_TEST_JOURNAL = $null }   # processes the test starts do not write into its journal
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $begin = [pscustomobject]@{ Utc = (Get-AvbReportUtc); Ms = 0 }
+    return [pscustomobject]@{ Program = $Program; Journal = $JournalPath; Origin = $Origin; WriteFailed = $false; Seq = 0; Case = $null; Seen = @{}; Verdicts = @()
+                              Clock = $clock; Begin = $begin; Phase = $begin; CaseStart = $null; LastUtc = $null; LastMs = 0 }
+}
+
+# The end of the record just written starts the next phase.
+function Set-AvbReportPhaseMark {
+    param($Report, [string]$Name)
+    $Report.$Name = [pscustomobject]@{ Utc = $Report.LastUtc; Ms = $Report.LastMs }
+}
+
+# An adapter as GET_ADAPTER_IDENTITY returned it, in the form the native writer writes (AVB_REPORT_ADAPTER). NetLuid 0 means
+# the test did not read it: luid is null and the case's identity stays UNRESOLVED.
+function New-AvbReportAdapter {
+    param([Parameter(Mandatory = $true)][int]$Index, [Parameter(Mandatory = $true)][uint32]$VendorId, [Parameter(Mandatory = $true)][uint32]$DeviceId,
+          [Parameter(Mandatory = $true)][uint32]$Capabilities, [uint64]$NetLuid = 0)
+    return [ordered]@{ index = $Index; vid = '0x{0:X4}' -f $VendorId; did = '0x{0:X4}' -f $DeviceId; caps = '0x{0:X8}' -f $Capabilities
+                       luid = $(if ($NetLuid) { '0x{0:X16}' -f $NetLuid } else { $null }) }
+}
+
+function Write-AvbReportInit {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('SUCCESS', 'FAILED')][string]$Outcome, $Reason)
+    Write-AvbReportRecord $Report 'init' ([ordered]@{ outcome = $Outcome; reason = (ConvertTo-AvbReportText $Reason) }) $Report.Begin
+    Set-AvbReportPhaseMark $Report 'Phase'
+}
+
+# One case on one adapter. An adapter record holds what GET_ADAPTER_IDENTITY returned: luid (NET_LUID), vid, did, caps, and the
+# enumeration index for display. NET_LUID keeps two adapters of one model apart. Without it the index only keeps the records
+# apart; it never identifies an adapter (design section 6.3).
+function Get-AvbCaseKey {
+    param([string]$Tc, $Adapter)
+    if (-not $Adapter) { return $Tc }
+    return $Tc + '|' + $(if ($Adapter.luid) { "luid $($Adapter.luid)" } else { "unresolved index $($Adapter.index)" })
+}
+
+function Start-AvbReportCase {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Tc, [System.Collections.IDictionary]$Adapter)
+    $key = Get-AvbCaseKey $Tc $Adapter
+    $Report.Seen[$key] = 1 + [int]$Report.Seen[$key]
+    $Report.Case = [ordered]@{ tc = $Tc; adapter = $Adapter; adapters = @(); repeat = $Report.Seen[$key] }
+    Write-AvbReportRecord $Report 'case-start' $Report.Case
+    Set-AvbReportPhaseMark $Report 'CaseStart'
+}
+
+# Another adapter the current case uses, with its role, for example 'observer' for the wire observer (#452, #556).
+function Add-AvbReportCaseAdapter {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Role, [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Adapter)
+    $entry = [ordered]@{ role = $Role }
+    foreach ($k in $Adapter.Keys) { $entry[$k] = $Adapter[$k] }
+    $Report.Case.adapters = @($Report.Case.adapters) + $entry
+}
+
+# Expected carries the limit of a measurement, for example '<= 500'; Unit names the unit of both values. Values are written as
+# text, as the native writer writes them.
+function Write-AvbReportAssert {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][bool]$Ok, [Parameter(Mandatory = $true)][string]$What, $Expected, $Actual, $Unit)
+    Write-AvbReportRecord $Report 'assert' ($Report.Case + [ordered]@{ ok = $Ok; what = $What; expected = (ConvertTo-AvbReportText $Expected)
+                                                                        actual = (ConvertTo-AvbReportText $Actual); unit = (ConvertTo-AvbReportText $Unit) })
+}
+
+function Complete-AvbReportCase {
+    param([Parameter(Mandatory = $true)]$Report,
+          [Parameter(Mandatory = $true)][ValidateSet('PASS', 'FAIL', 'SKIP_UNSUPPORTED', 'SKIP_NOT_IMPLEMENTED', 'BLOCKED', 'INCONCLUSIVE')][string]$Verdict,
+          $NtStatus, [Nullable[uint32]]$Win32Error, $Reason)
+    $c = $Report.Case
+    # NTSTATUS as the 32 bits the driver returned, whether given as int (negative for errors), long or text such as '0xC00000BB'
+    $status = if ($null -ne $NtStatus) { '0x{0:X8}' -f [uint32]([int64]$NtStatus -band [int64]4294967295) } else { $null }
+    Write-AvbReportRecord $Report 'case-end' ($c + [ordered]@{ verdict = $Verdict; ntstatus = $status; win32 = $Win32Error; reason = (ConvertTo-AvbReportText $Reason) }) $Report.CaseStart
+    Set-AvbReportPhaseMark $Report 'Phase'
+    $Report.Verdicts += $Verdict
+    $Report.Case = $null
+    $where = if ($c.adapter) { "/adapter:$($c.adapter.index)" } else { '' }
+    Write-Host "[$Verdict] $($c.tc)${where}: $Reason"
+}
+
+function Write-AvbReportCleanup {
+    param([Parameter(Mandatory = $true)]$Report,
+          [Parameter(Mandatory = $true)][ValidateSet('SUCCESS', 'FAILED', 'NOT_VERIFIED', 'NOT_REQUIRED')][string]$Outcome,
+          [Parameter(Mandatory = $true)][ValidateSet('YES', 'NO', 'UNKNOWN')][string]$Required, $Detail)
+    # NOT_REQUIRED is the only outcome reached without an attempt; NOT_VERIFIED means the attempt could not be checked.
+    Write-AvbReportRecord $Report 'cleanup' ([ordered]@{ outcome = $Outcome; required = $Required; attempted = ($Outcome -ne 'NOT_REQUIRED'); detail = (ConvertTo-AvbReportText $Detail) }) $Report.Phase
+    Set-AvbReportPhaseMark $Report 'Phase'
+}
+
+# One observation of the runner. It is kept next to the records of the test and replaces none of them.
+function Write-AvbObservation {
+    param([Parameter(Mandatory = $true)]$Report,
+          [Parameter(Mandatory = $true)][ValidateSet('dispatch', 'process', 'hardware', 'diagnostic', 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final', 'connectivity')][string]$Kind,
+          [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Fields)
+    Write-AvbReportRecord $Report $Kind $Fields
+}
+
+# Advisory records of the executor (design 6.3, 6.4, 9.3). They are shown in every view and change nothing: never a
+# testcase, never counted, never an outcome, an exit code or an evidence problem (#530 AC2, #531 AC2, #533).
+$script:AvbDiagnosticTools = @('DBGVIEW', 'DRIVER_VERIFIER')
+$script:AvbDiagnosticStates = @('COMPLETE', 'INCOMPLETE', 'UNAVAILABLE')
+$script:AvbVerdictLikeFields = @('verdict', 'result', 'outcome', 'state', 'conclusion')
+
+# One DbgView capture or Driver Verifier query (#530 AC3, #531 AC3). COMPLETE needs an available tool and a started capture;
+# INCOMPLETE (#517: the capture ended early) and UNAVAILABLE need their reason. File: a reference, never raw content.
+function Write-AvbDiagnosticRecord {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('DBGVIEW', 'DRIVER_VERIFIER')][string]$Tool,
+          [Parameter(Mandatory = $true)][bool]$Requested, [Parameter(Mandatory = $true)][bool]$Available, [Parameter(Mandatory = $true)][bool]$Started,
+          [Parameter(Mandatory = $true)][ValidateSet('COMPLETE', 'INCOMPLETE', 'UNAVAILABLE')][string]$State, [string]$Reason, [string]$File)
+    if ($State -eq 'COMPLETE' -and -not ($Available -and $Started)) { throw "Write-AvbDiagnosticRecord: $Tool COMPLETE needs an available tool and a started capture" }
+    if ($State -ne 'COMPLETE' -and -not $Reason) { throw "Write-AvbDiagnosticRecord: $Tool $State needs its reason" }
+    Write-AvbObservation $Report 'diagnostic' ([ordered]@{ tool = $Tool; requested = $Requested; available = $Available; started = $Started; state = $State
+                                                           reason = (ConvertTo-AvbReportText $(if ($Reason) { $Reason })); file = (ConvertTo-AvbReportText $(if ($File) { $File })) })
+}
+
+# A reference to a #562 network recovery record (#566 connectivity record): where it is and its hash - never a copy of
+# its verdict, which stays the owner's (WP0 #590).
+function Write-AvbConnectivityReference {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$RecordPath, [string]$RecordSha256, [string]$RecordId)
+    Write-AvbObservation $Report 'connectivity' ([ordered]@{ reference = [ordered]@{ path = $RecordPath; sha256 = $(if ($RecordSha256) { $RecordSha256.ToUpperInvariant() } else { $null })
+                                                                                     id = $(if ($RecordId) { $RecordId } else { $null }) } })
+}
+
+# The advisory records of one journal's runner observations: valid diagnostic records, valid connectivity references and
+# the problems of the others, which stay advisory problems (never evidence problems of the invocation).
+function Get-AvbAdvisoryRecords {
+    param([object[]]$Observations = @())
+    $r = [pscustomobject]@{ Diagnostics = @(); Connectivity = @(); Problems = @() }
+    $n = 0
+    foreach ($o in @($Observations | Where-Object { $_ -and $_.kind -in 'diagnostic', 'connectivity' })) {
+        $n++
+        $has = { param([string]$f) [bool]$o.PSObject.Properties[$f] }
+        if ($o.kind -eq 'diagnostic') {
+            $tool = if (& $has 'tool') { [string]$o.tool } else { '' }; $state = if (& $has 'state') { [string]$o.state } else { '' }
+            if ($script:AvbDiagnosticTools -cnotcontains $tool -or $script:AvbDiagnosticStates -cnotcontains $state) {
+                $r.Problems += "diagnostic record ${n}: tool '$tool' state '$state' is not one of $($script:AvbDiagnosticTools -join '/') with $($script:AvbDiagnosticStates -join '/')"; continue
+            }
+            $r.Diagnostics += [pscustomobject]@{ tool = $tool; requested = $(if (& $has 'requested') { $o.requested }); available = $(if (& $has 'available') { $o.available })
+                                                 started = $(if (& $has 'started') { $o.started }); state = $state; reason = $(if (& $has 'reason') { $o.reason }); file = $(if (& $has 'file') { $o.file }) }
+        } else {
+            $copied = @($script:AvbVerdictLikeFields | Where-Object { & $has $_ })
+            if ($copied) { $r.Problems += "connectivity record ${n}: copies a verdict ($($copied -join ', ')); only a reference is kept"; continue }
+            if (-not (& $has 'reference') -or -not $o.reference -or -not $o.reference.PSObject.Properties['path'] -or -not $o.reference.path) { $r.Problems += "connectivity record ${n}: no reference path"; continue }
+            $r.Connectivity += [pscustomobject]@{ path = [string]$o.reference.path; sha256 = $o.reference.sha256; id = $o.reference.id }
+        }
+    }
+    return $r
+}
+
+# Records of the baseline component (#581, design 6.3, 8): written after a test's process has ended, read by the #543
+# evaluator. They change nothing functional: never a testcase, a count, an outcome, an exit code or an evidence problem of
+# the invocation. A malformed or foreign-origin record is a baseline problem, named apart for the evaluator (NOT_VERIFIED).
+$script:AvbPredicateRequired = @('YES', 'NO', 'UNKNOWN')
+$script:AvbPredicateStates = @('HEALTHY', 'UNHEALTHY', 'NOT_VERIFIED')
+
+# The problems of one list of predicate entries (id, applicable, required, state, observed, source); empty when valid. An
+# unsupported feature is applicable false with the capability as its source - that is not NOT_VERIFIED.
+function Get-AvbPredicateProblems {
+    param([object[]]$Predicates = @())
+    $out = @()
+    $list = @($Predicates | Where-Object { $null -ne $_ })   # an empty JSON list reaches here as $null
+    if ($list.Count -eq 0) { return @('no predicate') }
+    foreach ($e in $list) {
+        $get = { param([string]$f) if ($e -is [System.Collections.IDictionary]) { if ($e.Contains($f)) { $e[$f] } } elseif ($e -and $e.PSObject.Properties[$f]) { $e.$f } }
+        $id = [string](& $get 'id')
+        if (-not $id) { $out += 'predicate without id'; continue }
+        $req = [string](& $get 'required'); $st = [string](& $get 'state'); $app = & $get 'applicable'
+        if ($script:AvbPredicateRequired -cnotcontains $req) { $out += "predicate '$id' required '$req' is not one of $($script:AvbPredicateRequired -join '/')" }
+        if ($script:AvbPredicateStates -cnotcontains $st) { $out += "predicate '$id' state '$st' is not one of $($script:AvbPredicateStates -join '/')" }
+        if ($app -isnot [bool]) { $out += "predicate '$id' applicable '$app' is not true or false" }
+        elseif (-not $app -and -not [string](& $get 'source')) { $out += "predicate '$id' is not applicable without the capability as its source" }
+    }
+    return $out
+}
+
+# A posttest (before any repair) or baseline-final (after the last action) record: one entry per predicate.
+function Write-AvbBaselinePredicates {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('posttest', 'baseline-final')][string]$Kind,
+          [object[]]$Predicates = @())
+    if ($Report.Origin -ne 'baseline') { throw "a $Kind record is written by the baseline component, not by origin '$($Report.Origin)'" }
+    $bad = @(Get-AvbPredicateProblems -Predicates $Predicates)
+    if ($bad) { throw "$Kind record not written: $($bad -join '; ')" }
+    Write-AvbObservation $Report $Kind ([ordered]@{ predicates = @($Predicates) })
+}
+
+$script:AvbRecoveryDecisions = @('NOT_REQUIRED', 'REQUIRED', 'NOT_POSSIBLE')
+
+# Whether the boundary needs a repair, with its reason (design 6.3, 7.5).
+function Write-AvbRecoveryDecision {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Decision, [string]$Reason)
+    if ($Report.Origin -ne 'baseline') { throw "a recovery-decision record is written by the baseline component, not by origin '$($Report.Origin)'" }
+    if ($script:AvbRecoveryDecisions -cnotcontains $Decision) { throw "recovery decision '$Decision' is not one of $($script:AvbRecoveryDecisions -join '/')" }
+    if (-not $Reason) { throw "recovery decision '$Decision' without a reason" }
+    Write-AvbObservation $Report 'recovery-decision' ([ordered]@{ decision = $Decision; reason = $Reason })
+}
+
+# One repair attempt (design 7.5): the action, its native result (ok and the return code as reported), whether the adapter
+# settled, and the duration. Only the second read (baseline-final) counts; nothing here says the repair succeeded.
+function Write-AvbRecoveryAttempt {
+    param([Parameter(Mandatory = $true)]$Report, [string]$Action, [Parameter(Mandatory = $true)][bool]$Ok, [string]$NativeResult,
+          [Parameter(Mandatory = $true)][bool]$Settled, [Parameter(Mandatory = $true)][int]$DurationMs)
+    if ($Report.Origin -ne 'baseline') { throw "a recovery-attempt record is written by the baseline component, not by origin '$($Report.Origin)'" }
+    if (-not $Action) { throw 'recovery attempt without an action' }
+    if (-not $NativeResult) { throw "recovery attempt '$Action' without its native result" }
+    if ($DurationMs -lt 0) { throw "recovery attempt '$Action' with a negative duration ($DurationMs ms)" }
+    Write-AvbObservation $Report 'recovery-attempt' ([ordered]@{ action = $Action; ok = $Ok; nativeResult = $NativeResult; settled = $Settled; durationMs = $DurationMs })
+}
+
+# The baseline records of one journal's runner observations, in journal order, and the problems of the others.
+function Get-AvbBaselineRecords {
+    param([object[]]$Observations = @())
+    $r = [pscustomobject]@{ Posttest = @(); Decisions = @(); Attempts = @(); Final = @(); Problems = @() }
+    foreach ($o in @($Observations | Where-Object { $_ -and $_.kind -in 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final' })) {
+        $at = "$($o.kind) record $($o.seq)"
+        if ($o.origin.type -ne 'baseline') { $r.Problems += "${at}: origin '$($o.origin.type)', expected baseline"; continue }
+        if ($o.kind -eq 'recovery-decision') {
+            $d = if ($o.PSObject.Properties['decision']) { [string]$o.decision } else { '' }; $why = if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' }
+            if ($script:AvbRecoveryDecisions -cnotcontains $d) { $r.Problems += "${at}: decision '$d' is not one of $($script:AvbRecoveryDecisions -join '/')"; continue }
+            if (-not $why) { $r.Problems += "${at}: decision '$d' without a reason"; continue }
+            $r.Decisions += [pscustomobject]@{ seq = $o.seq; decision = $d; reason = $why }; continue
+        }
+        if ($o.kind -eq 'recovery-attempt') {
+            $f = { param([string]$k) if ($o.PSObject.Properties[$k]) { $o.$k } }
+            if (-not [string](& $f 'action')) { $r.Problems += "${at}: no action"; continue }
+            $bad = @(foreach ($k in 'ok', 'settled') { if ((& $f $k) -isnot [bool]) { "$k '$(& $f $k)' is not true or false" } })
+            if ($null -eq (& $f 'nativeResult') -or "$(& $f 'nativeResult')" -eq '') { $bad += 'no native result' }
+            $ms = & $f 'durationMs'; if ($ms -isnot [int] -and $ms -isnot [long] -or $ms -lt 0) { $bad += "duration '$ms' is not a non-negative number of ms" }
+            if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
+            $r.Attempts += [pscustomobject]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms }; continue
+        }
+        $bad = @(Get-AvbPredicateProblems -Predicates $(if ($o.PSObject.Properties['predicates']) { @($o.predicates) } else { @() }))
+        if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
+        if ($o.kind -eq 'baseline-final') { $r.Final += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
+        else { $r.Posttest += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
+    }
+    return $r
+}
+
+# The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
+# 0 = otherwise (as read by AvbTestExecution.ps1). Init and cleanup outcomes do not enter it.
+function Get-AvbReportExitCode {
+    param([string[]]$Verdicts)
+    if ($Verdicts -contains 'FAIL') { return 1 }
+    if ($Verdicts -contains 'BLOCKED' -or $Verdicts -contains 'INCONCLUSIVE') { return 3 }
+    if ($Verdicts -notcontains 'PASS') { return 2 }
+    return 0
+}
+
+function Complete-AvbTestReport {
+    param([Parameter(Mandatory = $true)]$Report)
+    Write-AvbReportRecord $Report 'end' ([ordered]@{ records = $Report.Seq }) $Report.Begin
+    return (Get-AvbReportExitCode $Report.Verdicts)
+}
+
+# --- Collector ------------------------------------------------------------------------------------------------------------
+
+# Resolves one adapter record against the runner's map NET_LUID -> PnP instance ids. VERIFIED only for exactly one instance;
+# otherwise UNRESOLVED with the reason: NO_LUID (the test did not read it), NOT_FOUND, or AMBIGUOUS with the instances.
+function Resolve-AvbReportAdapter {
+    param($Adapter, [hashtable]$AdapterInstances)
+    $luid = [string]$Adapter.luid
+    $inst = @(if ($luid -and $AdapterInstances.ContainsKey($luid)) { $AdapterInstances[$luid] })
+    $reason = if (-not $luid) { 'NO_LUID' } elseif ($inst.Count -eq 0) { 'NOT_FOUND' } elseif ($inst.Count -gt 1) { "AMBIGUOUS ($($inst -join ', '))" } else { $null }
+    $Adapter | Add-Member -Force -NotePropertyName identity -NotePropertyValue $(if ($reason) { 'UNRESOLVED' } else { 'VERIFIED' })
+    $Adapter | Add-Member -Force -NotePropertyName instance -NotePropertyValue $(if ($reason) { $null } else { [string]$inst[0] })
+    $Adapter | Add-Member -Force -NotePropertyName identityReason -NotePropertyValue $reason
+}
+
+# The present hardware at one point of a session (#444 AC6 first part, design 9.2): every Intel adapter the runner's
+# observation (Get-AvbHilState) found - the driver's GET_ADAPTER_IDENTITY entries (NET_LUID, DID, capabilities) and the
+# Intel PnP adapters - with the identity rule above.  It shows what was there; it judges nothing (no verdict, no coverage).
+# A PnP adapter that no driver entry claims is NOT_ENUMERATED - only when every driver entry is placed; while an entry has
+# no NET_LUID or no PnP match it is NOT_ASSIGNED.  One of several instances of one NET_LUID is AMBIGUOUS_CANDIDATE; without a
+# readable driver enumeration it is ENUMERATION_NOT_OBSERVED.  Except for NOT_ENUMERATED, "enumerated" stays unknown.
+# A capability mask the observation did not report stays $null: never guessed from the DID.
+function ConvertTo-AvbHardwareObservation {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('start', 'end')][string]$Phase)
+    $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $didOf = { param([string]$Inst) if ($Inst -match 'DEV_([0-9A-Fa-f]{4})') { '0x' + $Matches[1].ToUpperInvariant() } else { $null } }
+    $map = & $get $State 'InstancesByLuid'; if ($null -eq $map) { $map = @{} }
+    $pnp = @{}; foreach ($p in @(& $get $State 'Adapters')) { if ($p) { $pnp[[string]$p.InstanceId] = $p } }
+    $clockOk = [bool](& $get $State 'ClockOk')
+    $out = [System.Collections.Generic.List[object]]::new(); $claimed = @{}; $candidate = @{}; $unplaced = 0
+    $pnpFields = { param($e, $p) foreach ($f in 'PnpStatus', 'Problem', 'AdminStatus', 'MediaStatus', 'FilterBound') { $e[$f.Substring(0, 1).ToLowerInvariant() + $f.Substring(1)] = $(if ($p) { $p.$f } else { $null }) } }
+    if ($clockOk) {
+        foreach ($c in @(& $get $State 'Clock' | Where-Object { $_ } | Sort-Object { [int]$_.Index })) {
+            $id = [pscustomobject]@{ luid = [string](& $get $c 'Luid') }
+            Resolve-AvbReportAdapter $id $map
+            $caps = & $get $c 'Capabilities'
+            $e = [ordered]@{ luid = $id.luid; did = [string](& $get $c 'Did'); capabilities = $(if ($null -ne $caps) { '0x{0:X8}' -f [uint32]$caps } else { $null })
+                             instance = $id.instance; identity = $id.identity; identityReason = $id.identityReason; enumeratedByDriver = $true }
+            & $pnpFields $e $(if ($id.instance) { $pnp[$id.instance] })
+            $out.Add($e)
+            if ($id.instance) { $claimed[$id.instance] = $true }
+            elseif ([string]$id.identityReason -like 'AMBIGUOUS*') { foreach ($i in @($map[$id.luid])) { $candidate[[string]$i] = $id.luid } }
+            else { $unplaced++ }   # NO_LUID / NOT_FOUND: this entry may be any unassigned PnP adapter
+        }
+    }
+    $rest = [string[]]@($pnp.Keys | Where-Object { -not $claimed.ContainsKey($_) }); [Array]::Sort($rest, [StringComparer]::Ordinal)
+    foreach ($inst in $rest) {
+        $why = if (-not $clockOk) { 'ENUMERATION_NOT_OBSERVED' } elseif ($candidate.ContainsKey($inst)) { "AMBIGUOUS_CANDIDATE ($($candidate[$inst]))" }
+               elseif ($unplaced -gt 0) { "NOT_ASSIGNED ($unplaced driver entr$(if ($unplaced -eq 1) { 'y' } else { 'ies' }) without a PnP instance)" } else { 'NOT_ENUMERATED' }
+        $e = [ordered]@{ luid = $null; did = (& $didOf $inst); capabilities = $null; instance = $inst; identity = 'UNRESOLVED'; identityReason = $why
+                         enumeratedByDriver = $(if ($why -eq 'NOT_ENUMERATED') { $false } else { $null }) }
+        & $pnpFields $e $pnp[$inst]
+        $out.Add($e)
+    }
+    return [ordered]@{ kind = 'hardware'; phase = $Phase; observedUtc = (Get-Date).ToUniversalTime().ToString('o')
+                       pnpEnumeration = [ordered]@{ ok = [bool](& $get $State 'Ok'); error = [string](& $get $State 'Error') }
+                       driverEnumeration = [ordered]@{ ok = $clockOk; error = [string](& $get $State 'ClockError') }
+                       adapters = @($out) }
+}
+
+# The per-adapter view of one run (#444 AC1, AC2; design 9.2): one row per entry of a hardware observation
+# (ConvertTo-AvbHardwareObservation), in its order and with its identity words, plus the family (the adapter type whose
+# device list holds the DID in a resolved adapterTypes section, Get-AvbAdapterTypes; UNKNOWN when no type lists it), the run
+# configuration and the testcase results of the row.  A result belongs to a row only through a VERIFIED identity naming the
+# row's instance; every other result is unattributed with its reason: NO_ADAPTER, the identity reason of the case, or
+# NOT_OBSERVED (<instance>) when its verified instance is not in the observation.  A case's further adapters (observer
+# roles) are not the adapter under test and get no row result.  Report only: verdicts stay the tests' own; no priority
+# class is read, nothing is judged or credited here.
+function ConvertTo-AvbAdapterView {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations, [Parameter(Mandatory = $true)]$Hardware, [Parameter(Mandatory = $true)]$Policy,
+          [string]$Configuration)
+    $norm = { param([string]$Did) if ($Did -match '^(0[xX])?[0-9A-Fa-f]{1,4}$') { '0x' + ([Convert]::ToUInt16(($Did -replace '^0[xX]', ''), 16)).ToString('X4') } else { $null } }
+    $family = @{}
+    foreach ($t in @($Policy.Types)) { foreach ($d in @($t.Devices)) { if ($d) { $family[(& $norm ([string]$d.DeviceId))] = [string]$t.Id } } }
+    $rows = [System.Collections.Generic.List[object]]::new(); $byInst = @{}
+    foreach ($a in @($Hardware.adapters)) {
+        $did = & $norm ([string]$a.did)
+        $r = [ordered]@{ instance = $a.instance; did = $a.did; family = $(if (-not $did) { $null } elseif ($family.ContainsKey($did)) { $family[$did] } else { 'UNKNOWN' })
+                         capabilities = $a.capabilities; identity = $a.identity; identityReason = $a.identityReason; configuration = $Configuration
+                         testcases = [System.Collections.Generic.List[object]]::new() }
+        $rows.Add($r)
+        if ($a.identity -eq 'VERIFIED' -and $a.instance) { $byInst[[string]$a.instance] = $r }
+    }
+    $unattributed = [System.Collections.Generic.List[object]]::new()
+    foreach ($i in $Invocations) {
+        foreach ($c in @($i.Cases)) {
+            $tc = [ordered]@{ invocation = $i.Entry; tc = $c.tc; repeat = $c.repeat; verdict = $c.verdict }
+            if ($c.adapter -and $c.identity -eq 'VERIFIED' -and $byInst.ContainsKey([string]$c.instance)) { $byInst[[string]$c.instance].testcases.Add($tc); continue }
+            $tc.reason = if (-not $c.adapter) { 'NO_ADAPTER' } elseif ($c.identity -eq 'VERIFIED') { "NOT_OBSERVED ($($c.instance))" } else { [string]$c.identityReason }
+            $tc.did = $(if ($c.adapter) { $c.adapter.did } else { $null })
+            $unattributed.Add($tc)
+        }
+    }
+    foreach ($r in $rows) { $r.testcases = @($r.testcases) }
+    return [ordered]@{ kind = 'adapter-view'; phase = $Hardware.phase; configuration = $Configuration; adapters = @($rows); unattributed = @($unattributed) }
+}
+
+# Family coverage of one adapter view (#444 AC6 reporting part, design 9.2): every family the adapterTypes section declares,
+# in its order, then each family the view shows that it does not declare (UNKNOWN). Per family: adapters seen, adapters
+# with a VERIFIED identity, the attributed results (rows of the view) and the unattributed ones whose DID belongs to the
+# family. State: FAILED when any result of the family fails, attributed or not (a failure is never hidden); VERIFIED when
+# none fails and an attributed result passed; otherwise NOT_VERIFIED with NOT_PRESENT (no adapter seen) or
+# NO_ATTRIBUTED_PASS. A skip never verifies, an unattributed pass never credits. A report: no priority class is read, no
+# gate or CI result is derived here.
+function ConvertTo-AvbFamilyCoverage {
+    param([Parameter(Mandatory = $true)]$View, [Parameter(Mandatory = $true)]$Policy)
+    $norm = { param([string]$Did) if ($Did -match '^(0[xX])?[0-9A-Fa-f]{1,4}$') { '0x' + ([Convert]::ToUInt16(($Did -replace '^0[xX]', ''), 16)).ToString('X4') } else { $null } }
+    $familyOfDid = @{}
+    foreach ($t in @($Policy.Types)) { foreach ($d in @($t.Devices)) { if ($d) { $familyOfDid[(& $norm ([string]$d.DeviceId))] = [string]$t.Id } } }
+    $fam = [ordered]@{}
+    $entry = { param([string]$F) if (-not $fam.Contains($F)) {
+        $fam[$F] = [ordered]@{ family = $F; state = $null; reason = $null; adapters = 0; verifiedAdapters = 0
+                               attributed = [ordered]@{ passed = 0; failed = 0; skipped = 0 }; unattributed = [ordered]@{ passed = 0; failed = 0; skipped = 0 } } }
+        $fam[$F] }
+    $count = { param($bucket, [string]$Verdict) switch (Get-AvbVerdictClass $Verdict) { 'pass' { $bucket.passed++ } 'skipped' { $bucket.skipped++ } default { $bucket.failed++ } } }
+    foreach ($t in @($Policy.Types)) { [void](& $entry ([string]$t.Id)) }
+    foreach ($r in @($View.adapters)) {
+        if (-not $r.family) { continue }
+        $e = & $entry ([string]$r.family); $e.adapters++
+        if ($r.identity -eq 'VERIFIED') { $e.verifiedAdapters++ }
+        foreach ($tc in @($r.testcases)) { & $count $e.attributed $tc.verdict }
+    }
+    foreach ($tc in @($View.unattributed)) {
+        $did = & $norm ([string]$tc.did); if (-not $did) { continue }
+        $e = & $entry $(if ($familyOfDid.ContainsKey($did)) { $familyOfDid[$did] } else { 'UNKNOWN' })
+        & $count $e.unattributed $tc.verdict
+    }
+    foreach ($e in $fam.Values) {
+        if ($e.attributed.failed -or $e.unattributed.failed) { $e.state = 'FAILED' }
+        elseif ($e.attributed.passed) { $e.state = 'VERIFIED' }
+        else { $e.state = 'NOT_VERIFIED'; $e.reason = $(if ($e.adapters -eq 0) { 'NOT_PRESENT' } else { 'NO_ATTRIBUTED_PASS' }) }
+    }
+    return [ordered]@{ kind = 'family-coverage'; configuration = $View.configuration; families = @($fam.Values) }
+}
+
+# The hardware section of a results document (#444 AC1/AC6, #592 F3/F4): the observations at session start and end and the
+# adapter view and family coverage of the session start. $null when the run made no hardware observation. The views need
+# a resolved adapterTypes policy (Get-AvbAdapterTypes); when there is none, or it has problems, both views are $null and
+# viewError names why - the observations are kept either way.
+function ConvertTo-AvbHardwareSection {
+    param($Start, $End, [object[]]$Invocations = @(), $Policy, [string]$PolicyError, [string]$Configuration)
+    if (-not $Start) { return $null }
+    $s = [ordered]@{ sessionStart = $Start; sessionEnd = $End; adapterView = $null; familyCoverage = $null; viewError = $null }
+    if ($PolicyError -or -not $Policy) { $s.viewError = "adapterTypes policy not resolved: $(if ($PolicyError) { $PolicyError } else { 'no policy given' })"; return $s }
+    if (-not $Policy.Present) { $s.viewError = 'the Registry declares no adapterTypes section'; return $s }
+    if (@($Policy.Problems).Count) { $s.viewError = "adapterTypes policy not resolved: $(@($Policy.Problems) -join '; ')"; return $s }
+    $s.adapterView = ConvertTo-AvbAdapterView -Invocations @($Invocations | Where-Object { $_ }) -Hardware $Start -Policy $Policy -Configuration $Configuration
+    $s.familyCoverage = ConvertTo-AvbFamilyCoverage -View $s.adapterView -Policy $Policy
+    return $s
+}
+
+# Reads one journal. Every defect of the evidence is named in Problems; Complete is true only if there is none. A defect
+# never changes a reported verdict. NotRun lists the planned cases without a result.
+# AdapterInstances is the runner's map NET_LUID -> PnP instance ids. A case's adapter is VERIFIED only when its NET_LUID maps
+# to exactly one instance; otherwise it is UNRESOLVED and no view may assign it to a physical adapter.
+function Read-AvbTestJournal {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$ProcessId, [int]$RunnerProcessId,
+          [string[]]$PlannedCases = @(), [Nullable[int]]$ExitCode, [hashtable]$AdapterInstances = @{})
+    $j = [pscustomobject]@{ Program = $null; Init = @(); Cases = @(); Cleanup = @(); Observations = @(); NotRun = @(); Problems = @(); Complete = $false }
+    $asserts = @(); $open = $null; $seq = 0; $ended = $false; $lineNo = 0; $models = @{}; $testRecords = 0
+    $lines = @(if (Test-Path -LiteralPath $Path) { [System.IO.File]::ReadAllLines($Path) } else { $j.Problems += 'journal missing' })
+    foreach ($line in $lines) {
+        $lineNo++
+        $rec = $null
+        try { $rec = $line | ConvertFrom-Json } catch { }
+        if ($null -eq $rec -or -not $rec.PSObject.Properties['schema'] -or -not $rec.PSObject.Properties['kind'] -or -not $rec.PSObject.Properties['origin']) {
+            $j.Problems += "malformed line ${lineNo}: $line"; continue
+        }
+        if ($rec.schema -ne $script:AvbRecordSchema) { $j.Problems += "unknown schema '$($rec.schema)' in line $lineNo"; continue }
+        $isTest = $rec.origin.type -eq 'test'
+        if ($rec.origin.pid -ne $(if ($isTest) { $ProcessId } else { $RunnerProcessId })) {
+            $j.Problems += "other process $($rec.origin.pid) wrote line $lineNo ($($rec.kind))"; continue
+        }
+        if (-not $isTest) { $j.Observations += $rec; continue }
+        $testRecords++
+        if ($rec.seq -ne $seq + 1) { $j.Problems += "sequence $($rec.seq) after $seq in line $lineNo" }
+        $seq = $rec.seq
+        $j.Program = $rec.program
+        if ($rec.kind -in 'init', 'case-end', 'cleanup', 'end' -and (-not $rec.PSObject.Properties['durationMs'] -or $rec.durationMs -isnot [int] -or -not $rec.PSObject.Properties['startUtc'])) {
+            $j.Problems += "no duration in $($rec.kind) line $lineNo"
+        }
+        switch ($rec.kind) {
+            'init'       { $j.Init += $rec }
+            'cleanup'    { $j.Cleanup += $rec }
+            'case-start' { if ($open) { $j.Problems += "$open started without a result" }; $open = $rec.tc; $asserts = @() }
+            'assert'     {
+                if ($rec.PSObject.Properties['unit'] -and $rec.unit -and ($null -eq $rec.actual -or "$($rec.actual)" -eq '')) {
+                    $j.Problems += "measurement without value in line ${lineNo}: $($rec.what)"
+                }
+                $asserts += $rec
+            }
+            'case-end'   {
+                if ($open -ne $rec.tc) { $j.Problems += "result without start for $($rec.tc) in line $lineNo" }
+                $rec | Add-Member -NotePropertyName asserts -NotePropertyValue $asserts
+                if ($rec.verdict -eq 'PASS' -and @($asserts | Where-Object { -not $_.ok }).Count) {
+                    $j.Problems += "PASS with failed assert for $($rec.tc) in line ${lineNo}: $(@($asserts | Where-Object { -not $_.ok } | ForEach-Object { $_.what }) -join ', ')"
+                }
+                # The case's adapter and the other adapters it used. One NET_LUID must always name the same model.
+                $all = @(@($rec.adapter) + @(if ($rec.PSObject.Properties['adapters']) { $rec.adapters }) | Where-Object { $_ })
+                foreach ($a in $all) {
+                    Resolve-AvbReportAdapter $a $AdapterInstances
+                    if (-not $a.luid) { continue }
+                    $model = "vid $($a.vid) did $($a.did)"
+                    if (-not $models.ContainsKey($a.luid)) { $models[$a.luid] = $model }
+                    elseif ($models[$a.luid] -ne $model) { $j.Problems += "contradicting identity for luid $($a.luid): $($models[$a.luid]) and $model" }
+                }
+                if ($rec.adapter) {
+                    foreach ($f in 'identity', 'instance', 'identityReason') { $rec | Add-Member -NotePropertyName $f -NotePropertyValue $rec.adapter.$f }
+                }
+                $j.Cases += $rec; $open = $null
+            }
+            'end'        { $ended = $true }
+            default      { $j.Problems += "unknown record kind '$($rec.kind)' in line $lineNo" }
+        }
+    }
+    if ($open) { $j.Problems += "$open started without a result" }
+    # What the runner recorded itself: the planned cases (dispatch) and the exit code (process), unless the caller gave them.
+    if (-not $PlannedCases) { $d = @($j.Observations | Where-Object { $_.kind -eq 'dispatch' -and $_.PSObject.Properties['planned'] }); if ($d) { $PlannedCases = @($d[-1].planned) } }
+    if ($null -eq $ExitCode) { $pr = @($j.Observations | Where-Object { $_.kind -eq 'process' -and $_.PSObject.Properties['exitCode'] -and $null -ne $_.exitCode }); if ($pr) { $ExitCode = [int]$pr[-1].exitCode } }
+    $done = @($j.Cases | ForEach-Object { $_.tc })
+    $j.NotRun = @($PlannedCases | Where-Object { $done -notcontains $_ })
+    foreach ($g in @($j.Cases | Group-Object { (Get-AvbCaseKey $_.tc $_.adapter) + " repeat $($_.repeat)" } | Where-Object { $_.Count -gt 1 })) {
+        $v = @($g.Group | ForEach-Object { $_.verdict })
+        $j.Problems += $(if (@($v | Sort-Object -Unique).Count -gt 1) { 'conflicting verdicts' } else { 'duplicate result' }) + " for $($g.Name): $($v -join ', ')"
+    }
+    if ($testRecords) {   # a program that writes no records is not migrated: its console text is its result (LEGACY_TEXT)
+        if (@($j.Init).Count -ne 1) { $j.Problems += $(if ($j.Init) { "$(@($j.Init).Count) init records" } else { 'no init record' }) }
+        if (@($j.Cleanup).Count -ne 1) { $j.Problems += $(if ($j.Cleanup) { "$(@($j.Cleanup).Count) cleanup records" } else { 'no cleanup record' }) }
+        if (-not $ended) { $j.Problems += 'no end record' }
+        if ($null -ne $ExitCode) {
+            $want = Get-AvbReportExitCode @($j.Cases | ForEach-Object { $_.verdict })
+            if ($ExitCode -ne $want) { $j.Problems += "exit code $ExitCode contradicts the case verdicts ($want)" }
+        }
+    }
+    if ($j.NotRun) { $j.Problems += "planned cases without a result: $($j.NotRun -join ', ')" }
+    $j.Complete = ($j.Problems.Count -eq 0)
+    return $j
+}
+
+
+# --- Projections ----------------------------------------------------------------------------------------------------------
+# One report per invocation; every view (JUnit, counts, results document) is derived from it, so a verdict is never
+# overwritten, suppressed or counted twice. Shared by both entry points (design section 4.1).
+
+# Dispositions of a selected invocation that was never started (dispatch NOT_DISPATCHED; operator decisions D2 and D4,
+# 2026-12-22), a closed set, with the outcome of its report.  Only an invocation that does not belong to this run is skipped:
+# NOT_APPLICABLE (registered for another execution context) and an optional artifact that is not built (its record is
+# SKIPPED).  Every other one is an error of the execution - it could not start or was not started - never a functional
+# failure.  Its acceptance stays with the runner records (WP2 item 6).
+$script:AvbDispatchDispositions = [ordered]@{
+    NOT_APPLICABLE            = 'NOT_APPLICABLE'   # registered for another execution context (DES-C-TEST-011 4.1)
+    ARTIFACT_MISSING_OPTIONAL = 'SKIPPED'          # binary not built, not required in this suite (record SKIPPED)
+    ARTIFACT_MISSING_REQUIRED = 'ERROR'            # binary not built, required (record FAILED(BUILD))
+    BLOCKED_SAFETY            = 'ERROR'            # the safety gate did not start it (record BLOCKED(SAFETY))
+    BLOCKED_PROVENANCE        = 'ERROR'            # the provenance gate did not start it (record BLOCKED(PROVENANCE))
+    START_FAILED              = 'ERROR'            # the start was attempted and failed (record INFRA_FAILURE, TC-INFRA-START-001)
+    COVERAGE_GAP              = 'ERROR'            # declared required coverage gap, not executed (record COVERAGE-GAP)
+    RUN_STOPPED               = 'ERROR'            # the run stopped before it (-FailFast); no runner record
+    RUN_INTERRUPTED           = 'ERROR'            # the run was interrupted before it (Ctrl+C, a runner error); no runner record
+}
+
+# The canonical report of one invocation. The journal holds the runner's dispatch and process records and, for a migrated
+# program, the program's own records. A program that wrote none is LEGACY_TEXT: its cases come from the console lines
+# (Get-AvbTestcaseVerdicts), never with an adapter identity. Outcome, worst first: ERROR (the process did not end by itself,
+# or planned cases have no result), FAILED, SKIPPED (no PASS), PASSED. A nonzero exit code of any program is a failure,
+# whatever its lines say (decision Q7); exit code 2 means only skipped. Init, cleanup and evidence stay separate fields and
+# never change the outcome.
+function Get-AvbInvocationReport {
+    param([Parameter(Mandatory = $true)][string]$Entry, [Parameter(Mandatory = $true)][string]$JournalPath, [Parameter(Mandatory = $true)][int]$ProcessId,
+          [int]$RunnerProcessId = $PID, [string[]]$ConsoleLines = @(), [hashtable]$AdapterInstances = @{}, [hashtable]$TestCaseIssues = $null)
+    $j = Read-AvbTestJournal -Path $JournalPath -ProcessId $ProcessId -RunnerProcessId $RunnerProcessId -AdapterInstances $AdapterInstances
+    $adv = Get-AvbAdvisoryRecords -Observations @($j.Observations)   # diagnostic and connectivity records: shown, never judged
+    $bln = Get-AvbBaselineRecords -Observations @($j.Observations)   # posttest and baseline-final: kept for the #543 evaluator, never judged here
+    $proc = @($j.Observations | Where-Object { $_.kind -eq 'process' })
+    $process = if ($proc) { $proc[-1] } else { [pscustomobject]@{ state = $null; exitCode = $null; treeEnded = $null; budgetExceeded = $null } }
+    # The executor's last dispatch record: STARTED, or NOT_DISPATCHED with the disposition and reason (operator decisions D2
+    # and D4, 2026-12-22).  Execution disposition, functional verdict, coverage and acceptance stay apart: an invocation that
+    # was never started has no process and no functional result, and that is no evidence problem.
+    # The executor's hardware observations in this journal (design 6.3; operator decision 2026-12-25): kept per invocation, so
+    # the journal alone names the hardware the test ran on, even when the run's finalization never happens. Changes nothing.
+    $hwRec = @($j.Observations | Where-Object { $_.kind -eq 'hardware' })
+    $disp = @($j.Observations | Where-Object { $_.kind -eq 'dispatch' })
+    $dispatch = [pscustomobject]@{ state = $null; disposition = $null; reason = $null }
+    if ($disp) { $d = $disp[-1]; foreach ($f in 'state', 'disposition', 'reason') { if ($d.PSObject.Properties[$f]) { $dispatch.$f = $d.$f } } }
+    $problems = @($j.Problems)
+    if ($dispatch.state -eq 'NOT_DISPATCHED' -and -not $proc -and -not $j.Program) {
+        $outcome = if (-not $dispatch.disposition) { $problems += 'NOT_DISPATCHED without a disposition'; 'ERROR' }
+                   elseif (-not $script:AvbDispatchDispositions.Contains([string]$dispatch.disposition)) { $problems += "unknown dispatch disposition '$($dispatch.disposition)'"; 'ERROR' }
+                   else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
+        return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
+                                  Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
+                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec }
+    }
+    if (-not $proc) { $problems += 'no process record of the runner' }
+    $migrated = ($null -ne $j.Program)
+    $cases = @($j.Cases)
+    $notRun = @($j.NotRun)
+    if (-not $migrated) {
+        $seen = @{}
+        $lineVerdicts = Get-AvbTestcaseVerdicts -Lines $ConsoleLines   # returns its list as one object (unary comma)
+        $cases = @(foreach ($l in $lineVerdicts) {
+            $key = "$($l.Id)|$($l.AdapterIndex)"; $seen[$key] = 1 + [int]$seen[$key]
+            $a = if ($null -ne $l.AdapterIndex) { [pscustomobject]@{ index = $l.AdapterIndex; did = $l.AdapterDid; luid = $null; identity = 'UNRESOLVED'; instance = $null; identityReason = 'LEGACY_TEXT' } } else { $null }
+            [pscustomobject]@{ tc = $l.Id; adapter = $a; repeat = $seen[$key]; verdict = $l.Verdict; reason = $l.Detail
+                               identity = $(if ($a) { 'UNRESOLVED' } else { $null }); instance = $null; identityReason = $(if ($a) { 'LEGACY_TEXT' } else { $null }) }
+        })
+        # The planned cases without a result are those without a console line: the journal has no case records of an
+        # unmigrated program, so Read-AvbTestJournal names every planned case (CI run 50879362622 attempt 1, TC-REPORT-06:
+        # an emitted PASS was also reported NOT_RUN).
+        $lineIds = @($cases | ForEach-Object { $_.tc })
+        $notRun = @($notRun | Where-Object { $lineIds -notcontains $_ })
+        $problems = @($problems | Where-Object { $_ -notmatch '^planned cases without a result: ' })
+        if ($notRun) { $problems += "planned cases without a result: $($notRun -join ', ')" }
+    }
+    $classes = @($cases | ForEach-Object { Get-AvbVerdictClass $_.verdict })
+    $exitClass = if ($null -eq $process.exitCode) { $null } elseif ($process.exitCode -eq 0) { 'pass' } elseif ($process.exitCode -eq 2) { 'skipped' } else { 'failure' }
+    if (-not $migrated -and $exitClass) {   # a migrated journal is checked against the exact exit code by Read-AvbTestJournal
+        $linesClass = if ($classes -contains 'failure') { 'failure' } elseif ($classes -contains 'pass') { 'pass' } else { 'skipped' }
+        if (($exitClass -eq 'failure') -ne ($linesClass -eq 'failure')) { $problems += "exit code $($process.exitCode) contradicts the case verdicts ($linesClass)" }
+    }
+    $outcome = if ($process.state -ne 'EXITED' -or $notRun.Count) { 'ERROR' }
+               elseif ($classes -contains 'failure' -or $exitClass -eq 'failure') { 'FAILED' }
+               elseif ($classes -notcontains 'pass') { 'SKIPPED' } else { 'PASSED' }
+    return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
+                              Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
+                              Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
+                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec }
+}
+
+# The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per
+# planned case without a result, one '(process)' testcase when the process did not end by itself (error) or its exit code
+# contradicts the cases (failure), one '(evidence)' error for the other evidence problems. Class: pass, failure, error or
+# skipped. Properties: reportModel, identity, init and cleanup outcomes - never a class of their own.
+function Get-AvbReportTestcases {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations)
+    foreach ($i in $Invocations) {
+        $props = [ordered]@{ reportModel = $i.Model }
+        if (@($i.Init).Count) { $props.init = @($i.Init | ForEach-Object { $_.outcome }) -join ',' }
+        if (@($i.Cleanup).Count) { $props.cleanup = @($i.Cleanup | ForEach-Object { $_.outcome }) -join ',' }
+        if ($i.PSObject.Properties['Diagnostics'] -and @($i.Diagnostics).Count) { $props.diagnostics = @($i.Diagnostics | ForEach-Object { "$($_.tool)=$($_.state)" }) -join ',' }
+        if ($i.PSObject.Properties['Connectivity'] -and @($i.Connectivity).Count) { $props.connectivity = @($i.Connectivity | ForEach-Object { $_.path }) -join ',' }
+        if ($i.PSObject.Properties['AdvisoryProblems'] -and @($i.AdvisoryProblems).Count) { $props.advisoryProblems = @($i.AdvisoryProblems) -join '; ' }
+        # The Registry's case -> TEST issue map of the invocation (design 9.1, #585 interface part): each case carries only its
+        # own TEST issue, or UNMAPPED with the reason. The requirement is not stored here (#443). Without a map: no attribution.
+        $issues = if ($i.PSObject.Properties['TestCaseIssues']) { $i.TestCaseIssues } else { $null }
+        foreach ($c in @($i.Cases)) {
+            $p = [ordered]@{}; foreach ($k in $props.Keys) { $p[$k] = $props[$k] }
+            if ($null -ne $issues) {   # a hashtable from the runner, or JSON data from a results document read back
+                $id = [string]$c.tc
+                $known = if ($issues -is [System.Collections.IDictionary]) { $issues.Contains($id) } else { $null -ne $issues.PSObject.Properties[$id] }
+                $num = if (-not $known) { $null } elseif ($issues -is [System.Collections.IDictionary]) { $issues[$id] } else { $issues.PSObject.Properties[$id].Value }
+                if (-not $known) { $p.testIssue = 'UNMAPPED'; $p.testIssueReason = 'NOT_IN_REGISTRY' }
+                elseif ($null -eq $num) { $p.testIssue = 'UNMAPPED'; $p.testIssueReason = 'NO_TEST_ISSUE' }
+                else { $p.testIssue = "#$num" }
+            }
+            $where = ''
+            if ($c.adapter) {
+                $p.identity = $c.identity
+                $where = ' @' + $(if ($c.identity -eq 'VERIFIED') { $c.instance } elseif ($c.adapter.luid) { "luid $($c.adapter.luid)" } else { "unresolved index $($c.adapter.index)" })
+            }
+            $cls = Get-AvbVerdictClass $c.verdict
+            [pscustomobject]@{ Invocation = $i.Entry; Name = "$($c.tc)$where #$($c.repeat)"; Class = $cls; Verdict = $c.verdict; Message = $c.reason; Properties = $p }
+        }
+        # Not dispatched: one '(dispatch)' testcase with the disposition and reason; skipped for the dispositions whose outcome
+        # is NOT_APPLICABLE or SKIPPED ($AvbDispatchDispositions), any other an error of the execution, never a functional
+        # failure.  Only an evidence problem (unknown or missing disposition) follows.
+        if ($i.PSObject.Properties['Dispatch'] -and $i.Dispatch.state -eq 'NOT_DISPATCHED' -and $null -eq $i.Process.state -and $null -eq $i.Model) {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(dispatch)'; Class = $(if ($i.Outcome -in @('NOT_APPLICABLE', 'SKIPPED')) { 'skipped' } else { 'error' }); Verdict = $(if ($i.Dispatch.disposition) { $i.Dispatch.disposition } else { 'NOT_DISPATCHED' })
+                               Message = $i.Dispatch.reason; Properties = $props }
+            if (@($i.Problems).Count) { [pscustomobject]@{ Invocation = $i.Entry; Name = '(evidence)'; Class = 'error'; Verdict = 'ERROR'; Message = (@($i.Problems) -join '; '); Properties = $props } }
+            continue
+        }
+        foreach ($n in @($i.NotRun)) {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = $n; Class = 'error'; Verdict = 'NOT_RUN'; Message = "NOT_RUN: process $($i.Process.state)"; Properties = $props }
+        }
+        $exitProblems = @($i.Problems | Where-Object { $_ -match '^exit code -?\d+ contradicts' })
+        if ($i.Process.state -ne 'EXITED') {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(process)'; Class = 'error'; Verdict = 'ERROR'; Message = "process $(if ($i.Process.state) { $i.Process.state } else { 'not recorded' })"; Properties = $props }
+        } elseif ($exitProblems) {
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(process)'; Class = 'failure'; Verdict = 'FAIL'; Message = ($exitProblems -join '; '); Properties = $props }
+        } elseif ($i.Model -eq 'LEGACY_TEXT' -and -not @($i.Cases).Count -and -not @($i.NotRun).Count) {
+            # An unmigrated program without a verdict line the runner recognises (design class P4): one skipped testcase, so
+            # the invocation is visible in every view without coverage credit or a changed outcome (operator decision
+            # 2026-12-24, option B; TC-REPORT-13).  A contradicting exit code is the '(process)' failure above instead.
+            $p = [ordered]@{}; foreach ($k in $props.Keys) { $p[$k] = $props[$k] }; $p.exitCode = "$($i.Process.exitCode)"
+            [pscustomobject]@{ Invocation = $i.Entry; Name = '(no recognized result)'; Class = 'skipped'; Verdict = 'NO_RESULT'
+                               Message = "LEGACY_TEXT: no verdict line recognised; exit code $($i.Process.exitCode)"; Properties = $p }
+        }
+        $other = @($i.Problems | Where-Object { $_ -notmatch '^exit code -?\d+ contradicts' })
+        if ($other) { [pscustomobject]@{ Invocation = $i.Entry; Name = '(evidence)'; Class = 'error'; Verdict = 'ERROR'; Message = ($other -join '; '); Properties = $props } }
+    }
+}
+
+# Totals of the testcases of Get-AvbReportTestcases.
+function Get-AvbReportCounts {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations)
+    $t = @(Get-AvbReportTestcases -Invocations $Invocations)
+    return [pscustomobject]@{ Tests = $t.Count; Failures = @($t | Where-Object { $_.Class -eq 'failure' }).Count; Errors = @($t | Where-Object { $_.Class -eq 'error' }).Count
+                              Skipped = @($t | Where-Object { $_.Class -eq 'skipped' }).Count; Passed = @($t | Where-Object { $_.Class -eq 'pass' }).Count }
+}
+
+# JUnit XML of invocation reports: one testsuite, the testcases of Get-AvbReportTestcases, the evidence class of the run
+# (local evidence is never shown as CI evidence) and any further run fields as testsuite properties.
+function ConvertTo-AvbJUnitXml {
+    param([Parameter(Mandatory = $true)][object[]]$Invocations, [Parameter(Mandatory = $true)][string]$Suite,
+          [Parameter(Mandatory = $true)][string]$EvidenceClass, [System.Collections.IDictionary]$RunProperties = @{})
+    $t = @(Get-AvbReportTestcases -Invocations $Invocations)
+    $c = Get-AvbReportCounts -Invocations $Invocations
+    $sb = New-Object System.Text.StringBuilder
+    $set = New-Object System.Xml.XmlWriterSettings; $set.Indent = $true; $set.OmitXmlDeclaration = $true
+    $w = [System.Xml.XmlWriter]::Create($sb, $set)
+    $w.WriteStartElement('testsuites')
+    $w.WriteStartElement('testsuite')
+    foreach ($a in @(@('name', $Suite), @('tests', $c.Tests), @('failures', $c.Failures), @('errors', $c.Errors), @('skipped', $c.Skipped))) { $w.WriteAttributeString($a[0], [string]$a[1]) }
+    $props = [ordered]@{ evidenceClass = $EvidenceClass; reportModel = 'avb-test-report/1' }
+    foreach ($k in $RunProperties.Keys) { $props[$k] = $RunProperties[$k] }
+    $writeProps = { param($p) $w.WriteStartElement('properties'); foreach ($k in $p.Keys) { $w.WriteStartElement('property'); $w.WriteAttributeString('name', [string]$k); $w.WriteAttributeString('value', [string]$p[$k]); $w.WriteEndElement() }; $w.WriteEndElement() }
+    & $writeProps $props
+    foreach ($x in $t) {
+        $w.WriteStartElement('testcase'); $w.WriteAttributeString('classname', $x.Invocation); $w.WriteAttributeString('name', $x.Name)
+        & $writeProps $x.Properties
+        if ($x.Class -ne 'pass') {
+            $w.WriteStartElement($(if ($x.Class -eq 'skipped') { 'skipped' } else { $x.Class }))
+            $w.WriteAttributeString('message', "$($x.Verdict)$(if ($x.Message) { ": $($x.Message)" })"); $w.WriteEndElement()
+        }
+        $w.WriteEndElement()
+    }
+    $w.WriteEndElement(); $w.WriteEndElement(); $w.Flush(); $w.Dispose()
+    return $sb.ToString()
+}
+
+# --- Run document ---------------------------------------------------------------------------------------------------------
+
+# The acceptance rule in force: every required failure blocks. The priority policy of #444 (adapterTypes failureMakesCiRed)
+# becomes effective only with the #444 implementation (design section 9.2); until then every run names this rule.
+$script:AvbAcceptanceRule = 'ALL_REQUIRED_FAILURES_BLOCK'
+
+# Provenance of one run, attached to every results document and projection (design 6.3 run fields, 6.5, #444 AC7). The CI
+# block exists only for CI evidence, so local evidence can never pass for CI evidence; CI evidence without its GitHub run is
+# refused. AdapterTypes: Get-AvbAdapterTypes of the Registry the run used.
+# Driver identity by verification scope (operator 2026-12-22): a HARDWARE_INDEPENDENT run (normal CI, Unit, Integration)
+# needs none - driver NOT_APPLICABLE, and a driver identity given for it is refused (no artificial driver dependency). A
+# HARDWARE run names the staged driver (the deploy-staging manifest, HIL_STAGED_DRIVER_SHA256) and the installed one the
+# runner hashed; what is unavailable stays null, never filled in. Upstream: the CI run and attempt a HIL run was authorized
+# from (HIL_UPSTREAM_RUN_ID / _ATTEMPT), the relation Join-AvbRunEvidence checks.
+function Get-AvbRunProvenance {
+    param([Parameter(Mandatory = $true)][string]$EvidenceClass, [Parameter(Mandatory = $true)][ValidateSet('HARDWARE_INDEPENDENT', 'HARDWARE')][string]$Scope,
+          [string]$SourceRevision, [Nullable[bool]]$SourceDirty, [string]$Configuration, [string]$Suite, [string]$RunnerHost, [System.Collections.IDictionary]$GitHub,
+          [System.Collections.IDictionary]$Upstream, [string]$StagedDriverSha256, [string]$InstalledDriverSha256, $AdapterTypes, [Parameter(Mandatory = $true)][string]$RunId)
+    $isCi = ($EvidenceClass -eq 'ci')
+    if ($isCi -and (-not $GitHub -or -not $GitHub['runId'] -or -not $GitHub['runAttempt'])) { throw "Get-AvbRunProvenance: CI evidence needs its GitHub run id and attempt" }
+    if ($Scope -eq 'HARDWARE_INDEPENDENT') {
+        if ($StagedDriverSha256 -or $InstalledDriverSha256 -or $Upstream) { throw "Get-AvbRunProvenance: a hardware-independent run carries no driver identity and no HIL upstream run" }
+        $driver = [ordered]@{ applicability = 'NOT_APPLICABLE'; reason = 'hardware-independent verification scope: no driver is tested'
+                              stagedSha256 = $null; installedSha256 = $null; stagedEqualsInstalled = $null }
+    } else {
+        $st = if ($StagedDriverSha256) { $StagedDriverSha256.ToUpperInvariant() } else { $null }
+        $in = if ($InstalledDriverSha256) { $InstalledDriverSha256.ToUpperInvariant() } else { $null }
+        $driver = [ordered]@{ applicability = 'REQUIRED'; reason = 'hardware verification scope: the staged driver is the tested one'
+                              stagedSha256 = $st; installedSha256 = $in; stagedEqualsInstalled = $(if ($st -and $in) { $st -ceq $in } else { $null }) }
+    }
+    return [ordered]@{
+        runId = $RunId; evidenceClass = $EvidenceClass; scope = $Scope; sourceRevision = $SourceRevision; sourceDirty = $SourceDirty
+        configuration = $Configuration; suite = $Suite; host = $RunnerHost; driver = $driver
+        # job and matrixOs: which job of the run and which matrix OS produced the document (Option A, operator 2026-12-22),
+        # so a consolidation can tell the legs of one configuration apart; empty where the run has no such value.
+        ci = $(if ($isCi) { [ordered]@{ runId = [string]$GitHub['runId']; runAttempt = [string]$GitHub['runAttempt']; workflow = [string]$GitHub['workflow']
+                                        job = [string]$GitHub['job']; matrixOs = [string]$GitHub['matrixOs'] } } else { $null })
+        upstream = $(if ($Upstream) { [ordered]@{ runId = [string]$Upstream['runId']; runAttempt = [string]$Upstream['runAttempt'] } } else { $null })
+        adapterTypes = [ordered]@{ present = [bool]($AdapterTypes -and $AdapterTypes.Present); sha256 = $(if ($AdapterTypes) { $AdapterTypes.Sha256 } else { $null }) }
+        acceptanceRule = $script:AvbAcceptanceRule
+    }
+}
+
+# The report part of a results document: model, status (IN_PROGRESS after each invocation, COMPLETE at the end), the run,
+# every invocation report so far and the counts of the same testcases the JUnit view shows.
+function ConvertTo-AvbReportSection {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Run, [object[]]$Invocations = @(),
+          [Parameter(Mandatory = $true)][ValidateSet('IN_PROGRESS', 'COMPLETE', 'INTERRUPTED')][string]$Status, [System.Collections.IDictionary]$InFlight = $null)
+    $inv = @($Invocations | Where-Object { $_ })
+    $section = [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = $Status; run = $Run; invocations = $inv
+                           counts = $(if ($inv.Count) { Get-AvbReportCounts -Invocations $inv } else { [pscustomobject]@{ Tests = 0; Failures = 0; Errors = 0; Skipped = 0; Passed = 0 } }) }
+    # The invocation started and not yet reported (IN_PROGRESS only): a runner that is killed leaves it named here, with its
+    # journal (dispatch STARTED, no process record), so the incomplete execution is visible without a fabricated record.
+    if ($null -ne $InFlight) { $section.inFlight = $InFlight }
+    return $section
+}
+
+# Writes JSON so that the file is always either the previous or the new complete document: serialized and checked first,
+# UTF-8 with BOM as the results document always was (Windows PowerShell reads a file without BOM as ANSI),
+# written to a temporary file beside it, then swapped in. A reader holding the file open makes the swap fail for a moment;
+# the swap is repeated a bounded number of times and the last error is thrown. Nothing else is retried.
+function Save-AvbJsonAtomic {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Value)
+    $text = $Value | ConvertTo-Json -Depth 16
+    $null = $text | ConvertFrom-Json   # never replace a document with text that does not parse
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp-$PID-$([guid]::NewGuid().ToString('N'))"
+    try {
+        [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($true)))
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $Path) }
+                break
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                if ($attempt -ge 50) { throw }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+}
+
+# Provenance of one pair of normal CI and HIL-CI evidence of one authorized revision (#578 AC6, design 6.5 and 9.1; operator
+# 2026-12-22). The CI leg is CI evidence of hardware-independent scope (no driver); the HIL leg is CI evidence of hardware
+# scope from its own workflow run, whose upstream run and attempt are the CI leg's run and attempt, of the same source
+# revision and configuration, with an identified staged driver that is the installed one. MATCHED keeps the two scopes apart
+# (Scopes.HardwareIndependent, Scopes.Hardware); PRELIMINARY while the HIL leg is missing; otherwise INELIGIBLE with every
+# reason. MATCHED is provenance only: Join-AvbRunEvidence decides whether the evidence is FINAL.
+function Compare-AvbRunProvenance {
+    param($Ci, $Hil)
+    $no = { param([string[]]$Why) [pscustomobject]@{ Status = 'INELIGIBLE'; Reasons = $Why; Scopes = $null; Revision = $null } }
+    if (-not $Ci) { return & $no @('CI leg missing') }
+    $reasons = @()
+    if ($Ci.evidenceClass -ne 'ci') { $reasons += 'CI leg is local evidence' }
+    elseif ($Ci.scope -ne 'HARDWARE_INDEPENDENT') { $reasons += "CI leg scope $($Ci.scope) (expected HARDWARE_INDEPENDENT)" }
+    if (-not $Hil) { if ($reasons) { return & $no $reasons }; return [pscustomobject]@{ Status = 'PRELIMINARY'; Reasons = @('HIL leg missing'); Scopes = $null; Revision = $null } }
+    if ($Hil.evidenceClass -ne 'ci') { $reasons += 'HIL leg is local evidence' }
+    elseif ($Hil.scope -ne 'HARDWARE') { $reasons += "HIL leg scope $($Hil.scope) (expected HARDWARE)" }
+    if ($reasons) { return & $no $reasons }
+    $pairs = [ordered]@{ sourceRevision = @($Ci.sourceRevision, $Hil.sourceRevision); configuration = @($Ci.configuration, $Hil.configuration)
+                         'upstream run' = @($Ci.ci.runId, $(if ($Hil.upstream) { $Hil.upstream.runId })); 'upstream run attempt' = @($Ci.ci.runAttempt, $(if ($Hil.upstream) { $Hil.upstream.runAttempt })) }
+    foreach ($k in $pairs.Keys) { if ([string]$pairs[$k][0] -cne [string]$pairs[$k][1] -or -not $pairs[$k][0]) { $reasons += "$k $($pairs[$k][0])/$($pairs[$k][1])" } }
+    $d = $Hil.driver
+    if (-not $d -or -not $d.stagedSha256) { $reasons += 'staged driver not identified' }
+    elseif ($d.installedSha256 -cne $d.stagedSha256) { $reasons += "installed driver $(if ($d.installedSha256) { $d.installedSha256 } else { 'not identified' }) is not the staged $($d.stagedSha256)" }
+    if ($reasons) { return & $no $reasons }
+    $leg = { param($r) [pscustomobject]@{ runId = "$($r.ci.runId)/$($r.ci.runAttempt)"; suite = $r.suite; configuration = $r.configuration; driver = $r.driver } }
+    return [pscustomobject]@{ Status = 'MATCHED'; Reasons = @(); Revision = $Ci.sourceRevision
+                              Scopes = [pscustomobject]@{ HardwareIndependent = (& $leg $Ci); Hardware = (& $leg $Hil) } }
+}
+
+# What this consolidation evaluator interprets (#592, operator 2026-12-23): results document schema -> report models.  hil.yml
+# runs the evaluator of the trusted workflow revision over the candidate's documents (data only); a document outside this set
+# makes the consolidation NOT_VERIFIED with the returned reason - never a leg, never a guess.
+$script:AvbInterpretedSchemas = [ordered]@{ 'avb-runner-results/1' = @('avb-test-report/1') }
+function Get-AvbEvidenceSchemaProblem {
+    param($Document)
+    if ($null -eq $Document -or $Document -is [System.Array] -or $Document -is [string] -or $Document -is [System.ValueType]) { return 'not a results document object' }
+    $prop = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $schema = [string](& $prop $Document 'schema')
+    if (-not $script:AvbInterpretedSchemas.Contains($schema)) { return "schema '$schema' is not interpreted by this evaluator ($(@($script:AvbInterpretedSchemas.Keys) -join ', '))" }
+    $report = & $prop $Document 'report'
+    if ($null -eq $report) { return 'no report section (written by a runner without the shared report)' }
+    $model = [string](& $prop $report 'reportModel')
+    if (@($script:AvbInterpretedSchemas[$schema]) -cnotcontains $model) { return "report model '$model' is not interpreted by this evaluator ($(@($script:AvbInterpretedSchemas[$schema]) -join ', '))" }
+    return $null
+}
+
+# One leg of a consolidation: the run provenance (Get-AvbRunProvenance) and what the run itself observed - its overall verdict,
+# report status, exit code and the number of executed items - from its results document (-Document), or given.
+# Source names where the document was found (artifact/file), MatrixOs the matrix OS of a CI leg (run.ci.matrixOs), Cleanup
+# the document's cleanupCounts (independent of every verdict; $null when the document has none).
+function ConvertTo-AvbEvidenceLeg {
+    param($Document, $Run, [string]$Overall, [string]$ReportStatus, $ExitCode, [int]$Executed, [string]$Source = '')
+    $prop = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    if ($Document) {
+        $rep = & $prop $Document 'report'
+        $r = & $prop $rep 'run'
+        return [pscustomobject]@{ Run = $r; Overall = [string](& $prop $Document 'overall'); ReportStatus = $(if ($rep) { [string](& $prop $rep 'reportStatus') } else { $null })
+                                  ExitCode = (& $prop $Document 'exitCode'); Executed = [int](& $prop $Document 'executedCount'); Source = $Source
+                                  MatrixOs = [string](& $prop (& $prop $r 'ci') 'matrixOs'); Cleanup = (& $prop $Document 'cleanupCounts') }
+    }
+    return [pscustomobject]@{ Run = $Run; Overall = $Overall; ReportStatus = $ReportStatus; ExitCode = $ExitCode; Executed = $Executed; Source = $Source
+                              MatrixOs = [string](& $prop (& $prop $Run 'ci') 'matrixOs'); Cleanup = $null }
+}
+
+# Consolidation of normal CI and HIL-CI evidence of one authorized revision (operator 2026-12-22): FINAL only when every
+# condition holds, never because provenance matches:
+#   provenance     every HIL leg pairs with the CI leg of its configuration (Compare-AvbRunProvenance MATCHED);
+#   completeness   every leg's report is COMPLETE, it has an exit code and executed at least one item;
+#   configurations every required configuration has its CI leg and every required HIL suite;
+#   verdicts       every leg's own overall verdict is PASSED; each stays listed apart (Verdicts), none is aggregated away.
+# With -RequiredCiSuites (and -RequiredCiMatrix) every CI leg is required by configuration, suite and matrix OS (Option A,
+# operator 2026-12-22): each must be one document of its own - never the first CI document of a configuration for all.
+# With -Upstream @{ runId; runAttempt; revision } (the authorized CI run): a CI document of another run or attempt is
+# unrelated (Unrelated; never counted, never fills a leg); one of the authorized run with another revision contradicts it.
+# Evidence defects - two documents for one leg, a contradicting revision, an exit code that contradicts the document's own
+# overall - make the association ambiguous: INELIGIBLE, and that leg's verdicts are not read.
+# Status: INELIGIBLE (provenance or an evidence defect), INCOMPLETE (a leg, a configuration, an execution or a coverage gap
+# missing), NOT_PASSING (a verdict), PRELIMINARY (no HIL leg yet, CI complete and passing), FINAL. Provenance: MATCHED,
+# PRELIMINARY or INELIGIBLE. The verdicts stay apart: Functional (each leg's overall), Execution (completeness), Evidence
+# (provenance and association), Cleanup (each HIL leg's cleanup results - reported, never a status: the cleanup gate is
+# WP3). Every reason is kept. This is a report of the evidence: the acceptance decision stays with the workflow (hil.yml
+# hil-acceptance), and no status here says VERIFIED for a requirement (#443).
+function Join-AvbRunEvidence {
+    param([object[]]$Ci = @(), [object[]]$Hil = @(), [string[]]$RequiredConfigurations = @('Debug', 'Release'),
+          [string[]]$RequiredHilSuites = @('HardwareUnit', 'HardwareIntegration'), [string[]]$RequiredCiSuites = @(), [string[]]$RequiredCiMatrix = @(),
+          [System.Collections.IDictionary]$Upstream = $null)
+    $ciAll = @($Ci | Where-Object { $_ }); $hilAll = @($Hil | Where-Object { $_ })
+    $out = { param([string]$Status, [string]$Prov, [string[]]$Why, $Cfgs = @(), $Verdicts = @(), $Rev = $null, $Execution = @(), $Evidence = @(), $Cleanup = @(), $Unrelated = @())
+        [pscustomobject]@{ Status = $Status; Provenance = $Prov; Reasons = @($Why); Configurations = @($Cfgs); Verdicts = @($Verdicts); Functional = @($Verdicts)
+                           Execution = @($Execution); Evidence = @($Evidence); Cleanup = @($Cleanup); Unrelated = @($Unrelated); Revision = $Rev } }
+    if (-not $ciAll) { return & $out 'INELIGIBLE' 'INELIGIBLE' @('CI leg missing') -Evidence @('CI leg missing') }
+    $name = { param([string]$Kind, $l) "$Kind $($l.Run.configuration) $($l.Run.suite)" + $(if ($l.MatrixOs) { " $($l.MatrixOs)" } else { '' }) }
+    $evidence = @(); $unrelated = @(); $inel = @(); $incomplete = @(); $notPassing = @()
+    # CI documents of the authorized run only; the rest is unrelated, a revision contradiction an evidence defect.
+    $ciL = @()
+    foreach ($l in $ciAll) {
+        if ($Upstream) {
+            $want = "$($Upstream['runId'])/$($Upstream['runAttempt'])"
+            $rid = if ($l.Run -and $l.Run.ci) { "$($l.Run.ci.runId)/$($l.Run.ci.runAttempt)" } else { '' }
+            if (-not $rid) { $unrelated += "$($l.Source): no CI run provenance"; continue }
+            if ($rid -cne $want) { $unrelated += "$($l.Source): run $rid, not the authorized $want"; continue }
+            if ($Upstream['revision'] -and [string]$l.Run.sourceRevision -cne [string]$Upstream['revision']) {
+                $evidence += "$(& $name 'CI' $l): revision $($l.Run.sourceRevision) contradicts the authorized $($Upstream['revision']) of run $want"
+                $l | Add-Member -NotePropertyName Defect -NotePropertyValue $true -Force
+            }
+        }
+        $ciL += $l
+    }
+    # One document per leg; an exit code must agree with the document's own overall.
+    $exitAgrees = { param($l)
+        if ($null -eq $l.ExitCode) { return $true }
+        if ($l.Overall -ceq 'IN_PROGRESS') { return $false }
+        if ($l.Overall -notin @('PASSED', 'NO_TESTS', 'FAILED', 'INCOMPLETE', 'NOT_VERIFIED', 'INTERRUPTED')) { return $true }
+        return (([int]$l.ExitCode -eq 0) -eq ($l.Overall -in @('PASSED', 'NO_TESTS'))) }
+    $usable = @()
+    foreach ($set in @(@('CI', $ciL), @('HIL', $hilAll))) {
+        $kind = $set[0]
+        foreach ($g in @(@($set[1]) | Where-Object { $_ } | Group-Object { & $name $kind $_ })) {
+            if ($g.Count -gt 1) { $evidence += "$($g.Name): $($g.Count) documents ($(@($g.Group | ForEach-Object { $_.Source }) -join ', '))"; continue }
+            $l = $g.Group[0]
+            if ($l.PSObject.Properties['Defect']) { continue }
+            if (-not (& $exitAgrees $l)) { $evidence += "$($g.Name): exit code $($l.ExitCode) contradicts overall $($l.Overall)"; continue }
+            $usable += , @($kind, $l)
+        }
+    }
+    # Every required leg: CI per configuration (and suite and matrix OS), HIL per configuration and suite once a HIL leg exists.
+    $cfgs = @(); $rev = $null
+    foreach ($cfg in $RequiredConfigurations) {
+        $c = @($ciL | Where-Object { $_.Run.configuration -ceq $cfg })
+        if ($RequiredCiSuites) {
+            foreach ($su in $RequiredCiSuites) { foreach ($os in @($(if ($RequiredCiMatrix) { $RequiredCiMatrix } else { '' }))) {
+                if (-not @($c | Where-Object { $_.Run.suite -ceq $su -and [string]$_.MatrixOs -ceq $os })) { $incomplete += "${cfg}: CI $su$(if ($os) { " $os" }) missing" }
+            } }
+        } elseif (-not $c) { $incomplete += "${cfg}: CI leg missing" }
+        if (-not $hilAll) { continue }
+        $h = @($hilAll | Where-Object { $_.Run.configuration -ceq $cfg })
+        foreach ($s in $RequiredHilSuites) { if (-not @($h | Where-Object { $_.Run.suite -ceq $s })) { $incomplete += "${cfg}: HIL $s missing" } }
+        $cu = @($usable | Where-Object { $_[0] -eq 'CI' -and $_[1].Run.configuration -ceq $cfg } | ForEach-Object { $_[1] })
+        if (-not $cu) { continue }
+        $hw = @(); $hi = $null
+        foreach ($x in @($usable | Where-Object { $_[0] -eq 'HIL' -and $_[1].Run.configuration -ceq $cfg } | ForEach-Object { $_[1] })) {
+            # Every CI leg of the configuration against this HIL leg (all share run, attempt, revision and configuration).
+            $why = @(); $m = $null
+            foreach ($cl in $cu) { $p = Compare-AvbRunProvenance -Ci $cl.Run -Hil $x.Run; if ($p.Status -ceq 'MATCHED') { if (-not $m) { $m = $p } } else { $why += $p.Reasons } }
+            if ($why) { $inel += @($why | Select-Object -Unique | ForEach-Object { "$cfg $($x.Run.suite): $_" }) }
+            elseif ($m) { $hw += $m.Scopes.Hardware; if (-not $hi) { $hi = $m.Scopes.HardwareIndependent }; $rev = $m.Revision }
+        }
+        if ($hw) { $cfgs += [pscustomobject]@{ Configuration = $cfg; Scopes = [pscustomobject]@{ HardwareIndependent = $hi; Hardware = $hw } } }
+    }
+    if (-not $hilAll) {   # CI provenance alone (local evidence, wrong scope) still disqualifies
+        foreach ($cl in @($usable | Where-Object { $_[0] -eq 'CI' } | ForEach-Object { $_[1] })) {
+            $p = Compare-AvbRunProvenance -Ci $cl.Run -Hil $null
+            if ($p.Status -ceq 'INELIGIBLE') { $inel += @($p.Reasons) }
+        }
+        $inel = @($inel | Select-Object -Unique)
+    }
+    # Execution and functional verdicts of each usable leg; cleanup apart.
+    $verdicts = @(); $cleanup = @()
+    foreach ($u in $usable) {
+        $l = $u[1]; $n = & $name $u[0] $l
+        if ($l.ReportStatus -cne 'COMPLETE') { $incomplete += "$n report $(if ($l.ReportStatus) { $l.ReportStatus } else { 'missing' })" }
+        if ($null -eq $l.ExitCode) { $incomplete += "$n exit code missing" }
+        if ($l.Executed -le 0) { $incomplete += "$n no test executed" }
+        $verdicts += "$n $(if ($l.Overall) { $l.Overall } else { 'missing' })"
+        if ($l.Overall -cne 'PASSED') {
+            if ($l.Overall -in @('INCOMPLETE', 'IN_PROGRESS', 'INTERRUPTED') -or -not $l.Overall) { $incomplete += "$n overall $(if ($l.Overall) { $l.Overall } else { 'missing' })" }
+            else { $notPassing += "$n overall $($l.Overall)" }
+        }
+        if ($u[0] -eq 'HIL') {
+            $cc = $l.Cleanup
+            $cv = if ($null -eq $cc) { 'NOT_RECORDED' } elseif ([int]$cc.FAILED -gt 0) { 'FAILED' } elseif ([int]$cc.NOT_VERIFIED + [int]$cc.NOT_ATTEMPTED -gt 0) { 'NOT_VERIFIED' } elseif ([int]$cc.SUCCESS -gt 0) { 'SUCCESS' } else { 'NOT_REQUIRED' }
+            $cleanup += "$n $cv"
+        }
+    }
+    $why = @($evidence + $inel + $incomplete + $notPassing)
+    if (-not $hilAll) { $why += 'HIL leg missing' }
+    $prov = if ($inel) { 'INELIGIBLE' } elseif (-not $hilAll) { 'PRELIMINARY' } else { 'MATCHED' }
+    $status = if ($evidence -or $inel) { 'INELIGIBLE' } elseif ($incomplete) { 'INCOMPLETE' } elseif ($notPassing) { 'NOT_PASSING' } elseif (-not $hilAll) { 'PRELIMINARY' } else { 'FINAL' }
+    return & $out $status $prov $why $cfgs $verdicts $rev -Execution $incomplete -Evidence @($evidence + $inel) -Cleanup $cleanup -Unrelated $unrelated
+}

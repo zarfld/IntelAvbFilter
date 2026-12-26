@@ -1,0 +1,2 @@
+[PASS] TC-M-001/adapter:0: 
+[FAIL] TC-M-002: value mismatch

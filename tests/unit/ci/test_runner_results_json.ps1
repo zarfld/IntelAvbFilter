@@ -55,6 +55,8 @@ $map = [ordered]@{
     'INCONCLUSIVE_RESTORATION' = 'INCONCLUSIVE_RESTORATION'; 'FAILED_SETUP' = 'FAILED_SETUP'
     # Executed test, no functional FAIL, BLOCKED testcases (exit 3 confirmed by the lines) - not a functional failure.
     'BLOCKED(TESTCASE)' = 'BLOCKED(TESTCASE)'
+    # Registered for another execution context (executionPolicy.executionContexts, #592 D4): never started, no functional verdict.
+    'NOT_APPLICABLE(CONTEXT)' = 'NOT_APPLICABLE'
 }
 $bad = @(foreach ($k in $map.Keys) { $v = ConvertTo-AvbRunnerVerdict $k; if ($v -ne $map[$k]) { "$k -> $v" } })
 tc_check 'TEST-RESULTSJSON-001-every-runner-status-maps-to-a-distinct-results-verdict' ($bad.Count -eq 0) ($bad -join '; ')
@@ -86,7 +88,7 @@ foreach ($d in (Join-Path $Tree 'tools\test'), (Join-Path $Tree 'tools\lib'), (J
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 foreach ($f in 'Run-Tests-CI.ps1', 'Convert-Logs-To-JUnit.ps1') { Copy-Item (Join-Path $RepoRoot "tools\test\$f") (Join-Path $Tree "tools\test\$f") }
-foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestExecution.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f") }
+foreach ($f in 'TestVerdict.ps1', 'NativeExit.ps1', 'SourceDigest.ps1', 'ArtifactProvenance.ps1', 'HilLock.ps1', 'PhcRestoration.ps1', 'AvbTestExecution.ps1', 'AvbTestReport.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $Tree "tools\lib\$f") }
 # Suite selection: the registry reader and the registry (Run-Tests-CI dot-sources the reader and refuses to start without a
 # valid registry, #486)
 Copy-Item (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1') (Join-Path $Tree 'tools\lib\AvbTestRegistry.ps1')
@@ -127,9 +129,11 @@ function New-StateFile([string]$Path) {
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\RJ01'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'RJ I226' },
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_1533&SUBSYS_00008086&REV_03\RJ02'; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = 'RJ I210' }
         )
+        # Capabilities: synthetic pass-through values (031: the document reports what the observation returned), NOT hardware
+        # observations of any adapter.
         clock = @(
-            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x18000000; Tsauxc = 0 },
-            [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0 }
+            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x18000000; Tsauxc = 0; Capabilities = 0x11111111 },
+            [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0; Capabilities = 0x22222222 }
         )
     }
     ($state | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $Path -Encoding UTF8
@@ -265,6 +269,50 @@ foreach ($p in @(@('rj_pass', $recPass, 'TC-RJ-001: ok'), @('rj_fail', $recFail,
 }
 if ((Get-LineIndex '\] (START|END  ) rj_noprov') -ge 0) { $progBad += 'rj_noprov (never started) has a START/END line' }
 tc_check 'TEST-RESULTSJSON-030-progress-start-before-and-end-with-status-after-each-started-test' ($progBad.Count -eq 0) ($progBad -join '; ')
+
+# #444 AC6 first part (#592 F3, TC-HIL-POLICY-05): the document carries the present hardware at session start and end, as
+# the runner observed it (ConvertTo-AvbHardwareObservation): the driver's entries with their capability masks and the Intel
+# PnP adapters.  rj_cleanup sets RJ02 Down during the run, so the end observation is a read of its own.  Nothing judged.
+$hwBad = @()
+$hw = $rA.Doc.PSObject.Properties['hardware']
+if (-not $hw -or $null -eq $hw.Value) { $hwBad += 'no hardware section' } else {
+    $hs = $hw.Value.sessionStart; $he = $hw.Value.sessionEnd
+    if (-not $hs -or $hs.kind -ne 'hardware' -or $hs.phase -ne 'start') { $hwBad += "sessionStart: $($hs | ConvertTo-Json -Depth 1 -Compress)" }
+    if (-not $he -or $he.kind -ne 'hardware' -or $he.phase -ne 'end') { $hwBad += "sessionEnd: $($he | ConvertTo-Json -Depth 1 -Compress)" }
+    if ($hs -and $he) {
+        $drv = @(@($hs.adapters) | Where-Object { $_.enumeratedByDriver -eq $true } | ForEach-Object { '{0}={1}' -f $_.did, $_.capabilities }) -join ','
+        if ($drv -cne '0x125B=0x11111111,0x1533=0x22222222') { $hwBad += "driver entries at start: '$drv'" }
+        $adm = { param($o) @(@($o.adapters) | Where-Object { $_.instance -like '*\RJ02' })[0].adminStatus }
+        if ((& $adm $hs) -ne 'Up' -or (& $adm $he) -ne 'Down') { $hwBad += "RJ02 admin start '$(& $adm $hs)' end '$(& $adm $he)' (expected Up -> Down)" }
+        if (@(@($hs.adapters) | Where-Object { $_.instance -like '*\RJ0[12]' }).Count -ne 2) { $hwBad += 'sessionStart does not list both PnP adapters' }
+        foreach ($k in 'verdict', 'coverage', 'overall') { if ($hw.Value.PSObject.Properties[$k] -or $hs.PSObject.Properties[$k]) { $hwBad += "hardware section judges ($k)" } }
+    }
+}
+tc_check 'TEST-RESULTSJSON-031-the-document-reports-the-present-hardware-at-session-start-and-end' ($hwBad.Count -eq 0) ($hwBad -join '; ')
+
+# #444 AC1/AC6 reporting part (#592 F4, TC-HIL-POLICY-01/02): the hardware section carries the adapter view and the family
+# coverage of the session start (ConvertTo-AvbHardwareSection). The sandbox's driver entries have no NET_LUID, so no identity
+# is VERIFIED and every result of these legacy-text fakes is unattributed: no family may be VERIFIED; rj_fail's DEV_1533
+# failure makes I210 FAILED, rj_pass's DEV_125B pass leaves I226 NOT_VERIFIED; families without an adapter are NOT_PRESENT.
+$vwBad = @()
+if (-not $hw -or $null -eq $hw.Value) { $vwBad += 'no hardware section' } else {
+    $av = $hw.Value.PSObject.Properties['adapterView']; $fc = $hw.Value.PSObject.Properties['familyCoverage']
+    if (-not $av -or $null -eq $av.Value) { $vwBad += "no adapter view (viewError '$($hw.Value.viewError)')" }
+    elseif ($av.Value.kind -ne 'adapter-view' -or $av.Value.configuration -ne 'Debug') { $vwBad += "adapter view kind '$($av.Value.kind)' configuration '$($av.Value.configuration)'" }
+    else {
+        $fams = @(@($av.Value.adapters) | ForEach-Object { "$($_.did)=$($_.family)/$($_.identity)" } | Sort-Object -Unique) -join ','
+        if ($fams -cne '0x125B=I226/UNRESOLVED,0x1533=I210/UNRESOLVED') { $vwBad += "adapter rows: '$fams'" }
+        if (@(@($av.Value.adapters) | Where-Object { @($_.testcases).Count }).Count) { $vwBad += 'a result is attributed to an adapter without a verified identity' }
+    }
+    if (-not $fc -or $null -eq $fc.Value) { $vwBad += 'no family coverage' } else {
+        $st = @(@($fc.Value.families) | ForEach-Object { "$($_.family)=$($_.state)" }) -join ','
+        if ($st -cne 'I226=NOT_VERIFIED,I210=FAILED,I350=NOT_VERIFIED,E610=NOT_VERIFIED,I217=NOT_VERIFIED,I219=NOT_VERIFIED') { $vwBad += "family states: '$st'" }
+        $i226 = @(@($fc.Value.families) | Where-Object { $_.family -eq 'I226' })[0]
+        if (-not $i226 -or $i226.reason -ne 'NO_ATTRIBUTED_PASS' -or $i226.unattributed.passed -lt 1) { $vwBad += "I226: $($i226 | ConvertTo-Json -Depth 3 -Compress)" }
+    }
+    if ($hw.Value.viewError) { $vwBad += "viewError '$($hw.Value.viewError)'" }
+}
+tc_check 'TEST-RESULTSJSON-032-the-hardware-section-carries-the-adapter-view-and-family-coverage' ($vwBad.Count -eq 0) ($vwBad -join '; ')
 
 # --- Run B: everything blocked - not success, zero executed --------------------------------------------------
 $rB = Invoke-Sandbox 'runB' @((Get-Entry $pNoProv))

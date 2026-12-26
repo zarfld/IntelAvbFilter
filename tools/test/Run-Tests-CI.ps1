@@ -122,7 +122,7 @@ $exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot
 }
 $runOptions = @{ Configuration = $Configuration; Suite = $Suite; Tests = $Tests; FailFast = [bool]$FailFast; TestTimeoutSeconds = $TestTimeoutSeconds
                  LogsDir = $LogsDir; ResultsJson = $ResultsJson; PriorResultsDir = $PriorResultsDir; HilLockWaitSeconds = $HilLockWaitSeconds
-                 LocalDiagnostic = [bool]$LocalDiagnostic; EnforceProvenance = [bool]$EnforceProvenance; Producer = 'tools/test/Run-Tests-CI.ps1'
+                 LocalDiagnostic = [bool]$LocalDiagnostic; EnforceProvenance = [bool]$EnforceProvenance; ExecutionContext = 'ci'; Producer = 'tools/test/Run-Tests-CI.ps1'
                  Title = 'CI Test Runner'; SummaryTitle = 'CI Test Summary' }
 $run = & $exec { param($o) Invoke-AvbTestRun -Options $o } $runOptions
 exit $(if ($null -ne $run.ExitCode) { [int]$run.ExitCode } else { 1 })   # no exit code is never success

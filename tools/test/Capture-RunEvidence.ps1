@@ -6,7 +6,8 @@
 # Produces:
 #   test-evidence/runs/<runId>/
 #       <logfile>                       -- copy of the original raw test log
-#       junit-<testname>-<runId>.xml    -- JUnit covering only this single run
+#       junit-<testname>-<runId>.xml    -- JUnit covering only this single run, from the results document beside the
+#                                          log when one reports it (WP2 #592), else from the log text (LEGACY_TEXT)
 #       run-metadata.json               -- identity: source SHA, driver SHA, PCI IDs
 #
 # IDENTITY RULES (read carefully before invoking):
@@ -167,22 +168,22 @@ if (-not (Test-Path $convertScript)) {
     exit 1
 }
 
-$tmpLogDir = Join-Path $env:TEMP ("run_evidence_{0}" -f (Get-Random))
-New-Item -ItemType Directory -Path $tmpLogDir -Force | Out-Null
-Copy-Item $LogFile (Join-Path $tmpLogDir $logItem.Name) -Force
-
+# Exactly this log (-LogFiles, no date discovery); the results documents in its directory are the authority for it when
+# one reports its invocation (WP2 #592): execution errors - timeout, crash, interruption, missing planned results - are
+# JUnit errors.  A log no document reports is read as text, labelled LEGACY_TEXT.
 $convResult = powershell -ExecutionPolicy Bypass -NonInteractive -File $convertScript `
-    -LogsDir $tmpLogDir `
+    -LogsDir $logItem.DirectoryName `
+    -LogFiles @($logItem.FullName) `
+    -ResultsDir $logItem.DirectoryName `
     -RunDate $runDate `
     -OutputFile $junitOut 2>&1
 
 $convExit = $LASTEXITCODE
-Remove-Item $tmpLogDir -Recurse -Force -ErrorAction SilentlyContinue
 
-$convResult | Where-Object { $_ -match '\[OK\]|\[WARN\]|Summary' } |
+$convResult | Where-Object { $_ -match '\[OK\]|\[WARN\]|\[ERROR\]|\[LEGACY_TEXT\]|\[INFO\] Results documents|Summary' } |
     ForEach-Object { Write-Host "  $_" }
 
-# Convert-Logs-To-JUnit exits 1 when tests FAIL (by design).
+# Convert-Logs-To-JUnit exits 1 when tests FAIL or have execution errors (by design).
 # Only treat the exit as an error when the JUnit file was NOT produced.
 if (-not (Test-Path $junitOut)) {
     Write-Error ("Convert-Logs-To-JUnit.ps1 exit={0} and no JUnit produced -- conversion failed" -f $convExit)
@@ -194,7 +195,12 @@ try {
     $xml = [xml](Get-Content $junitOut -Raw)
     $rootTests = [int]$xml.testsuites.tests
     $rootFail  = [int]$xml.testsuites.failures
-    Write-Host ("[OK] JUnit valid: tests={0} failures={1}" -f $rootTests, $rootFail) -ForegroundColor Green
+    $rootErr   = [int]$xml.testsuites.errors   # execution errors (timeout, crash, interruption, missing results), never failures
+    # Where the testcases came from: a results document's invocation report, or log text (LEGACY_TEXT).
+    $suiteProps = @($xml.SelectNodes('/testsuites/testsuite/properties'))
+    $reportModels = @($suiteProps | ForEach-Object { $_.SelectSingleNode("property[@name='reportModel']") } | Where-Object { $_ } | ForEach-Object { $_.GetAttribute('value') } | Sort-Object -Unique)
+    $resultsDocs  = @($suiteProps | ForEach-Object { $_.SelectSingleNode("property[@name='resultsDocument']") } | Where-Object { $_ } | ForEach-Object { $_.GetAttribute('value') } | Sort-Object -Unique)
+    Write-Host ("[OK] JUnit valid: tests={0} failures={1} errors={2} source={3}" -f $rootTests, $rootFail, $rootErr, $(if ($resultsDocs.Count) { "results document $($resultsDocs -join ', ')" } else { 'log text (LEGACY_TEXT, execution errors not visible)' })) -ForegroundColor Green
 } catch {
     Write-Error ("JUnit XML at '{0}' is not parseable: {1}" -f $junitOut, $_)
     exit 1
@@ -222,6 +228,9 @@ $meta = [ordered]@{
     junit_file              = [System.IO.Path]::GetFileName($junitOut)
     junit_tests             = $rootTests
     junit_failures          = $rootFail
+    junit_errors            = $rootErr
+    report_model            = ($reportModels -join ',')
+    results_document        = ($resultsDocs -join ',')
 }
 $metaPath = Join-Path $evidenceRunDir "run-metadata.json"
 $meta | ConvertTo-Json -Depth 4 | Set-Content $metaPath -Encoding UTF8
@@ -244,5 +253,5 @@ Write-Host ("  Source SHA:       {0}"  -f $SourceSha)
 Write-Host ("  Driver (inst):    {0}..." -f $(if ($installedPresent) { $InstalledDriverSha.Substring(0,16) } else { "MISSING" }))
 Write-Host ("  Driver (built):   {0}..." -f $(if ($buildPresent)     { $BuildSha.Substring(0,16)           } else { "MISSING" }))
 Write-Host ("  Test exe SHA256:  {0}"  -f $TestExeSha256)
-Write-Host ("  JUnit:            tests={0} failures={1}" -f $rootTests, $rootFail)
+Write-Host ("  JUnit:            tests={0} failures={1} errors={2}" -f $rootTests, $rootFail, $rootErr)
 Write-Host ("  Directory:        {0}"  -f $evidenceRunDir)

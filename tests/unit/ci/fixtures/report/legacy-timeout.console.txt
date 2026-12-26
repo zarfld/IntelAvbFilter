@@ -1,0 +1,7 @@
+  Verifies: #990001 (fixture requirement of TC-REPORT-06)
+  Implements: #990002 (fixture test issue of TC-REPORT-06)
+[PASS] TC-OBS-001: observer adapter opened
+[PASS] TC-OBS-002: first frame observed on the wire
+  Section 1: Total: 2  Passed: 2  Failed: 0  Skipped: 0
+PASS: 2 test(s) so far
+  waiting for the observer to report frame 3 ...

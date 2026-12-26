@@ -528,6 +528,8 @@ function Show-Findings($F) { return (@(@($F) | Where-Object { $null -ne $_ } | F
 # ---------------------------------------------------------------------------------------------------------
 $script:Tmp = Join-Path $env:TEMP ("hiltrust_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $script:Tmp -Force | Out-Null
+# The fixture directory is removed however the run ends (exception, exit, Ctrl+C) - not only after the last check.
+try {
 $pyOk = $false; $pyWhy = 'no python on PATH'
 # The probe's stderr (ModuleNotFoundError) must not terminate the script under 'Stop' (PS 5.1 wraps native stderr in an
 # ErrorRecord): the missing parser is reported as the named failing case below, never as an unlabelled crash.
@@ -1642,6 +1644,11 @@ srv.serve_forever()
             'machine needed the operator'        = @{ Mod = { param($r) Set-J $r 'hil-evidence-Debug\deployment.json' 'verdict' 'NEEDS_OPERATOR' }; Exit = 1; Why = 'Debug: deployment NEEDS_OPERATOR' }
             'no deployment record'               = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Debug\deployment.json') -Force }; Exit = 1; Why = 'no deployment record' }
             'bundle missing'                     = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Release') -Recurse -Force }; Exit = 1; Why = 'HIL acceptance: HIL_NOT_EXECUTED' }
+            # HIL run 51272118695: the Release runner lost communication during HardwareUnit after a verified deployment, so its
+            # upload never ran.  A missing bundle says nothing about the deployment: the reason names the missing evidence and
+            # never claims the staged driver was not deployed.  The verdict stays HIL_NOT_EXECUTED (#592 F1).
+            'leg lost before its upload'         = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Release') -Recurse -Force }; Matrix = 'failure'; Exit = 1
+                                                      Why = 'Release: no HIL evidence uploaded'; NotOut = 'never deployed'; Verdict = 'HIL_NOT_EXECUTED' }
             'suite never completed'              = @{ Mod = { param($r) Remove-Item (Join-Path $r 'hil-evidence-Debug\HardwareIntegration\results-HardwareIntegration-Debug-20261021_120000_000.json') -Force }; Exit = 1; Why = 'suite not executed to completion' }
             'suite executed nothing'             = @{ Mod = { param($r) Set-J $r 'hil-evidence-Release\HardwareUnit\results-HardwareUnit-Release-20261021_120000_000.json' 'executedCount' 0 }; Exit = 1; Why = 'no test executed' }
             'failing JUnit'                      = @{ Mod = { param($r) [System.IO.File]::WriteAllText((Join-Path $r 'hil-evidence-Release\HardwareUnit\junit-HardwareUnit-Release-20261021.xml'), $junitFail) }; Exit = 1; Why = '1 failed' }
@@ -1686,6 +1693,8 @@ srv.serve_forever()
             if ($r.Exit -ne $c.Exit -or ($c.Exit -ne 0 -and $r.Out.IndexOf($c.Why) -lt 0) -or ($c.Exit -eq 0 -and ($r.Out -notmatch 'HIL acceptance: PASSED' -or $r.Out.IndexOf('staged == installed == ImagePath file') -lt 0 -or ($c.ContainsKey('Out') -and $r.Out.IndexOf($c.Out) -lt 0)))) {
                 $x12 += "acceptance '$n': exit $($r.Exit) (expected $($c.Exit)$(if ($c.Exit) { ", '$($c.Why)'" })): $($r.Out -replace '\s+', ' ')"
             }
+            if ($c.ContainsKey('NotOut') -and $r.Out.IndexOf($c.NotOut) -ge 0) { $x12 += "acceptance '$n': output claims '$($c.NotOut)': $($r.Out -replace '\s+', ' ')" }
+            if ($c.ContainsKey('Verdict') -and $shown -ne $c.Verdict) { $x12 += "acceptance '$n': verdict '$shown', expected '$($c.Verdict)'" }
         }
     }
 } catch {
@@ -1981,6 +1990,14 @@ tc_check 'TEST-HILTRUST-REAL-016-inline-preflight-preserves-authorization-and-sa
 # Hardware* suite has exactly one dispatch site, inside hil.yml's physical stages.
 # ---------------------------------------------------------------------------------------------------------
 $evIssues = @()
+# The CI Unit/Integration traceability artifacts carry exactly this run's files from the gitignored logs/: the traceability
+# summary and (#592 Option A, operator 2026-12-23) the runner's results documents - an exact set of path lines, nothing else.
+$ciTracePaths = @('logs/results-*.json', 'logs/traceability-summary-*.md')
+$ciTraceOk = { param([string]$Path) (@(($Path -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique) -join '|') -ceq ($ciTracePaths -join '|') }
+foreach ($bad in @('logs/traceability-summary-*.md', "logs/traceability-summary-*.md`nlogs/**", "logs/traceability-summary-*.md`nlogs/results-*.json`ntest-evidence/results-*.json",
+                   "logs/traceability-summary-*.md`n../logs/results-*.json", "logs/traceability-summary-*.md`nlogs/*.json", 'logs/')) {
+    if (& $ciTraceOk $bad) { $evIssues += "self-check: the CI traceability path rule accepts '$($bad -replace "`n", ' + ')'" } }
+if (-not (& $ciTraceOk "logs/traceability-summary-*.md`nlogs/results-*.json")) { $evIssues += 'self-check: the CI traceability path rule rejects the two current-run paths' }
 foreach ($pair in @(@{ Rel = $ciRel; Jobs = $ciJobs }, @{ Rel = $hilRel; Jobs = $hilJobs })) {
     foreach ($jid in $pair.Jobs.Keys) {
         foreach ($s in @(if ($pair.Jobs[$jid].Contains('steps')) { @($pair.Jobs[$jid]['steps']) })) {
@@ -1989,7 +2006,7 @@ foreach ($pair in @(@{ Rel = $ciRel; Jobs = $ciJobs }, @{ Rel = $hilRel; Jobs = 
             if ($path -match 'test-evidence') { $evIssues += "$($pair.Rel)/${jid}: uploads committed evidence ($path)" }
             $handOver = ($pair.Rel -eq $hilRel -and $jid -eq 'authorize' -and $path -match '^\$\{\{ runner\.temp \}\}/staged-(Debug|Release)/$' -and "$($s['with']['name'])" -eq "hil-staged-$($Matches[1])")
             if ($pair.Rel -eq $hilRel -and -not $handOver -and $path -notmatch '^\$\{\{ runner\.temp \}\}/hil-evidence/') { $evIssues += "hil.yml/${jid}: uploads from outside RUNNER_TEMP ($path)" }
-            if ($pair.Rel -eq $ciRel -and @('unit-tests', 'integration-tests') -contains $jid -and "$($s['with']['name'])" -like 'traceability-*' -and $path -ne 'logs/traceability-summary-*.md') { $evIssues += "${jid}: traceability upload path $path" }
+            if ($pair.Rel -eq $ciRel -and @('unit-tests', 'integration-tests') -contains $jid -and "$($s['with']['name'])" -like 'traceability-*' -and -not (& $ciTraceOk $path)) { $evIssues += "${jid}: traceability upload path $($path -replace '\r?\n', ' + ') (exactly $($ciTracePaths -join ' + '))" }
         }
     }
 }
@@ -2017,7 +2034,150 @@ foreach ($kk in 'HardwareUnit', 'HardwareIntegration') { if (-not $sites.Contain
 foreach ($kk in @($sites.Keys | Where-Object { $_ -notin 'HardwareUnit', 'HardwareIntegration' })) { $evIssues += "unauthorized hardware suite $kk dispatched from [$($sites[$kk] -join ', ')]" }
 tc_check 'TEST-HILTRUST-REAL-013-current-run-evidence-only-and-one-dispatch-site-per-hardware-suite-and-configuration' ($evIssues.Count -eq 0) ($evIssues -join ' || ')
 
-Remove-Item $script:Tmp -Recurse -Force -ErrorAction SilentlyContinue
+# ---------------------------------------------------------------------------------------------------------
+# REAL-018 (#592 Option A, operator 2026-12-22): the CI Unit and Integration jobs upload their results documents with
+# their traceability summaries (existing artifacts, completed and partial: if always()), each recording its job and matrix
+# OS; hil-acceptance downloads only the authorized upstream run's artifacts and reports the consolidation of every
+# required CI and HIL leg (Join-AvbRunEvidence) - report only: the acceptance verdict, its output and the pre-merge gate stay
+# unchanged.  Operator 2026-12-23: the evaluator is loaded from the exact trusted workflow revision (github.workflow_sha,
+# its own checkout into a run-unique directory the candidate cannot pre-populate, used only after that checkout succeeded);
+# the candidate's checkout and documents are data - candidate-controlled evaluator code never runs in this privileged job.
+# No trusted evaluator, or a document it cannot interpret (Get-AvbEvidenceSchemaProblem) -> NOT_VERIFIED with the reason.
+# (a)(b) static; (c) the step's script against fixture documents beside a poisoned candidate library.  It runs here under
+# Windows PowerShell; on the hosted runner under pwsh (Linux) - confirmed only by the first workflow run after the merge.
+# ---------------------------------------------------------------------------------------------------------
+$x18 = @()
+$acc = $hilJobs['hil-acceptance']
+$accSteps = @(if ($null -ne $acc) { @($acc['steps']) })
+$dl18 = @($accSteps | Where-Object { "$($_['name'])" -eq 'Download CI results documents of the authorized upstream run' })
+$tc18 = @($accSteps | Where-Object { "$($_['name'])" -eq 'Checkout the trusted consolidation evaluator (workflow revision)' })
+$cs18 = @($accSteps | Where-Object { "$($_['name'])" -eq 'CI and HIL evidence consolidation (report only)' })
+$trustedDir18 = 'trusted-evaluator-${{ github.run_id }}'
+if ($null -eq $acc) { $x18 += 'hil-acceptance job missing' }
+else {
+    $p18 = $acc['permissions']
+    if ((@($p18.Keys | Sort-Object) -join ',') -ne 'actions,checks,contents' -or "$($p18['actions'])" -ne 'read' -or "$($p18['contents'])" -ne 'read' -or "$($p18['checks'])" -ne 'write') { $x18 += "hil-acceptance permissions [$(@($p18.Keys | ForEach-Object { "$_=$($p18[$_])" }) -join ',')] (expected actions read, contents read, checks write)" }
+    if ((@($acc['outputs'].Keys) -join ',') -ne 'verdict' -or "$($acc['outputs']['verdict'])" -ne '${{ steps.verdict.outputs.verdict }}') { $x18 += 'hil-acceptance outputs are no longer exactly the verdict of the acceptance step' }
+    if ($dl18.Count -ne 1) { $x18 += "$($dl18.Count) download step(s) for the upstream CI results documents" }
+    else {
+        $w = $dl18[0]['with']
+        if ("$($dl18[0]['uses'])" -notmatch '^actions/download-artifact@' -or "$($w['run-id'])" -ne '${{ needs.authorize.outputs.upstream_run_id }}' -or "$($w['pattern'])" -ne 'traceability-*' -or
+            "$($w['github-token'])" -ne '${{ github.token }}' -or "$($w['path'])" -ne 'ci-evidence') { $x18 += 'the download step does not take traceability-* of exactly the authorized upstream run into ci-evidence' }
+    }
+    if ($cs18.Count -ne 1) { $x18 += "$($cs18.Count) consolidation step(s)" }
+    else {
+        $c = $cs18[0]
+        if ("$($c['continue-on-error'])" -ne 'true' -or "$($c['if'])" -notmatch 'always\(\)' -or "$($c['shell'])" -ne 'pwsh' -or $c.Contains('id')) { $x18 += 'the consolidation step is not report-only (continue-on-error true, if always(), shell pwsh, no id)' }
+        if ("$($c['run'])" -match 'GITHUB_OUTPUT' -or "$($c['run'])" -notmatch '(?m)^exit 0\s*$') { $x18 += 'the consolidation step writes a step output or does not end with exit 0' }
+        foreach ($k in 'UP_RUN', 'UP_ATTEMPT', 'HEAD_SHA') { if ("$($c['env'][$k])" -notmatch "needs\.authorize\.outputs\.(upstream_run_id|upstream_run_attempt|head_sha)") { $x18 += "consolidation env $k is not the authorize output" } }
+        if ("$($c['env']['TRUSTED_LIB_DIR'])" -cne "$trustedDir18/tools/lib") { $x18 += "consolidation env TRUSTED_LIB_DIR '$($c['env']['TRUSTED_LIB_DIR'])' is not $trustedDir18/tools/lib" }
+        if ($tc18.Count -eq 1 -and "$($c['env']['TRUSTED_CHECKOUT'])" -cne "`${{ steps.$($tc18[0]['id']).outcome }}") { $x18 += 'consolidation env TRUSTED_CHECKOUT is not the outcome of the trusted checkout' }
+        if ("$($c['run'])" -match 'Get-Location|\$PWD|\$PSScriptRoot' -or "$($c['run'])" -notmatch '\$env:TRUSTED_LIB_DIR' -or "$($c['run'])" -notmatch '\$env:TRUSTED_CHECKOUT') { $x18 += 'the consolidation step does not load the evaluator only from TRUSTED_LIB_DIR after TRUSTED_CHECKOUT' }
+        if ($tc18.Count -eq 1 -and $accSteps.IndexOf($tc18[0]) -gt $accSteps.IndexOf($c)) { $x18 += 'the trusted checkout runs after the consolidation step' }
+    }
+    if ($tc18.Count -ne 1) { $x18 += "$($tc18.Count) trusted evaluator checkout step(s)" }
+    else {
+        $t = $tc18[0]; $w = $t['with']
+        if ("$($t['uses'])" -notmatch '^actions/checkout@' -or "$($w['ref'])" -cne '${{ github.workflow_sha }}' -or "$($w['path'])" -cne $trustedDir18 -or
+            "$($w['persist-credentials'])" -ne 'false' -or "$($w['sparse-checkout'])".Trim() -cne 'tools/lib' -or -not $t.Contains('id') -or $w.Contains('repository')) {
+            $x18 += "the trusted checkout is not the workflow revision's tools/lib in $trustedDir18 without persisted credentials (ref '$($w['ref'])', path '$($w['path'])')" }
+        if ("$($t['continue-on-error'])" -ne 'true' -or "$($t['if'])" -notmatch 'always\(\)') { $x18 += 'the trusted checkout is not report-only (continue-on-error true, if always())' }
+    }
+    # The acceptance verdict and everything before it is untouched: the new steps follow the verdict step.
+    $vIdx = -1; for ($i = 0; $i -lt $accSteps.Count; $i++) { if ("$($accSteps[$i]['id'])" -eq 'verdict') { $vIdx = $i } }
+    foreach ($ns in @($dl18 + $tc18 + $cs18)) { if ($accSteps.IndexOf($ns) -le $vIdx) { $x18 += "step '$($ns['name'])' runs before the acceptance verdict" } }
+}
+# (b) the CI side: the existing artifacts carry the documents; job and matrix OS identity; the required matrix in hil.yml
+# is the CI matrix.
+$req18 = if ($cs18.Count -eq 1 -and "$($cs18[0]['run'])" -match "-RequiredCiMatrix\s+([^\r\n]+?)\s+-Upstream") { @($Matches[1] -split ',' | ForEach-Object { $_.Trim().Trim("'") }) } else { @() }
+foreach ($jn in 'unit-tests', 'integration-tests') {
+    $j = $ci['jobs'][$jn]
+    if ($null -eq $j) { $x18 += "CI job $jn missing"; continue }
+    if ($null -eq $j['env'] -or "$($j['env']['AVB_CI_MATRIX_OS'])" -ne '${{ matrix.os }}') { $x18 += "CI job $jn does not set AVB_CI_MATRIX_OS from matrix.os" }
+    $up = @(@($j['steps']) | Where-Object { "$($_['uses'])" -match '^actions/upload-artifact@' -and "$($_['with']['name'])" -like 'traceability-*' })
+    if ($up.Count -ne 1 -or "$($up[0]['with']['path'])" -notmatch '(?m)^\s*logs/results-\*\.json\s*$' -or "$($up[0]['with']['path'])" -notmatch 'logs/traceability-summary-\*\.md' -or "$($up[0]['if'])" -notmatch 'always\(\)') {
+        $x18 += "CI job ${jn}: the traceability artifact does not also carry logs/results-*.json under if always()" }
+    $os = @($j['strategy']['matrix']['os'])
+    if ((@($os | Sort-Object) -join ',') -cne (@($req18 | Sort-Object) -join ',')) { $x18 += "CI job $jn matrix os [$($os -join ',')] differs from the consolidation's required matrix [$($req18 -join ',')]" }
+}
+# (c) the step's script against fixture documents, in a workspace like the checkout of the authorized revision.
+if ($cs18.Count -eq 1) {
+    $ws = Join-Path $script:Tmp 'r18'
+    $rev18 = '0123456789abcdef0123456789abcdef01234567'; $S18 = 'A' * 64
+    $trustedLib18 = "$($cs18[0]['env']['TRUSTED_LIB_DIR'])" -replace '\$\{\{ github\.run_id \}\}', '666'
+    $mk = { param([string]$Dir, [hashtable]$Change = @{}, [string]$Trusted = 'current')
+        if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+        # The candidate checkout (workspace root): its library is candidate-controlled code and must never run here.
+        New-Item -ItemType Directory -Path (Join-Path $Dir 'tools\lib') -Force | Out-Null
+        $poison = "Set-Content -LiteralPath (Join-Path `$PSScriptRoot 'CANDIDATE_CODE_RAN') 'x'`r`nfunction Join-AvbRunEvidence { param(`$Ci, `$Hil, `$RequiredCiSuites, `$RequiredCiMatrix, `$Upstream) [pscustomobject]@{ Status = 'POISONED' } }`r`nfunction Get-AvbEvidenceSchemaProblem { param(`$Document) }`r`nfunction ConvertTo-AvbEvidenceLeg { param(`$Document, `$Source) }`r`n"
+        foreach ($f in 'AvbTestReport.ps1', 'TestVerdict.ps1') { [IO.File]::WriteAllText((Join-Path $Dir "tools\lib\$f"), $poison) }
+        # The trusted workflow revision's library: current, missing (checkout failed) or older than the consolidation.
+        if ($trustedLib18) {
+            $td = Join-Path $Dir ($trustedLib18 -replace '/', '\')
+            if ($Trusted -ne 'none') { New-Item -ItemType Directory -Path $td -Force | Out-Null }
+            if ($Trusted -eq 'current') { foreach ($f in 'AvbTestReport.ps1', 'TestVerdict.ps1') { Copy-Item (Join-Path $RepoRoot "tools\lib\$f") (Join-Path $td $f) } }
+            if ($Trusted -eq 'old') { [IO.File]::WriteAllText((Join-Path $td 'AvbTestReport.ps1'), "function Join-AvbRunEvidence { param(`$Ci, `$Hil) }`r`nfunction ConvertTo-AvbEvidenceLeg { param(`$Document, `$Source) }`r`n") }
+            if ($Trusted -eq 'poisoned-planted') { foreach ($f in 'AvbTestReport.ps1', 'TestVerdict.ps1') { [IO.File]::WriteAllText((Join-Path $td $f), $poison) } }
+        }
+        & {
+            . (Join-Path $RepoRoot 'tools\lib\AvbTestReport.ps1'); . (Join-Path $RepoRoot 'tools\lib\AvbTestRegistry.ps1')
+            $pol = Get-AvbAdapterTypesDigest -Registry (Read-AvbTestRegistry).Registry
+            $put = { param([string]$Path, $Run, [string]$Overall = 'PASSED', $Exit = 0)
+                New-Item -ItemType Directory -Path (Split-Path $Path) -Force | Out-Null
+                ([ordered]@{ schema = 'avb-runner-results/1'; overall = $Overall; exitCode = $Exit; executedCount = 2; cleanupCounts = [ordered]@{ SUCCESS = 1; FAILED = 0; NOT_VERIFIED = 0; NOT_ATTEMPTED = 0; NOT_REQUIRED = 0 }
+                             report = [ordered]@{ reportModel = 'avb-test-report/1'; reportStatus = 'COMPLETE'; run = $Run } } | ConvertTo-Json -Depth 20) | Set-Content -LiteralPath $Path -Encoding UTF8 }
+            foreach ($cf in 'Debug', 'Release') { foreach ($su in 'Unit', 'Integration') { foreach ($os in 'windows-latest', 'windows-2022') {
+                $k = "$cf $su $os"; if ($Change.ContainsKey($k) -and $null -eq $Change[$k]) { continue }
+                $att = if ($Change.ContainsKey($k)) { $Change[$k] } else { '1' }
+                $run = Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision $rev18 -Configuration $cf -Suite $su -RunnerHost 'gh' -AdapterTypes $pol -RunId "555/$att" `
+                           -GitHub ([ordered]@{ runId = '555'; runAttempt = $att; workflow = 'ci'; job = "$($su.ToLower())-tests"; matrixOs = $os })
+                & $put (Join-Path $Dir "ci-evidence\traceability-$($su.ToLower())-$os-$cf\results-$su-$cf-20261222_100000_000.json") $run
+            } } }
+            if ($Change.ContainsKey('badschema')) { New-Item -ItemType Directory -Path (Join-Path $Dir 'ci-evidence\traceability-unit-next') -Force | Out-Null
+                Set-Content -LiteralPath (Join-Path $Dir 'ci-evidence\traceability-unit-next\results-Unit-Debug-20261222_080000_000.json') -Encoding UTF8 -Value '{"schema":"avb-runner-results/2","overall":"PASSED","exitCode":0}' }
+            if ($Change.ContainsKey('extra')) { & $put (Join-Path $Dir "ci-evidence\$($Change['extra'][0])\results-Unit-Debug-20261222_090000_000.json") (Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE_INDEPENDENT' -SourceRevision $rev18 -Configuration 'Debug' -Suite 'Unit' -RunnerHost 'gh' -AdapterTypes $pol -RunId "555/$($Change['extra'][1])" -GitHub ([ordered]@{ runId = '555'; runAttempt = $Change['extra'][1]; workflow = 'ci'; job = 'unit-tests'; matrixOs = 'windows-latest' })) }
+            foreach ($cf in 'Debug', 'Release') { foreach ($su in 'HardwareUnit', 'HardwareIntegration') {
+                $run = Get-AvbRunProvenance -EvidenceClass 'ci' -Scope 'HARDWARE' -SourceRevision $rev18 -Configuration $cf -Suite $su -RunnerHost 'hil' -AdapterTypes $pol -RunId '666/1' -GitHub ([ordered]@{ runId = '666'; runAttempt = '1'; workflow = 'hil'; job = 'hil' }) `
+                           -Upstream ([ordered]@{ runId = '555'; runAttempt = '1' }) -StagedDriverSha256 $S18 -InstalledDriverSha256 $S18
+                & $put (Join-Path $Dir "hil-evidence\hil-evidence-$cf\$su\results-$su-$cf-20261222_110000_000.json") $run
+            } }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $Dir 'step.ps1'), "$($cs18[0]['run'])", (New-Object System.Text.UTF8Encoding($true)))
+    }
+    $run18 = { param([string]$Dir, [string]$Checkout = 'success')
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'; $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$(Join-Path $Dir 'step.ps1')`""
+        $psi.WorkingDirectory = $Dir; $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'GITHUB_*') { $psi.EnvironmentVariables.Remove($k) } }
+        $env18 = @{ UP_RUN = '555'; UP_ATTEMPT = '1'; HEAD_SHA = $rev18; CI_EVIDENCE_DIR = 'ci-evidence'; HIL_EVIDENCE_DIR = 'hil-evidence'; GITHUB_STEP_SUMMARY = (Join-Path $Dir 'summary.md')
+                    TRUSTED_LIB_DIR = $trustedLib18; TRUSTED_CHECKOUT = $Checkout }
+        foreach ($k in $env18.Keys) { $psi.EnvironmentVariables[$k] = [string]$env18[$k] }
+        $p = [System.Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(120000)) { $p.Kill(); return @{ Exit = -999; Out = 'TIMEOUT'; Summary = '' } }
+        @{ Exit = $p.ExitCode; Out = ($o.Result + "`n" + $e.Result); Summary = $(if (Test-Path -LiteralPath (Join-Path $Dir 'summary.md')) { [IO.File]::ReadAllText((Join-Path $Dir 'summary.md')) } else { '' }) } }
+    $cases18 = [ordered]@{
+        'every leg present and passing'       = @{ Change = @{}; Want = @('Status: FINAL', '8 CI and 4 HIL document') }
+        'a CI Integration leg missing'        = @{ Change = @{ 'Release Integration windows-2022' = $null }; Want = @('Status: INCOMPLETE', 'Release: CI Integration windows-2022 missing') }
+        'an unrelated document of attempt 2'  = @{ Change = @{ 'extra' = @('traceability-unit-windows-latest-Debug-old', '2') }; Want = @('Status: FINAL', 'traceability-unit-windows-latest-Debug-old', 'not the authorized 555/1') }
+        'a duplicate document for one leg'    = @{ Change = @{ 'extra' = @('traceability-copy', '1') }; Want = @('Status: INELIGIBLE', 'CI Debug Unit windows-latest: 2 documents') }
+        'trusted evaluator missing'           = @{ Change = @{}; Trusted = 'none'; Want = @('Status: NOT_VERIFIED', 'no trusted consolidation evaluator') }
+        'trusted evaluator too old'           = @{ Change = @{}; Trusted = 'old'; Want = @('Status: NOT_VERIFIED', 'cannot judge') }
+        'trusted checkout failed, planted lib' = @{ Change = @{}; Trusted = 'poisoned-planted'; Checkout = 'failure'; Want = @('Status: NOT_VERIFIED', 'trusted evaluator checkout failure') }
+        'a document of an unknown schema'     = @{ Change = @{ 'badschema' = $true }; Want = @('Status: NOT_VERIFIED', "schema 'avb-runner-results/2' is not interpreted by this evaluator") }
+    }
+    foreach ($ck in $cases18.Keys) {
+        $cc = $cases18[$ck]
+        & $mk $ws $cc.Change -Trusted $(if ($cc['Trusted']) { $cc['Trusted'] } else { 'current' })
+        $r = & $run18 $ws $(if ($cc['Checkout']) { $cc['Checkout'] } else { 'success' })
+        $miss = @($cc.Want | Where-Object { $r.Summary -notmatch [regex]::Escape($_) })
+        if ($r.Exit -ne 0 -or $miss.Count) { $x18 += "step script, ${ck}: exit $($r.Exit) (always 0), missing [$($miss -join ' | ')] in the summary: $(($r.Summary + ' ' + $r.Out) -replace '\s+', ' ')" }
+        $ran = @(Get-ChildItem -LiteralPath $ws -Recurse -Filter 'CANDIDATE_CODE_RAN' -ErrorAction SilentlyContinue)
+        if ($ran.Count -or $r.Summary -match 'POISONED') { $x18 += "step script, ${ck}: candidate-controlled library code ran ($(@($ran | ForEach-Object { $_.DirectoryName }) -join ', '))" }
+    }
+}
+tc_check 'TEST-HILTRUST-REAL-018-acceptance-reports-the-consolidation-of-every-required-ci-and-hil-leg-of-the-authorized-run-without-changing-the-verdict' ($x18.Count -eq 0) ($x18 -join ' || ')
+
+} finally { Remove-Item $script:Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host ""
 Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total) -ForegroundColor Cyan

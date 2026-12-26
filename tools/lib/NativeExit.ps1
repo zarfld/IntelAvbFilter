@@ -117,6 +117,8 @@ function Wait-AvbStreamCapture {
 #                otherwise <Path> itself with <ArgumentText> as its command line, verbatim.
 #   stdout and stderr are redirected and captured incrementally while polling.  AVB_HIL_TARGET_DID is removed from the
 #   child environment and set only to -TargetDid (exact target of a Mutating:Target work item; never inherited).
+#   -Journal     the record journal of this invocation (AVB_TEST_JOURNAL, DES-C-TEST-011 section 6, #592): removed from the
+#                child environment and set only to this path, so a test never writes into a journal it inherited.
 #   -OnStarted { param($Process) }  runs once, right after a successful start (the runner records Executed there; a
 #                start that throws leaves it unrun and propagates the exception).
 #   -OnTimeout { param($Process) }  returns the termination record @{ Ok; Detail; Alive } of a timed-out test; default
@@ -134,6 +136,7 @@ function Invoke-AvbTestProcess {
         [switch]$Script,
         [Parameter(Mandatory)][double]$TimeoutSeconds,
         [string]$TargetDid = '',
+        [string]$Journal = '',
         [scriptblock]$OnStarted = $null,
         [scriptblock]$OnTimeout = $null,
         [int]$OutEofMs = 30000,
@@ -166,6 +169,8 @@ function Invoke-AvbTestProcess {
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables.Remove('AVB_HIL_TARGET_DID')
     if ($TargetDid) { $psi.EnvironmentVariables['AVB_HIL_TARGET_DID'] = $TargetDid }
+    $psi.EnvironmentVariables.Remove('AVB_TEST_JOURNAL')
+    if ($Journal) { $psi.EnvironmentVariables['AVB_TEST_JOURNAL'] = $Journal }
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = [System.Diagnostics.Process]::Start($psi)
     if ($null -ne $OnStarted) { [void](& $OnStarted $proc) }

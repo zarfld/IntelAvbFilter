@@ -5332,10 +5332,10 @@
           "arguments": [],
           "suiteMemberships": [
             {
-              "suiteId": "HardwareIntegration",
-              "disposition": "coverage-gap",
-              "order": 1,
-              "reason": "ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-21 - VV-CORR-001 requires a 24-hour run, default --hours 24; no long-duration HIL lane exists and shortening the run would change its acceptance criterion; #317 Track E"
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 79,
+              "reason": "attended (owner decision Q 2026-12-24): VV-CORR-001 requires a 24-hour run, default --hours 24, executed in full by an attended run of this suite; shortening the run would change its acceptance criterion; #317 Track E"
             }
           ],
           "executionPolicy": {
@@ -8556,10 +8556,10 @@
           "arguments": [],
           "suiteMemberships": [
             {
-              "suiteId": "HardwareIntegration",
-              "disposition": "coverage-gap",
-              "order": 2,
-              "reason": "Unsafe: TC-S3-002 calls SetSuspendState, host S3 transition; no unattended wake facility such as an RTC wake timer or remote power control, and no recovery path if the host does not resume"
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 80,
+              "reason": "attended (owner decision Q 2026-12-24): TC-S3-002 calls SetSuspendState, host S3 transition, and the operator wakes the host; TC-S3-003..005 measure after that wake; there is no unattended wake facility"
             }
           ],
           "executionPolicy": {
@@ -10328,10 +10328,10 @@
           "arguments": [],
           "suiteMemberships": [
             {
-              "suiteId": "HardwareIntegration",
-              "disposition": "coverage-gap",
-              "order": 4,
-              "reason": "ReadOnly: TEMPORARY POLICY EXCLUSION 2026-10-29 - TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window and never triggers one itself, so unattended it can only end INCONCLUSIVE; needs an attended lane or an automated idle trigger, final verdict by Evaluate-IdleTransition.ps1, #328"
+              "suiteId": "HardwareManualExecution",
+              "disposition": "scheduled",
+              "order": 81,
+              "reason": "attended (owner decision Q 2026-12-24): TC-LCY-IDLE-001 needs a user-initiated session lock or display-off transition inside its window, done by the operator during an attended run of this suite; final verdict by Evaluate-IdleTransition.ps1, #328"
             }
           ],
           "executionPolicy": {
@@ -10536,7 +10536,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10620,7 +10623,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": null,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10650,7 +10656,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 1800,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10680,7 +10689,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 240,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -10710,12 +10722,51 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 120,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
             "issueRefs": []
           }
+        }
+      ]
+    },
+    {
+      "id": "tests/unit/ci/test_report_conformance.ps1",
+      "kind": "script",
+      "script": "tests/unit/ci/test_report_conformance.ps1",
+      "invocations": [
+        {
+          "id": "ps1:tests/unit/ci/test_report_conformance.ps1",
+          "runnerKey": "ps1:tests/unit/ci/test_report_conformance.ps1",
+          "arguments": [],
+          "suiteMemberships": [
+            {
+              "suiteId": "Unit",
+              "disposition": "scheduled",
+              "order": 48
+            }
+          ],
+          "executionPolicy": {
+            "safetyClass": null,
+            "fixedTimeoutSeconds": 120,
+            "perAdapterTimeout": null
+          },
+          "informationalMemberships": [],
+          "traceability": {
+            "issueRefs": [
+              588
+            ]
+          }
+        }
+      ],
+      "supportingFiles": [
+        {
+          "path": "tests/common/avb_test_report.h",
+          "reason": "native writer of the shared test reporting (DES-C-TEST-011 section 6.2); this test compiles a producer with it, no registered executable includes it yet"
         }
       ]
     },
@@ -11323,7 +11374,10 @@
           "executionPolicy": {
             "safetyClass": null,
             "fixedTimeoutSeconds": 180,
-            "perAdapterTimeout": null
+            "perAdapterTimeout": null,
+            "executionContexts": [
+              "ci"
+            ]
           },
           "informationalMemberships": [],
           "traceability": {
@@ -16765,5 +16819,93 @@
         }
       ]
     }
-  ]
+  ],
+  "adapterTypes": {
+    "priorityClasses": [
+      {
+        "id": "P0",
+        "failureMakesCiRed": true
+      },
+      {
+        "id": "P1",
+        "failureMakesCiRed": false
+      },
+      {
+        "id": "P2",
+        "failureMakesCiRed": false
+      }
+    ],
+    "types": [
+      {
+        "id": "I226",
+        "priority": "P0",
+        "devices": [
+          "INTEL_DEV_I226_LM",
+          "INTEL_DEV_I226_V",
+          "INTEL_DEV_I226_IT"
+        ]
+      },
+      {
+        "id": "I210",
+        "priority": "P0",
+        "devices": [
+          "INTEL_DEV_I210_AT",
+          "INTEL_DEV_I210_AT2",
+          "INTEL_DEV_I210_FIBER",
+          "INTEL_DEV_I210_IS",
+          "INTEL_DEV_I210_IT",
+          "INTEL_DEV_I210_CS",
+          "INTEL_DEV_I210_FLASHLESS",
+          "INTEL_DEV_I210_FLASHLESS2"
+        ]
+      },
+      {
+        "id": "I350",
+        "priority": "P1",
+        "devices": [
+          "INTEL_DEV_I350_T4",
+          "INTEL_DEV_I350_F2",
+          "INTEL_DEV_I350_F4",
+          "INTEL_DEV_I350_T2",
+          "INTEL_DEV_I350_DA4"
+        ]
+      },
+      {
+        "id": "E610",
+        "priority": "P1",
+        "devices": []
+      },
+      {
+        "id": "I217",
+        "priority": "P2",
+        "devices": [
+          "INTEL_DEV_I217_LM",
+          "INTEL_DEV_I217_V"
+        ]
+      },
+      {
+        "id": "I219",
+        "priority": "P2",
+        "devices": [
+          "INTEL_DEV_I219_LM_A0",
+          "INTEL_DEV_I219_V_A0",
+          "INTEL_DEV_I219_LM_A1",
+          "INTEL_DEV_I219_V_A1",
+          "INTEL_DEV_I219_LM",
+          "INTEL_DEV_I219_V",
+          "INTEL_DEV_I219_LM3",
+          "INTEL_DEV_I219_LM4",
+          "INTEL_DEV_I219_V4",
+          "INTEL_DEV_I219_LM5",
+          "INTEL_DEV_I219_V5",
+          "INTEL_DEV_I219_D0",
+          "INTEL_DEV_I219_D1",
+          "INTEL_DEV_I219_D2",
+          "INTEL_DEV_I219_LM_DC7",
+          "INTEL_DEV_I219_V6",
+          "INTEL_DEV_I219_LM6"
+        ]
+      }
+    ]
+  }
 }

@@ -45,6 +45,8 @@ Write-Host "TEST-LOCALSUITES: local pre-commit HIL orchestration" -ForegroundCol
 
 $Tmp = Join-Path $env:TEMP ("localsuites_{0}" -f (Get-Random))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
+# The fixture directory is removed however the run ends (exception, exit, Ctrl+C) - not only after the last check.
+try {
 
 function Import-Functions([string]$Path, [string[]]$Names) {
     $a = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
@@ -61,7 +63,7 @@ try {
     Import-Functions $LocalPath @('Read-AvbSuiteResults', 'Get-AvbFailureInventory', 'Get-AvbStopReason', 'Get-AvbReproductionQueue', 'Format-AvbStepResult', 'Get-AvbSafetyHalt', 'Get-AvbCleanupIncidentSummary',
                                   'Read-AvbTimedChoice', 'New-AvbUntrustedSuiteRow')
     Import-Functions $ElevPath @('ConvertTo-AvbPsLiteral', 'Get-AvbElevatedAuthorization', 'New-AvbElevatedCommand', 'Wait-AvbDbgViewStarted', 'Get-AvbDbgViewCaptureResult',
-                                 'Wait-AvbElevatedChild', 'ConvertTo-AvbLogFileName', 'Get-AvbElevatedLogFile', 'Get-AvbElevatedDbgViewLog')
+                                 'Wait-AvbElevatedChild', 'Get-AvbLongDirectoryForm', 'ConvertTo-AvbLogFileName', 'Get-AvbElevatedLogFile', 'Get-AvbElevatedDbgViewLog')
 } catch { $missing = $_.Exception.Message }
 tc_check 'TEST-LOCALSUITES-000-decision-functions-present' ($missing -eq '') $missing
 if ($missing) { Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue; Write-Host ("  Summary: {0} passed, {1} failed of {2} tests" -f $passed, $failed, $total); exit 1 }
@@ -89,9 +91,20 @@ $a2 = Read-AvbSuiteResults -Path (Join-Path $Tmp 'absent.json') -Suite 'Hardware
 $a3 = Read-AvbSuiteResults -Path $pOk -Suite 'HardwareUnit' -Configuration 'Debug' -ObservedExit 0
 $a4 = Read-AvbSuiteResults -Path $pOk -Suite 'HardwareUnit' -Configuration 'Release' -ObservedExit 1
 $a5 = Read-AvbSuiteResults -Path $pOk -Suite 'HardwareUnit' -Configuration 'Debug' -ObservedExit $null
+# A document of a run that did not complete (#592 item 6): IN_PROGRESS (runner killed; exit code null, which [int] would read
+# as 0) and INTERRUPTED (stopped; its passed records cover only what ran) are never accepted, whatever exit code was observed.
+$pInc = Join-Path $Tmp 'inprogress.json'
+foreach ($ov in 'IN_PROGRESS', 'INTERRUPTED') {
+    $dInc = [ordered]@{ schema = 'avb-runner-results/1'; suite = 'HardwareUnit'; configuration = 'Debug'; exitCode = $(if ($ov -eq 'INTERRUPTED') { 1 } else { $null }); overall = $ov; stateHalt = ''
+                        executedCount = 1; records = @((New-Rec 't_a' 'PASSED' $true -Exit 0)) }
+    ($dInc | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath $pInc -Encoding UTF8
+    Set-Variable -Name ("a6" + $ov) -Value (Read-AvbSuiteResults -Path $pInc -Suite 'HardwareUnit' -Configuration 'Debug' -ObservedExit $(if ($ov -eq 'INTERRUPTED') { 1 } else { 0 }))
+}
 tc_check 'TEST-LOCALSUITES-001-missing-or-inconsistent-results-document-is-never-accepted' `
     ($a1.Ok -and -not $a2.Ok -and ($a2.Error -match 'no results document.*no exit code observed') -and -not $a3.Ok -and ($a3.Error -match 'disagrees') -and
-     -not $a4.Ok -and ($a4.Error -match 'Release') -and -not $a5.Ok) ("ok={0} absent={1}:{2} exitMismatch={3} cfg={4} noExit={5}" -f $a1.Ok, $a2.Ok, $a2.Error, $a3.Ok, $a4.Ok, $a5.Ok)
+     -not $a4.Ok -and ($a4.Error -match 'Release') -and -not $a5.Ok -and
+     -not $a6IN_PROGRESS.Ok -and ($a6IN_PROGRESS.Error -match 'did not complete.*IN_PROGRESS') -and -not $a6INTERRUPTED.Ok -and ($a6INTERRUPTED.Error -match 'did not complete.*INTERRUPTED')) `
+    ("ok={0} absent={1}:{2} exitMismatch={3} cfg={4} noExit={5} inProgress={6}:{7} interrupted={8}:{9}" -f $a1.Ok, $a2.Ok, $a2.Error, $a3.Ok, $a4.Ok, $a5.Ok, $a6IN_PROGRESS.Ok, $a6IN_PROGRESS.Error, $a6INTERRUPTED.Ok, $a6INTERRUPTED.Error)
 
 # --- Inventory categories (addendum cases 10, 11, 12, 15) ---------------------------------------------------
 $pInv = Join-Path $Tmp 'inv.json'
@@ -399,6 +412,25 @@ exit 0
         elseif ($txt44 -notmatch 'STAND-IN-RAN \[')    { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] the transcript lacks the stand-in's output" }
         if ($code44 -ne 0)                             { $b44 += "[$($n.Substring(0, [Math]::Min(24, $n.Length)))] child exit $code44, expected 0" }
     }
+    # The same overlong name under a logs directory given by its 8.3 short name (#592 F7; seen 2026-12-22 with TEMP =
+    # C:\Users\User\cqv\LONGNA~1: no transcript for ('t' * 300), the path 259 characters short and 281 long). The name must
+    # fit the path the file system resolves, and the transcript must be written. The 8.3 spelling is made here, not assumed.
+    $long44 = Join-Path $t44 'longname-directory-8dot3-check\logs'; New-Item -ItemType Directory -Path $long44 -Force | Out-Null
+    $short44 = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($long44).ShortPath
+    if ($short44 -notmatch '~') { $b44 += "[8.3] no short name for '$long44' on this volume: the short-path case cannot be established here" }
+    else {
+        $lfS44 = Get-AvbElevatedLogFile -LogsDir $short44 -TestName ('t' * 300) -Suite '' -Configuration 'Debug' -Full $false -Timestamp '20261215_120099'
+        $cmdS44 = New-AvbElevatedCommand -Configuration 'Debug' -TestName ('t' * 300) -TestArgs '' -TestExecutable '' -Full $false -LogFile $lfS44 -Suite '' -ResultsJson '' -RunTestsScript $rt44
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cmdS44 2>&1 | Out-Null
+        $codeS44 = $LASTEXITCODE
+        $leafS44 = Split-Path -Leaf $lfS44
+        $hitS44 = @(Get-ChildItem -LiteralPath $long44 -File | Where-Object { $_.Name -ceq $leafS44 })
+        if (-not $hitS44)                                    { $b44 += "[8.3] no transcript '$leafS44' in '$long44' (given as '$short44', child exit $codeS44)" }
+        elseif ($hitS44[0].FullName.Length -gt 259)          { $b44 += "[8.3] the resolved path is $($hitS44[0].FullName.Length) characters (> 259, MAX_PATH)" }
+        elseif ((Get-Content -LiteralPath $hitS44[0].FullName -Raw) -notmatch 'STAND-IN-RAN \[') { $b44 += '[8.3] the transcript lacks the stand-in''s output' }
+        if ((Join-Path $long44 $leafS44).Length -gt 259)     { $b44 += "[8.3] the name fits '$short44' ($($lfS44.Length) characters) but not its long form ($((Join-Path $long44 $leafS44).Length) characters)" }
+        if ($codeS44 -ne 0)                                  { $b44 += "[8.3] child exit $codeS44, expected 0" }
+    }
     # An explicitly given valid -LogFile (a folder and a name with spaces) is used exactly as given.
     $ex44 = Join-Path $t44 'explicit dir\my run.log'; New-Item -ItemType Directory -Path (Split-Path $ex44) -Force | Out-Null
     $cmdE44 = New-AvbElevatedCommand -Configuration 'Debug' -TestName 'ps1:tests/fx/test_fx.py' -TestArgs '' -TestExecutable '' -Full $false -LogFile $ex44 -Suite '' -ResultsJson '' -RunTestsScript $rt44
@@ -544,9 +576,13 @@ function New-AvbFxTree([string]$Name) {
     # fx_args.ps1 (no param block: $args is the vector as received); fx_argv.exe (a console program built here);
     # fx_long.ps1: START, its work, then the completion marker immediately before its regular end (fx-long.log).
     @('Add-Content -LiteralPath (Join-Path $PSScriptRoot ''order.log'') -Value (''SCRIPT '' + ((@($args) | ForEach-Object { "[$_]" }) -join ''|''))',
+      # A migrated test (#592): with a journal from the executor it reports through the shared writer, else as text.
+      'if ($env:AVB_TEST_JOURNAL) { . (Join-Path $PSScriptRoot ''..\..\tools\lib\AvbTestReport.ps1''); $r = New-AvbTestReport -Program ''fx_args''; Write-AvbReportInit $r ''SUCCESS''; Start-AvbReportCase $r ''TEST-FX-ARGS-001''; Complete-AvbReportCase $r ''PASS'' -Reason ''arguments received''; Write-AvbReportCleanup $r ''NOT_REQUIRED'' ''NO''; exit (Complete-AvbTestReport $r) }',
       'Write-Host ''  [PASS] TEST-FX-ARGS-001: arguments received''', 'exit 0') | Set-Content (Join-Path $t 'tests\fx\fx_args.ps1') -Encoding UTF8
     @('param([string]$Label, [int]$Seconds = 6)', '$log = Join-Path $PSScriptRoot ''fx-long.log''',
       'Add-Content -LiteralPath (Join-Path $PSScriptRoot ''order.log'') -Value "LONG [$Label]"',
+      # The results document as the executor left it before this item (#592: saved after every item).
+      'foreach ($g in (Join-Path $PSScriptRoot ''..\..\results-*.json''), (Join-Path $PSScriptRoot ''..\..\logs\*-results.json'')) { Get-ChildItem $g -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $PSScriptRoot (''snap-'' + $_.Name)) -Force } }',
       'Add-Content -LiteralPath $log -Value ("START [{0}] {1}" -f $Label, (Get-Date).ToUniversalTime().ToString(''o''))', 'Write-Host "FX-LONG-START [$Label]"',
       'Start-Sleep -Seconds $Seconds',
       'Write-Host ''  [PASS] TEST-FX-LONG-001: ran to its own end''', 'Write-Host "FX-LONG-END [$Label]"',
@@ -566,10 +602,12 @@ public static class FxArgv {
 }
 '@
     Add-Type -TypeDefinition $cs -OutputAssembly (Join-Path $t 'build\tools\avb_test\x64\Debug\fx_argv.exe') -OutputType ConsoleApplication
-    $inv = { param([string]$Key, [string[]]$A, [object[]]$Suites) [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
-        executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $null; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } } }
+    $inv = { param([string]$Key, [string[]]$A, [object[]]$Suites, $Timeout = $null) [ordered]@{ id = $Key; runnerKey = $Key; arguments = @($A); suiteMemberships = @($Suites)
+        executionPolicy = [ordered]@{ safetyClass = $null; fixedTimeoutSeconds = $Timeout; perAdapterTimeout = $null }; informationalMemberships = @(); traceability = [ordered]@{ issueRefs = @(486) } } }
     $in = { param([string]$S, [int]$O) [ordered]@{ suiteId = $S; disposition = 'scheduled'; order = $O } }
     # FxBudget (declared only here, 2 s default): script, executable, long script in that order; FxTimeout: one 60 s run;
+    # only fx_long runs under the 2 s default - the script and the executable carry their own 60 s budget (#592 F7: fx_args
+    # measured 0.95-0.98 s of its 2 s, and once in four runs went over it).
     # Unit: two variants of the executable (a named variant starts only itself).  No suite: two variants of the script
     # (042, 041 (a)), started only when named exactly, each with its registered vector.
     $reg = [ordered]@{ schemaVersion = 1
@@ -577,12 +615,12 @@ public static class FxArgv {
                    [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxBudget'; defaultTimeoutSeconds = 2 }, [ordered]@{ id = 'FxTimeout'; defaultTimeoutSeconds = 2 })
         programs = @(
             [ordered]@{ id = 'tests/fx/fx_args.ps1'; kind = 'script'; script = 'tests/fx/fx_args.ps1'; invocations = @(
-                (& $inv 'ps1:tests/fx/fx_args.ps1 order' @('-Label', 'two words') @((& $in 'FxBudget' 1))),
+                (& $inv 'ps1:tests/fx/fx_args.ps1 order' @('-Label', 'two words') @((& $in 'FxBudget' 1)) 60),
                 (& $inv 'ps1:tests/fx/fx_args.ps1 -Acceptance' @('-Acceptance') @()),
                 (& $inv 'ps1:tests/fx/fx_args.ps1 -Label "two words"' @('-Label', 'two words') @())) }
             [ordered]@{ id = 'fx_argv'; kind = 'executable'; artifact = [ordered]@{ id = 'fx_argv'; fileName = 'fx_argv.exe'; buildTargetId = 'fx_argv'; classification = $null }
                 build = [ordered]@{ targets = @([ordered]@{ id = 'fx_argv'; properties = [ordered]@{ Name = 'fx_argv'; Type = 'cl'; Source = 'tests/fx/fx_argv.c'; Output = 'fx_argv.exe'; Includes = ''; Description = 'TEST-LOCALSUITES fixture' } }) }
-                invocations = @((& $inv 'fx_argv --order' @('--order', 'with space') @((& $in 'FxBudget' 2))),
+                invocations = @((& $inv 'fx_argv --order' @('--order', 'with space') @((& $in 'FxBudget' 2)) 60),
                                 (& $inv 'fx_argv --variant a' @('--variant', 'a') @((& $in 'Unit' 1))),
                                 (& $inv 'fx_argv --variant b' @('--variant', 'b') @((& $in 'Unit' 2)))) }
             [ordered]@{ id = 'tests/fx/fx_long.ps1'; kind = 'script'; script = 'tests/fx/fx_long.ps1'; invocations = @(
@@ -594,22 +632,33 @@ public static class FxArgv {
       'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
       '$ErrorActionPreference = ''Stop''',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = (Join-Path $PSScriptRoot "logs\$Policy"); ResultsJson = $Results; LocalDiagnostic = $true',
+      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = (Join-Path $PSScriptRoot "logs\$Policy"); ResultsJson = $Results; LocalDiagnostic = $true; ExecutionContext = $Policy',
       '        WaitForProcessEnd = ($Policy -eq ''local''); Producer = ''tests/unit/ci/test_local_suites.ps1 fixture'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $t 'run-executor.ps1') -Encoding UTF8
     return $t
 }
+# The canonical long form of an existing path.  One directory has two spellings on Windows when 8.3 names exist: %TEMP% on
+# GitHub-hosted runners is C:\Users\RUNNER~1\..., while a script started from it sees its $PSScriptRoot in the long form
+# (CI run 51137189500, TEST-LOCALSUITES-037).  Paths are compared in this form only, never as text of either spelling; a
+# path that does not exist is returned unchanged and so matches nothing that exists.
+if (-not ('AvbFxLongPath' -as [type])) {
+    Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class AvbFxLongPath { [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetLongPathNameW(string s, StringBuilder l, uint n); public static string Get(string p) { var b = new StringBuilder(32768); uint n = GetLongPathNameW(p, b, (uint)b.Capacity); return (n == 0 || n >= b.Capacity) ? p : b.ToString(); } }'
+}
+function ConvertTo-AvbFxLongPath([string]$Path) { return [AvbFxLongPath]::Get([System.IO.Path]::GetFullPath($Path)).TrimEnd('\') }
 function Invoke-AvbFxExecutor([string]$Tree, [string]$Suite, [string]$Policy) {
     $res = Join-Path $Tree "results-$Policy.json"
     $log = Join-Path $Tree 'tests\fx\fx-long.log'; $ord = Join-Path $Tree 'tests\fx\order.log'; Remove-Item -LiteralPath $log, $ord -ErrorAction SilentlyContinue
+    $snapF = Join-Path $Tree "tests\fx\snap-results-$Policy.json"; Remove-Item -LiteralPath $snapF -ErrorAction SilentlyContinue
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $Tree 'run-executor.ps1') -Suite $Suite -Policy $Policy -Results $res 2>&1 | Out-String
     $ec = $LASTEXITCODE
     $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
     $rec = @(if ($doc) { $doc.records | Where-Object { $_.executed } })
     $marks = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log })
-    return @{ Exit = $ec; Out = $out; Records = $rec; Marks = $marks; Seconds = $sw.Elapsed.TotalSeconds; Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord }) }
+    $snap = $null; try { $snap = Get-Content -LiteralPath $snapF -Raw | ConvertFrom-Json } catch { }
+    return @{ Exit = $ec; Out = $out; Records = $rec; Marks = $marks; Seconds = $sw.Elapsed.TotalSeconds; Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
+              Doc = $doc; Snapshot = $snap; Logs = (Join-Path $Tree "logs\$Policy") }
 }
 $rcBad = @()
 $libP = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'
@@ -634,10 +683,64 @@ if ($loc.Exit -ne 0 -or $loc.Records.Count -ne 3 -or @($loc.Records | Where-Obje
     $rcBad += "local policy: exit $($loc.Exit), started [$($loc.Order -join ' / ')], records $(@($loc.Records | ForEach-Object { "$($_.entry)=$($_.verdict)/$($_.exitCode)" }) -join ','), marks [$($loc.Marks -join ' | ')], test ran $([Math]::Round($dur, 1)) s; $((($loc.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 6) -join ' | ')"
 }
 $ci = Invoke-AvbFxExecutor $fx37 'FxBudget' 'ci'
+# The measured duration of every item under both policies (#592 F7: once in four runs a fixture item went just over the
+# 2 s FxBudget default). Information only: it changes no verdict of this check.
+$dur37 = { param($R) @($R.Records | ForEach-Object { "$(($_.entry -split ' ')[0] -replace '^ps1:tests/fx/', '')=$($_.durationSeconds)/$(if ($_.budget) { $_.budget.authorizedSeconds })" }) -join ', ' }
+Write-Host ('  [INFO] TEST-LOCALSUITES-037 item duration (s) / budget: local {0}; ci {1}' -f (& $dur37 $loc), (& $dur37 $ci))
 if ($ci.Exit -eq 0 -or $ci.Records.Count -ne 3 -or @($ci.Records | Where-Object { $_.entry -like '*fx_long*' -and $_.verdict -eq 'FAILED(TIMEOUT)' }).Count -ne 1 -or
     @($ci.Records | Where-Object { $_.entry -notlike '*fx_long*' -and $_.verdict -eq 'PASSED' }).Count -ne 2 -or @($ci.Marks | Where-Object { $_ -like 'END *' }).Count -ne 0) {
     $rcBad += "CI policy: exit $($ci.Exit), records $(@($ci.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','), marks [$($ci.Marks -join ' | ')]"
 }
+# Shared report section (#592, DES-C-TEST-011 4.1 and 6.5), the same for both policies: one journal per item in the logs,
+# named to the test only through AVB_TEST_JOURNAL; the executor's dispatch and process records; the canonical invocation
+# report of every item (a migrated test by its records, the others LEGACY_TEXT); run provenance with the evidence class of
+# the results document and no CI fields outside CI; the document saved after every item (IN_PROGRESS) and completed at
+# the end. A local budget overrun is recorded (budgetExceeded), the CI budget ends the process (TIMEOUT, tree ended).
+$want592 = @{
+    local = 'ps1:tests/fx/fx_args.ps1|avb-test-record/1|PASSED|EXITED:0|tree=|over=False|complete=True / fx_argv|LEGACY_TEXT|PASSED|EXITED:0|tree=|over=False|complete=True / ps1:tests/fx/fx_long.ps1|LEGACY_TEXT|PASSED|EXITED:0|tree=|over=True|complete=True'
+    ci    = 'ps1:tests/fx/fx_args.ps1|avb-test-record/1|PASSED|EXITED:0|tree=|over=False|complete=True / fx_argv|LEGACY_TEXT|PASSED|EXITED:0|tree=|over=False|complete=True / ps1:tests/fx/fx_long.ps1|LEGACY_TEXT|ERROR|TIMEOUT:|tree=True|over=True|complete=True' }
+foreach ($pr in @(@{ R = $loc; P = 'local' }, @{ R = $ci; P = 'ci' })) {
+    $d = $pr.R.Doc; $rep = if ($d -and $d.PSObject.Properties['report']) { $d.report } else { $null }
+    if ($null -eq $rep) { $rcBad += "report ($($pr.P)): the results document has no report section"; continue }
+    $got = @(@($rep.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}:{4}|tree={5}|over={6}|complete={7}' -f (($_.Entry -split ' ')[0]), $_.Model, $_.Outcome, $_.Process.state, $_.Process.exitCode,
+                                                     $_.Process.treeEnded, $_.Process.budgetExceeded, $_.EvidenceComplete }) -join ' / '
+    if ($got -cne $want592[$pr.P]) { $rcBad += "report ($($pr.P)) invocations:`n      got  $got`n      want $($want592[$pr.P])" }
+    # Ownership and uniqueness on canonical long paths: each journal exists, lies in THIS run's logs directory, and no two
+    # items share one file under any spelling.
+    $logsL = (ConvertTo-AvbFxLongPath $pr.R.Logs) + '\'
+    $jr = @(@($rep.invocations) | Where-Object { -not $_.Journal -or -not (Test-Path -LiteralPath $_.Journal) -or -not (ConvertTo-AvbFxLongPath $_.Journal).StartsWith($logsL, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.Entry)=$($_.Journal)" })
+    $jl = @(@($rep.invocations) | Where-Object { $_.Journal } | ForEach-Object { ConvertTo-AvbFxLongPath $_.Journal })
+    if ($jr.Count -or @($jl | Sort-Object -Unique).Count -ne @($rep.invocations).Count) { $rcBad += "report ($($pr.P)): journals not one per item in $logsL : $($jr -join ', ') (canonical: $($jl -join ', '))" }
+    $run = $rep.run
+    if ($rep.reportModel -ne 'avb-test-report/1' -or $rep.reportStatus -ne 'COMPLETE' -or $null -eq $run -or $run.evidenceClass -ne $d.evidenceClass -or $run.evidenceClass -eq 'ci' -or
+        $null -ne $run.ci -or $run.acceptanceRule -ne 'ALL_REQUIRED_FAILURES_BLOCK' -or $run.configuration -ne 'Debug' -or $run.suite -ne 'FxBudget' -or
+        # hardware-independent scope: no driver identity, not applicable (operator 2026-12-22), no HIL upstream run
+        $run.scope -cne 'HARDWARE_INDEPENDENT' -or $null -eq $run.driver -or $run.driver.applicability -cne 'NOT_APPLICABLE' -or $null -ne $run.driver.installedSha256 -or
+        $null -ne $run.driver.stagedSha256 -or $run.PSObject.Properties['driverSha256'] -or $null -ne $run.upstream) {
+        $rcBad += "report ($($pr.P)): model $($rep.reportModel), status $($rep.reportStatus), run $($run | ConvertTo-Json -Compress -Depth 3)" }
+    $sn = $pr.R.Snapshot
+    $snInv = if ($sn -and $sn.PSObject.Properties['report']) { @($sn.report.invocations).Count } else { -1 }
+    if ($null -eq $sn -or $sn.overall -ne 'IN_PROGRESS' -or $snInv -ne 2 -or $sn.report.reportStatus -ne 'IN_PROGRESS') {
+        $rcBad += "report ($($pr.P)): the document was not saved after each item: at the start of the third item overall '$(if ($sn) { $sn.overall })', invocations $snInv" }
+}
+# Source identity of every run (#592, provenance contract; operator 2026-12-22): a local -TestName or Unit run records the
+# revision it ran and whether tracked files differed, in the results document and in the report's run, not only a
+# hardware suite.  The fixture is its own git repository: clean, then with one tracked file changed.
+$fxg = New-AvbFxTree 'fx49'
+# git's stderr is not redirected: Windows PowerShell would turn a warning into a terminating error under 'Stop'.
+$gq = { param([string[]]$A) $o = & git -C $fxg -c core.autocrlf=false -c core.safecrlf=false @A; if ($LASTEXITCODE -ne 0) { throw "git $($A -join ' ') exit $LASTEXITCODE" }; $o }
+$null = & $gq @('init', '-q'); $null = & $gq @('add', '-A'); $null = & $gq @('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit', '-q', '-m', 'fixture')
+$head49 = [string](& $gq @('rev-parse', 'HEAD')).Trim()
+$src49 = @()
+foreach ($dirty in $false, $true) {
+    if ($dirty) { Add-Content -LiteralPath (Join-Path $fxg 'tests\fx\fx_args.ps1') -Value '# tracked change' }
+    $r49 = Invoke-AvbFxExecutor $fxg 'Unit' 'local'
+    $d49 = $r49.Doc
+    $src49 += '{0}:{1}/{2}|run {3}/{4}' -f $(if ($dirty) { 'dirty' } else { 'clean' }), $(if ($d49 -and $d49.source) { $d49.source.revision } else { '-' }), $(if ($d49 -and $d49.source) { $d49.source.dirty } else { '-' }),
+        $(if ($d49 -and $d49.PSObject.Properties['report']) { $d49.report.run.sourceRevision } else { '-' }), $(if ($d49 -and $d49.PSObject.Properties['report']) { $d49.report.run.sourceDirty } else { '-' })
+}
+$want49 = "clean:$head49/False|run $head49/False dirty:$head49/True|run $head49/True"
+if (($src49 -join ' ') -cne $want49) { $rcBad += "source identity of a local Unit run:`n      got  $($src49 -join ' ')`n      want $want49" }
 tc_check 'TEST-LOCALSUITES-037-a-registry-budget-never-ends-a-local-run-and-no-budget-is-reported' ($rcBad.Count -eq 0) ($rcBad -join ' ### ')
 # --- 047 (#486 AC-16/17, Increment 6, Q 2026-12-15): a suite's default timeout is read from the registry by every policy ---
 # The fixture tree of 037 with one canonical change only: suites[Unit].defaultTimeoutSeconds 60 -> 2 in its registry, and
@@ -698,6 +801,51 @@ try {
     }
 } catch { $b48 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-048-a-registered-argument-value-reaches-the-started-test-unchanged' ($b48.Count -eq 0) ($b48 -join ' ### ')
+# --- 049 (#592, DES-C-TEST-011 4.1; operator decision D4, 2026-12-22): an invocation registered for another execution context ---
+# The fixture tree of 037; one canonical change only, in its registry: the Unit invocation 'fx_argv --variant b' declares
+# executionPolicy.executionContexts ['ci'].  The real executor, as each entry point loads it, with its execution context:
+#   (local) variant a runs and passes; variant b is never started and is one record NOT_APPLICABLE (not executed, no exit
+#           code, its reason names the contexts), one report invocation NOT_DISPATCHED / NOT_APPLICABLE with that reason (a
+#           skipped '(dispatch)' testcase, no functional verdict, no coverage claim); the run stays PASSED with exit 0 - the
+#           acceptance rules are unchanged; membership and order stay as registered;
+#   (ci)    both variants run and pass, nothing is not applicable.
+# Each entry point names its own context: Run-Tests.ps1 'local', Run-Tests-CI.ps1 'ci' (neither reads the other).
+$b49 = @()
+try {
+    if ($rtT -notmatch '\$options = @\{[^}]*ExecutionContext = ''local''') { $b49 += "Run-Tests.ps1 does not pass ExecutionContext = 'local'" }
+    if ($ciT -notmatch '\$runOptions = @\{[^}]*ExecutionContext = ''ci''') { $b49 += "Run-Tests-CI.ps1 does not pass ExecutionContext = 'ci'" }
+    $fx49c = New-AvbFxTree 'fx49c'
+    $rp49 = Join-Path $fx49c 'tests\Registry.json'
+    $reg49 = Get-Content -LiteralPath $rp49 -Raw | ConvertFrom-Json
+    $v49 = @(@($reg49.programs | ForEach-Object { @($_.invocations) }) | Where-Object { $_.runnerKey -ceq 'fx_argv --variant b' })
+    if ($v49.Count -ne 1) { throw 'the fixture registry has no invocation fx_argv --variant b' }
+    $v49[0].executionPolicy | Add-Member -NotePropertyName executionContexts -NotePropertyValue @('ci')
+    [System.IO.File]::WriteAllText($rp49, (ConvertTo-Json -InputObject $reg49 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    $why49 = "registered for execution context ci; this run is local"
+    $l49 = Invoke-AvbFxExecutor $fx49c 'Unit' 'local'
+    $d49 = $l49.Doc
+    $all49 = @(if ($d49) { @($d49.records) })
+    $na49 = @($all49 | Where-Object { $_.entry -like 'fx_argv*' -and $_.verdict -ceq 'NOT_APPLICABLE' })
+    $got = '{0}|{1}|{2}|{3}' -f $l49.Exit, ($l49.Order -join ' / '), $(if ($d49) { $d49.overall } else { '-' }),
+        (@($all49 | ForEach-Object { '{0}={1}/{2}/{3}' -f $_.entry, $_.verdict, $_.executed, $_.exitCode }) -join ',')
+    $want = '0|EXE [--variant]|[a]|PASSED|fx_argv --variant a=PASSED/True/0,fx_argv --variant b=NOT_APPLICABLE/False/'
+    if ($got -cne $want) { $b49 += "(local) exit|started|overall|records:`n      got  $got`n      want $want" }
+    if ($na49.Count -ne 1 -or [string]$na49[0].reason -cne $why49) { $b49 += "(local) not applicable record reason '$(if ($na49.Count) { $na49[0].reason })', expected '$why49'" }
+    $ri49 = @(if ($d49 -and $d49.PSObject.Properties['report']) { @($d49.report.invocations) })
+    $got = @($ri49 | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.Entry, $_.Outcome, $_.Dispatch.state, $_.Dispatch.disposition, $_.Dispatch.reason }) -join ' / '
+    $want = "fx_argv --variant a|PASSED|STARTED|| / fx_argv --variant b|NOT_APPLICABLE|NOT_DISPATCHED|NOT_APPLICABLE|$why49"
+    if ($got -cne $want) { $b49 += "(local) report invocations:`n      got  $got`n      want $want" }
+    $rc49 = if ($d49 -and $d49.PSObject.Properties['report']) { $d49.report.counts } else { $null }
+    if ($null -eq $rc49 -or ('{0}/{1}/{2}/{3}' -f $rc49.failures, $rc49.errors, $rc49.skipped, $rc49.passed) -cne '0/0/1/1') { $b49 += "(local) report counts $($rc49 | ConvertTo-Json -Compress)" }
+    if (-not $d49 -or [int]$d49.counts.'NOT_APPLICABLE' -ne 1 -or [string]$d49.executionContext -cne 'local') { $b49 += "(local) document counts NOT_APPLICABLE '$(if ($d49) { $d49.counts.'NOT_APPLICABLE' })', executionContext '$(if ($d49) { $d49.executionContext })'" }
+    if ($l49.Out -notmatch 'NOT APPLICABLE[^\r\n]*fx_argv[^\r\n]*execution context ci') { $b49 += "(local) the console does not name the not applicable invocation: $((($l49.Out -split "`n") | Where-Object { $_ -match 'APPLICABLE' }) -join ' | ')" }
+    $c49 = Invoke-AvbFxExecutor $fx49c 'Unit' 'ci'
+    $got = '{0}|{1}|{2}' -f $c49.Exit, ($c49.Order -join ' / '), (@($c49.Records | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ',')
+    $want = '0|EXE [--variant]|[a] / EXE [--variant]|[b]|fx_argv --variant a=PASSED,fx_argv --variant b=PASSED'
+    if ($got -cne $want) { $b49 += "(ci) exit|started|records:`n      got  $got`n      want $want" }
+    if ($c49.Doc -and [string]$c49.Doc.executionContext -cne 'ci') { $b49 += "(ci) document executionContext '$($c49.Doc.executionContext)'" }
+} catch { $b49 += "exception: $($_.Exception.Message) at $(($_.ScriptStackTrace -split "`n")[0])" }
+tc_check 'TEST-LOCALSUITES-049-an-invocation-registered-for-another-execution-context-is-not-applicable-and-never-started' ($b49.Count -eq 0) ($b49 -join ' ### ')
 # --- 045 (#486 Increment 4, Q 2026-12-15): a test process that cannot be started is one failed entry, not the end of the run ---
 # The real executor (Invoke-AvbTestRun, as Run-Tests.ps1 loads it) in a fixture tree with its own registry; suite FxStart, in
 # order: an .exe that is no program (CreateProcess refuses it), a PowerShell script, a script with an extension no
@@ -730,31 +878,33 @@ try {
         suites = @([ordered]@{ id = 'Unit'; defaultTimeoutSeconds = 60 }, [ordered]@{ id = 'Integration'; defaultTimeoutSeconds = 120 }, [ordered]@{ id = 'HardwareUnit'; defaultTimeoutSeconds = 300 },
                    [ordered]@{ id = 'HardwareIntegration'; defaultTimeoutSeconds = 600 }, [ordered]@{ id = 'FxStart'; defaultTimeoutSeconds = 60 })
         programs = @((& $exe45 'fx_badexe' 'fx_badexe' @() 1), (& $scr45 'tests/fx/fx_args.ps1' @('-Label', 'two words') 2), (& $scr45 'tests/fx/fx_badext.txt' @() 3),
-                     (& $scr45 'tests/fx/fx_nopy.py' @() 4), (& $exe45 'fx_argv' 'fx_argv --variant a' @('--variant', 'a') 5)) }
+                     (& $scr45 'tests/fx/fx_nopy.py' @() 4), (& $exe45 'fx_argv' 'fx_argv --variant a' @('--variant', 'a') 5), (& $exe45 'fx_nobuild' 'fx_nobuild' @() 6)) }
     [System.IO.File]::WriteAllText((Join-Path $fx45 'tests\Registry.json'), (ConvertTo-Json -InputObject $reg45 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
-    @('param([string]$Results, [string]$Logs, [switch]$FailFast)',
+    @('param([string]$Results, [string]$Logs, [switch]$FailFast, [string[]]$Tests = @())',
       'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
       '$ErrorActionPreference = ''Stop''',
       '# No python.exe on the PATH of this run (every other entry stays): the Python start failure.',
       '$env:PATH = (@($env:PATH -split '';'') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ ''python.exe'')) }) -join '';''',
       'if (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue) { Write-Host ''[FIXTURE] python.exe still on the PATH''; exit 96 }',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast',
+      '$o = @{ Configuration = ''Debug''; Suite = ''FxStart''; Tests = @($Tests); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = [bool]$FailFast; ExecutionContext = ''local''',
       '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 045'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx45 'run-executor45.ps1') -Encoding UTF8
     $run45 = {
-        param([string]$Tag, [bool]$Ff)
+        param([string]$Tag, [bool]$Ff, [string[]]$Only = @())
         $logs = Join-Path $fx45 "logs\$Tag"; $res = Join-Path $fx45 "results-$Tag.json"; $ord = Join-Path $fx45 'tests\fx\order.log'
         New-Item -ItemType Directory -Path $logs -Force | Out-Null; Remove-Item -LiteralPath $ord -ErrorAction SilentlyContinue
         $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', (Join-Path $fx45 'run-executor45.ps1'), '-Results', $res, '-Logs', $logs)
         if ($Ff) { $a += '-FailFast' }
+        if ($Only.Count) { $a += '-Tests'; $a += ($Only -join ',') }
         $ErrorActionPreference = 'Continue'   # the child's stderr (an error it reports) is recorded, never thrown here
         $out = & powershell.exe @a 2>&1 | Out-String
         $ec = $LASTEXITCODE
         $doc = $null; try { $doc = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json } catch { }
         $junit = @(Get-ChildItem -LiteralPath $logs -Filter 'junit-FxStart-Debug-*.xml' -ErrorAction SilentlyContinue)
-        return @{ Exit = $ec; Out = $out; Doc = $doc; Recs = @(if ($doc) { @($doc.records) | Where-Object { -not $_.check } }); Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
+        $inv = @(if ($doc -and $doc.PSObject.Properties['report']) { @($doc.report.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Entry, $_.Outcome, $_.Dispatch.state, $_.Dispatch.disposition } })
+        return @{ Exit = $ec; Out = $out; Doc = $doc; Inv = $inv; Recs = @(if ($doc) { @($doc.records) | Where-Object { -not $_.check } }); Order = @(if (Test-Path -LiteralPath $ord) { Get-Content -LiteralPath $ord })
                   Junit = $(if ($junit.Count -eq 1) { Get-Content -LiteralPath $junit[0].FullName -Raw } else { '' }) }
     }
     # The original error per start failure: the OS text for the .exe, the executor's own refusal for the other two.
@@ -763,7 +913,7 @@ try {
     $a45 = & $run45 'a' $false
     if ($a45.Exit -eq 0 -or $a45.Exit -ge 96) { $b45 += "(a) exit $($a45.Exit), expected a failing run (not 0, not a fixture/runner abort 96/97): $((($a45.Out -split "`n") | Select-Object -Last 6) -join ' | ')" }
     $keys45 = @($a45.Recs | ForEach-Object { $_.entry })
-    $wantKeys45 = @('fx_badexe', 'ps1:tests/fx/fx_args.ps1', 'ps1:tests/fx/fx_badext.txt', 'ps1:tests/fx/fx_nopy.py', 'fx_argv --variant a')
+    $wantKeys45 = @('fx_badexe', 'ps1:tests/fx/fx_args.ps1', 'ps1:tests/fx/fx_badext.txt', 'ps1:tests/fx/fx_nopy.py', 'fx_argv --variant a', 'fx_nobuild')
     if (($keys45 -join ' / ') -cne ($wantKeys45 -join ' / ')) { $b45 += "(a) records [$($keys45 -join ' / ')], expected [$($wantKeys45 -join ' / ')]" }
     foreach ($k in $want45.Keys) {
         $r = @($a45.Recs | Where-Object { $_.entry -ceq $k })
@@ -781,6 +931,19 @@ try {
     }
     if (($a45.Order -join ' / ') -cne 'SCRIPT [-Label]|[two words] / EXE [--variant]|[a]') { $b45 += "(a) started [$($a45.Order -join ' / ')], expected the script and the program after the start failures" }
     if ($a45.Out -notmatch 'NOT STARTED: 3\b') { $b45 += '(a) the summary does not count the three entries NOT STARTED' }
+    # Execution disposition of every selected invocation (operator decision D2, 2026-12-22): a start failure is NOT_DISPATCHED
+    # START_FAILED with the original error as its reason; an optional program that is not built ARTIFACT_MISSING_OPTIONAL
+    # (record SKIPPED, unchanged).  Records, verdicts and the run result stay as they were.
+    $inv45 = 'fx_badexe|ERROR|NOT_DISPATCHED|START_FAILED / ps1:tests/fx/fx_args.ps1|PASSED|STARTED| / ps1:tests/fx/fx_badext.txt|ERROR|NOT_DISPATCHED|START_FAILED / ' +
+             'ps1:tests/fx/fx_nopy.py|ERROR|NOT_DISPATCHED|START_FAILED / fx_argv --variant a|PASSED|STARTED| / fx_nobuild|SKIPPED|NOT_DISPATCHED|ARTIFACT_MISSING_OPTIONAL'
+    if (($a45.Inv -join ' / ') -cne $inv45) { $b45 += "(a) report invocations:`n      got  $($a45.Inv -join ' / ')`n      want $inv45" }
+    foreach ($k in $want45.Keys) {
+        $ri = @(if ($a45.Doc) { @($a45.Doc.report.invocations) | Where-Object { $_.Entry -ceq $k } })
+        if ($ri.Count -ne 1 -or ([string]$ri[0].Dispatch.reason).IndexOf($want45[$k]) -lt 0) { $b45 += "(a) $k : dispatch reason '$(if ($ri.Count -eq 1) { $ri[0].Dispatch.reason })' lacks the original error '$($want45[$k])'" }
+    }
+    $nb = @($a45.Recs | Where-Object { $_.entry -ceq 'fx_nobuild' })
+    if ($nb.Count -ne 1 -or $nb[0].verdict -cne 'SKIPPED' -or $nb[0].executed) { $b45 += "(a) fx_nobuild record: $(if ($nb.Count -eq 1) { "$($nb[0].verdict), executed $($nb[0].executed)" } else { 'none' }) - expected SKIPPED, not executed (unchanged)" }
+    if ($a45.Doc -and $a45.Doc.overall -cne 'FAILED') { $b45 += "(a) overall $($a45.Doc.overall), expected FAILED (unchanged)" }
     $xfail45 = 0
     if ($a45.Junit) {
         [xml]$xj = $a45.Junit
@@ -793,8 +956,216 @@ try {
     if ($b45r.Exit -eq 0 -or $b45r.Exit -ge 96 -or ($keysB -join ' / ') -cne 'fx_badexe' -or $b45r.Order.Count -ne 0 -or $b45r.Out -notmatch '-FailFast: stopping') {
         $b45 += "(b) -FailFast: exit $($b45r.Exit), records [$($keysB -join ' / ')], started [$($b45r.Order -join ' / ')], FailFast note $($b45r.Out -match '-FailFast: stopping') - expected a failing run that stops after fx_badexe"
     }
+    # Every selected invocation after the stop: NOT_DISPATCHED RUN_STOPPED with the reason, no runner record (as before), the
+    # run FAILED as before; the console names each one.
+    $invB = 'fx_badexe|ERROR|NOT_DISPATCHED|START_FAILED / ps1:tests/fx/fx_args.ps1|ERROR|NOT_DISPATCHED|RUN_STOPPED / ps1:tests/fx/fx_badext.txt|ERROR|NOT_DISPATCHED|RUN_STOPPED / ' +
+            'ps1:tests/fx/fx_nopy.py|ERROR|NOT_DISPATCHED|RUN_STOPPED / fx_argv --variant a|ERROR|NOT_DISPATCHED|RUN_STOPPED / fx_nobuild|ERROR|NOT_DISPATCHED|RUN_STOPPED'
+    if (($b45r.Inv -join ' / ') -cne $invB) { $b45 += "(b) report invocations:`n      got  $($b45r.Inv -join ' / ')`n      want $invB" }
+    $stopWhy = @(if ($b45r.Doc) { @($b45r.Doc.report.invocations) | Where-Object { $_.Dispatch.disposition -ceq 'RUN_STOPPED' -and ([string]$_.Dispatch.reason) -notmatch '-FailFast.*fx_badexe' } })
+    if ($stopWhy.Count) { $b45 += "(b) RUN_STOPPED reasons do not name -FailFast and fx_badexe: $(@($stopWhy | ForEach-Object { "$($_.Entry)='$($_.Dispatch.reason)'" }) -join ', ')" }
+    if (-not $b45r.Doc -or $b45r.Doc.overall -cne 'FAILED' -or $b45r.Doc.report.reportStatus -cne 'COMPLETE') { $b45 += "(b) overall $(if ($b45r.Doc) { $b45r.Doc.overall }), report $(if ($b45r.Doc) { $b45r.Doc.report.reportStatus }) - expected FAILED, COMPLETE" }
+    if (@(($b45r.Out -split "`n") | Where-Object { $_ -match 'NOT DISPATCHED' -and $_ -match 'RUN_STOPPED' }).Count -ne 5) { $b45 += "(b) the console does not name the five stopped invocations (NOT DISPATCHED ... RUN_STOPPED)" }
+    # The run's JUnit is built from its results document (#592 D1): the five stopped invocations - no runner record, no log -
+    # are <error> testcases '(dispatch)' RUN_STOPPED, never a failure and never missing; the start failure stays the runner
+    # record's <failure> TC-INFRA-START-001.
+    if ($b45r.Junit) {
+        [xml]$xb = $b45r.Junit
+        $stoppedB = @($xb.SelectNodes("//testcase[@name='(dispatch)'][error[@type='RUN_STOPPED']]")).Count
+        $startB = @($xb.SelectNodes('//testcase[failure]') | Where-Object { $_.OuterXml -like '*TC-INFRA-START-001*' }).Count
+        $rootErrB = $xb.DocumentElement.GetAttribute('errors')
+        if ($stoppedB -ne 5 -or $startB -ne 1 -or $rootErrB -cne '5') { $b45 += "(b) JUnit: $stoppedB of 5 stopped invocations an <error> RUN_STOPPED, $startB start failure <failure> (expected 1), root errors '$rootErrB' (expected 5)" }
+    } else { $b45 += '(b) no JUnit file' }
+    # (c) an unregistered program named by the operator: blocked by the gate, NOT_DISPATCHED BLOCKED_SAFETY with the gate's reason.
+    $c45 = & $run45 'c' $false @('fx_unregistered')
+    $rc = @($c45.Recs | Where-Object { $_.entry -ceq 'fx_unregistered' })
+    $ic = @(if ($c45.Doc) { @($c45.Doc.report.invocations) | Where-Object { $_.Entry -ceq 'fx_unregistered' } })
+    if ($rc.Count -ne 1 -or $rc[0].verdict -cne 'BLOCKED(SAFETY)' -or ($c45.Inv -join ' / ') -cne 'fx_unregistered|ERROR|NOT_DISPATCHED|BLOCKED_SAFETY' -or
+        $ic.Count -ne 1 -or ([string]$ic[0].Dispatch.reason) -notmatch 'not registered') {
+        $b45 += "(c) unregistered: exit $($c45.Exit), record $(if ($rc.Count -eq 1) { $rc[0].verdict } else { 'none' }), report [$($c45.Inv -join ' / ')], reason '$(if ($ic.Count -eq 1) { $ic[0].Dispatch.reason })' - expected BLOCKED(SAFETY), BLOCKED_SAFETY naming 'not registered'; $((($c45.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | ')"
+    }
 } catch { $b45 += "exception: $($_.Exception.Message)" }
 tc_check 'TEST-LOCALSUITES-045-a-test-process-that-cannot-start-is-one-failed-entry-and-the-run-goes-on' ($b45.Count -eq 0) ($b45 -join ' ### ')
+# --- 050 (#592, operator order item 6, 2026-12-22): an interrupted run is reported, a killed run leaves IN_PROGRESS evidence ---
+# Suite FxInt of a fixture tree: a migrated script, a 60 s script, a program, in that order.
+# (a) Graceful: the executor runs in a PowerShell instance that is stopped while the 60 s script runs (the pipeline stop that
+#     Ctrl+C causes).  The finished item keeps its result; the running one gets the process record INTERRUPTED (its pid,
+#     alive at the interruption) and is an error; the one not reached is NOT_DISPATCHED RUN_INTERRUPTED naming the running
+#     item; the document is overall INTERRUPTED, exit code 1, report INTERRUPTED; the runner records stay those of the
+#     finished item.
+# (b) Abrupt: the executor's process is killed at the same point.  Nothing terminal is written: the document stays
+#     IN_PROGRESS with exit code null and names the running item (report.inFlight) and its journal, which holds the dispatch
+#     record STARTED and no process record - so every consumer sees an incomplete run (TC-REPORT-03: no process record).
+$b50 = @()
+$fx50 = $null
+try {
+    $fx50 = New-AvbFxTree 'fx50'
+    $rp50 = Join-Path $fx50 'tests\Registry.json'
+    $reg50 = Get-Content -LiteralPath $rp50 -Raw | ConvertFrom-Json
+    $reg50.suites = @(@($reg50.suites) + [pscustomobject]@{ id = 'FxInt'; defaultTimeoutSeconds = 2 })
+    $ord50 = @{ 'ps1:tests/fx/fx_args.ps1 order' = 1; 'ps1:tests/fx/fx_long.ps1 hang' = 2; 'fx_argv --order' = 3 }
+    foreach ($pg in @($reg50.programs)) { foreach ($v in @($pg.invocations)) {
+        if ($ord50.ContainsKey([string]$v.runnerKey)) { $v.suiteMemberships = @([pscustomobject]@{ suiteId = 'FxInt'; disposition = 'scheduled'; order = $ord50[[string]$v.runnerKey] }) }
+    } }
+    [System.IO.File]::WriteAllText($rp50, (ConvertTo-Json -InputObject $reg50 -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    $long50 = Join-Path $fx50 'tests\fx\fx-long.log'
+    @'
+param([string]$Results)
+foreach ($k in 'GITHUB_ACTIONS', 'GITHUB_ENV', 'AVB_HIL_EXPECTED_REVISION', 'AVB_TEST_SANDBOX', 'AVB_HIL_TARGET_DID') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+$ErrorActionPreference = 'Stop'
+$o = @{ Configuration = 'Debug'; Suite = 'FxInt'; Tests = @(); LogsDir = (Join-Path $PSScriptRoot 'logs\graceful'); ResultsJson = $Results; LocalDiagnostic = $true; ExecutionContext = 'local'
+        WaitForProcessEnd = $true; Producer = 'tests/unit/ci/test_local_suites.ps1 fixture 050' }
+$ps = [powershell]::Create()
+[void]$ps.AddScript({ param($Lib, $Opt) $exec = New-Module -Name AvbTestExecution -ArgumentList $Lib -ScriptBlock { param([string]$L) $ErrorActionPreference = 'Stop'; . $L; Export-ModuleMember -Function @() }; & $exec { param($x) Invoke-AvbTestRun -Options $x } $Opt }).AddArgument((Join-Path $PSScriptRoot 'tools\lib\AvbTestExecution.ps1')).AddArgument($o)
+$h = $ps.BeginInvoke()
+$long = Join-Path $PSScriptRoot 'tests\fx\fx-long.log'; $sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (-not ((Test-Path -LiteralPath $long) -and @(Get-Content -LiteralPath $long | Where-Object { $_ -like 'START *' }).Count) -and -not $h.IsCompleted -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+if ($h.IsCompleted -or -not (Test-Path -LiteralPath $long)) { Write-Host "[FIXTURE] the long test never ran (completed $($h.IsCompleted))"; foreach ($e in $ps.Streams.Error) { Write-Host "[FIXTURE-ERROR] $e" }; exit 95 }
+Start-Sleep -Milliseconds 500
+$ps.Stop()
+Write-Host "[FIXTURE] stopped: $($ps.InvocationStateInfo.State)"
+foreach ($e in $ps.Streams.Error) { Write-Host "[FIXTURE-ERROR] $e" }
+exit 0
+'@ | Set-Content (Join-Path $fx50 'run-interrupt.ps1') -Encoding UTF8
+    $kill50 = { Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($fx50, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -like '*fx_long.ps1*' } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+    $inv50 = { param($d) @(if ($d -and $d.PSObject.Properties['report']) { @($d.report.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.Entry, $_.Outcome, $_.Dispatch.state, $_.Dispatch.disposition, $_.Process.state } }) -join ' / ' }
+    # (a) graceful
+    Remove-Item -LiteralPath $long50 -ErrorAction SilentlyContinue
+    $resA = Join-Path $fx50 'results-graceful.json'
+    $ErrorActionPreference = 'Continue'
+    $outA = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File (Join-Path $fx50 'run-interrupt.ps1') -Results $resA 2>&1 | Out-String
+    $ecA = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    & $kill50
+    $dA = $null; try { $dA = Get-Content -LiteralPath $resA -Raw | ConvertFrom-Json } catch { }
+    if ($ecA -ne 0 -or $null -eq $dA) { $b50 += "(a) fixture exit $ecA, document $(if ($dA) { 'read' } else { 'missing' }): $((($outA -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' | ')" }
+    else {
+        $wantA = 'ps1:tests/fx/fx_args.ps1 order|PASSED|STARTED||EXITED / ps1:tests/fx/fx_long.ps1 hang|ERROR|STARTED||INTERRUPTED / fx_argv --order|ERROR|NOT_DISPATCHED|RUN_INTERRUPTED|'
+        $gotA = & $inv50 $dA
+        if ($gotA -cne $wantA) { $b50 += "(a) report invocations:`n      got  $gotA`n      want $wantA" }
+        if ($dA.overall -cne 'INTERRUPTED' -or $dA.exitCode -ne 1 -or $dA.report.reportStatus -cne 'INTERRUPTED') { $b50 += "(a) overall $($dA.overall), exit $($dA.exitCode), report $($dA.report.reportStatus) - expected INTERRUPTED, 1, INTERRUPTED" }
+        if ($dA.report.PSObject.Properties['inFlight'] -and $null -ne $dA.report.inFlight) { $b50 += "(a) the interrupted document still names an item in flight: $($dA.report.inFlight | ConvertTo-Json -Compress)" }
+        $lp = @(@($dA.report.invocations) | Where-Object { $_.Entry -ceq 'ps1:tests/fx/fx_long.ps1 hang' })
+        if ($lp.Count -ne 1 -or -not $lp[0].Process.processId -or $lp[0].Process.aliveAtInterruption -ne $true -or ([string]$lp[0].Process.reason) -notmatch 'stopped') {
+            $b50 += "(a) interrupted process record: $(if ($lp.Count -eq 1) { $lp[0].Process | ConvertTo-Json -Compress } else { 'none' }) - expected processId, aliveAtInterruption true, a reason naming the stop" }
+        $rs = @(@($dA.report.invocations) | Where-Object { $_.Dispatch.disposition -ceq 'RUN_INTERRUPTED' -and ([string]$_.Dispatch.reason) -notmatch 'fx_long' })
+        if ($rs.Count) { $b50 += "(a) RUN_INTERRUPTED reason does not name the running item: $($rs[0].Dispatch.reason)" }
+        $recA = @(@($dA.records) | Where-Object { -not $_.check } | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','
+        if ($recA -cne 'ps1:tests/fx/fx_args.ps1 order=PASSED') { $b50 += "(a) runner records [$recA], expected only the finished item" }
+        # The JUnit of the interrupted run, from its results document (#592 D1): the interrupted process and the invocation
+        # not started are <error> testcases, the finished item's testcase stays a pass; no <failure> is invented.
+        $jA = @(Get-ChildItem -LiteralPath (Join-Path $fx50 'logs\graceful') -Filter 'junit-FxInt-Debug-*.xml' -ErrorAction SilentlyContinue)
+        if ($jA.Count -ne 1) { $b50 += "(a) $($jA.Count) JUnit file(s) of the interrupted run, expected 1" }
+        else {
+            [xml]$xA = Get-Content -LiteralPath $jA[0].FullName -Raw
+            $pA = @($xA.SelectNodes("//testsuite[@name='ps1:tests/fx/fx_long.ps1 hang']/testcase[@name='(process)']/error") | Where-Object { $_.GetAttribute('message') -match 'INTERRUPTED' }).Count
+            $sA = @($xA.SelectNodes("//testcase[@name='(dispatch)']/error[@type='RUN_INTERRUPTED']")).Count
+            $okA = @($xA.SelectNodes('//testcase[not(*)] | //testcase[properties and not(failure) and not(error) and not(skipped)]')).Count
+            if ($pA -ne 1 -or $sA -ne 1 -or @($xA.SelectNodes('//failure')).Count -ne 0 -or $okA -lt 1) {
+                $b50 += "(a) JUnit: (process) INTERRUPTED errors $pA (expected 1), (dispatch) RUN_INTERRUPTED errors $sA (expected 1), failures $(@($xA.SelectNodes('//failure')).Count) (expected 0), passing testcases $okA (expected >= 1)" }
+        }
+    }
+    # (b) abrupt
+    Remove-Item -LiteralPath $long50 -ErrorAction SilentlyContinue
+    $resB = Join-Path $fx50 'results-killed.json'
+    $pB = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', "`"$(Join-Path $fx50 'run-executor.ps1')`"", '-Suite', 'FxInt', '-Policy', 'local', '-Results', "`"$resB`"") -WindowStyle Hidden -PassThru
+    $sw50 = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not ((Test-Path -LiteralPath $long50) -and @(Get-Content -LiteralPath $long50 | Where-Object { $_ -like 'START *' }).Count) -and -not $pB.HasExited -and $sw50.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+    $ranB = -not $pB.HasExited
+    Start-Sleep -Milliseconds 500
+    Stop-Process -Id $pB.Id -Force -ErrorAction SilentlyContinue; $pB.WaitForExit(10000) | Out-Null
+    & $kill50
+    $dB = $null; try { $dB = Get-Content -LiteralPath $resB -Raw | ConvertFrom-Json } catch { }
+    if (-not $ranB -or $null -eq $dB) { $b50 += "(b) killed while the long test ran: $ranB; document $(if ($dB) { 'read' } else { 'missing' })" }
+    else {
+        $gotB = & $inv50 $dB
+        if ($gotB -cne 'ps1:tests/fx/fx_args.ps1 order|PASSED|STARTED||EXITED') { $b50 += "(b) report invocations [$gotB], expected only the finished item" }
+        if ($dB.overall -cne 'IN_PROGRESS' -or $null -ne $dB.exitCode -or $dB.report.reportStatus -cne 'IN_PROGRESS') { $b50 += "(b) overall $($dB.overall), exit $($dB.exitCode), report $($dB.report.reportStatus) - expected IN_PROGRESS, null, IN_PROGRESS (nothing terminal)" }
+        $fl = if ($dB.report.PSObject.Properties['inFlight']) { $dB.report.inFlight } else { $null }
+        if ($null -eq $fl -or $fl.entry -cne 'ps1:tests/fx/fx_long.ps1 hang' -or -not $fl.journal -or -not (Test-Path -LiteralPath $fl.journal) -or -not $fl.startedUtc) {
+            $b50 += "(b) report.inFlight $(if ($fl) { $fl | ConvertTo-Json -Compress } else { 'missing' }) - expected the running item with its journal and start time" }
+        else {
+            $kinds = @(Get-Content -LiteralPath $fl.journal | Where-Object { $_.Trim() } | ForEach-Object { $j = $_ | ConvertFrom-Json; "$($j.kind):$($j.state)" }) -join ','
+            if ($kinds -cne 'dispatch:STARTED') { $b50 += "(b) journal of the killed item [$kinds], expected only dispatch:STARTED (no fabricated process record)" }
+        }
+        $recB = @(@($dB.records) | Where-Object { -not $_.check } | ForEach-Object { "$($_.entry)=$($_.verdict)" }) -join ','
+        if ($recB -cne 'ps1:tests/fx/fx_args.ps1 order=PASSED') { $b50 += "(b) runner records [$recB], expected only the finished item" }
+    }
+} catch { $b50 += "exception: $($_.Exception.Message)" }
+finally { if ($fx50) { & $kill50 } }
+tc_check 'TEST-LOCALSUITES-050-an-interrupted-run-is-reported-and-a-killed-run-leaves-in-progress-evidence' ($b50.Count -eq 0) ($b50 -join ' ### ')
+# --- 051 (#592, CI run 51137189500 on PR #600, TEST-VERDICT-008): PASS beside a capability-based SKIP_UNSUPPORTED stays green
+# under the CI context, from short (8.3) paths --------------------------------------------------------------------------------
+# The scenario of TEST-VERDICT-008 (CI-only: it starts Run-Tests-CI.ps1) through the shared executor in the fixture tree,
+# without the CI runner: execution context 'ci', a GitHub Actions environment (its GITHUB_ENV a fixture file, run and
+# attempt fixture values), an external ps1 fake that prints a PASS for adapter 0 and SKIP_UNSUPPORTED (ntstatus 0xC00000BB)
+# for adapter 1 and exits 0, named by the 8.3 short path as %TEMP% is on GitHub-hosted Windows runners (C:\Users\RUNNER~1),
+# its logs directory likewise.  Expected in every view: record PASSED, run PASSED and exit 0, the invocation report PASSED
+# with complete evidence, JUnit 2 tests / 0 failures / 0 errors / 1 skipped.
+$b51 = @()
+try {
+    # The sandbox TEST-VERDICT-008 builds, file for file (the converter, the libraries it copies, the lifecycle stub, the real
+    # registry), with the fixture runner below in place of Run-Tests-CI.ps1; nothing else of the repository.
+    $fx51 = Join-Path $Tmp 'fx51-sandbox-of-test-verdict-008'
+    foreach ($d in 'tools\test', 'tools\lib', 'tests') { New-Item -ItemType Directory -Path (Join-Path $fx51 $d) -Force | Out-Null }
+    Copy-Item (Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1') (Join-Path $fx51 'tools\test\Convert-Logs-To-JUnit.ps1')
+    foreach ($f in 'TestVerdict', 'NativeExit', 'SourceDigest', 'ArtifactProvenance', 'AvbTestExecution', 'AvbTestReport', 'HilLock', 'PhcRestoration', 'AvbTestRegistry') {
+        Copy-Item (Join-Path $RepoRoot "tools\lib\$f.ps1") (Join-Path $fx51 "tools\lib\$f.ps1") }
+    Copy-Item (Join-Path $RepoRoot 'tests\Registry.json') (Join-Path $fx51 'tests\Registry.json')
+    "function Get-AvbLifecycleSnapshot { return `$null }`r`nfunction Write-LifecycleDiff { param(`$Before, `$After, `$Label) return `$false }" | Set-Content (Join-Path $fx51 'tools\lib\Lib-AvbLifecycle.ps1') -Encoding UTF8
+    $long51 = Join-Path $Tmp 'fx51-external-fixture-directory'
+    New-Item -ItemType Directory -Path (Join-Path $long51 'logs') -Force | Out-Null
+    $short51 = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($long51).ShortPath
+    $fake51 = Join-Path $short51 'test_fake.ps1'; $logs51 = Join-Path $short51 'logs'; $ghEnv51 = Join-Path $long51 'github-env.txt'
+    @("Write-Host '  [PASS] TC-RUN-008/adapter:0: ok'", "Write-Host '  [SKIP_UNSUPPORTED] TC-RUN-008B/adapter:1: ntstatus=0xC00000BB did=0x1533 lacks capability'", 'exit 0') |
+        Set-Content -LiteralPath $fake51 -Encoding UTF8
+    @'
+param([string]$Fake, [string]$Logs, [string]$GhEnv)
+foreach ($k in 'AVB_HIL_EXPECTED_REVISION', 'AVB_TEST_SANDBOX', 'AVB_HIL_TARGET_DID', 'GITHUB_EVENT_NAME', 'GITHUB_SHA', 'GITHUB_STEP_SUMMARY', 'HIL_UPSTREAM_RUN_ID') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+$env:GITHUB_ACTIONS = 'true'; $env:GITHUB_ENV = $GhEnv; $env:GITHUB_RUN_ID = '51137189500'; $env:GITHUB_RUN_ATTEMPT = '1'; $env:GITHUB_WORKFLOW = 'fixture 051'; $env:GITHUB_JOB = 'unit-tests'; $env:AVB_CI_MATRIX_OS = 'windows-2022'
+$ErrorActionPreference = 'Stop'
+$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot 'tools\lib\AvbTestExecution.ps1') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+$o = @{ Configuration = 'Debug'; Suite = 'Unit'; Tests = @('ps1:' + $Fake.Replace('\', '/')); FailFast = $false; TestTimeoutSeconds = 60; LogsDir = $Logs; ResultsJson = ''
+        LocalDiagnostic = $false; EnforceProvenance = $false; ExecutionContext = 'ci'; Producer = 'tests/unit/ci/test_local_suites.ps1 fixture 051' }
+$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o
+exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })
+'@ | Set-Content (Join-Path $fx51 'run-ci-context.ps1') -Encoding UTF8
+    # As TEST-VERDICT-008 starts its runner: a wrapper calls the fixture runner with '&' by the short path of its tree (so
+    # the executor library is loaded from that path), and exits with its exit code.
+    $tree51 = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($fx51).ShortPath
+    if ($short51 -ceq $long51 -or $tree51 -ceq $fx51) { $b51 += "no 8.3 short names here ($short51, $tree51): the short-path part of this check is not exercised" }
+    $wrap51 = Join-Path $long51 'wrapper.ps1'
+    @("& '$(Join-Path $tree51 'run-ci-context.ps1')' -Fake '$fake51' -Logs '$logs51' -GhEnv '$ghEnv51'", 'exit $LASTEXITCODE') | Set-Content -LiteralPath $wrap51 -Encoding UTF8
+    $ErrorActionPreference = 'Continue'
+    $out51 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File $wrap51 2>&1 | Out-String
+    $ec51 = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    $resF = @(Get-ChildItem -LiteralPath $long51 -Recurse -File -Filter 'results-*.json' -ErrorAction SilentlyContinue)
+    $d51 = if ($resF.Count -eq 1) { Get-Content -LiteralPath $resF[0].FullName -Raw | ConvertFrom-Json } else { $null }
+    $tail51 = (($out51 -split "`r?`n") | Where-Object { $_ -match 'FAIL|ERROR|BLOCKED|INCOMPLETE|PASSED|Overall|exception' } | Select-Object -Last 12) -join ' | '
+    if ($ec51 -ne 0 -or $out51 -notmatch 'test_fake\.ps1 PASSED') { $b51 += "runner exit $ec51 (expected 0), 'test_fake.ps1 PASSED' $(if ($out51 -match 'test_fake\.ps1 PASSED') { 'present' } else { 'missing' }); output: $tail51" }
+    if ($null -eq $d51) { $b51 += "results documents found: $($resF.Count) (expected 1)" }
+    else {
+        $rec51 = @(@($d51.records) | ForEach-Object { '{0}={1}{2}' -f $_.name, $_.verdict, $(if ($_.check) { '(check)' } else { '' }) }) -join ','
+        if ($d51.overall -ne 'PASSED' -or $d51.exitCode -ne 0 -or $rec51 -cne 'test_fake.ps1=PASSED') { $b51 += "results document: overall $($d51.overall), exit $($d51.exitCode), records [$rec51]" }
+        $i51 = @(if ($d51.PSObject.Properties['report']) { @($d51.report.invocations) })
+        $g51 = @($i51 | ForEach-Object { '{0}|{1}|complete={2}|problems={3}' -f $_.Model, $_.Outcome, $_.EvidenceComplete, (@($_.Problems) -join '; ') }) -join ' / '
+        if ($g51 -cne 'LEGACY_TEXT|PASSED|complete=True|problems=') { $b51 += "invocation report: $g51" }
+        if ($d51.evidenceClass -ne 'ci') { $b51 += "evidence class '$($d51.evidenceClass)', expected ci (GitHub Actions environment)" }
+        # The CI leg identity the consolidation needs (Option A): run, attempt, job and matrix OS in the report's run.
+        $ci51 = if ($d51.PSObject.Properties['report'] -and $d51.report.run -and $d51.report.run.ci) { $d51.report.run.ci } else { $null }
+        $id51 = if ($ci51) { '{0}/{1}|{2}|{3}' -f $ci51.runId, $ci51.runAttempt, $(if ($ci51.PSObject.Properties['job']) { $ci51.job }), $(if ($ci51.PSObject.Properties['matrixOs']) { $ci51.matrixOs }) } else { '-' }
+        if ($id51 -cne '51137189500/1|unit-tests|windows-2022') { $b51 += "report.run.ci identity '$id51', expected '51137189500/1|unit-tests|windows-2022' (run/attempt|job|matrix OS)" }
+    }
+    $j51 = @(Get-ChildItem -LiteralPath $long51 -Recurse -File -Filter 'junit-*.xml' -ErrorAction SilentlyContinue)
+    if ($j51.Count -ne 1) { $b51 += "JUnit files: $($j51.Count) (expected 1)" }
+    else {
+        $x51 = [xml](Get-Content -LiteralPath $j51[0].FullName -Raw)
+        $c51 = '{0}/{1}/{2}/{3}' -f $x51.testsuites.tests, $x51.testsuites.failures, $x51.testsuites.errors, @($x51.SelectNodes('//testcase[skipped]')).Count
+        if ($c51 -cne '2/0/0/1') { $b51 += "JUnit tests/failures/errors/skipped $c51, expected 2/0/0/1: $(@($x51.SelectNodes('//testcase') | ForEach-Object { $_.name + '=' + $(if ($_.error) { 'error:' + $_.error.message } elseif ($_.failure) { 'failure' } elseif ($_.skipped) { 'skipped' } else { 'pass' }) }) -join ', ')" }
+    }
+} catch { $b51 += "exception: $($_.Exception.Message)" }
+tc_check 'TEST-LOCALSUITES-051-pass-beside-skip-unsupported-stays-green-under-the-ci-context-from-short-paths' ($b51.Count -eq 0) ($b51 -join ' ### ')
 # --- 046 (#486, Q 2026-12-15): a Python test reports one testcase per test function through the executor and JUnit ---
 # tests/status-generator/test_generate_readme_status.py and the generator it tests (scripts/generate-readme-status.py),
 # copied unchanged into a fixture tree with its own registry, run by the real executor (Invoke-AvbTestRun, as Run-Tests.ps1
@@ -838,7 +1209,7 @@ try {
       'foreach ($k in ''GITHUB_ACTIONS'', ''GITHUB_ENV'', ''AVB_HIL_EXPECTED_REVISION'', ''AVB_TEST_SANDBOX'', ''AVB_HIL_TARGET_DID'') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }',
       '$ErrorActionPreference = ''Stop''',
       '$exec = New-Module -Name AvbTestExecution -ArgumentList (Join-Path $PSScriptRoot ''tools\lib\AvbTestExecution.ps1'') -ScriptBlock { param([string]$Lib) $ErrorActionPreference = ''Stop''; . $Lib; Export-ModuleMember -Function @() }',
-      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = $false',
+      '$o = @{ Configuration = ''Debug''; Suite = $Suite; Tests = @(); LogsDir = $Logs; ResultsJson = $Results; LocalDiagnostic = $true; WaitForProcessEnd = $true; FailFast = $false; ExecutionContext = ''local''',
       '        Producer = ''tests/unit/ci/test_local_suites.ps1 fixture 046'' }',
       '$r = & $exec { param($x) Invoke-AvbTestRun -Options $x } $o',
       'exit $(if ($null -ne $r.ExitCode) { [int]$r.ExitCode } else { 97 })') | Set-Content (Join-Path $fx46 'run-executor46.ps1') -Encoding UTF8
@@ -967,6 +1338,10 @@ if ($Clause -eq 'TestExecutable' -and $Name -match '(?i)\.ps1$') {
 . ([scriptblock]::Create($body.Extent.Text.Substring(1, $body.Extent.Text.Length - 2)))
 'RESULTS ' + ((@($script:testResults | ForEach-Object { "$($_.Name)=$($_.Status)" })) -join ' / ')
 'RUNS ' + ((@($script:LocalRuns | ForEach-Object { "$($_.Suite):$($_.Exit)" })) -join ' / ')
+# The shared report of this call (#592): every invocation of its results documents, model and outcome.
+'REPORT ' + ((@(Get-ChildItem -LiteralPath $ReportDir -Filter 'results-*.json' -Recurse -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+    $d = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+    if ($d.PSObject.Properties['report']) { @($d.report.invocations) | ForEach-Object { "$($_.Entry)=$($_.Model)/$($_.Outcome)" } } else { "$($_.Name)=<no report>" } })) -join ' / ')
 exit 0
 '@
     $runProbe = { param([string]$Root, [string]$Clause, [string]$Name, [string]$TestArgs, [string]$Suite)
@@ -992,14 +1367,17 @@ exit 0
     $fx42 = New-AvbFxTree 'fx42'
     if (Test-Path -LiteralPath (Join-Path $fx42 'tools\test\Run-Tests-CI.ps1')) { $b42 += '(c) the fixture contains Run-Tests-CI.ps1' }
     $ord42 = Join-Path $fx42 'tests\fx\order.log'
-    foreach ($c in @(@('TestExecutable', 'fx_args.ps1', '-Acceptance', 'SCRIPT [-Acceptance]', 'ps1:tests/fx/fx_args.ps1 -Acceptance [Unit]=PASSED', 'Unit:0'),
-                     @('TestExecutable', 'fx_args.ps1', '-Label "two words"', 'SCRIPT [-Label]|[two words]', 'ps1:tests/fx/fx_args.ps1 -Label "two words" [Unit]=PASSED', 'Unit:0'),
-                     @('TestExecutable', 'fx_args.ps1', '-NotRegistered', '', 'ps1:tests/fx/fx_args.ps1 -NotRegistered=BLOCKED(UNREGISTERED)', ''),
-                     @('Suite', '', '', 'EXE [--variant]|[a] / EXE [--variant]|[b]', 'suite [Unit]=PASSED', 'Unit:0'))) {
+    # Last element: the shared report of the call (#592): fx_args reports by its records (a migrated test), fx_argv as text.
+    foreach ($c in @(@('TestExecutable', 'fx_args.ps1', '-Acceptance', 'SCRIPT [-Acceptance]', 'ps1:tests/fx/fx_args.ps1 -Acceptance [Unit]=PASSED', 'Unit:0', 'ps1:tests/fx/fx_args.ps1 -Acceptance=avb-test-record/1/PASSED'),
+                     @('TestExecutable', 'fx_args.ps1', '-Label "two words"', 'SCRIPT [-Label]|[two words]', 'ps1:tests/fx/fx_args.ps1 -Label "two words" [Unit]=PASSED', 'Unit:0', 'ps1:tests/fx/fx_args.ps1 -Label "two words"=avb-test-record/1/PASSED'),
+                     @('TestExecutable', 'fx_args.ps1', '-NotRegistered', '', 'ps1:tests/fx/fx_args.ps1 -NotRegistered=BLOCKED(UNREGISTERED)', '', ''),
+                     @('Suite', '', '', 'EXE [--variant]|[a] / EXE [--variant]|[b]', 'suite [Unit]=PASSED', 'Unit:0', 'fx_argv --variant a=LEGACY_TEXT/PASSED / fx_argv --variant b=LEGACY_TEXT/PASSED'))) {
         Remove-Item -LiteralPath $ord42 -ErrorAction SilentlyContinue
         $o = if ($c[0] -eq 'Suite') { & $runProbe $fx42 'Suite' '' '' 'Unit' } else { & $runProbe $fx42 $c[0] $c[1] $c[2] '' }
         $started = (@(if (Test-Path -LiteralPath $ord42) { Get-Content -LiteralPath $ord42 }) -join ' / ')
         $res = & $line42 $o 'RESULTS'; $runs = & $line42 $o 'RUNS'
+        $rep42 = & $line42 $o 'REPORT'
+        if ($rep42 -cne $c[6]) { $b42 += "(c) $($c[0]) '$($c[1]) $($c[2])': report [$rep42], expected [$($c[6])]; $((@($o) | Where-Object { $_ -match 'report could not be built|REPORT_ERROR' } | Select-Object -First 2) -join ' | ')" }
         if ($started -cne $c[3] -or $res -cne $c[4] -or $runs -cne $c[5]) {
             $b42 += "(c) $($c[0]) '$($c[1]) $($c[2])': started [$started], results [$res], runs [$runs]; expected [$($c[3])], [$($c[4])], [$($c[5])]; $(if ($c[0] -eq 'TestExecutable') { (& $line42 $o 'PATHS') + '; ' })$((@($o) | Where-Object { $_ -match 'FAIL|BLOCKED|threw|Exception' } | Select-Object -First 3) -join ' | ')" }
     }
@@ -1470,7 +1848,9 @@ tc_check 'TEST-LOCALSUITES-040-STATIC-the-local-production-path-never-names-pars
 #   (b) -Suite FxBudget -CaptureDbgView, no -TimeoutSeconds: script, executable, long script in the declared order with
 #       their argument vectors (one with a space); the long test exceeds its 2 s registry budget and reaches its completion
 #       marker; wrapper exit 0, every record PASSED with exit 0, the transcript holds the whole run to its last line, the
-#       capture spans the test and ends STOPPED/CAPTURED, no process of the fixture remains.
+#       capture spans the test and ends STOPPED/CAPTURED, no process of the fixture remains.  The results document of
+#       Run-Tests.ps1 carries the shared report (#592): fx_args by its records, the others LEGACY_TEXT, the long test with
+#       budgetExceeded, local evidence without CI fields, and it was saved with IN_PROGRESS before the third item.
 #   (c) -Suite FxTimeout -CaptureDbgView -TimeoutSeconds 15: the 60 s test is running when the one deadline expires; the
 #       existing timeout path ends the call: exit 1, TIMEOUT with verified termination, no completion marker, capture
 #       STOPPED/CAPTURED with deadline 'explicit', no process of the fixture remains.
@@ -1502,10 +1882,16 @@ return (Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $cm
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = 'powershell.exe'; $psi.Arguments = (@($all | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
         $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $sw = [System.Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToUniversalTime()
         $p = [System.Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync(); $p.WaitForExit()
         $left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($fx41) } | ForEach-Object { "$($_.ProcessId) $($_.Name)" })
         $cap = @(Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1)
+        # Evidence of each call in the outer transcript (the fixture is deleted afterwards; 2026-12-22 one call took 24 min
+        # after its test had ended): wall clock of the call, the test's own START/END lines, the last transcript line.
+        $tl = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Where-Object { $_.Trim() } })
+        $se = @($tl | Where-Object { $_ -match '^\[\d\d:\d\d:\d\d\.\d{3}Z\] (START|END) ' }) -join ' | '
+        Write-Host ("      [041 {0}] call {1:HH:mm:ss.fff}Z-{2:HH:mm:ss.fff}Z ({3:N1} s), exit {4}; test: {5}; transcript ends: {6}" -f $Name, $t0, (Get-Date).ToUniversalTime(),
+                    $sw.Elapsed.TotalSeconds, $p.ExitCode, $(if ($se) { $se } else { '<no START/END line>' }), $(if ($tl.Count) { $tl[-1].Trim() } else { '<no transcript>' }))
         return @{ Exit = $p.ExitCode; Out = $o.Result + "`n" + $e.Result; Seconds = $sw.Elapsed.TotalSeconds; Left = $left
                   Order = @(if (Test-Path -LiteralPath (Join-Path $fx41 'tests\fx\order.log')) { Get-Content -LiteralPath (Join-Path $fx41 'tests\fx\order.log') })
                   Long = @(if (Test-Path -LiteralPath (Join-Path $fx41 'tests\fx\fx-long.log')) { Get-Content -LiteralPath (Join-Path $fx41 'tests\fx\fx-long.log') })
@@ -1528,8 +1914,20 @@ return (Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $cm
     # (b)
     $res41 = Join-Path $fx41 'logs\fxbudget-results.json'
     Get-ChildItem (Join-Path $fx41 'logs') -Filter '*.capture.json' -ErrorAction SilentlyContinue | Remove-Item -Force
+    $snap41 = Join-Path $fx41 'tests\fx\snap-fxbudget-results.json'; Remove-Item -LiteralPath $snap41 -ErrorAction SilentlyContinue
     $rb = & $run41 'budget' @('-Configuration', 'Debug', '-Suite', 'FxBudget', '-ResultsJson', $res41, '-CaptureDbgView')
     $doc41 = $null; try { $doc41 = Get-Content -LiteralPath $res41 -Raw | ConvertFrom-Json } catch { }
+    # The shared report through the local entry point (#592, DES-C-TEST-011 4.1 point 5): the same report section as the
+    # executor gives in 037, local evidence only, saved after every item.
+    $rep41 = if ($doc41 -and $doc41.PSObject.Properties['report']) { $doc41.report } else { $null }
+    $want41 = 'ps1:tests/fx/fx_args.ps1|avb-test-record/1|PASSED|EXITED:0|over=False / fx_argv|LEGACY_TEXT|PASSED|EXITED:0|over=False / ps1:tests/fx/fx_long.ps1|LEGACY_TEXT|PASSED|EXITED:0|over=True'
+    $got41 = if ($rep41) { @(@($rep41.invocations) | ForEach-Object { '{0}|{1}|{2}|{3}:{4}|over={5}' -f (($_.Entry -split ' ')[0]), $_.Model, $_.Outcome, $_.Process.state, $_.Process.exitCode, $_.Process.budgetExceeded }) -join ' / ' } else { '<no report section>' }
+    if ($got41 -cne $want41) { $b41 += "(b) report invocations:`n      got  $got41`n      want $want41" }
+    if ($rep41 -and ($rep41.reportStatus -ne 'COMPLETE' -or $rep41.run.evidenceClass -ne $doc41.evidenceClass -or $rep41.run.evidenceClass -eq 'ci' -or $null -ne $rep41.run.ci)) {
+        $b41 += "(b) report: status $($rep41.reportStatus), run $($rep41.run | ConvertTo-Json -Compress -Depth 3), document evidence class $($doc41.evidenceClass)" }
+    $sn41 = $null; try { $sn41 = Get-Content -LiteralPath $snap41 -Raw | ConvertFrom-Json } catch { }
+    if ($null -eq $sn41 -or $sn41.overall -ne 'IN_PROGRESS' -or -not $sn41.PSObject.Properties['report'] -or @($sn41.report.invocations).Count -ne 2) {
+        $b41 += "(b) the results document was not saved after each item: at the start of the third item overall '$(if ($sn41) { $sn41.overall })'" }
     $recs41 = @(if ($doc41) { $doc41.records | Where-Object { $_.executed } })
     $st41 = @($rb.Long | Where-Object { $_ -like 'START *' }); $en41 = @($rb.Long | Where-Object { $_ -like 'END *' })
     $cb = $rb.Capture
@@ -1579,7 +1977,7 @@ tc_check 'TEST-LOCALSUITES-041-real-entry-points-without-the-ci-runner-wait-for-
     Write-Host "  [INFO] TEST-LOCALSUITES-041 (acceptance mode, -Acceptance) is not part of this run; its verdict comes from the elevated acceptance run" -ForegroundColor Yellow
 }
 
-Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+} finally { Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host ""
 Write-Host ("  Summary: {0} passed, {1} failed of {2} tests ({3})" -f $passed, $failed, $total, $(if ($Acceptance) { 'acceptance mode, with TEST-LOCALSUITES-041' } else { 'default mode, without the acceptance case TEST-LOCALSUITES-041' })) -ForegroundColor Cyan

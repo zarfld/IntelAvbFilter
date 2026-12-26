@@ -541,6 +541,7 @@ jobs:
     permissions:
       contents: read
       checks: write
+      actions: read    # #592 Option A: the authorized upstream CI run's artifacts (report-only consolidation)
     outputs:
       verdict: ${{ steps.verdict.outputs.verdict }}
     steps:
@@ -588,6 +589,9 @@ jobs:
               b = os.path.join(root, 'hil-evidence-%s' % cfg)
               known.add(os.path.normpath(b))
               dep_f, idf = os.path.join(b, 'deployment.json'), os.path.join(b, 'hil-run-identity.json')
+              if not os.path.isdir(b):
+                  # No bundle: the leg ended before its upload (for example a lost runner). Its deployment is unknown, not absent.
+                  not_executed.append('%s: no HIL evidence uploaded (the leg ended before its evidence upload; deployment and test state unknown)' % cfg); continue
               if not os.path.isfile(dep_f):
                   not_executed.append('%s: no deployment record (staged driver never deployed)' % cfg); continue
               with open(dep_f, encoding='utf-8-sig') as fh:
@@ -690,6 +694,106 @@ jobs:
             grep -ho 'TC-HIL-COVERAGE-GAP-001: [^ ]*' hil-evidence/hil-evidence-{Debug,Release}/*/junit-*.xml | sort | uniq -c || true
             for f in hil-evidence/hil-evidence-{Debug,Release}/*/traceability-summary-*.md; do echo ""; echo "### $f"; cat "$f"; done
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download CI results documents of the authorized upstream run
+        # #592 Option A: the traceability-* artifacts of exactly the authorized upstream CI run (run-id from authorize) - the
+        # Unit and Integration legs upload their results documents with their traceability summaries.  After the verdict.
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: traceability-*
+          path: ci-evidence
+          run-id: ${{ needs.authorize.outputs.upstream_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Checkout the trusted consolidation evaluator (workflow revision)
+        # Operator 2026-12-23: the evaluator comes from the exact trusted revision of this workflow (github.workflow_sha - the
+        # default-branch commit workflow_run takes hil.yml from), never from the candidate checked out above.  A run-unique
+        # directory the candidate cannot pre-populate; the consolidation loads it only when this checkout succeeded.
+        id: trusted-evaluator
+        if: always()
+        continue-on-error: true
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted-evaluator-${{ github.run_id }}
+          sparse-checkout: tools/lib
+          persist-credentials: 'false'
+
+      - name: CI and HIL evidence consolidation (report only)
+        # #592 Option A, DES-C-TEST-011 6.5: every required CI leg (Unit and Integration x matrix OS x configuration) and HIL
+        # leg (suite x configuration) of the authorized upstream run (Join-AvbRunEvidence).  The evaluator is the trusted
+        # workflow revision's; the candidate's checkout and documents are data - no candidate-controlled evaluator code runs
+        # in this job.  No trusted evaluator, or a document it cannot interpret -> NOT_VERIFIED with the reason.  Report
+        # only: no output, never the verdict above, never the pre-merge gate.  No testcase coverage is inferred from a
+        # workflow conclusion.  TEST-HILTRUST-REAL-018 runs this script against fixture documents beside a poisoned candidate
+        # library; its first real run follows the merge (pending).
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          UP_RUN: ${{ needs.authorize.outputs.upstream_run_id }}
+          UP_ATTEMPT: ${{ needs.authorize.outputs.upstream_run_attempt }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+          CI_EVIDENCE_DIR: ci-evidence
+          HIL_EVIDENCE_DIR: hil-evidence
+          TRUSTED_LIB_DIR: trusted-evaluator-${{ github.run_id }}/tools/lib
+          TRUSTED_CHECKOUT: ${{ steps.trusted-evaluator.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = New-Object System.Collections.Generic.List[string]
+          $out.Add('## CI and HIL evidence consolidation (report only)')
+          $out.Add('')
+          $out.Add("Authorized upstream CI run $env:UP_RUN attempt $env:UP_ATTEMPT, revision $env:HEAD_SHA. Report only: the acceptance verdict above is unchanged. No testcase coverage is inferred from a workflow conclusion - a leg exists only as a results document.")
+          $out.Add("Evaluator: trusted workflow revision $env:GITHUB_WORKFLOW_SHA; the candidate's documents are read as data.")
+          $out.Add('')
+          $bad = New-Object System.Collections.Generic.List[string]
+          try {
+            # Nothing is loaded unless the trusted checkout succeeded (a failed checkout could leave candidate files there).
+            if ("$env:TRUSTED_CHECKOUT" -cne 'success') { throw "trusted evaluator checkout $(if ($env:TRUSTED_CHECKOUT) { $env:TRUSTED_CHECKOUT } else { 'did not run' }); nothing is loaded from the candidate" }
+            $lib = if ($env:TRUSTED_LIB_DIR) { Join-Path $env:TRUSTED_LIB_DIR 'AvbTestReport.ps1' } else { '' }
+            if (-not $lib -or -not (Test-Path -LiteralPath $lib)) { throw 'no trusted consolidation evaluator in the workflow revision (tools/lib/AvbTestReport.ps1)' }
+            . (Resolve-Path -LiteralPath $lib).Path
+            $need = [ordered]@{ 'Join-AvbRunEvidence' = 'RequiredCiMatrix'; 'ConvertTo-AvbEvidenceLeg' = 'Source'; 'Get-AvbEvidenceSchemaProblem' = 'Document' }
+            foreach ($fn in $need.Keys) {
+              $cmd = Get-Command $fn -CommandType Function -ErrorAction SilentlyContinue
+              if (-not $cmd -or -not $cmd.Parameters.ContainsKey($need[$fn])) { throw "the trusted workflow revision's evaluator cannot judge this evidence ($fn -$($need[$fn]) missing)" }
+            }
+            $legs = {
+              param([string]$Dir)
+              if (-not (Test-Path -LiteralPath $Dir)) { return }
+              $base = (Resolve-Path -LiteralPath $Dir).Path
+              foreach ($f in @(Get-ChildItem -LiteralPath $base -Recurse -File -Filter 'results-*.json' | Sort-Object FullName)) {
+                $src = "$Dir/" + ($f.FullName.Substring($base.Length).TrimStart('\', '/') -replace '\\', '/')
+                $d = $null
+                try { $d = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { $bad.Add("${src}: unreadable ($($_.Exception.Message))"); continue }
+                $why = Get-AvbEvidenceSchemaProblem -Document $d
+                if ($why) { $bad.Add("${src}: $why"); continue }
+                ConvertTo-AvbEvidenceLeg -Document $d -Source $src
+              }
+            }
+            $ci = @(& $legs $env:CI_EVIDENCE_DIR)
+            $hil = @(& $legs $env:HIL_EVIDENCE_DIR)
+            if ($bad.Count) {
+              $out.Add("**Status: NOT_VERIFIED** - the trusted evaluator cannot interpret $($bad.Count) candidate document(s); no consolidation is reported.")
+              foreach ($i in $bad) { $out.Add("- $i") }
+            } else {
+              $r = Join-AvbRunEvidence -Ci $ci -Hil $hil -RequiredCiSuites Unit,Integration -RequiredCiMatrix windows-latest,windows-2022 -Upstream @{ runId = "$env:UP_RUN"; runAttempt = "$env:UP_ATTEMPT"; revision = "$env:HEAD_SHA" }
+              $out.Add("**Status: $($r.Status)** (provenance $($r.Provenance)) from $($ci.Count) CI and $($hil.Count) HIL document(s).")
+              foreach ($sec in @(@('Functional verdicts', $r.Functional), @('Execution: missing or incomplete legs', $r.Execution), @('Evidence defects', $r.Evidence),
+                                 @('Cleanup (never changes the status)', $r.Cleanup), @('Unrelated documents (not counted)', $r.Unrelated))) {
+                $out.Add(''); $out.Add("### $($sec[0])")
+                if (@($sec[1]).Count -eq 0) { $out.Add('- none') } else { foreach ($i in @($sec[1])) { $out.Add("- $i") } }
+              }
+            }
+          } catch {
+            $out.Add("**Status: NOT_VERIFIED** - $($_.Exception.Message)")
+          }
+          $text = $out -join "`n"
+          Write-Host $text
+          if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $text -Encoding utf8 }
+          exit 0
 
   hil-gate:
     # Mandatory pre-merge gate (owner requirement 2026-10-30): the commit status 'HIL / pre-merge gate' on the PR HEAD
