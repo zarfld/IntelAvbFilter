@@ -263,7 +263,7 @@ $docs = @(Get-ChildItem -Path (Join-Path $logsDir 'results-*.json') -ErrorAction
 if ($docs.Count -ne 1) { $why8 += "results documents in '$logsDir': $($docs.Count), expected 1" }
 else {
     $doc = Get-Content -LiteralPath $docs[0].FullName -Raw | ConvertFrom-Json
-    $inv = @(@($doc.report.invocations) | Where-Object { [string]$_.Entry -like 'test_sentinel_fake*' })
+    $inv = @(@($doc.report.invocations) | Where-Object { [string]$_.Program -like 'test_sentinel_fake*' })   # the entry is 'ps1:<path>', the program its name
     if ($inv.Count -ne 1) { $why8 += "report entries of test_sentinel_fake: $($inv.Count), expected 1" }
     else {
         $i = $inv[0]
