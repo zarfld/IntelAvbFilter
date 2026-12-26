@@ -389,6 +389,7 @@ adapter in `adapters`. The enumeration index is kept for display only.
 | `end` | test | Number of records written |
 | `process` | executor | Exit code or `null`; `EXITED`, `TIMEOUT`, `CRASHED` or `INTERRUPTED`; whether the process tree ended; `budgetExceeded` |
 | `hardware` | executor | At session start and end: every adapter found, with identity and capabilities (#444 AC6) |
+| `health` | executor | A failed driver health check after the test (#328 sentinel, `TC-INFRA-HEALTH-001`): `FAILED`, check, test it followed, reason, log reference (#592 W2) |
 | `diagnostic` | executor | DbgView or Driver Verifier: requested, available, started, `COMPLETE`, `INCOMPLETE` or `UNAVAILABLE`, reason, file reference (#530, #531) |
 | `posttest` | baseline | One entry per predicate, before any repair |
 | `recovery-decision` | baseline | `NOT_REQUIRED`, `REQUIRED` or `NOT_POSSIBLE`; reason |
@@ -427,6 +428,7 @@ This invocation has a functional PASS, a visible cleanup FAILED, and a TAS state
 | Program not migrated yet | Existing text parser, marked `LEGACY_TEXT` in every report |
 | Adapter identity `UNRESOLVED` | Result kept; not assigned to an adapter; not counted as verified by any view |
 | `diagnostic` record, any state | Never a test case, never counted, never changes a verdict or the gate (#530 AC2, #531 AC2, #533) |
+| `health` record | One error test case of the invocation it follows, counted and nonpassing; never a functional failure, and that test's own verdicts and outcome stay unchanged (#592 W2, TC-REPORT-15) |
 | `case-end` with verdict `PASS` and a failed `assert` of the same case | Contradiction; evidence incomplete; the verdict is kept unchanged |
 | One NET_LUID with two different vendor or device IDs in one journal | Contradicting identity; evidence incomplete |
 | `case-end` without a `case-start` of the same TC-ID | Result without start; evidence incomplete; the result is kept |
@@ -668,8 +670,14 @@ properties (`reportModel`, `testIssue`, ...) after its result element.
   converter's JUnit as log text, so a coverage gap is a `<failure>` there while the report section counts it as an error.
   Both are nonpassing and red, and hil.yml counts them the same. `TEST-HILGATE-035` requires the `<failure>`. Unchanged
   by the operator's view that failure and error mean the same for acceptance (2026-12-24).
-- **Not changed (finding 2, not approved):** a failed driver health check after a program (`TC-INFRA-HEALTH`) appears only
-  in the record and the JUnit, not in the report section.
+- **Finding 2, corrected on `fix/592-session-end-report` (operator decision 2026-12-26, option A):** a failed driver
+  health check after a program (`TC-INFRA-HEALTH-001`, #328 sentinel) is also an executor `health` record in the journal
+  of the program it followed, so the evidence keeps it even when finalization never happens. That program's report entry
+  is built again from its journal and shows it as one error test case; its own verdicts and outcome stay unchanged
+  (TC-REPORT-15, TEST-SENTINEL-008). A diagnostic record was not used: it is never counted.
+- **Approved deviation 2026-12-26 (same as the coverage gap):** in the converter's JUnit the health check stays the one
+  `<failure>` of the runner's record and its log (`TEST-SENTINEL-004`); the converter does not count the report's error a
+  second time. The report section counts it as an error. Both are nonpassing and red.
 
 ## 7. Baseline and restoration
 
@@ -1194,7 +1202,7 @@ Scope decisions from the reconciliation (section 13). The operator approved the 
 | S5 | Leave #569 (deployment scenarios) outside this design; the records only refer to the deployment record | **Approved with the design, 2026-12-21** | Approve; it belongs to #442 and #568 | – |
 | S6 | Q12 versus #581 AC4: further capability-based actions if one reset does not restore everything | **Approved with the design, 2026-12-21** | Keep Q12 now. If the pilot shows a state that a reset does not restore, decide then; the gate shows it as FAILED meanwhile | WP3 |
 
-Decisions during WP2 (operator, 2026-12-23 and 2026-12-24).
+Decisions during WP2 (operator, 2026-12-23 to 2026-12-26).
 
 | # | Decision | State | Result | Section |
 |---|---|---|---|---|
@@ -1205,6 +1213,7 @@ Decisions during WP2 (operator, 2026-12-23 and 2026-12-24).
 | AC2 (#533) | A historical log without a recognised result | **Decided 2026-12-23: B** | One error `(no recognized result)` | 6.6 |
 | P4 | A program without a verdict line in the canonical report | **Decided 2026-12-24: B** | One skipped `(no recognized result)` with the exit code | 6.6 |
 | F6 | Entry point of the interface cases | **Decided 2026-12-24: B** | Temporarily cases of #588, own IDs | 10.1 |
+| W2 | A failed driver health check in the report section | **Decided 2026-12-26: A** | Executor record `health` in the journal of the test it followed; one error test case there, functional verdicts unchanged; converter JUnit keeps the record's `<failure>` | 6.3, 6.6 |
 
 ## 13. Scope allocation
 
@@ -1269,7 +1278,7 @@ Exit criteria of #591 and where they are met:
 | Matrix, pilot, TDD plan, missing prerequisites | 7, 10.3, 11, CSV | Specified; driver prerequisites identified, issues to be created |
 | Scope and traceability reconciliation (operator order 2026-12-21) | 13, allocation CSV | All 58 issues allocated; S1 to S6 decided |
 | Operator approval | 12 | Version 1.1.0 approved 2026-12-21. Decisions Q3, Q5 and Q8 to Q11 stay open for WP3 and WP5 |
-| WP2 deviations | 6.6 | Baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: approved 2026-12-25 |
+| WP2 deviations | 6.6 | Baseline problems apart, reason for every recovery decision, coverage gap as `<failure>` in the converter's JUnit: approved 2026-12-25; health check the same way: approved 2026-12-26 (W2, option A) |
 
 No hardware test, driver build or HIL run was made for this design. The only executions were offline runs of the JUnit converter on synthetic and
 recorded logs, and a read of Windows device properties.
