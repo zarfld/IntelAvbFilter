@@ -134,7 +134,7 @@ function Write-AvbReportCleanup {
 # One observation of the runner. It is kept next to the records of the test and replaces none of them.
 function Write-AvbObservation {
     param([Parameter(Mandatory = $true)]$Report,
-          [Parameter(Mandatory = $true)][ValidateSet('dispatch', 'process', 'hardware', 'diagnostic', 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final', 'connectivity')][string]$Kind,
+          [Parameter(Mandatory = $true)][ValidateSet('dispatch', 'process', 'hardware', 'health', 'diagnostic', 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final', 'connectivity')][string]$Kind,
           [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Fields)
     Write-AvbReportRecord $Report $Kind $Fields
 }
@@ -576,6 +576,10 @@ function Get-AvbInvocationReport {
     # The executor's hardware observations in this journal (design 6.3; operator decision 2026-12-25): kept per invocation, so
     # the journal alone names the hardware the test ran on, even when the run's finalization never happens. Changes nothing.
     $hwRec = @($j.Observations | Where-Object { $_.kind -eq 'hardware' })
+    # The executor's failed driver health checks after this test (#328 sentinel, TC-INFRA-HEALTH-001; #592 W2, operator
+    # decision 2026-12-26 option A): each one an error testcase of this invocation (Get-AvbReportTestcases), counted and
+    # nonpassing, never a functional failure - the test's own verdicts and outcome stay unchanged.
+    $hcRec = @($j.Observations | Where-Object { $_.kind -eq 'health' })
     $disp = @($j.Observations | Where-Object { $_.kind -eq 'dispatch' })
     $dispatch = [pscustomobject]@{ state = $null; disposition = $null; reason = $null }
     if ($disp) { $d = $disp[-1]; foreach ($f in 'state', 'disposition', 'reason') { if ($d.PSObject.Properties[$f]) { $dispatch.$f = $d.$f } } }
@@ -586,7 +590,7 @@ function Get-AvbInvocationReport {
                    else { $script:AvbDispatchDispositions[[string]$dispatch.disposition] }
         return [pscustomobject]@{ Entry = $Entry; Program = $null; Model = $null; Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = @(); NotRun = @()
                                   Init = @(); Cleanup = @(); Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec }
+                                  Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec; Health = $hcRec }
     }
     if (-not $proc) { $problems += 'no process record of the runner' }
     $migrated = ($null -ne $j.Program)
@@ -621,7 +625,7 @@ function Get-AvbInvocationReport {
     return [pscustomobject]@{ Entry = $Entry; Program = $j.Program; Model = $(if ($migrated) { $script:AvbRecordSchema } else { 'LEGACY_TEXT' })
                               Outcome = $outcome; Dispatch = $dispatch; Process = $process; Cases = $cases; NotRun = $notRun; Init = @($j.Init); Cleanup = @($j.Cleanup)
                               Observations = @($j.Observations); Problems = $problems; EvidenceComplete = ($problems.Count -eq 0); Journal = $JournalPath
-                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec }
+                              Diagnostics = $adv.Diagnostics; Connectivity = $adv.Connectivity; AdvisoryProblems = $adv.Problems; Baseline = $bln; TestCaseIssues = $TestCaseIssues; Hardware = $hwRec; Health = $hcRec }
 }
 
 # The testcases every view shows, from invocation reports: one per case report (TC-ID, adapter, repeat), one error per
@@ -657,6 +661,14 @@ function Get-AvbReportTestcases {
             }
             $cls = Get-AvbVerdictClass $c.verdict
             [pscustomobject]@{ Invocation = $i.Entry; Name = "$($c.tc)$where #$($c.repeat)"; Class = $cls; Verdict = $c.verdict; Message = $c.reason; Properties = $p }
+        }
+        # A failed driver health check after this test (#592 W2): one error testcase each, beside the test's own cases.
+        if ($i.PSObject.Properties['Health']) {
+            foreach ($h in @($i.Health | Where-Object { $_ })) {
+                $hc = if ($h.PSObject.Properties['check'] -and $h.check) { [string]$h.check } else { 'TC-INFRA-HEALTH-001' }
+                [pscustomobject]@{ Invocation = $i.Entry; Name = "$hc (after $($i.Entry))"; Class = 'error'; Verdict = 'INFRA_FAILURE'
+                                   Message = $(if ($h.PSObject.Properties['reason']) { $h.reason }); Properties = $props }
+            }
         }
         # Not dispatched: one '(dispatch)' testcase with the disposition and reason; skipped for the dispositions whose outcome
         # is NOT_APPLICABLE or SKIPPED ($AvbDispatchDispositions), any other an error of the execution, never a functional

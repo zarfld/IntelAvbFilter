@@ -1155,6 +1155,62 @@ Invoke-Case 'TC-REPORT-14' 'converter JUnit: one testsuite per Registry entry (l
     Expect ((& $attrs $xml.testsuites) -ceq '2/1/0/0') "JUnit totals $(& $attrs $xml.testsuites), expected 2/1/0/0"
 }
 
+# TC-REPORT-15 (#592 W2, operator decision 2026-12-26 option A; F8 finding 2): a failed driver health check after a test
+# ([#328-SENTINEL], TC-INFRA-HEALTH-001) is an executor 'health' record in the journal of the test it followed. The report
+# shows it as one error testcase of that invocation - counted, nonpassing, never a functional failure - and the test's own
+# verdicts and outcome stay unchanged. The converter's JUnit keeps the runner record's <failure> (TEST-SENTINEL-004) and
+# does not count the failure a second time. Synthetic fixture (no hardware observation).
+Invoke-Case 'TC-REPORT-15' 'a failed driver health check is an error testcase of the test it followed: counted once, the test''s verdicts unchanged' {
+    $dir = Join-Path $Tmp 'tc15'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $ts = '20261226_120001'; $lines = @('  [PASS] TC-HC-001: ok')
+    $journal = Join-Path $dir "fx_hc.journal_$ts.jsonl"; $log = Join-Path $dir "fx_hc.exe_$ts.log"
+    Set-Content -LiteralPath $log -Value $lines -Encoding UTF8
+    $er = New-AvbTestReport -Program 'fx_hc.exe' -JournalPath $journal -Origin 'executor'
+    Write-AvbObservation -Report $er -Kind 'dispatch' -Fields ([ordered]@{ state = 'STARTED'; entry = 'fx_hc'; planned = @() })
+    Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = 0; treeEnded = $true; budgetExceeded = $false })
+    $plain = Get-AvbInvocationReport -Entry 'fx_hc' -JournalPath $journal -ProcessId 0 -ConsoleLines $lines
+    $msg = '[#328-SENTINEL] driver health check FAILED after fx_hc.exe (drv=unknown sha=unknown)'
+    $hlog = Join-Path $dir "TC-INFRA-HEALTH.exe_20261226_120002.log"
+    Set-Content -LiteralPath $hlog -Value @("[INFRA_FAILURE] TC-INFRA-HEALTH-001: $msg") -Encoding UTF8
+    Write-AvbObservation -Report $er -Kind 'health' -Fields ([ordered]@{ state = 'FAILED'; check = 'TC-INFRA-HEALTH-001'; afterTest = 'fx_hc.exe'; reason = $msg; log = $hlog })
+    $inv = Get-AvbInvocationReport -Entry 'fx_hc' -JournalPath $journal -ProcessId 0 -ConsoleLines $lines
+    $tcs = { param($i) @(Get-AvbReportTestcases -Invocations @($i) | ForEach-Object { "$($_.Name)=$($_.Class)" }) -join ',' }
+    $cnt = { param($i) $c = Get-AvbReportCounts -Invocations @($i); "$($c.Tests)/$($c.Failures)/$($c.Errors)/$($c.Skipped)/$($c.Passed)" }
+    Expect ((& $tcs $plain) -ceq 'TC-HC-001 #1=pass') "testcases without the health record: $(& $tcs $plain)"
+    Expect ((& $tcs $inv) -ceq 'TC-HC-001 #1=pass,TC-INFRA-HEALTH-001 (after fx_hc)=error') "testcases: $(& $tcs $inv), expected the pass and one health error"
+    Expect ((& $cnt $inv) -ceq '2/0/1/0/1') "counts $(& $cnt $inv), expected 2/0/1/0/1"
+    Expect ($inv.Outcome -ceq 'PASSED' -and $inv.Outcome -ceq $plain.Outcome) "outcome $($inv.Outcome) (without the health record: $($plain.Outcome)): the test's own outcome must stay PASSED"
+    Expect (@($inv.Problems).Count -eq 0 -and $inv.EvidenceComplete) "evidence problems: $(@($inv.Problems) -join '; ')"
+    $h = @($inv.Health)
+    Expect ($h.Count -eq 1 -and $h[0].state -ceq 'FAILED' -and $h[0].check -ceq 'TC-INFRA-HEALTH-001' -and $h[0].afterTest -ceq 'fx_hc.exe') "Health: $(ConvertTo-Json @($h) -Compress -Depth 4)"
+    $ht = @(Get-AvbReportTestcases -Invocations @($inv) | Where-Object { $_.Name -like 'TC-INFRA-HEALTH-001*' })
+    Expect ($ht.Count -eq 1 -and $ht[0].Verdict -ceq 'INFRA_FAILURE' -and $ht[0].Message -ceq $msg) "health testcase: $(ConvertTo-Json @($ht) -Compress -Depth 4)"
+    $lx = [xml](ConvertTo-AvbJUnitXml -Invocations @($inv) -Suite 'fx' -EvidenceClass 'local')
+    $le = $lx.SelectSingleNode("//testcase[@name='TC-INFRA-HEALTH-001 (after fx_hc)']/error")
+    Expect ($null -ne $le -and $null -eq $lx.SelectSingleNode('//failure')) 'report JUnit: the health check is not one <error> (and no <failure>)'
+    # The converter, as the runner publishes it: the runner record's log stays the one <failure> of the health check.
+    $recT = [ordered]@{ name = 'fx_hc.exe'; entry = 'fx_hc'; suite = 'HardwareUnit'; configuration = 'Debug'; verdict = 'PASSED'; status = 'PASSED'; executed = $true; check = $false
+                        exitCode = 0; logPath = $log; testcases = (Get-AvbTestcaseVerdicts -Lines $lines) }
+    $recH = [ordered]@{ name = 'fx_hc.exe[INFRA-HEALTH]'; suite = 'HardwareUnit'; configuration = 'Debug'; verdict = 'FAILED'; status = 'FAILED(INFRA)'; executed = $false; check = $true
+                        exitCode = -2; logPath = $hlog }
+    $run = Get-AvbRunProvenance -EvidenceClass 'local' -Scope 'HARDWARE' -SourceRevision 'abc' -Configuration 'Debug' -Suite 'HardwareUnit' -RunnerHost 'fixture' -RunId 'tc15'
+    $docPath = Join-Path $dir 'results-HardwareUnit-Debug-120000.json'
+    Save-AvbJsonAtomic -Path $docPath -Value ([ordered]@{ schema = 'avb-runner-results/1'; suite = 'HardwareUnit'; configuration = 'Debug'; overall = 'FAILED'; exitCode = 1
+                                                           records = @($recT, $recH); report = (ConvertTo-AvbReportSection -Run $run -Invocations @($inv) -Status 'COMPLETE') })
+    $Convert = Join-Path $RepoRoot 'tools\test\Convert-Logs-To-JUnit.ps1'
+    $out = Join-Path $dir 'junit-HardwareUnit-Debug-20261226.xml'
+    $p = Start-Process powershell.exe -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir 'convert.txt') -RedirectStandardError (Join-Path $dir 'convert-err.txt') -ArgumentList (
+        "-NoProfile -ExecutionPolicy Bypass -Command `"& '$Convert' -LogsDir '$dir' -RunDate 20261226 -OutputFile '$out' -Configuration Debug -SuiteName HardwareUnit -LogFiles @('$log', '$hlog') -ResultsJson '$docPath'; exit `$LASTEXITCODE`"")
+    $null = $p.Handle; $p.WaitForExit()
+    if (-not (Test-Path -LiteralPath $out)) { Expect $false "no JUnit written; stderr: $([string](Get-Content -LiteralPath (Join-Path $dir 'convert-err.txt') -Raw))"; return }
+    $xml = [xml](Get-Content -LiteralPath $out -Raw)
+    $got = @($xml.testsuites.testsuite | ForEach-Object { $s = $_; @($s.testcase) | ForEach-Object { '{0}/{1}={2}' -f $s.name, $_.name, $(if ($_.SelectSingleNode('failure')) { 'failure' } elseif ($_.SelectSingleNode('error')) { 'error' } elseif ($_.SelectSingleNode('skipped')) { 'skipped' } else { 'pass' }) } }) -join ' ; '
+    Expect ($got -cmatch '^fx_hc/TC-HC-001 #1=pass ; TC-INFRA-HEALTH/[^;]*=failure$') "converter testcases: '$got', expected the pass and the runner record's one failure"
+    $attrs = { param($n) '{0}/{1}/{2}/{3}' -f $n.tests, $n.failures, $n.errors, $n.skipped }
+    Expect ((& $attrs $xml.testsuites) -ceq '2/1/0/0') "converter JUnit totals $(& $attrs $xml.testsuites), expected 2/1/0/0 (the health check counted once)"
+}
+
 # TC-ISOLATION-IF-01 (#587 interface part, temporarily a #588 case: operator decisions D1/D3 and F6 = B, 2026-12-24;
 # design 6.3, 6.4, 8): the 'posttest' record of the baseline component (#581). One entry per predicate with id, applicable,
 # required YES/NO/UNKNOWN, state HEALTHY/UNHEALTHY/NOT_VERIFIED, observed and source; an unsupported feature is

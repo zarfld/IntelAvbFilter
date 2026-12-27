@@ -470,7 +470,9 @@ function Get-AvbReportSuiteName {
 function New-AvbReportSuite {
     param([string]$Name, [string]$LogFile, [string[]]$Lines, $Invocation, [double]$RunTime)
     $cases = [System.Collections.Generic.List[hashtable]]::new()
-    foreach ($x in @(Get-AvbReportTestcases -Invocations @($Invocation))) { $cases.Add((ConvertFrom-AvbReportTestcase $x)) }
+    # A failed driver health check (#592 W2) is already one <failure> of this JUnit: the runner's own record and its
+    # TC-INFRA-HEALTH log (TEST-SENTINEL-004). It is not counted a second time here; the report keeps it as an error.
+    foreach ($x in @(Get-AvbReportTestcases -Invocations @($Invocation) | Where-Object { $_.Verdict -cne 'INFRA_FAILURE' })) { $cases.Add((ConvertFrom-AvbReportTestcase $x)) }
     $tracing = Get-TraceabilityFromLines -Lines $Lines
     return @{ Name = $Name; Total = $cases.Count; Passed = 0; Failed = 0; Skipped = 0; LogFile = $LogFile; TestCases = $cases; RunTime = $RunTime
               VerifiesNums = $tracing.VerifiesNums; ImplementsNums = $tracing.ImplementsNums
