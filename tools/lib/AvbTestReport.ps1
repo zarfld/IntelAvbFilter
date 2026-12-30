@@ -222,13 +222,16 @@ function Get-AvbPredicateProblems {
 }
 
 # A posttest (before any repair) or baseline-final (after the last action) record: one entry per predicate.
+# Extra: further fields of the boundary (for example the observation's duration and its start reference); never 'predicates'.
 function Write-AvbBaselinePredicates {
     param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('posttest', 'baseline-final')][string]$Kind,
-          [object[]]$Predicates = @())
+          [object[]]$Predicates = @(), [System.Collections.IDictionary]$Extra = @{})
     if ($Report.Origin -ne 'baseline') { throw "a $Kind record is written by the baseline component, not by origin '$($Report.Origin)'" }
     $bad = @(Get-AvbPredicateProblems -Predicates $Predicates)
     if ($bad) { throw "$Kind record not written: $($bad -join '; ')" }
-    Write-AvbObservation $Report $Kind ([ordered]@{ predicates = @($Predicates) })
+    $f = [ordered]@{ predicates = @($Predicates) }
+    foreach ($k in @($Extra.Keys)) { if ($k -cne 'predicates') { $f[$k] = $Extra[$k] } }
+    Write-AvbObservation $Report $Kind $f
 }
 
 $script:AvbRecoveryDecisions = @('NOT_REQUIRED', 'REQUIRED', 'NOT_POSSIBLE')
@@ -304,7 +307,7 @@ $script:AvbPredicateCauses = @('READBACK_UNAVAILABLE', 'OBSERVATION_FAILED', 'NE
 # field is no guess: the field stays undefined and the predicate that needs it is NOT_VERIFIED READBACK_UNAVAILABLE.
 function Get-AvbBaselineSsot {
     param([Parameter(Mandatory = $true)][string]$RepoRoot, [hashtable]$Supported = @{})
-    $out = @{ Caps = @{}; Supported = $Supported; Fields = @{}; TasHwRead = @{}; TasHwMode = @{}; Error = '' }
+    $out = @{ Caps = @{}; Supported = $Supported; Fields = @{}; TasHwRead = @{}; TasHwMode = @{}; TasQueryVersion = $null; TasQuerySize = $null; Error = '' }
     $err = @()
     $read = { param([string]$Rel) $f = Join-Path $RepoRoot $Rel; if (Test-Path -LiteralPath $f) { [System.IO.File]::ReadAllText($f) } else { $null } }
     $intel = & $read 'external\intel_avb\lib\intel.h'
@@ -315,6 +318,8 @@ function Get-AvbBaselineSsot {
     else {
         foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_TAS_HWREAD_(\w+)\s+(\d+)u\b')) { $out.TasHwRead[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
         foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_TAS_HWMODE_(\w+)\s+(\d+)u\b')) { $out.TasHwMode[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+        $v = [regex]::Match($ioctl, '(?m)^\s*#define\s+AVB_TAS_QUERY_VERSION\s+(\d+)u\b'); $z = [regex]::Match($ioctl, 'sizeof\(AVB_TAS_QUERY_HW_REQUEST\)\s*==\s*(\d+)')
+        $out.TasQueryVersion = $(if ($v.Success) { [int]$v.Groups[1].Value }); $out.TasQuerySize = $(if ($z.Success) { [int]$z.Groups[1].Value })
     }
     $mask = { param([string]$Text, [string]$Name)
         $s = [regex]::Match($Text, "(?m)^\s*#define\s+${Name}_SHIFT\s+(\d+)\b"); $w = [regex]::Match($Text, "(?m)^\s*#define\s+${Name}_MASK\s+\(\(\(1ULL<<(\d+)\)-1ULL\)")
@@ -500,8 +505,9 @@ function Get-AvbBaselinePredicateList {
     # Host predicates. B11: the test's process tree ended, the driver service runs; the driver's registry fault and hold values
     # (#461) have no readback here. B12: the network observer (#562) owns the management connection; not read at this boundary.
     $d = @(); $f = @(); $u = @('driver registry fault and hold values (#461): not read at this boundary')
-    if ($HostState.ContainsKey('TreeEnded')) { if ($HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif ($HostState.TreeEnded -ne $true) { $f += 'process tree end not observed' } } else { $f += 'process tree end not observed' }
-    if ($HostState.ContainsKey('ServiceRunning')) { if ($HostState.ServiceRunning -eq $false) { $d += 'driver service not running' } elseif ($HostState.ServiceRunning -ne $true) { $f += 'driver service state not observed' } } else { $f += 'driver service state not observed' }
+    # A part the runner did not observe (no tree check after a normal exit, no service query in the sandbox) is missing readback.
+    if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += 'process tree end not observed' }
+    if ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $false) { $d += 'driver service not running' } elseif (-not ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $true)) { $u += 'driver service state not observed' }
     $r = Resolve-AvbBaselineParts -Deviations $d -Failed $f -Unavailable $u
     $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter')
     $out += ,(New-AvbBaselinePredicate -Id 'B12-MANAGEMENT' -Scope 'host' -Adapter $null -Applicable $true -State 'NOT_VERIFIED' -Cause 'READBACK_UNAVAILABLE' `
