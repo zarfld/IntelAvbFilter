@@ -14,6 +14,11 @@
 # TC-ISOLATION-03 (WP3 step 4, #593): the recovery decision per boundary from the predicates (design 7.5, Q12 revised by the
 # operator 2026-12-31; P-a to P-e; 7.6). Logic only, on predicates the real predicate code builds from fixture states: no reset
 # is performed or simulated here, and a GREEN result says nothing about whether a reset restores real hardware.
+#
+# TC-ISOLATION-04 (WP3 step 4, #593): the restoration sequence of one boundary (design 7.5, 8; E2, E6; P-b, P-c) with injected
+# observe, classify and reset functions: the record order, an independent baseline-final after every attempt, a reset that does
+# not settle, P-c across boundaries of one session, the bounded repeat of P-b and a reset that throws. The reset is a fixture:
+# what a real disable and enable does to an adapter is measured on hardware only.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -305,6 +310,86 @@ Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed dev
         $bad = [pscustomobject]@{ kind = 'recovery-decision'; seq = 9; origin = [pscustomobject]@{ type = 'baseline' }; decision = 'REQUIRED'; reason = 'x'; targets = @($L226); parts = @([pscustomobject]@{ predicate = 'B4-TAS'; adapter = $L226; eligible = 'yes'; reason = '' }) }
         $r = Get-AvbBaselineRecords -Observations @($bad)
         Expect (@($r.Problems | Where-Object { $_ -match 'part' }).Count -gt 0) "a part without eligibility and reason was accepted: $(ConvertTo-Json @($r.Decisions) -Compress -Depth 5)"
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bounded attempt per target and an independent baseline-final; unsettled, persisting and failed resets recorded, never retried' {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso04_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $tsn = { New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+        $ok = { New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((& $healthy226), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+        $fail31 = { New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Ok $false), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+        $classify = { param($st) @(Get-AvbBaselinePredicates -State $st -Start $start -Ssot $Ssot -HostState $HostOk) }
+        # One boundary: Observe hands out the given states in order (an exhausted queue is a test error); Reset returns $res or throws.
+        $run = { param([string]$Name, [object[]]$States, $Res, [hashtable]$Session, [hashtable]$Cond = @{})
+            $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($s in $States) { $q.Enqueue($s) }
+            $calls = [System.Collections.Generic.List[string]]::new()
+            $obs = { if ($q.Count -eq 0) { throw 'fixture: observation queue exhausted' }; $calls.Add('observe'); return $q.Dequeue() }.GetNewClosure()
+            $rst = { param([string]$Key, $Adapter) $calls.Add("reset $Key"); if ($Res -is [string]) { throw $Res }; return $Res }.GetNewClosure()
+            $jp = Join-Path $tmp "$Name.journal.jsonl"
+            $rep = New-AvbTestReport -Program $Name -JournalPath $jp -Origin 'baseline'
+            $out = Invoke-AvbBaselineRestoration -Report $rep -Observe $obs -Classify $classify -Reset $rst -Session $Session -Conditions $Cond -Boundary $Name -Extra ([ordered]@{ boundary = 'invocation'; startReference = 'fx' })
+            $lines = @(Get-Content -LiteralPath $jp | ForEach-Object { $_ | ConvertFrom-Json })
+            return [pscustomobject]@{ Out = $out; Calls = @($calls); Kinds = @($lines | ForEach-Object { [string]$_.kind }); Lines = $lines; Rec = (Get-AvbBaselineRecords -Observations $lines); Left = $q.Count } }
+        $b4Of = { param($preds) @(@($preds) | Where-Object { $_.id -ceq 'B4-TAS' -and $_.adapter.luid -ceq $L226 }) | Select-Object -First 1 }
+        $good = @{ Action = "disable+enable 'fx226'"; Ok = $true; NativeResult = 'disable status=COMPLETED exit=0; enable status=COMPLETED exit=0'; Settled = $true; DurationMs = 4200; Detail = 'ready after 3.1 s' }
+
+        # (1) TSN left on, the reset clears it: posttest, decision REQUIRED, one attempt, baseline-final from a NEW observation.
+        $ses = @{}
+        $r = & $run 'b1' @((& $tsn), (& $ok)) $good $ses
+        Expect ((($r.Kinds) -join ',') -ceq 'posttest,recovery-decision,recovery-attempt,baseline-final') "record order: $($r.Kinds -join ',')"
+        Expect ((($r.Calls) -join ',') -ceq "observe,reset $L226,observe" -and $r.Left -eq 0) "calls: $($r.Calls -join ','), left $($r.Left)"
+        $fin = $r.Lines | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
+        Expect ($fin -and -not $fin.PSObject.Properties['sameObservationAs'] -and $fin.PSObject.Properties['observationMs'] -and $fin.afterAttempt -eq 1) "baseline-final after a reset is its own observation: $(ConvertTo-Json $fin -Compress -Depth 3)"
+        Expect ((& $b4Of $fin.predicates).state -ceq 'HEALTHY' -and (& $b4Of ($r.Lines | Where-Object { $_.kind -ceq 'posttest' } | Select-Object -First 1).predicates).state -ceq 'UNHEALTHY') 'posttest keeps the unhealthy B4, baseline-final shows the healthy one'
+        $at = @($r.Rec.Attempts); Expect ($at.Count -eq 1 -and $at[0].ok -eq $true -and $at[0].settled -eq $true -and $at[0].durationMs -eq 4200 -and @($r.Rec.Problems).Count -eq 0) "attempt record: $(ConvertTo-Json $at -Compress) problems [$(@($r.Rec.Problems) -join '; ')]"
+        Expect ($ses.Count -eq 0 -or -not $ses['Suppressed'] -or $ses['Suppressed'].Count -eq 0) "a cleared deviation was suppressed: $(ConvertTo-Json $ses -Compress -Depth 4)"
+
+        # (2) P-c: the reset completes and settles, the independent observation shows the same part again -> remembered; at the next
+        #     boundary the same part is not eligible (NOT_POSSIBLE, no reset call), and baseline-final still shows it UNHEALTHY.
+        $ses = @{}
+        $r = & $run 'b2' @((& $tsn), (& $tsn)) $good $ses
+        Expect ($ses['Suppressed'] -and $ses['Suppressed'].ContainsKey("B4-TAS@$L226|TAS hardware mode TSN") -and [string]$ses['Suppressed']["B4-TAS@$L226|TAS hardware mode TSN"] -match 'b2') "P-c memory after a persisting deviation: $(ConvertTo-Json $ses -Compress -Depth 4)"
+        $r = & $run 'b3' @((& $tsn)) $good $ses
+        $dc = @($r.Rec.Decisions)
+        Expect ($dc.Count -eq 1 -and $dc[0].decision -ceq 'NOT_POSSIBLE' -and @($r.Calls | Where-Object { $_ -like 'reset*' }).Count -eq 0) "next boundary with the same part: $(ConvertTo-Json $dc -Compress -Depth 5) calls $($r.Calls -join ',')"
+        $fin = $r.Lines | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
+        Expect ($fin -and $fin.sameObservationAs -ceq 'posttest' -and (& $b4Of $fin.predicates).state -ceq 'UNHEALTHY') "the suppressed deviation stays UNHEALTHY in baseline-final: $(ConvertTo-Json $fin -Compress -Depth 2)"
+        # ... and when the part is gone at a later posttest, the memory of it ends (materially different state).
+        $r = & $run 'b4' @((& $ok)) $good $ses
+        Expect (-not $ses['Suppressed'].ContainsKey("B4-TAS@$L226|TAS hardware mode TSN")) "P-c memory kept after the part disappeared: $(ConvertTo-Json $ses -Compress -Depth 4)"
+
+        # (3) E6: a reset that does not settle is recorded (settled false), followed by a new observation, never retried; the session
+        #     then blocks further attempts (7.6) and P-c learns nothing from it.
+        $ses = @{}
+        $uns = @{ Action = "disable+enable 'fx226'"; Ok = $false; NativeResult = 'disable status=TIMEOUT exit= helper=terminated'; Settled = $false; DurationMs = 60000; Detail = 'disable timed out' }
+        $r = & $run 'b5' @((& $tsn), (& $tsn)) $uns $ses
+        $at = @($r.Rec.Attempts)
+        Expect ($at.Count -eq 1 -and $at[0].settled -eq $false -and (($r.Kinds) -join ',') -ceq 'posttest,recovery-decision,recovery-attempt,baseline-final' -and @($r.Calls | Where-Object { $_ -like 'reset*' }).Count -eq 1) "unsettled reset: kinds $($r.Kinds -join ','), calls $($r.Calls -join ',')"
+        Expect ($ses['Unsettled'] -and -not ($ses['Suppressed'] -and $ses['Suppressed'].Count)) "session after an unsettled reset: $(ConvertTo-Json $ses -Compress -Depth 4)"
+        $r = & $run 'b6' @((& $tsn)) $good $ses
+        $dc = @($r.Rec.Decisions)
+        Expect ($dc.Count -eq 1 -and $dc[0].decision -ceq 'NOT_POSSIBLE' -and [string]$dc[0].reason -match '7\.6' -and @($r.Calls | Where-Object { $_ -like 'reset*' }).Count -eq 0) "boundary after an unsettled reset: $(ConvertTo-Json $dc -Compress -Depth 5)"
+
+        # (4) A reset that throws: recorded as a failed, unsettled attempt with the exception; baseline-final still observed.
+        $ses = @{}
+        $r = & $run 'b7' @((& $tsn), (& $tsn)) 'helper could not start' $ses
+        $at = @($r.Rec.Attempts)
+        Expect ($at.Count -eq 1 -and $at[0].ok -eq $false -and $at[0].settled -eq $false -and [string]$at[0].nativeResult -match 'helper could not start' -and ($r.Kinds -contains 'baseline-final')) "throwing reset: $(ConvertTo-Json $at -Compress) kinds $($r.Kinds -join ',')"
+
+        # (5) P-b: a failed observation is repeated once; both are posttest records; the decision is taken on the repeat.
+        $ses = @{}
+        $r = & $run 'b8' @((& $fail31), (& $ok)) $good $ses
+        $pts = @($r.Lines | Where-Object { $_.kind -ceq 'posttest' })
+        Expect ($pts.Count -eq 2 -and $pts[1].repeatOf -eq $pts[0].seq -and @($r.Calls | Where-Object { $_ -like 'reset*' }).Count -eq 0 -and $r.Left -eq 0) "P-b repeat: posttest $($pts.Count), calls $($r.Calls -join ',')"
+        $dc = @($r.Rec.Decisions); Expect ($dc.Count -eq 1 -and $dc[0].decision -ceq 'NOT_REQUIRED') "decision after a successful repeat: $(ConvertTo-Json $dc -Compress -Depth 3)"
+        $fin = $r.Lines | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
+        Expect ($fin -and $fin.sameObservationAs -ceq 'posttest' -and $fin.observedSeq -eq $pts[1].seq) "baseline-final names the repeated observation: $(ConvertTo-Json $fin -Compress -Depth 2)"
+
+        # (6) Nothing to restore: no reset call, one observation, baseline-final is the posttest observation (as in step 3).
+        $r = & $run 'b9' @((& $ok)) $good @{}
+        Expect ((($r.Calls) -join ',') -ceq 'observe' -and (($r.Kinds) -join ',') -ceq 'posttest,recovery-decision,baseline-final') "nothing to restore: calls $($r.Calls -join ','), kinds $($r.Kinds -join ',')"
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

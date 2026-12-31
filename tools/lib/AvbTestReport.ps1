@@ -575,6 +575,15 @@ function Get-AvbDecisionPartProblems {
     return $out
 }
 
+# The deviation parts of one predicate entry (a live entry or one read back from a journal); empty when it has none.
+function Get-AvbPredicateDeviations {
+    param($P)
+    if ($null -eq $P) { return @() }
+    $has = if ($P -is [System.Collections.IDictionary]) { $P.Contains('deviations') } else { [bool]$P.PSObject.Properties['deviations'] }
+    if (-not $has) { return @() }
+    return @($P.deviations | Where-Object { $_ } | ForEach-Object { [string]$_ })
+}
+
 # Evidence of a recoverable condition for an adapter whose observation failed (design 7.5 P-b, decided 2026-12-31): the driver
 # reports the adapter's hardware as not ready (STATUS_DEVICE_NOT_READY, read as Win32 21) while PnP shows the adapter present and
 # administratively up, or PnP enumerates the adapter (present, up) but the driver does not. The evidence text, or $null. Reads
@@ -618,8 +627,7 @@ function Get-AvbRecoveryDecision {
     foreach ($p in $req) {
         $key = Get-AvbBaselineKey $p; $isHost = ([string]$p.scope -ceq 'host')
         if ($p.state -ceq 'UNHEALTHY') {
-            $has = if ($p -is [System.Collections.IDictionary]) { $p.Contains('deviations') } else { [bool]$p.PSObject.Properties['deviations'] }
-            $devs = @(if ($has) { @($p.deviations | Where-Object { $_ }) }); if ($devs.Count -eq 0) { $devs = @([string]$p.observed) }   # a step 3 record has no parts
+            $devs = @(Get-AvbPredicateDeviations $p); if ($devs.Count -eq 0) { $devs = @([string]$p.observed) }   # a step 3 record has no parts
             foreach ($dv in $devs) {
                 $needed++
                 if ($isHost) { & $newPart $p $key $dv $false $true 'host predicate: no adapter restoration applies'; continue }
@@ -665,6 +673,79 @@ function Get-AvbRecoveryDecision {
     }
     $why = if ($unv.Count) { "no restoration: $($unv.Count) required predicate(s) not verified ($((@($parts | Group-Object { $_.cause } | ForEach-Object { "$($_.Name) $($_.Count)" })) -join ', ')); a reset cannot verify them, they stay NOT_VERIFIED" } else { "every required predicate healthy ($($req.Count))" }
     return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Reason = $why; Parts = @($parts); Targets = @(); Confirmed = $conf; Unverified = $unv }
+}
+
+# One restoration boundary (design 7.5, 8; WP3 step 4, #593): observation, the reset rule's decision, at most one bounded reset per
+# target adapter, and an independent observation after it. Injected, so the sequence is testable without hardware: Observe {} ->
+# state; Classify { param($State) } -> predicates; Reset { param($Key, $Adapter) } -> @{ Action; Ok; NativeResult; Settled;
+# DurationMs; Detail } (the runner passes Get-AvbHilState and its bounded adapter reset). Session: the run's memory, Suppressed
+# (P-c parts) and Unsettled (7.6). Records into the journal of the test that just ended (origin baseline): posttest (a second one
+# with repeatOf when P-b repeats a failed observation once), recovery-decision, one recovery-attempt per reset, baseline-final.
+#   - Only baseline-final after an attempt is a new observation (E2); without an attempt it names the posttest it repeats.
+#   - A reset is never repeated in the boundary. A throwing reset is a failed, unsettled attempt. A reset that does not settle
+#     (E6) blocks further attempts in the session (7.6) and teaches P-c nothing.
+#   - P-c: a part of a target that the independent observation shows again after a completed, settled reset is remembered with
+#     that evidence; the memory of a part ends at a posttest that no longer shows it. Nothing outlives the session.
+# Changes no verdict, exit code or dispatch. Returns the decision, the final predicates and the attempts.
+function Invoke-AvbBaselineRestoration {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][scriptblock]$Observe, [Parameter(Mandatory = $true)][scriptblock]$Classify,
+          [Parameter(Mandatory = $true)][scriptblock]$Reset, [hashtable]$Session = @{}, [hashtable]$Conditions = @{}, [string]$Boundary = '',
+          [System.Collections.IDictionary]$Extra = @{})
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $look = { $t0 = $sw.ElapsedMilliseconds; $s = & $Observe; $t1 = $sw.ElapsedMilliseconds; $pl = @(& $Classify $s)
+              [pscustomobject]@{ State = $s; Preds = $pl; ObsMs = [int]($t1 - $t0); ClsMs = [int]($sw.ElapsedMilliseconds - $t1) } }
+    $ex = { param([System.Collections.IDictionary]$More) $x = [ordered]@{}; foreach ($k in @($Extra.Keys)) { $x[$k] = $Extra[$k] }; foreach ($k in @($More.Keys)) { $x[$k] = $More[$k] }; $x }
+    $partsOf = { param([object[]]$Preds) $h = @{}; foreach ($q in @($Preds)) { foreach ($d in @(Get-AvbPredicateDeviations $q)) { $h["$($q.id)@$(Get-AvbBaselineKey $q)|$d"] = $true } }; $h }
+
+    $o = & $look
+    Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs }))
+    $postSeq = $Report.Seq
+    $failed = @($o.Preds | Where-Object { [string]$_.required -cne 'NO' -and $_.state -ceq 'NOT_VERIFIED' -and [string]$_.cause -ceq 'OBSERVATION_FAILED' })
+    if ($failed.Count) {   # P-b: one bounded repeat with the same function; both observations are recorded
+        $first = $postSeq
+        $o = & $look
+        Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs; repeatOf = $first
+            reason = "P-b: one repeat of a failed observation ($((@($failed | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })) -join ', '))" }))
+        $postSeq = $Report.Seq
+    }
+    $now = & $partsOf $o.Preds
+    foreach ($k in @($Session['Suppressed'].Keys)) { if (-not $now.ContainsKey($k)) { $Session['Suppressed'].Remove($k) } }   # materially different state
+
+    $cond = @{}; foreach ($k in @($Conditions.Keys)) { $cond[$k] = $Conditions[$k] }
+    if ($Session['Unsettled']) { $cond['Unsettled'] = $Session['Unsettled'] }
+    $dec = Get-AvbRecoveryDecision -Predicates $o.Preds -State $o.State -Suppressed $Session['Suppressed'] -Conditions $cond
+    Write-AvbRecoveryDecision -Report $Report -Decision $dec.Decision -Reason $dec.Reason -Parts $dec.Parts -Targets $dec.Targets
+    if ($dec.Decision -cne 'REQUIRED') {
+        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $($dec.Decision)" }))
+        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @() }
+    }
+
+    $atts = @()
+    foreach ($key in @($dec.Targets)) {
+        $ad = @($o.Preds | Where-Object { [string]$_.scope -ceq 'adapter' -and (Get-AvbBaselineKey $_) -ceq $key }) | Select-Object -First 1
+        $t0 = $sw.ElapsedMilliseconds
+        try { $r = & $Reset $key $(if ($ad) { $ad.adapter }) }
+        catch { $r = @{ Action = "reset of $key"; Ok = $false; NativeResult = "reset threw: $($_.Exception.Message)"; Settled = $false; DurationMs = [int]($sw.ElapsedMilliseconds - $t0); Detail = '' } }
+        $get = { param([string]$n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $r.$n } }
+        $act = [string](& $get 'Action'); if (-not $act) { $act = "reset of $key" }
+        $nat = [string](& $get 'NativeResult'); if (-not $nat) { $nat = 'no native result reported' }
+        $okv = ((& $get 'Ok') -eq $true); $setv = ((& $get 'Settled') -eq $true)
+        $dms = & $get 'DurationMs'; if ($null -eq $dms) { $dms = $sw.ElapsedMilliseconds - $t0 }
+        Write-AvbRecoveryAttempt -Report $Report -Action $act -Ok $okv -NativeResult $nat -Settled $setv -DurationMs ([int]$dms)
+        $atts += [pscustomobject]@{ Key = $key; Ok = $okv; Settled = $setv; Seq = $Report.Seq; Detail = [string](& $get 'Detail') }
+        if (-not $setv) { $Session['Unsettled'] = "$act at $Boundary did not settle: $nat" }
+    }
+    $f = & $look
+    Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $ex ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
+        reason = 'independent observation after the restoration attempt' }))
+    $again = & $partsOf $f.Preds
+    foreach ($pt in @($dec.Parts | Where-Object { $_.eligible -and $_.deviation })) {
+        $a = @($atts | Where-Object { $_.Key -ceq $pt.adapter }) | Select-Object -First 1
+        $k = "$($pt.predicate)@$($pt.adapter)|$($pt.deviation)"
+        if ($a -and $a.Ok -and $a.Settled -and $again.ContainsKey($k)) { $Session['Suppressed'][$k] = "reset of $($pt.adapter) at $Boundary (attempt record $($a.Seq)) completed, settled and was re-observed with the same deviation" }
+    }
+    return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts }
 }
 
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
