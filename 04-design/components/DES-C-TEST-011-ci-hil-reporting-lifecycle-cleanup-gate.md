@@ -6,7 +6,7 @@ phase: 04-design
 version: 1.1.0
 author: Claude Code, for Q
 date: "2026-12-21"
-status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). WP2 (#592) was merged to master as `7402d2f` (PR #600, 2026-12-26) and observed in master CI run 51902731574 and HIL run 51910632328, Debug only (section 6.6). Nothing is accepted. No DES-C issue exists yet, so the number is not allocated.
+status: APPROVED by the operator on 2026-12-21 (version 1.1.0, after the scope reconciliation of section 13, which reopened the approval of 1.0.0). WP2 (#592) was merged to master as `7402d2f` (PR #600, 2026-12-26) and observed in master CI run 51902731574 and HIL run 51910632328, Debug only (section 6.6). WP3 step 3 (#593, baseline observation without repair) is on branch `feat/593-baseline-observation`, not merged (section 7.7). Nothing is accepted. No DES-C issue exists yet, so the number is not allocated.
 baseline: master 7440fac
 traceability:
   work_package: "#591 (WP1); followed by #592 (WP2), #593 (WP3), #594 (WP4), #595 (WP5), #596 (WP6)"
@@ -401,6 +401,18 @@ adapter in `adapters`. The enumeration index is kept for display only.
 A predicate entry has the fields `id`, `applicable`, `required`, `state` (`HEALTHY`, `UNHEALTHY`, `NOT_VERIFIED`), `observed`
 and `source`. An unsupported feature is `applicable: false` with the capability as evidence. That is different from
 `NOT_VERIFIED`.
+
+Additions of WP3 step 3 (decisions Q11 and R1, 2026-12-30):
+
+- `applicable` may be `UNKNOWN`: no capability bit is defined for the feature (B6, B10) or the capabilities were not observed.
+  Requiredness follows applicability: `true` → `YES`, `false` → `NO`, `UNKNOWN` → `UNKNOWN`, which the gate treats like `YES`.
+- `cause`, required when the state is `NOT_VERIFIED` and the predicate is not ruled out: `READBACK_UNAVAILABLE` (no read-only
+  interface returns the state), `OBSERVATION_FAILED` (a read was attempted and failed, or there is no start observation to
+  compare with) or `NEUTRAL_UNDEFINED` (read, unchanged, but no neutral value is defined; Q5). Otherwise `null`.
+- `scope` (`adapter` or `host`); `adapter` with `luid`, `did` and `instance`; `startState`, the same predicate evaluated on the
+  session-start observation, so a start that was not healthy stays visible.
+- `posttest` also carries `boundary`, `startReference`, `observationMs` and `classificationMs`; `baseline-final` carries
+  `sameObservationAs` and the reason while no repair exists.
 
 Example, shortened:
 
@@ -804,6 +816,55 @@ The decision is `NOT_POSSIBLE`, the reason is recorded and the next test still s
 Network recovery (#562) acts only when the HIL lock is confirmed absent. Fallback runs only while the lock is held. The two
 therefore exclude each other. The final session check runs before the lock is released.
 
+### 7.7 Implemented in WP3 step 3 (#593, branch `feat/593-baseline-observation`, not merged)
+
+Operator decisions of 2026-12-30: Q5 (exact comparison, no mask), Q11 (applicability from capabilities, actual driver
+implementation and the interfaces that exist; missing readback is never unhealthy; unknown stays unknown), R1 (every
+applicable predicate is required after every hardware invocation, whatever its safety class; unknown requiredness counts)
+and Q12 unchanged, with no restoration in this step.
+
+**What runs.** After each hardware invocation the runner reads the state once more (PnP, adapter identity and
+capabilities, two PHC samples, the register snapshot and, only where the capabilities have TSN_TAS or TSN_FP,
+`TAS_QUERY_HW`). It evaluates B1 to B12 against the session-start observation and writes `posttest`, the
+`recovery-decision` that Q12 would take (with "restoration not performed" in its reason) and `baseline-final` into that
+invocation's journal. Nothing is reset or written. Verdicts, exit codes, JUnit and dispatch are unchanged. Capability
+bits, register fields, TAS values and snapshot register states come from `intel.h`, `intel-ethernet-regs/gen` and
+`avb_ioctl.h`, not from an adapter list. Tests: TC-ISOLATION-02 (offline), TEST-HILGATE-121 (CI sandbox, disabled adapter).
+
+**Hardware observation** (local Debug, revision `73ab0ae`, clean tree; installed driver `6E4D2F6D…3AC0`, `UNIDENTIFIED`:
+neither local build; HardwareUnit 2026-12-30 22:19–23:05 UTC, HardwareIntegration 2026-12-31 03:41–04:16 UTC; evidence in
+`logs/wp3-593/step3-20261230_231837`, not in Git). 170 boundaries (89 + 81); the four `NOT_DISPATCHED` coverage gaps have
+none. No baseline error, no baseline problem, no change to any verdict.
+
+| Predicate | I226 (0x125B) | I210 (0x1533) | I219 (0x15BB) |
+|---|---|---|---|
+| B1, B2 | 170 healthy | 170 healthy | 170 healthy |
+| B3 PTP outputs | 170 unhealthy: EN_CLK0 set already at session start (TSAUXC 0x78000004); further enable bits and target-time changes after some tests | 36 unhealthy (target time changed since start), 134 readback unavailable (no TSAUXC enable field in the SSOT) | 170 not verified, see below |
+| B4 TAS | 115 healthy, 55 unhealthy: mode TSN with a 1 ms cycle from `test_tsn_ioctl_handlers_um` until `test_tas_activate --fault-versioned` | not applicable | not applicable |
+| B5a, B5b, B7 | readback unavailable | not applicable | not applicable |
+| B6, B10 | applicability unknown, readback unavailable | same | same |
+| B8 timestamp control | 8 unhealthy, 162 neutral undefined | 170 neutral undefined | 95 unhealthy (TSYNCTXCTL/TSYNCRXCTL changed since start), 75 neutral undefined |
+| B9 EEE | readback unavailable | readback unavailable | not applicable |
+| B11, B12 (host) | readback unavailable: registry (#461), management connection (#562) | | |
+
+- **Correction found by this run:** B3 on the I219 showed `OBSERVATION_FAILED` 170 times. The SSOT defines no TRGTTIM
+  register for the I219, so the driver reports those snapshot entries as not VALID, and the runner had discarded that
+  state. Since `49db7e9` the runner keeps it: `NOT_IN_SSOT`, `NO_MMIO` and `NO_HAL` are `READBACK_UNAVAILABLE`,
+  `READ_FAILED` or no state is `OBSERVATION_FAILED`. Hardware confirmation of that commit is pending.
+- **Q12 would restore at all 170 boundaries.** Each had at least one confirmed deviation and at least one unverified
+  predicate. 155 had a deviation that was not there at session start; the I226 B3 deviation was present from the start.
+  Without any confirmed deviation, the unverified predicates alone (B6, B10, B11, B12 and the missing readbacks) would
+  still trigger the reset every time.
+- **Cost of the observation:** median 1958 ms (HardwareUnit) and 1992 ms (HardwareIntegration) per boundary, of which
+  about 65 ms classification; 175 s and 164 s per suite, about 6 % of HardwareUnit (46 min) and 8 % of
+  HardwareIntegration (35 min).
+- **Expected cost of step 4:** 170 resets per configuration under Q12. The reset and settle time was not measured here;
+  each second of it costs about 2.8 minutes per configuration. Step 4 measures it.
+
+**Known gaps, not repaired here.** `PREEMPT_ENA` is in no SSOT header, so B5a cannot become healthy. The I210, I217 and
+I219 headers define no TSAUXC enable field, so B3 on them rests on target times and the PHC only. B11 does not read the
+driver registry (#461), B12 not the management connection (#562). Release on hardware is not observed.
+
 ## 8. Cleanup gate
 
 One evaluator, `tools/lib/CleanupGate.ps1`, with one command-line entry used by the workflow and by local runs. Its result
@@ -1182,13 +1243,14 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q2 | Create a DES-C issue for this design? | **Approved** | No DES-C issue or file with number 011 was found. Existing numbers end at 010 | WP2 |
 | Q3 | May the runner reset the adapter that carries the management connection? | Open | Not at first. Report `NOT_POSSIBLE` and revisit with pilot data | WP3 |
 | Q4 | Baseline unhealthy at one boundary, healthy later? | **Clarified** | The boundary stays FAILED (section 8) | – |
-| Q5 | What is neutral for the timestamp control registers (B8) and for target-time values with the outputs off (B3)? | Open | Until decided: any difference from the session start is `UNHEALTHY` (section 7.4). No mask (#501, #513) | WP3 |
+| Q5 | What is neutral for the timestamp control registers (B8) and for target-time values with the outputs off (B3)? | **Decided 2026-12-30** | Exact comparison with the session start for the specified registers; no mask, tolerance or exclusion (#501, #513). Unchanged values stay `NOT_VERIFIED` `NEUTRAL_UNDEFINED` (sections 6.3, 7.7) | – |
 | Q6 | Store the link from case to TEST issue in the Registry? | **Approved** | One list per program (section 9) | – |
 | Q7 | Exit code 0 when only the owned cleanup failed? | **Approved with conditions** | Conditions are in section 6.2 | – |
 | Q8 | When does the gate block a merge? | Open | Visible and red from WP3 on. Required for merging only when it can become green; otherwise it would also block the pull requests that fix the defects | WP3 |
 | Q9 | Which deviations may the hardware test create on purpose? | Open | Disabled adapter and PTP outputs first. Armed TAS only with separate approval, because of #328 | WP3 |
 | Q10 | Who assigns IDs to programs without any? | Open | Proposed in each migration pull request, approved by review; no TEST issue is invented | WP5 |
-| Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **New** | Not applicable only with two proofs: the request returns `NOT_IMPLEMENTED`, and the build has no raw register write (Release). Today neither CBS, VLAN, EEE nor PFC returns `NOT_IMPLEMENTED`, so all stay `NOT_VERIFIED` | WP3 |
+| Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **Decided 2026-12-30** | Applicability from capabilities, the actual driver implementation and the observation interfaces that exist. Missing readback is never unhealthy. A missing capability bit for a feature that has no defined bit is no proof of non-support: such a predicate stays applicability `UNKNOWN` (B6, B10). Original recommendation: not applicable only with two proofs (`NOT_IMPLEMENTED` and no raw register write in Release) | – |
+| R1 | When is a baseline predicate required? | **Decided 2026-12-30** | Every applicable predicate after every hardware invocation, independent of the safety class; `UNKNOWN` requiredness is counted like `YES` | – |
 | Q12 | Reset for a state that no query can return? | **Decided 2026-12-21:** keep it simple | One rule: not verified healthy means one reset (section 7.5). This follows #583 without an exception | – |
 
 Scope decisions from the reconciliation (section 13). The operator approved the design with these recommendations and decided S1 on 2026-12-21.
