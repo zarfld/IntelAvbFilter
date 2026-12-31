@@ -693,7 +693,7 @@ function Get-AvbRecoveryDecision {
 
 # One restoration boundary (design 7.5, 8; WP3 step 4, #593): observation, the reset rule's decision, at most one bounded reset per
 # target adapter, and an independent observation after it. Injected, so the sequence is testable without hardware: Observe {} ->
-# state; Classify { param($State) } -> predicates; Reset { param($Key, $Adapter) } -> @{ Action; Ok; NativeResult; Settled;
+# state; Classify { param($State) } -> predicates; Reset { param($Key, $Adapter, $State) } -> @{ Action; Ok; NativeResult; Settled;
 # DurationMs; Detail } (the runner passes Get-AvbHilState and its bounded adapter reset). Session: the run's memory, Suppressed
 # (P-c parts) and Unsettled (7.6). Records into the journal of the test that just ended (origin baseline): posttest (a second one
 # with repeatOf when P-b repeats a failed observation once), recovery-decision, one recovery-attempt per reset, baseline-final.
@@ -702,7 +702,8 @@ function Get-AvbRecoveryDecision {
 #     (E6) blocks further attempts in the session (7.6) and teaches P-c nothing.
 #   - P-c: a part of a target that the independent observation shows again after a completed, settled reset is remembered with
 #     that evidence; the memory of a part ends at a posttest that no longer shows it. Nothing outlives the session.
-# Changes no verdict, exit code or dispatch. Returns the decision, the final predicates and the attempts.
+# Changes no verdict, exit code or dispatch. Returns the decision, the final predicates, the attempts and FinalState: the
+# observed state of baseline-final (after an attempt the new observation, the runner's next comparison reference).
 function Invoke-AvbBaselineRestoration {
     param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][scriptblock]$Observe, [Parameter(Mandatory = $true)][scriptblock]$Classify,
           [Parameter(Mandatory = $true)][scriptblock]$Reset, [hashtable]$Session = @{}, [hashtable]$Conditions = @{}, [string]$Boundary = '',
@@ -734,14 +735,14 @@ function Invoke-AvbBaselineRestoration {
     Write-AvbRecoveryDecision -Report $Report -Decision $dec.Decision -Reason $dec.Reason -Parts $dec.Parts -Targets $dec.Targets
     if ($dec.Decision -cne 'REQUIRED') {
         Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $($dec.Decision)" }))
-        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @() }
+        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @(); FinalState = $o.State }
     }
 
     $atts = @()
     foreach ($key in @($dec.Targets)) {
         $ad = @($o.Preds | Where-Object { [string]$_.scope -ceq 'adapter' -and (Get-AvbBaselineKey $_) -ceq $key }) | Select-Object -First 1
         $t0 = $sw.ElapsedMilliseconds
-        try { $r = & $Reset $key $(if ($ad) { $ad.adapter }) }
+        try { $r = & $Reset $key $(if ($ad) { $ad.adapter }) $o.State }
         catch { $r = @{ Action = "reset of $key"; Ok = $false; NativeResult = "reset threw: $($_.Exception.Message)"; Settled = $false; DurationMs = [int]($sw.ElapsedMilliseconds - $t0); Detail = '' } }
         $get = { param([string]$n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $r.$n } }
         $act = [string](& $get 'Action'); if (-not $act) { $act = "reset of $key" }
@@ -761,7 +762,7 @@ function Invoke-AvbBaselineRestoration {
         $k = "$($pt.predicate)@$($pt.adapter)|$($pt.deviation)"
         if ($a -and $a.Ok -and $a.Settled -and $again.ContainsKey($k)) { $Session['Suppressed'][$k] = "reset of $($pt.adapter) at $Boundary (attempt record $($a.Seq)) completed, settled and was re-observed with the same deviation" }
     }
-    return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts }
+    return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State }
 }
 
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,

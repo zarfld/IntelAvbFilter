@@ -416,6 +416,22 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
         $at = @($r.Rec.Attempts); Expect ($at.Count -eq 1 -and $at[0].ok -eq $true -and $at[0].settled -eq $true -and $at[0].durationMs -eq 4200 -and @($r.Rec.Problems).Count -eq 0) "attempt record: $(ConvertTo-Json $at -Compress) problems [$(@($r.Rec.Problems) -join '; ')]"
         Expect ($ses.Count -eq 0 -or -not $ses['Suppressed'] -or $ses['Suppressed'].Count -eq 0) "a cleared deviation was suppressed: $(ConvertTo-Json $ses -Compress -Depth 4)"
 
+        # (1b) The reset gets the posttest's observed state (the runner finds the adapter's name in it); the result carries the
+        #      observation after the attempt - the next invocation's comparison reference in the runner - or, without an attempt,
+        #      the posttest's.
+        $sA = & $tsn; $sB = & $ok; $seen = [System.Collections.Generic.List[object]]::new()
+        $qq = [System.Collections.Generic.Queue[object]]::new(); $qq.Enqueue($sA); $qq.Enqueue($sB)
+        $o1 = { $qq.Dequeue() }.GetNewClosure()
+        $r1 = { param([string]$Key, $Adapter, $State) $seen.Add($State); return $good }.GetNewClosure()
+        $rep = New-AvbTestReport -Program 'b1b' -JournalPath (Join-Path $tmp 'b1b.journal.jsonl') -Origin 'baseline'
+        $out = Invoke-AvbBaselineRestoration -Report $rep -Observe $o1 -Classify $classify -Reset $r1 -Session @{} -Boundary 'b1b'
+        Expect ($seen.Count -eq 1 -and [object]::ReferenceEquals($seen[0], $sA)) "the reset did not get the posttest state: $($seen.Count) call(s)"
+        Expect ($out.PSObject.Properties['FinalState'] -and [object]::ReferenceEquals($out.FinalState, $sB)) 'the result does not carry the observation after the attempt as FinalState'
+        $qq.Enqueue($sB)
+        $rep = New-AvbTestReport -Program 'b1c' -JournalPath (Join-Path $tmp 'b1c.journal.jsonl') -Origin 'baseline'
+        $out = Invoke-AvbBaselineRestoration -Report $rep -Observe $o1 -Classify $classify -Reset $r1 -Session @{} -Boundary 'b1c'
+        Expect ($out.PSObject.Properties['FinalState'] -and [object]::ReferenceEquals($out.FinalState, $sB) -and @($out.Attempts).Count -eq 0) 'without an attempt FinalState is not the posttest state'
+
         # (2) P-c: the reset completes and settles, the independent observation shows the same part again -> remembered; at the next
         #     boundary the same part is not eligible (NOT_POSSIBLE, no reset call), and baseline-final still shows it UNHEALTHY.
         $ses = @{}
