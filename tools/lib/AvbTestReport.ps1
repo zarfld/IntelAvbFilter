@@ -789,7 +789,11 @@ function ConvertTo-AvbHardwareObservation {
     param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('start', 'end')][string]$Phase)
     $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $didOf = { param([string]$Inst) if ($Inst -match 'DEV_([0-9A-Fa-f]{4})') { '0x' + $Matches[1].ToUpperInvariant() } else { $null } }
-    $map = & $get $State 'InstancesByLuid'; if ($null -eq $map) { $map = @{} }
+    # A state read back from JSON (the HIL session start in a later suite, Read-AvbHilSession) carries the NET_LUID map as an
+    # object; Resolve-AvbReportAdapter takes a hashtable (HIL run 52953125282, Release HardwareIntegration, #593).
+    $map = & $get $State 'InstancesByLuid'
+    if ($null -eq $map) { $map = @{} }
+    elseif ($map -isnot [System.Collections.IDictionary]) { $h = @{}; foreach ($pp in $map.PSObject.Properties) { $h[$pp.Name] = @($pp.Value) }; $map = $h }
     $pnp = @{}; foreach ($p in @(& $get $State 'Adapters')) { if ($p) { $pnp[[string]$p.InstanceId] = $p } }
     $clockOk = [bool](& $get $State 'ClockOk')
     $out = [System.Collections.Generic.List[object]]::new(); $claimed = @{}; $candidate = @{}; $unplaced = 0

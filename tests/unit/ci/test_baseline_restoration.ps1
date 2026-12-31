@@ -11,6 +11,11 @@
 # applicability, unknown applicability and requiredness kept explicit, missing readback never unhealthy; R1 every applicable
 # predicate required after every hardware invocation, whatever its safety class; the session start is not assumed healthy.
 #
+# TC-ISOLATION-02 session round trip (#593 prerequisite of step 4, found in HIL run 52953125282 Release): the session start that
+# HardwareUnit writes with New-AvbHilSession and HardwareIntegration reads back with Read-AvbHilSession (ConvertFrom-Json, so
+# objects, not hashtables) must give the same predicates as the start kept in memory. Real session writer and reader on a temp
+# path; offline, no lock, no hardware.
+#
 # TC-ISOLATION-03 (WP3 step 4, #593): the recovery decision per boundary from the predicates (design 7.5, Q12 revised by the
 # operator 2026-12-31; P-a to P-e; 7.6). Logic only, on predicates the real predicate code builds from fixture states: no reset
 # is performed or simulated here, and a GREEN result says nothing about whether a reset restores real hardware.
@@ -28,6 +33,7 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
 . (Join-Path $RepoRoot 'tools\lib\AvbTestReport.ps1')
+. (Join-Path $RepoRoot 'tools\lib\HilLock.ps1')
 
 $script:failed = 0
 $script:why = @()
@@ -211,6 +217,30 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
     Expect ($real.TasHwMode['OFF'] -eq 1 -and $real.TasHwRead['READ'] -eq 1) "TAS query values from avb_ioctl.h: OFF $($real.TasHwMode['OFF']), READ $($real.TasHwRead['READ'])"
     $hs = $real.HwRegState
     Expect ($hs -and $hs['VALID'] -eq 1 -and $hs['NOT_IN_SSOT'] -eq 2 -and $hs['READ_FAILED'] -eq 3 -and $hs['NO_MMIO'] -eq 4 -and $hs['NO_HAL'] -eq 5) "snapshot register states from avb_ioctl.h: $(if ($hs) { ($hs.GetEnumerator() | Sort-Object Value | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',' })"
+}
+
+Invoke-Case 'TC-ISOLATION-02-SESSION' 'session start read back from the session file gives the same predicates as the start in memory (HardwareUnit -> HardwareIntegration)' {
+    $dir = Join-Path $env:TEMP ("avbiso02_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $p = Join-Path $dir 'session.json'
+        # The current state differs from the start: I226 EN_CLK0 set and TAS in TSN mode; the I210 as at the start.
+        $cur = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tsauxc 0x4 -Tas (New-FxTas -Mode 2)),
+                                                                     (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210))
+        $null = New-AvbHilSession -Path $p -SessionId 'ci:1:1' -Owner ([ordered]@{ host = $env:COMPUTERNAME; pid = 1 }) -Baseline $start -Provenance ([ordered]@{ suite = 'HardwareUnit' })
+        $rs = Read-AvbHilSession -Path $p
+        Expect ($rs.State -ceq 'OK') "session file not read back: $($rs.State) $($rs.Why)"
+        $back = $rs.Session.baseline
+        Expect ($back.InstancesByLuid -isnot [System.Collections.IDictionary]) "premise: the map read back is $($back.InstancesByLuid.GetType().Name), expected an object from ConvertFrom-Json"
+        $mem = @(Get-AvbBaselinePredicates -State $cur -Start $start -Ssot $Ssot -HostState $HostOk)
+        $got = @(Get-AvbBaselinePredicates -State $cur -Start $back -Ssot $Ssot -HostState $HostOk)
+        $sig = { param($e) "$($e.id)|$(Get-AvbBaselineKey $e)|$($e.applicable)|$($e.required)|$($e.state)|$(if ($e.Contains('cause')) { $e.cause })|$($e.startState)|$(if ($e.adapter) { "$($e.adapter.luid)/$($e.adapter.instance)" })" }
+        $a = @($mem | ForEach-Object { & $sig $_ }); $b = @($got | ForEach-Object { & $sig $_ })
+        Expect ($a.Count -gt 0 -and $a.Count -eq $b.Count) "predicate count: in memory $($a.Count), read back $($b.Count)"
+        foreach ($i in 0..([Math]::Min($a.Count, $b.Count) - 1)) { Expect ($a[$i] -ceq $b[$i]) "predicate $i differs: in memory '$($a[$i])', read back '$($b[$i])'" }
+        $e = @(Get-Pred $got 'B4-TAS' $L226)[0]
+        Expect ($e -and $e.state -ceq 'UNHEALTHY' -and $e.startState -ceq 'HEALTHY') "B4 on the I226 against the read-back start: $(Show-Pred $e) startState=$(if ($e) { $e.startState }), expected UNHEALTHY with startState HEALTHY"
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed deviations and evidenced observation failures are eligible; eligibility kept apart from health (Q12 revised, P-a to P-e, 7.6)' {
