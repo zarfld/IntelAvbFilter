@@ -841,7 +841,7 @@ none. No baseline error, no baseline problem, no change to any verdict.
 | B1, B2 | 170 healthy | 170 healthy | 170 healthy |
 | B3 PTP outputs | 170 unhealthy: EN_CLK0 set already at session start (TSAUXC 0x78000004); further enable bits and target-time changes after some tests | 36 unhealthy (target time changed since start), 134 readback unavailable (no TSAUXC enable field in the SSOT) | 170 not verified, see below |
 | B4 TAS | 115 healthy, 55 unhealthy: mode TSN with a 1 ms cycle from `test_tsn_ioctl_handlers_um` until `test_tas_activate --fault-versioned` | not applicable | not applicable |
-| B5a, B5b, B7 | readback unavailable | not applicable | not applicable |
+| B5a, B5b, B7 | readback unavailable (B5a: see the correction below) | not applicable | not applicable |
 | B6, B10 | applicability unknown, readback unavailable | same | same |
 | B8 timestamp control | 8 unhealthy, 162 neutral undefined | 170 neutral undefined | 95 unhealthy (TSYNCTXCTL/TSYNCRXCTL changed since start), 75 neutral undefined |
 | B9 EEE | readback unavailable | readback unavailable | not applicable |
@@ -867,7 +867,16 @@ none. No baseline error, no baseline problem, no change to any verdict.
 - **Expected cost of step 4:** 170 resets per configuration under Q12. The reset and settle time was not measured here;
   each second of it costs about 2.8 minutes per configuration. Step 4 measures it.
 
-**Known gaps, not repaired here.** `PREEMPT_ENA` is in no SSOT header, so B5a cannot become healthy. The I210, I217 and
+**Correction (2026-12-31): B5a and `PREEMPT_ENA`.** The run above was taken at `73ab0ae`, whose B5a reported "TQAVCTRL
+PREEMPT_ENA: no SSOT field". That was wrong: `i226_regs.h` defines `I226_TQAVCTRL_PREEMPT_ENA` (bit 1), and TQAVCTRL is
+read by `TAS_QUERY_HW`. The 170 I226 B5a observations stay as recorded (`NOT_VERIFIED` `READBACK_UNAVAILABLE`) and are
+not relabelled; they show only that the TXQCTL Preemptable bits were read and clear. Since the correction, B5a takes
+`PREEMPT_ENA` from the SSOT field and the TQAVCTRL readback: both clear is `HEALTHY`, either set is `UNHEALTHY`, an
+incomplete TAS read is `OBSERVATION_FAILED`, a family without the field is `READBACK_UNAVAILABLE`. B5a alone never shows
+that frame preemption was cleaned up; B5b (`FP_CONFIG`) stays `NOT_VERIFIED`. Hardware confirmation of the correction is
+recorded below when done.
+
+**Known gaps, not repaired here.** The I210, I217 and
 I219 headers define no TSAUXC enable field, so B3 on them rests on target times and the PHC only. B11 does not read the
 driver registry (#461), B12 not the management connection (#562). Release on hardware is not observed.
 
