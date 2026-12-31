@@ -813,19 +813,30 @@ After the reset the runner waits, with one time limit, until the adapter is foun
 reports the hardware as ready and the link is up again, if it was up before. The second read uses the same function as the
 first. The return code of the reset is recorded, but only the second read counts.
 
-**Proposed for decision (not decided):**
+**Refinements (operator, 2026-12-31).** Restoration eligibility is decided separately from baseline health: every
+`UNHEALTHY` and `NOT_VERIFIED` predicate stays as observed in `posttest`, `baseline-final` and the gate, whether or not a
+reset is attempted.
 
-- **P-a, `NEUTRAL_UNDEFINED`:** treated like readback unavailable (no reset): the value was read and is unchanged, but no
-  neutral value is defined (Q5).
-- **P-b, recoverable observation failure:** evidence of a recoverable condition is a failure of this adapter's own read
-  while PnP shows it present and enabled and the driver still enumerates it (for example `GET_CLOCK_CONFIG` or the
-  snapshot failing, or `hw_state` not READY). Not recoverable by a reset, so no reset: no start observation, a failure of
-  every adapter at once (driver or handle), an interface the driver does not implement.
-- **P-c, deviation already present at session start:** a deviation part identical to the session-start observation is
-  not a target of the reset at this boundary. It stays `UNHEALTHY` in `baseline-final`, so the gate fails; it is never
-  made healthy. Reason: evidence that a reset reproduces it (I226 B3, section 7.7). Without P-c the I226 alone triggers a
-  reset after every test.
-- **P-d, management adapter (Q3):** `NOT_POSSIBLE` with reason, as section 7.6.
+- **P-a, approved:** an undefined neutral value (`NEUTRAL_UNDEFINED`, Q5) does not by itself justify a reset.
+- **P-b, approved as refined:** an observation failure of one adapter is diagnostic evidence, not by itself proof that a
+  reset helps. The runner repeats that adapter's observation once, bounded, with the same function; both attempts are
+  recorded. A reset follows only if there is evidence of a recoverable condition. Proposed evidence, for confirmation:
+  the driver reports the adapter's hardware as not ready while PnP shows it present and enabled, or PnP enumerates the
+  adapter but the driver does not. Without such evidence the predicate stays `NOT_VERIFIED` `OBSERVATION_FAILED` and no
+  reset is attempted.
+- **P-c, approved as refined:** a deviation present at session start is not excluded automatically. It is a reset target
+  unless the reset has been shown not to correct it: in this session a reset of that adapter was attempted, and the
+  independent observation afterwards showed the same deviation part again (same predicate, adapter and field, bit or
+  register name). That part is then not eligible for a further reset of that adapter in this session; it stays
+  `UNHEALTHY`, so the gate fails. Other deviations of the adapter stay eligible. Nothing is carried over from earlier
+  sessions.
+- **P-d, approved for this step, pending Q3:** the management adapter gets `NOT_POSSIBLE` with the reason (section 7.6).
+- **Proposed, for decision (P-e):** the recovery decision lists its parts with `eligible` true or false and the evidence
+  (for example "reset of 0x0006008006000000 at boundary N re-created TSAUXC EN_CLK0"), so eligibility is visible apart
+  from health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay; a boundary whose unhealthy parts
+  are all ineligible is `NOT_POSSIBLE` with that reason.
+- **I226 `EN_CLK0`:** tracked as a separate driver investigation (section 7.7). B3 is not redefined, and the driver
+  initialization is not changed under #593.
 
 - **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
   before step 4.
@@ -900,8 +911,9 @@ read by `TAS_QUERY_HW`. The 170 I226 B5a observations stay as recorded (`NOT_VER
 not relabelled; they show only that the TXQCTL Preemptable bits were read and clear. Since the correction, B5a takes
 `PREEMPT_ENA` from the SSOT field and the TQAVCTRL readback: both clear is `HEALTHY`, either set is `UNHEALTHY`, an
 incomplete TAS read is `OBSERVATION_FAILED`, a family without the field is `READBACK_UNAVAILABLE`. B5a alone never shows
-that frame preemption was cleaned up; B5b (`FP_CONFIG`) stays `NOT_VERIFIED`. Hardware confirmation of the correction is
-recorded below when done.
+that frame preemption was cleaned up; B5b (`FP_CONFIG`) stays `NOT_VERIFIED`. Confirmed on hardware 2026-12-31 (Debug, `device_open_test` at
+`a39aecf`): I226 B5a `HEALTHY` with TQAVCTRL `PREEMPT_ENA` clear (`0x00000000`) and every TXQCTL Preemptable bit
+clear; B5b `NOT_VERIFIED`; I210 and I219 not applicable.
 
 **Origin of the I226 B3 deviation at session start (investigated 2026-12-31).** The driver's own PTP initialization
 sets `EN_CLK0` on the I226 (`init_ptp_reported`, `devices/intel_i226_impl.c` step 4: read TSAUXC, clear bit 31, set
@@ -912,10 +924,10 @@ a test leftover; a reset is expected to reproduce it (expected, not yet observed
 Whether `EN_CLK0` is needed by the driver (its comment calls bit 2 "auto-adjust") or is a clock output that the
 initialization should leave off is a driver question; B3 keeps it `UNHEALTHY` until it is decided.
 
-**Expected resets under the revised Q12** (from the step 3 records; no reset ran): applied literally, 170 of 170
-boundaries (the I226 B3 deviation is always present). With P-c, between 12 boundaries (only 5 + 7 tests introduce a
-deviation that was not there before, if each reset removes it) and 155 (if resets remove nothing, deviations persist).
-Step 4 measures where reality lies.
+**Expected resets under the revised Q12** (from the step 3 records; no reset ran): applied without P-c, 170 of 170
+boundaries, because the I226 B3 deviation is always present. With P-c as refined, a deviation that a reset re-creates
+costs one reset per adapter and session; the others between 12 boundaries (only 5 + 7 tests introduce a deviation that
+was not there before, if each reset removes it) and 155 (if resets remove nothing). Step 4 measures where reality lies.
 
 **Known gaps, not repaired here.** The I210, I217 and
 I219 headers define no TSAUXC enable field, so B3 on them rests on target times and the PHC only. B11 does not read the
@@ -923,8 +935,8 @@ driver registry (#461), B12 not the management connection (#562). Release on har
 
 ### 7.8 Step 4 plan and acceptance criteria (proposed 2026-12-31, not approved)
 
-**Before implementation:** PR #604 merged; decisions P-a to P-d (section 7.5), Q9 (which deviation the hardware test may
-create on purpose) and the thresholds below; the operator's comment on #583.
+**Before implementation:** PR #604 merged; the operator's approval of this design for step 4, including P-e and the
+evidence list of P-b; Q9 (hardware fault injection, separate approval); the operator's comment on #583.
 
 **Sequence, one branch from master:**
 
@@ -941,7 +953,7 @@ create on purpose) and the thresholds below; the operator's comment on #583.
    adapter, RED before the implementation (`REQUIRED`, no attempt) and GREEN after. Then HardwareUnit and
    HardwareIntegration in Debug to measure; Release after that.
 
-**Effectiveness, measured from the records** (per predicate and adapter, never per model):
+**Effectiveness, measured from the records** (per predicate and adapter, never per model; E1 to E6 accepted by the operator 2026-12-31):
 
 | # | Criterion | Target |
 |---|---|---|
@@ -952,7 +964,8 @@ create on purpose) and the thresholds below; the operator's comment on #583.
 | E5 | No influence on test results: outcomes, case verdicts, exit codes and JUnit as without restoration | No difference (TC-ISOLATION-05; hardware: verdicts come only from test records) |
 | E6 | A reset that does not settle: `settled` false, recorded, next test starts, no second attempt | Every occurrence |
 
-**Runtime overhead:**
+**Runtime overhead** (T1 and T2 accepted 2026-12-31; T3 and T4 are performance targets: exceeding them requires an
+investigation, never reduced coverage, skipped tests or relaxed acceptance criteria):
 
 | # | Criterion | Proposed threshold |
 |---|---|---|
@@ -1347,7 +1360,7 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q10 | Who assigns IDs to programs without any? | Open | Proposed in each migration pull request, approved by review; no TEST issue is invented | WP5 |
 | Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **Decided 2026-12-30** | Applicability from capabilities, the actual driver implementation and the observation interfaces that exist. Missing readback is never unhealthy. A missing capability bit for a feature that has no defined bit is no proof of non-support: such a predicate stays applicability `UNKNOWN` (B6, B10). Original recommendation: not applicable only with two proofs (`NOT_IMPLEMENTED` and no raw register write in Release) | – |
 | R1 | When is a baseline predicate required? | **Decided 2026-12-30** | Every applicable predicate after every hardware invocation, independent of the safety class; `UNKNOWN` requiredness is counted like `YES` | – |
-| Q12 | Reset for a state that no query can return? | **Revised by the operator 2026-12-31** | Per section 7.5: only `UNHEALTHY` (and evidenced recoverable observation failures) lead to one bounded adapter reset; missing readback never does and stays `NOT_VERIFIED`. Replaces the decision of 2026-12-21 (one reset for anything not verified healthy). P-a to P-d open | Step 4 |
+| Q12 | Reset for a state that no query can return? | **Revised by the operator 2026-12-31** | Per section 7.5: only `UNHEALTHY` and evidenced recoverable observation failures lead to one bounded adapter reset; missing readback never does and stays `NOT_VERIFIED`; eligibility apart from health. P-a approved, P-b and P-c approved as refined, P-d approved pending Q3, P-e proposed | Step 4 |
 
 Scope decisions from the reconciliation (section 13). The operator approved the design with these recommendations and decided S1 on 2026-12-21.
 
