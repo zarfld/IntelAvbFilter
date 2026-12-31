@@ -839,6 +839,18 @@ reset is attempted.
   as, a verified healthy baseline.
 - **I226 `EN_CLK0`:** tracked as a separate driver investigation (section 7.7). B3 is not redefined, and the driver
   initialization is not changed under #593.
+- **Option A, decided 2026-12-31:** the runner never enables or binds an adapter it found disabled or unbound at the
+  session start. Such an adapter's B1 or B2 stays `UNHEALTHY`, none of its parts is eligible, and the decision is
+  `NOT_POSSIBLE` with that reason. This creates no test exclusion, no reduced adapter coverage and no healthy baseline. An
+  adapter disabled during the tests stays eligible. A lost filter binding needs its own supported operation: an adapter
+  reset is not assumed to restore it, so a B2 part is never eligible for the reset. P-c holds for every other
+  pre-existing deviation. "Disabled at the start" is B1's start state; the start entry of an adapter without a driver
+  entry (so without a NET_LUID) is found by its PnP instance.
+- **Attribution, decided 2026-12-31:** a runner intervention is never a later test's cleanup failure. The session start
+  record stays unchanged; after a reset attempt the independent post-restoration observation becomes the comparison
+  reference of the next invocation's post-test check, as an observed difference already does today.
+- **Bounds (T2):** 60 s per disable or enable (the #510 deployment's limit) and 60 s for the adapter to be back, so at
+  most about 180 s per reset.
 
 - **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
   before step 4.
@@ -856,7 +868,14 @@ The decision is `NOT_POSSIBLE`, the reason is recorded and the next test still s
 Network recovery (#562) acts only when the HIL lock is confirmed absent. Fallback runs only while the lock is held. The two
 therefore exclude each other. The final session check runs before the lock is released.
 
-### 7.7 Implemented in WP3 step 3 (#593, branch `feat/593-baseline-observation`, not merged)
+### 7.7 Implemented in WP3 step 3 (#593, PR #604, merged as `7f74f34`)
+
+**Defect found after the merge (HIL run 52953125282, Release):** HardwareUnit had baseline records for all 89 invocations,
+HardwareIntegration for none of 75: every boundary printed `BASELINE:ERROR`. HardwareUnit creates the session and keeps its
+start state in memory; HardwareIntegration has the same CI session id and reads it back from JSON, so the NET_LUID map is an
+object, not a hashtable, and binding it to `Resolve-AvbReportAdapter` threw before `posttest` was written. Local runs did
+not show it: each local suite has its own session id. Fixed on the step 4 branch (`f98cd10`, TC-ISOLATION-02-SESSION on
+the real session writer and reader); HIL confirmation of the Integration leg is pending.
 
 Operator decisions of 2026-12-30: Q5 (exact comparison, no mask), Q11 (applicability from capabilities, actual driver
 implementation and the interfaces that exist; missing readback is never unhealthy; unknown stays unknown), R1 (every
@@ -935,7 +954,21 @@ was not there before, if each reset removes it) and 155 (if resets remove nothin
 I219 headers define no TSAUXC enable field, so B3 on them rests on target times and the PHC only. B11 does not read the
 driver registry (#461), B12 not the management connection (#562). Release on hardware is not observed.
 
-### 7.8 Step 4 plan and acceptance criteria (proposed 2026-12-31, not approved)
+### 7.8 Step 4 plan and acceptance criteria (approved 2026-12-31; implementation on `feat/593-step4-restoration`)
+
+**State of the implementation (from master `7f74f34`):** steps 1 and 2 are implemented and checked offline:
+
+- TC-ISOLATION-03 to -05, each red first;
+- option A, `FinalState`, and the P-b repeat in the report projection;
+- the runner wiring (`Invoke-AvbBaselineAdapterReset`, `Get-AvbBaselineManagementKeys`, `Invoke-AvbBaselineBoundary`).
+
+TEST-HILGATE-022 and -121 are changed for Q12 and option A. They run only in CI and have not run yet. No hardware run has
+been made with step 4. `DriverDeploy.ps1` is loaded inside the boundary on real hardware only: the sandbox administers no
+adapter, and six test fixtures copy only the runner's own libraries.
+
+**Expected on real hardware, not yet observed:** the I226's B3 (`EN_CLK0`) is unhealthy from the session start, so the
+first boundary resets the I226. If the reset brings `EN_CLK0` back, P-c suppresses further resets for that part. B4 (TAS
+left in TSN mode) is reset where it occurs. Each reset takes the I226 down for its duration.
 
 **Before implementation:** PR #604 merged; the operator's approval of this design for step 4, including P-e and the
 evidence list of P-b; Q9 (hardware fault injection, separate approval); the operator's comment on #583.
@@ -1386,6 +1419,8 @@ Decisions during WP2 (operator, 2026-12-23 to 2026-12-26).
 | AC2 (#533) | A historical log without a recognised result | **Decided 2026-12-23: B** | One error `(no recognized result)` | 6.6 |
 | P4 | A program without a verdict line in the canonical report | **Decided 2026-12-24: B** | One skipped `(no recognized result)` with the exit code | 6.6 |
 | F6 | Entry point of the interface cases | **Decided 2026-12-24: B** | Temporarily cases of #588, own IDs | 10.1 |
+| Option A | An adapter disabled or unbound at the session start | **Decided 2026-12-31** | Never enabled or bound by the runner; B1/B2 stay `UNHEALTHY`, decision `NOT_POSSIBLE` with the reason; disabled during the tests stays eligible; a reset is not assumed to rebind | 7.5 |
+| Attribution | State changed by a runner reset and the next test's post-test check | **Decided 2026-12-31** | The post-restoration observation is the next comparison reference; the session start stays unchanged | 7.5 |
 | W2 | A failed driver health check in the report section | **Decided 2026-12-26: A** | Executor record `health` in the journal of the test it followed; one error test case there, functional verdicts unchanged; converter JUnit keeps the record's `<failure>` | 6.3, 6.6 |
 
 ## 13. Scope allocation
