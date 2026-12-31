@@ -818,23 +818,25 @@ first. The return code of the reset is recorded, but only the second read counts
 reset is attempted.
 
 - **P-a, approved:** an undefined neutral value (`NEUTRAL_UNDEFINED`, Q5) does not by itself justify a reset.
-- **P-b, approved as refined:** an observation failure of one adapter is diagnostic evidence, not by itself proof that a
+- **P-b, decided 2026-12-31:** an observation failure of one adapter is diagnostic evidence, not by itself proof that a
   reset helps. The runner repeats that adapter's observation once, bounded, with the same function; both attempts are
-  recorded. A reset follows only if there is evidence of a recoverable condition. Proposed evidence, for confirmation:
-  the driver reports the adapter's hardware as not ready while PnP shows it present and enabled, or PnP enumerates the
-  adapter but the driver does not. Without such evidence the predicate stays `NOT_VERIFIED` `OBSERVATION_FAILED` and no
-  reset is attempted.
-- **P-c, approved as refined:** a deviation present at session start is not excluded automatically. It is a reset target
-  unless the reset has been shown not to correct it: in this session a reset of that adapter was attempted, and the
-  independent observation afterwards showed the same deviation part again (same predicate, adapter and field, bit or
-  register name). That part is then not eligible for a further reset of that adapter in this session; it stays
-  `UNHEALTHY`, so the gate fails. Other deviations of the adapter stay eligible. Nothing is carried over from earlier
-  sessions.
+  recorded. Accepted evidence for considering a recovery: the driver reports the adapter's hardware as not ready while
+  PnP shows it present and enabled, or PnP enumerates the adapter but the driver does not. Recovery is then still
+  subject to ownership, process quiescence and an applicable supported recovery operation (section 7.6). Without such
+  evidence the predicate stays `NOT_VERIFIED` `OBSERVATION_FAILED` and no reset is attempted.
+- **P-c, decided 2026-12-31:** a deviation present at session start is not excluded automatically. A further reset of an
+  adapter for a deviation part (same predicate, adapter and field, bit or register name) is suppressed only after a
+  reset of that adapter in this session completed successfully, settled, and was followed by an independent observation
+  that shows the same deviation part again. Eligibility is reconsidered when materially different state or evidence
+  appears (another value of that part, another failure, a new session). The unhealthy observation itself is never
+  suppressed: it stays `UNHEALTHY` in `posttest`, `baseline-final` and the gate. Other deviations of the adapter stay
+  eligible. Nothing is carried over from earlier sessions.
 - **P-d, approved for this step, pending Q3:** the management adapter gets `NOT_POSSIBLE` with the reason (section 7.6).
-- **Proposed, for decision (P-e):** the recovery decision lists its parts with `eligible` true or false and the evidence
-  (for example "reset of 0x0006008006000000 at boundary N re-created TSAUXC EN_CLK0"), so eligibility is visible apart
-  from health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay; a boundary whose unhealthy parts
-  are all ineligible is `NOT_POSSIBLE` with that reason.
+- **P-e, approved 2026-12-31:** the recovery decision lists its parts with `eligible` true or false and the reason or
+  evidence (for example "reset of 0x0006008006000000 at boundary N, settled and re-observed, showed TSAUXC EN_CLK0
+  again"), separately from predicate health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay.
+  `NOT_POSSIBLE` is used where restoration is needed but no eligible action exists; it never means, and is never shown
+  as, a verified healthy baseline.
 - **I226 `EN_CLK0`:** tracked as a separate driver investigation (section 7.7). B3 is not redefined, and the driver
   initialization is not changed under #593.
 
@@ -1360,7 +1362,7 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q10 | Who assigns IDs to programs without any? | Open | Proposed in each migration pull request, approved by review; no TEST issue is invented | WP5 |
 | Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **Decided 2026-12-30** | Applicability from capabilities, the actual driver implementation and the observation interfaces that exist. Missing readback is never unhealthy. A missing capability bit for a feature that has no defined bit is no proof of non-support: such a predicate stays applicability `UNKNOWN` (B6, B10). Original recommendation: not applicable only with two proofs (`NOT_IMPLEMENTED` and no raw register write in Release) | – |
 | R1 | When is a baseline predicate required? | **Decided 2026-12-30** | Every applicable predicate after every hardware invocation, independent of the safety class; `UNKNOWN` requiredness is counted like `YES` | – |
-| Q12 | Reset for a state that no query can return? | **Revised by the operator 2026-12-31** | Per section 7.5: only `UNHEALTHY` and evidenced recoverable observation failures lead to one bounded adapter reset; missing readback never does and stays `NOT_VERIFIED`; eligibility apart from health. P-a approved, P-b and P-c approved as refined, P-d approved pending Q3, P-e proposed | Step 4 |
+| Q12 | Reset for a state that no query can return? | **Revised by the operator 2026-12-31** | Per section 7.5: only `UNHEALTHY` and evidenced recoverable observation failures lead to one bounded adapter reset; missing readback never does and stays `NOT_VERIFIED`; eligibility apart from health. P-a, P-b, P-c and P-e decided; P-d decided pending Q3 | Step 4 |
 
 Scope decisions from the reconciliation (section 13). The operator approved the design with these recommendations and decided S1 on 2026-12-21.
 
