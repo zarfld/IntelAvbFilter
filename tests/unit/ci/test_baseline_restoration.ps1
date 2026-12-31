@@ -10,6 +10,10 @@
 # Operator decisions 2026-12-30: Q5 exact comparisons with the session start, no mask (#501, #513); Q11 capability-based
 # applicability, unknown applicability and requiredness kept explicit, missing readback never unhealthy; R1 every applicable
 # predicate required after every hardware invocation, whatever its safety class; the session start is not assumed healthy.
+#
+# TC-ISOLATION-03 (WP3 step 4, #593): the recovery decision per boundary from the predicates (design 7.5, Q12 revised by the
+# operator 2026-12-31; P-a to P-e; 7.6). Logic only, on predicates the real predicate code builds from fixture states: no reset
+# is performed or simulated here, and a GREEN result says nothing about whether a reset restores real hardware.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -48,11 +52,11 @@ function New-FxTas { param([int]$Mode = 1, [int]$HwRead = 1, [uint32[]]$Stqt = @
     if ($Error) { return [pscustomobject]@{ Ok = $false; Error = $Error; HwRead = $null; HwMode = $null; Regs = $null } }
     return [pscustomobject]@{ Ok = $true; Error = ''; HwRead = $HwRead; HwMode = $Mode
                               Regs = [pscustomobject]@{ tqavctrl = $Tqavctrl; qbvcyclet = 1000000; qbvcyclet_s = 1000000; stqt = $Stqt; endqt = @(0, 0, 0, 0); txqctl = $Txqctl; readFailed = 0 } } }
-function New-FxClock { param([string]$Luid, [string]$Did, [string]$Inst, $Caps, [uint32]$Tsauxc = 0, [hashtable]$Regs = @{}, $Tas = $null, [long[]]$Phc = @(1000, 2000), [bool]$Ok = $true, [hashtable]$States = @{})
+function New-FxClock { param([string]$Luid, [string]$Did, [string]$Inst, $Caps, [uint32]$Tsauxc = 0, [hashtable]$Regs = @{}, $Tas = $null, [long[]]$Phc = @(1000, 2000), [bool]$Ok = $true, [hashtable]$States = @{}, [string]$ErrorText = 'GET_CLOCK_CONFIG failed (Win32 31)')
     $r = [ordered]@{ TSYNCTXCTL = 0x10; TSYNCRXCTL = 0x1A; RXPBSIZE = 0xA2; SRRCTL0 = 0x02000402; TRGTTIML0 = 0; TRGTTIMH0 = 0; TRGTTIML1 = 0; TRGTTIMH1 = 0 }
     foreach ($k in $Regs.Keys) { $r[$k] = $Regs[$k] }
     foreach ($k in $States.Keys) { $r.Remove($k) }   # a register the driver reported not VALID has no value, only its AVB_HWREG_STATE
-    return [pscustomobject]@{ Index = 0; Did = $Did; Luid = $Luid; InstanceId = $Inst; Ok = $Ok; Error = $(if ($Ok) { '' } else { 'GET_CLOCK_CONFIG failed (Win32 31)' })
+    return [pscustomobject]@{ Index = 0; Did = $Did; Luid = $Luid; InstanceId = $Inst; Ok = $Ok; Error = $(if ($Ok) { '' } else { $ErrorText })
                               Capabilities = $Caps; Timinca = 0x18000000; Tsauxc = $Tsauxc; Registers = $r; RegisterStates = $States; RegistersError = ''
                               Samples = @($Phc | ForEach-Object { [ordered]@{ phcNs = $_ } }); Tas = $Tas } }
 function New-FxPnp { param([string]$Inst, [int]$Problem = 0, [string]$Admin = 'Up', [string]$Bound = 'True')
@@ -199,6 +203,109 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
     Expect ($real.TasHwMode['OFF'] -eq 1 -and $real.TasHwRead['READ'] -eq 1) "TAS query values from avb_ioctl.h: OFF $($real.TasHwMode['OFF']), READ $($real.TasHwRead['READ'])"
     $hs = $real.HwRegState
     Expect ($hs -and $hs['VALID'] -eq 1 -and $hs['NOT_IN_SSOT'] -eq 2 -and $hs['READ_FAILED'] -eq 3 -and $hs['NO_MMIO'] -eq 4 -and $hs['NO_HAL'] -eq 5) "snapshot register states from avb_ioctl.h: $(if ($hs) { ($hs.GetEnumerator() | Sort-Object Value | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',' })"
+}
+
+Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed deviations and evidenced observation failures are eligible; eligibility kept apart from health (Q12 revised, P-a to P-e, 7.6)' {
+    $both = { param($c226) New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @($c226, (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+    $predsOf = { param($st, [hashtable]$hs = $HostOk) @(Get-AvbBaselinePredicates -State $st -Start $start -Ssot $Ssot -HostState $hs) }
+    $partOf = { param($dec, [string]$Id, [string]$Key) @(@($dec.Parts) | Where-Object { $_.predicate -ceq $Id -and $_.adapter -ceq $Key }) }
+    $show = { param($dec) "$($dec.Decision) targets=[$(@($dec.Targets) -join ',')] '$($dec.Reason)' parts=$(ConvertTo-Json @($dec.Parts) -Compress -Depth 4)" }
+
+    # (a) Every required predicate healthy: nothing to do, no part.
+    $allHealthy = @(& $predsOf (& $both (& $healthy226)) | ForEach-Object { $c = [ordered]@{}; foreach ($k in $_.Keys) { $c[$k] = $_[$k] }; if ($c.required -cne 'NO') { $c.state = 'HEALTHY'; $c.cause = $null; $c.deviations = @() }; $c })
+    $d = Get-AvbRecoveryDecision -Predicates $allHealthy -State (& $both (& $healthy226))
+    Expect ($d.Decision -ceq 'NOT_REQUIRED' -and @($d.Parts).Count -eq 0 -and @($d.Targets).Count -eq 0) "all healthy: $(& $show $d)"
+
+    # (b) The healthy fixture: only missing readback and undefined neutral values remain. No reset solely because verification is
+    #     unavailable (Q12) or a neutral value is undefined (P-a); every such part is listed, not eligible, with its reason.
+    $st = & $both (& $healthy226); $p = & $predsOf $st
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $ru = @(@($d.Parts) | Where-Object { $_.cause -ceq 'READBACK_UNAVAILABLE' }); $nu = @(@($d.Parts) | Where-Object { $_.cause -ceq 'NEUTRAL_UNDEFINED' })
+    Expect ($d.Decision -ceq 'NOT_REQUIRED' -and @($d.Targets).Count -eq 0) "only unverified predicates: $(& $show $d), expected NOT_REQUIRED without a target"
+    Expect ($ru.Count -gt 0 -and @($ru | Where-Object { $_.eligible -ne $false -or -not $_.reason }).Count -eq 0) "readback-unavailable parts: $(ConvertTo-Json $ru -Compress -Depth 4)"
+    Expect ($nu.Count -gt 0 -and @($nu | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'P-a' }).Count -eq 0) "neutral-undefined parts: $(ConvertTo-Json $nu -Compress -Depth 4)"
+    Expect ($d.Reason -match 'not verified') "reason of the unverified-only decision: '$($d.Reason)'"
+    $b4 = @($p | Where-Object { $_.id -ceq 'B4-TAS' -and $_.adapter.luid -ceq $L226 })[0]
+    Expect ($b4 -and $b4.Contains('deviations') -and @($b4.deviations).Count -eq 0) "B4 of the healthy I226 carries an empty deviations list: $(ConvertTo-Json $b4 -Compress -Depth 4)"
+
+    # (c) A confirmed deviation (TAS left in TSN mode): REQUIRED, the I226 is the target, the deviation part is eligible.
+    $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)); $p = & $predsOf $st
+    $b4 = @($p | Where-Object { $_.id -ceq 'B4-TAS' -and $_.adapter.luid -ceq $L226 })[0]
+    Expect ($b4.state -ceq 'UNHEALTHY' -and @($b4.deviations) -ccontains 'TAS hardware mode TSN') "B4 deviations as parts: $(ConvertTo-Json $b4 -Compress -Depth 4)"
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $pt = @(& $partOf $d 'B4-TAS' $L226)
+    Expect ($d.Decision -ceq 'REQUIRED' -and (@($d.Targets) -join ',') -ceq $L226) "TSN left on: $(& $show $d), expected REQUIRED for $L226 only"
+    Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $true -and $pt[0].deviation -ceq 'TAS hardware mode TSN' -and $pt[0].state -ceq 'UNHEALTHY' -and $pt[0].reason) "B4 part: $(ConvertTo-Json $pt -Compress -Depth 4)"
+
+    # (d) P-c: the same part came back after a settled, independently observed reset of this adapter in this session: not eligible,
+    #     with the evidence; the predicate itself stays UNHEALTHY (the decision never changes a predicate).
+    $sup = @{ "B4-TAS@$L226|TAS hardware mode TSN" = "reset of $L226 at boundary 3, settled and re-observed, showed it again" }
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st -Suppressed $sup
+    $pt = @(& $partOf $d 'B4-TAS' $L226)
+    Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and @($d.Targets).Count -eq 0) "P-c suppressed part: $(& $show $d), expected NOT_POSSIBLE"
+    Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match 'P-c' -and [string]$pt[0].reason -match 'boundary 3') "P-c part: $(ConvertTo-Json $pt -Compress -Depth 4)"
+    Expect ($b4.state -ceq 'UNHEALTHY') "the decision changed the predicate: $($b4.state)"
+    # (e) P-c: another value of that part is materially different state: eligible again.
+    $sup2 = @{ "B4-TAS@$L226|TAS hardware mode OFF" = 'other value' }
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st -Suppressed $sup2
+    Expect ($d.Decision -ceq 'REQUIRED') "P-c with another recorded value: $(& $show $d), expected REQUIRED"
+    # (f) P-c suppresses one part only: another deviation of the same adapter stays eligible.
+    $st2 = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tsauxc 0x4 -Tas (New-FxTas -Mode 2)); $p2 = & $predsOf $st2
+    $d = Get-AvbRecoveryDecision -Predicates $p2 -State $st2 -Suppressed $sup
+    $b3 = @(& $partOf $d 'B3-PTP-OUTPUTS' $L226)
+    Expect ($d.Decision -ceq 'REQUIRED' -and $b3.Count -ge 1 -and @($b3 | Where-Object { $_.deviation -ceq 'TSAUXC EN_CLK0 set' -and $_.eligible -eq $true }).Count -eq 1) "P-c with a second deviation: $(& $show $d)"
+
+    # (g) An observation failure without evidence of a recoverable condition (P-b): no reset, the predicates stay NOT_VERIFIED.
+    $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Ok $false); $p = & $predsOf $st
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $of = @(@($d.Parts) | Where-Object { $_.cause -ceq 'OBSERVATION_FAILED' })
+    Expect ($d.Decision -ceq 'NOT_REQUIRED' -and $of.Count -gt 0 -and @($of | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'P-b' }).Count -eq 0) "failed read (Win32 31): $(& $show $d)"
+    # (h) The same failure with evidence: the driver reports the hardware not ready (Win32 21) while PnP shows it present and enabled.
+    $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Ok $false -ErrorText 'GET_CLOCK_CONFIG failed (Win32 21)'); $p = & $predsOf $st
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $of = @(@($d.Parts) | Where-Object { $_.cause -ceq 'OBSERVATION_FAILED' -and $_.adapter -ceq $L226 })
+    Expect ($d.Decision -ceq 'REQUIRED' -and (@($d.Targets) -join ',') -ceq $L226 -and $of.Count -gt 0 -and @($of | Where-Object { $_.eligible -ne $true -or [string]$_.reason -notmatch 'not ready' }).Count -eq 0) "not-ready read (Win32 21): $(& $show $d)"
+    # ... but not when PnP does not show the adapter enabled: then the evidence of P-b is missing.
+    $st = New-FxState @((New-FxPnp $I226 -Admin 'Down'), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Ok $false -ErrorText 'GET_CLOCK_CONFIG failed (Win32 21)'), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)); $p = & $predsOf $st
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $of = @(@($d.Parts) | Where-Object { $_.cause -ceq 'OBSERVATION_FAILED' -and $_.adapter -ceq $L226 })
+    Expect ($of.Count -gt 0 -and @($of | Where-Object { $_.eligible -ne $false }).Count -eq 0) "not-ready read on an administratively down adapter, observation-failed parts: $(ConvertTo-Json $of -Compress -Depth 4)"
+    Expect ($d.Decision -ceq 'REQUIRED' -and @(& $partOf $d 'B1-ENABLED' $L226 | Where-Object { $_.eligible -eq $true }).Count -eq 1) "the administratively down adapter itself (B1 deviation) stays eligible: $(& $show $d)"
+
+    # (i) P-d: the adapter that carries the management connection is not reset (pending Q3): NOT_POSSIBLE with the reason.
+    $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)); $p = & $predsOf $st
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st -Conditions @{ ManagementKeys = @($L226) }
+    $pt = @(& $partOf $d 'B4-TAS' $L226)
+    Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and $pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match 'management') "management adapter: $(& $show $d)"
+    # (j) 7.6: no repair while the test's process tree runs, after the HIL lock was lost, or while an earlier change has not settled.
+    foreach ($c in @(@{ TreeEnded = $false }, @{ LockHeld = $false }, @{ Unsettled = "enable of $L226 not settled" })) {
+        $d = Get-AvbRecoveryDecision -Predicates $p -State $st -Conditions $c
+        $pt = @(& $partOf $d 'B4-TAS' $L226)
+        Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and @($d.Targets).Count -eq 0 -and $pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match '7\.6') "7.6 condition $(ConvertTo-Json $c -Compress): $(& $show $d)"
+    }
+    # (k) A host deviation alone (driver service stopped): restoration needed, no adapter reset applies -> NOT_POSSIBLE.
+    $st = & $both (& $healthy226); $p = & $predsOf $st @{ TreeEnded = $true; ServiceRunning = $false }
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $pt = @(& $partOf $d 'B11-TEST-RESOURCES' 'host')
+    Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and $pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $false }).Count -eq 0) "host deviation only: $(& $show $d)"
+    # (l) Predicates with required NO (not applicable) never become parts.
+    Expect (@(@($d.Parts) | Where-Object { $_.adapter -ceq $L210 -and $_.predicate -ceq 'B4-TAS' }).Count -eq 0) "a not-applicable predicate became a part: $(& $show $d)"
+
+    # (m) The decision record keeps its parts and targets; a part without a reason or eligibility is a record problem.
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso03_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)); $p = & $predsOf $st
+        $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+        $rep = New-AvbTestReport -Program 'fx' -JournalPath (Join-Path $tmp 'fx.journal.jsonl') -Origin 'baseline'
+        Write-AvbRecoveryDecision -Report $rep -Decision $d.Decision -Reason $d.Reason -Parts $d.Parts -Targets $d.Targets
+        $obs = @(Get-Content -LiteralPath (Join-Path $tmp 'fx.journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+        $r = Get-AvbBaselineRecords -Observations $obs
+        Expect (@($r.Problems).Count -eq 0 -and @($r.Decisions).Count -eq 1 -and @($r.Decisions[0].parts).Count -eq @($d.Parts).Count -and (@($r.Decisions[0].targets) -join ',') -ceq $L226) "decision record round trip: problems [$(@($r.Problems) -join '; ')] $(ConvertTo-Json @($r.Decisions) -Compress -Depth 5)"
+        $bad = [pscustomobject]@{ kind = 'recovery-decision'; seq = 9; origin = [pscustomobject]@{ type = 'baseline' }; decision = 'REQUIRED'; reason = 'x'; targets = @($L226); parts = @([pscustomobject]@{ predicate = 'B4-TAS'; adapter = $L226; eligible = 'yes'; reason = '' }) }
+        $r = Get-AvbBaselineRecords -Observations @($bad)
+        Expect (@($r.Problems | Where-Object { $_ -match 'part' }).Count -gt 0) "a part without eligibility and reason was accepted: $(ConvertTo-Json @($r.Decisions) -Compress -Depth 5)"
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "TEST-TEST-ISOLATION-001: failed cases: $($script:failed)"

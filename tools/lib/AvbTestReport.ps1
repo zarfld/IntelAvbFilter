@@ -236,13 +236,17 @@ function Write-AvbBaselinePredicates {
 
 $script:AvbRecoveryDecisions = @('NOT_REQUIRED', 'REQUIRED', 'NOT_POSSIBLE')
 
-# Whether the boundary needs a repair, with its reason (design 6.3, 7.5).
+# Whether the boundary needs a repair, with its reason (design 6.3, 7.5). Parts (WP3 step 4, P-e): one entry per unhealthy
+# deviation part or not-verified predicate with eligible true/false and its reason, apart from predicate health; Targets: the
+# adapter keys a reset is attempted for. Both optional: step 3 records carry neither.
 function Write-AvbRecoveryDecision {
-    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Decision, [string]$Reason)
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Decision, [string]$Reason, [object[]]$Parts = @(), [string[]]$Targets = @())
     if ($Report.Origin -ne 'baseline') { throw "a recovery-decision record is written by the baseline component, not by origin '$($Report.Origin)'" }
     if ($script:AvbRecoveryDecisions -cnotcontains $Decision) { throw "recovery decision '$Decision' is not one of $($script:AvbRecoveryDecisions -join '/')" }
     if (-not $Reason) { throw "recovery decision '$Decision' without a reason" }
-    Write-AvbObservation $Report 'recovery-decision' ([ordered]@{ decision = $Decision; reason = $Reason })
+    $bad = @(Get-AvbDecisionPartProblems -Parts $Parts)
+    if ($bad) { throw "recovery decision '$Decision' not written: $($bad -join '; ')" }
+    Write-AvbObservation $Report 'recovery-decision' ([ordered]@{ decision = $Decision; reason = $Reason; parts = @($Parts | Where-Object { $_ }); targets = @($Targets | Where-Object { $_ }) })
 }
 
 # One repair attempt (design 7.5): the action, its native result (ok and the return code as reported), whether the adapter
@@ -268,7 +272,11 @@ function Get-AvbBaselineRecords {
             $d = if ($o.PSObject.Properties['decision']) { [string]$o.decision } else { '' }; $why = if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' }
             if ($script:AvbRecoveryDecisions -cnotcontains $d) { $r.Problems += "${at}: decision '$d' is not one of $($script:AvbRecoveryDecisions -join '/')"; continue }
             if (-not $why) { $r.Problems += "${at}: decision '$d' without a reason"; continue }
-            $r.Decisions += [pscustomobject]@{ seq = $o.seq; decision = $d; reason = $why }; continue
+            $pts = if ($o.PSObject.Properties['parts']) { @($o.parts | Where-Object { $_ }) } else { @() }
+            $tgs = if ($o.PSObject.Properties['targets']) { @($o.targets | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
+            $bad = @(Get-AvbDecisionPartProblems -Parts $pts)
+            if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
+            $r.Decisions += [pscustomobject]@{ seq = $o.seq; decision = $d; reason = $why; parts = $pts; targets = $tgs }; continue
         }
         if ($o.kind -eq 'recovery-attempt') {
             $f = { param([string]$k) if ($o.PSObject.Properties[$k]) { $o.$k } }
@@ -342,12 +350,14 @@ function Get-AvbBaselineSsot {
 function Get-AvbBaselineFamily { param([string]$Name) if ($Name -match '^INTEL_DEV_(I\d{3})') { return $Matches[1] } return $null }
 
 # One predicate entry. Requiredness follows applicability (R1): applicable -> YES, not applicable -> NO, UNKNOWN -> UNKNOWN.
+# deviations: the confirmed deviation parts, each as one text with its value (WP3 step 4: the parts the reset rule's P-c
+# compares exactly; empty unless UNHEALTHY).
 function New-AvbBaselinePredicate {
-    param([string]$Id, [string]$Scope, $Adapter, $Applicable, [string]$State, [string]$Cause, [string]$Observed, [string]$Source)
+    param([string]$Id, [string]$Scope, $Adapter, $Applicable, [string]$State, [string]$Cause, [string]$Observed, [string]$Source, [string[]]$Deviations = @())
     $req = if ($Applicable -is [bool]) { if ($Applicable) { 'YES' } else { 'NO' } } else { 'UNKNOWN' }
     $e = [ordered]@{ id = $Id; scope = $Scope; adapter = $Adapter; applicable = $Applicable; required = $req; state = $State }
     $e.cause = $(if ($State -ceq 'NOT_VERIFIED' -and -not ($Applicable -is [bool] -and -not $Applicable)) { $Cause } else { $null })   # null unless NOT_VERIFIED and not ruled out
-    $e.observed = $Observed; $e.source = $Source
+    $e.deviations = @($Deviations | Where-Object { $_ }); $e.observed = $Observed; $e.source = $Source
     return $e
 }
 
@@ -407,7 +417,8 @@ function Get-AvbBaselinePredicateList {
         $applSrc = { param([string]$Bit, $Ap) if ($Ap -is [bool]) { "$capSrc, $Bit $(if ($Ap) { 'set' } else { 'clear' })" } elseif ($null -eq $caps) { "capabilities not observed ($(if ($a.identityReason) { $a.identityReason } else { 'no driver entry' }))" } else { "$Bit not defined in the SSOT" } }
         $add = { param([string]$Id, $Ap, [hashtable]$Parts, [string]$Observed, [string]$Source)
             $r = Resolve-AvbBaselineParts @Parts
-            $script:__pl += ,(New-AvbBaselinePredicate -Id $Id -Scope 'adapter' -Adapter $ref -Applicable $Ap -State $r.State -Cause $r.Cause -Observed $Observed -Source $Source) }
+            $dv = if ($Parts.ContainsKey('Deviations')) { @($Parts.Deviations) } else { @() }
+            $script:__pl += ,(New-AvbBaselinePredicate -Id $Id -Scope 'adapter' -Adapter $ref -Applicable $Ap -State $r.State -Cause $r.Cause -Observed $Observed -Source $Source -Deviations $dv) }
         $script:__pl = @()
         $noClock = if (-not $ce) { 'no driver entry for this adapter' } elseif (-not $ce.Ok) { "clock state not read: $($ce.Error)" } else { $null }
 
@@ -531,7 +542,7 @@ function Get-AvbBaselinePredicateList {
     if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += 'process tree end not observed' }
     if ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $false) { $d += 'driver service not running' } elseif (-not ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $true)) { $u += 'driver service state not observed' }
     $r = Resolve-AvbBaselineParts -Deviations $d -Failed $f -Unavailable $u
-    $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter')
+    $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter' -Deviations @($d))
     $out += ,(New-AvbBaselinePredicate -Id 'B12-MANAGEMENT' -Scope 'host' -Adapter $null -Applicable $true -State 'NOT_VERIFIED' -Cause 'READBACK_UNAVAILABLE' `
                   -Observed 'management connection: observed by the network observer (#562), not read at this boundary' -Source 'design 7.4 B12')
     return $out
@@ -548,6 +559,112 @@ function Get-AvbRecoveryNeed {
     if ($conf.Count -eq 0 -and $unv.Count -eq 0) { return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Confirmed = @(); Unverified = @(); Reason = "every required predicate healthy ($($req.Count))" } }
     $why = @(); if ($conf.Count) { $why += "confirmed deviation: $($conf -join ', ')" }; if ($unv.Count) { $why += "not verified: $($unv -join ', ')" }
     return [pscustomobject]@{ Decision = 'REQUIRED'; Confirmed = $conf; Unverified = $unv; Reason = ($why -join '; ') }
+}
+
+# Problems of the parts of one recovery decision (P-e): each names its predicate, is eligible true or false, and gives its reason.
+function Get-AvbDecisionPartProblems {
+    param([object[]]$Parts = @())
+    $out = @()
+    foreach ($pt in @($Parts | Where-Object { $null -ne $_ })) {
+        $get = { param([string]$n) if ($pt -is [System.Collections.IDictionary]) { if ($pt.Contains($n)) { $pt[$n] } } elseif ($pt.PSObject.Properties[$n]) { $pt.$n } }
+        $id = [string](& $get 'predicate')
+        if (-not $id) { $out += 'decision part without a predicate'; continue }
+        if ((& $get 'eligible') -isnot [bool]) { $out += "decision part '$id' eligible '$(& $get 'eligible')' is not true or false" }
+        if (-not [string](& $get 'reason')) { $out += "decision part '$id' without a reason" }
+    }
+    return $out
+}
+
+# Evidence of a recoverable condition for an adapter whose observation failed (design 7.5 P-b, decided 2026-12-31): the driver
+# reports the adapter's hardware as not ready (STATUS_DEVICE_NOT_READY, read as Win32 21) while PnP shows the adapter present and
+# administratively up, or PnP enumerates the adapter (present, up) but the driver does not. The evidence text, or $null. Reads
+# only the observation it is given; never a model or adapter list.
+function Get-AvbRecoverableEvidence {
+    param($State, $Adapter)
+    if ($null -eq $State -or $null -eq $Adapter) { return $null }
+    $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $inst = [string](& $get $Adapter 'instance'); $luid = [string](& $get $Adapter 'luid')
+    if (-not $inst) { return $null }
+    $pnp = @(& $get $State 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ceq $inst } | Select-Object -First 1
+    if (-not $pnp -or [int]$pnp.Problem -ne 0 -or [string]$pnp.AdminStatus -cne 'Up') { return $null }
+    $ce = if ($luid) { @(& $get $State 'Clock') | Where-Object { $_ -and [string]$_.Luid -ceq $luid } | Select-Object -First 1 } else { $null }
+    if ($ce -and -not $ce.Ok -and [string]$ce.Error -match '\(Win32 21\)') { return "the driver reports the hardware not ready ($($ce.Error)) while PnP shows the adapter present and enabled" }
+    $row = @((ConvertTo-AvbHardwareObservation -State $State -Phase 'end').adapters) | Where-Object { [string]$_.instance -ceq $inst } | Select-Object -First 1
+    if ($row -and $row.enumeratedByDriver -eq $false) { return 'PnP enumerates the adapter (present, enabled) but the driver does not' }
+    return $null
+}
+
+# The reset rule for one boundary (design 7.5, Q12 revised by the operator 2026-12-31, P-a to P-e; 7.6). Pure: from the
+# predicates of the observation (after the bounded repeat of P-b, done by the caller) and that observation's state.
+#   Parts: one entry per deviation part of an UNHEALTHY required predicate and per NOT_VERIFIED required predicate, with
+#     eligible true/false and the reason (P-e), apart from health: the decision never changes a predicate.
+#   UNHEALTHY part of an adapter predicate: eligible, unless P-c suppresses that exact part (Suppressed["id@key|part"] = the
+#     evidence of a settled, independently observed reset in this session that showed it again; another value is another
+#     key) or the adapter carries the management connection (P-d, Conditions.ManagementKeys). A host predicate has no
+#     adapter restoration.
+#   NOT_VERIFIED: READBACK_UNAVAILABLE never (a reset cannot verify it), NEUTRAL_UNDEFINED never (P-a), OBSERVATION_FAILED
+#     only with evidence of a recoverable condition (P-b, Get-AvbRecoverableEvidence).
+#   7.6 (Conditions.TreeEnded false, LockHeld false, Unsettled text): no part is eligible.
+#   Decision: REQUIRED when a part is eligible (Targets = its adapters); NOT_POSSIBLE when a restoration is needed (an
+#   unhealthy part, or an evidenced observation failure) but none is eligible; NOT_REQUIRED otherwise, also when required
+#   predicates stay NOT_VERIFIED: that is no verified healthy baseline, and the reason says so.
+function Get-AvbRecoveryDecision {
+    param([object[]]$Predicates = @(), $State, [hashtable]$Suppressed = @{}, [hashtable]$Conditions = @{})
+    $req = @($Predicates | Where-Object { $_ -and [string]$_.required -cne 'NO' })
+    $mgmt = if ($Conditions.ContainsKey('ManagementKeys')) { @($Conditions.ManagementKeys | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
+    $parts = [System.Collections.Generic.List[object]]::new(); $needed = 0
+    $newPart = { param($P, [string]$Key, $Dev, [bool]$Eligible, [bool]$Need, [string]$Why)
+        $parts.Add([ordered]@{ predicate = [string]$P.id; adapter = $Key; state = [string]$P.state; cause = $P.cause; deviation = $Dev; needed = $Need; eligible = $Eligible; reason = $Why }) }
+    foreach ($p in $req) {
+        $key = Get-AvbBaselineKey $p; $isHost = ([string]$p.scope -ceq 'host')
+        if ($p.state -ceq 'UNHEALTHY') {
+            $has = if ($p -is [System.Collections.IDictionary]) { $p.Contains('deviations') } else { [bool]$p.PSObject.Properties['deviations'] }
+            $devs = @(if ($has) { @($p.deviations | Where-Object { $_ }) }); if ($devs.Count -eq 0) { $devs = @([string]$p.observed) }   # a step 3 record has no parts
+            foreach ($dv in $devs) {
+                $needed++
+                if ($isHost) { & $newPart $p $key $dv $false $true 'host predicate: no adapter restoration applies'; continue }
+                $sk = "$($p.id)@$key|$dv"
+                if ($Suppressed.ContainsKey($sk)) { & $newPart $p $key $dv $false $true "P-c: the same deviation part came back after a settled, independently observed reset: $($Suppressed[$sk])"; continue }
+                if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true 'the adapter carries the management connection: no reset (P-d, pending Q3)'; continue }
+                & $newPart $p $key $dv $true $true 'confirmed deviation (Q12)'
+            }
+            continue
+        }
+        if ($p.state -cne 'NOT_VERIFIED') { continue }
+        switch ([string]$p.cause) {
+            'READBACK_UNAVAILABLE' { & $newPart $p $key $null $false $false 'readback unavailable: a reset cannot be shown to restore it (Q12); stays NOT_VERIFIED' }
+            'NEUTRAL_UNDEFINED'    { & $newPart $p $key $null $false $false 'no neutral value defined (Q5): no reset on its own (P-a); stays NOT_VERIFIED' }
+            default {
+                $ev = if ($isHost) { $null } else { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter }
+                if (-not $ev) { & $newPart $p $key $null $false $false 'observation failed, no evidence of a recoverable condition (P-b); stays NOT_VERIFIED'; break }
+                $needed++
+                if ($mgmt -ccontains $key) { & $newPart $p $key $null $false $true "observation failed, $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; break }
+                & $newPart $p $key $null $true $true "observation failed after one repeat; evidence of a recoverable condition: $ev (P-b)"
+            }
+        }
+    }
+    $block = @()
+    if ($Conditions.ContainsKey('TreeEnded') -and $Conditions.TreeEnded -eq $false) { $block += 'the test process tree has not ended (7.6)' }
+    if ($Conditions.ContainsKey('LockHeld') -and $Conditions.LockHeld -eq $false) { $block += 'the HIL lock is no longer held by this run (7.6)' }
+    if ($Conditions.ContainsKey('Unsettled') -and $Conditions.Unsettled) { $block += "an earlier disable or enable has not settled: $($Conditions.Unsettled) (7.6)" }
+    if ($block) { foreach ($pt in $parts) { if ($pt.eligible) { $pt.eligible = $false; $pt.reason = "$($pt.reason); not attempted: $($block -join '; ')" } } }
+    $elig = @($parts | Where-Object { $_.eligible })
+    $loc = { param($x) "$($x.predicate)@$($x.adapter)$(if ($x.deviation) { " ($($x.deviation))" })" }
+    $conf = @($req | Where-Object { $_.state -ceq 'UNHEALTHY' } | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })
+    $unv = @($req | Where-Object { $_.state -ceq 'NOT_VERIFIED' } | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })
+    if ($elig.Count) {
+        $targets = @($elig | ForEach-Object { [string]$_.adapter } | Select-Object -Unique)
+        $why = "one bounded reset of $($targets -join ', '): $($elig.Count) eligible part(s): $((@($elig | ForEach-Object { & $loc $_ })) -join ', ')"
+        $no = @($parts | Where-Object { -not $_.eligible -and $_.needed }); if ($no.Count) { $why += "; needed but not eligible: $((@($no | ForEach-Object { & $loc $_ })) -join ', ')" }
+        return [pscustomobject]@{ Decision = 'REQUIRED'; Reason = $why; Parts = @($parts); Targets = $targets; Confirmed = $conf; Unverified = $unv }
+    }
+    if ($needed) {
+        $no = @($parts | Where-Object { $_.needed })
+        $why = "restoration needed, no eligible action: $((@($no | ForEach-Object { "$(& $loc $_): $($_.reason)" })) -join '; ')"
+        return [pscustomobject]@{ Decision = 'NOT_POSSIBLE'; Reason = $why; Parts = @($parts); Targets = @(); Confirmed = $conf; Unverified = $unv }
+    }
+    $why = if ($unv.Count) { "no restoration: $($unv.Count) required predicate(s) not verified ($((@($parts | Group-Object { $_.cause } | ForEach-Object { "$($_.Name) $($_.Count)" })) -join ', ')); a reset cannot verify them, they stay NOT_VERIFIED" } else { "every required predicate healthy ($($req.Count))" }
+    return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Reason = $why; Parts = @($parts); Targets = @(); Confirmed = $conf; Unverified = $unv }
 }
 
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
