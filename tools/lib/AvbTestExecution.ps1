@@ -481,7 +481,7 @@ public static class AvbHilIoctl {
             # Register snapshot of the SAME bound adapter.  Only VALID entries of this adapter (device ID and NET_LUID
             # echoed) are kept; TIMINCA/TSAUXC come from GET_CLOCK_CONFIG above.  Any failure leaves Registers empty:
             # nothing built on a register can then be verified (fail closed), and RegistersError says why.
-            $regs = [ordered]@{}; $regErr = ''
+            $regs = [ordered]@{}; $regStates = [ordered]@{}; $regErr = ''
             $sn = New-Object byte[] 280   # AVB_HW_SNAPSHOT_REQUEST: 24-byte header + 16 x AVB_HWREG_ENTRY (id, offset, value, state)
             [System.Array]::Copy([System.BitConverter]::GetBytes([uint32]1), 0, $sn, 0, 4)   # AVB_HW_SNAPSHOT_VERSION
             if (-not [AvbHilIoctl]::DeviceIoControl($hb, $IOCTL_SNAP, $sn, 280, $sn, 280, [ref]$ret, [IntPtr]::Zero)) {
@@ -496,8 +496,11 @@ public static class AvbHilIoctl {
                 for ($k = 0; $k -lt [Math]::Min(16, [System.BitConverter]::ToUInt32($sn, 4)); $k++) {
                     $at = 24 + 16 * $k
                     $rid = [int][System.BitConverter]::ToUInt32($sn, $at)
-                    if ([System.BitConverter]::ToUInt32($sn, $at + 12) -ne 1 -or -not $regNames.Contains($rid)) { continue }   # AVB_HWREG_STATE_VALID only
-                    if ($regNames[$rid] -in @('TIMINCA', 'TSAUXC')) { continue }
+                    if (-not $regNames.Contains($rid) -or $regNames[$rid] -in @('TIMINCA', 'TSAUXC')) { continue }
+                    $rst = [System.BitConverter]::ToUInt32($sn, $at + 12)
+                    # AVB_HWREG_STATE_VALID only gives a value; any other state is kept, so the baseline can tell a
+                    # register this family has no readback for (NOT_IN_SSOT, NO_MMIO, NO_HAL) from a failed read.
+                    if ($rst -ne 1) { $regStates[$regNames[$rid]] = [int]$rst; continue }
                     $regs[$regNames[$rid]] = [System.BitConverter]::ToUInt32($sn, $at + 8)
                 }
             }
@@ -509,7 +512,7 @@ public static class AvbHilIoctl {
             }
             $entries += [pscustomobject]@{ Index = $i; Did = $did; Luid = $luid; IfIndex = $idn.IfIndex; Mac = $idn.Mac; Ok = $true; Error = ''
                                            Timinca = [System.BitConverter]::ToUInt32($first, 8); Tsauxc = [System.BitConverter]::ToUInt32($first, 12)
-                                           Samples = $samples; Registers = $regs; RegistersError = $regErr; Tas = $tasObs }
+                                           Samples = $samples; Registers = $regs; RegisterStates = $regStates; RegistersError = $regErr; Tas = $tasObs }
             } finally {
                 [void][AvbHilIoctl]::CloseHandle($hb)
             }

@@ -41,17 +41,19 @@ $Ssot = @{ Caps = @{ INTEL_CAP_BASIC_1588 = 0x1; INTEL_CAP_TSN_TAS = 0x4; INTEL_
            Supported = @{ '0x125B' = 'INTEL_DEV_I226_V'; '0x1533' = 'INTEL_DEV_I210_AT' }
            Fields = @{ I226 = @{ TSAUXC_EN = [ordered]@{ EN_TT0 = 0x1; EN_CLK0 = 0x4; EN_TT1 = 0x10 }; TXQCTL_PREEMPTABLE = 0x8 }
                        I210 = @{ TSAUXC_EN = [ordered]@{}; TXQCTL_PREEMPTABLE = $null } }
-           TasHwRead = @{ READ = 1; NOT_RUNNING = 2; PARTIAL = 3; NO_MMIO = 4 }; TasHwMode = @{ OFF = 1; TSN = 2; UNREADABLE = 3 }; Error = '' }
+           TasHwRead = @{ READ = 1; NOT_RUNNING = 2; PARTIAL = 3; NO_MMIO = 4 }; TasHwMode = @{ OFF = 1; TSN = 2; UNREADABLE = 3 }
+           HwRegState = @{ VALID = 1; NOT_IN_SSOT = 2; READ_FAILED = 3; NO_MMIO = 4; NO_HAL = 5 }; Error = '' }
 
 function New-FxTas { param([int]$Mode = 1, [int]$HwRead = 1, [uint32[]]$Stqt = @(0, 0, 0, 0), [uint32[]]$Txqctl = @(0, 0, 0, 0), [string]$Error = '')
     if ($Error) { return [pscustomobject]@{ Ok = $false; Error = $Error; HwRead = $null; HwMode = $null; Regs = $null } }
     return [pscustomobject]@{ Ok = $true; Error = ''; HwRead = $HwRead; HwMode = $Mode
                               Regs = [pscustomobject]@{ tqavctrl = 0; qbvcyclet = 1000000; qbvcyclet_s = 1000000; stqt = $Stqt; endqt = @(0, 0, 0, 0); txqctl = $Txqctl; readFailed = 0 } } }
-function New-FxClock { param([string]$Luid, [string]$Did, [string]$Inst, $Caps, [uint32]$Tsauxc = 0, [hashtable]$Regs = @{}, $Tas = $null, [long[]]$Phc = @(1000, 2000), [bool]$Ok = $true)
+function New-FxClock { param([string]$Luid, [string]$Did, [string]$Inst, $Caps, [uint32]$Tsauxc = 0, [hashtable]$Regs = @{}, $Tas = $null, [long[]]$Phc = @(1000, 2000), [bool]$Ok = $true, [hashtable]$States = @{})
     $r = [ordered]@{ TSYNCTXCTL = 0x10; TSYNCRXCTL = 0x1A; RXPBSIZE = 0xA2; SRRCTL0 = 0x02000402; TRGTTIML0 = 0; TRGTTIMH0 = 0; TRGTTIML1 = 0; TRGTTIMH1 = 0 }
     foreach ($k in $Regs.Keys) { $r[$k] = $Regs[$k] }
+    foreach ($k in $States.Keys) { $r.Remove($k) }   # a register the driver reported not VALID has no value, only its AVB_HWREG_STATE
     return [pscustomobject]@{ Index = 0; Did = $Did; Luid = $Luid; InstanceId = $Inst; Ok = $Ok; Error = $(if ($Ok) { '' } else { 'GET_CLOCK_CONFIG failed (Win32 31)' })
-                              Capabilities = $Caps; Timinca = 0x18000000; Tsauxc = $Tsauxc; Registers = $r; RegistersError = ''
+                              Capabilities = $Caps; Timinca = 0x18000000; Tsauxc = $Tsauxc; Registers = $r; RegisterStates = $States; RegistersError = ''
                               Samples = @($Phc | ForEach-Object { [ordered]@{ phcNs = $_ } }); Tas = $Tas } }
 function New-FxPnp { param([string]$Inst, [int]$Problem = 0, [string]$Admin = 'Up', [string]$Bound = 'True')
     return [pscustomobject]@{ InstanceId = $Inst; PnpStatus = $(if ($Problem) { 'Error' } else { 'OK' }); Problem = $Problem; AdminStatus = $Admin; MediaStatus = 'Up'; FilterBound = $Bound; Name = 'fx' } }
@@ -138,6 +140,19 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
     $e = @(Get-Pred @(Get-AvbBaselinePredicates -State $cur -Start $null -Ssot $Ssot -HostState $HostOk) 'B4-TAS' $L226)[0]
     Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'OBSERVATION_FAILED') "no start observation B4: $(Show-Pred $e), expected NOT_VERIFIED OBSERVATION_FAILED"
 
+    # A register the driver reports as not VALID: NOT_IN_SSOT, NO_MMIO and NO_HAL mean no readback exists (the I219 SSOT
+    # defines no TRGTTIM register); READ_FAILED, an unknown state or no entry at all is a failed observation attempt.
+    $trg = @{ TRGTTIML0 = 2; TRGTTIMH0 = 2; TRGTTIML1 = 2; TRGTTIMH1 = 2 }
+    $nis = { param([hashtable]$St) New-FxState @((New-FxPnp $I226)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas) -States $St)) }
+    $e = @(Get-Pred @(Get-AvbBaselinePredicates -State (& $nis $trg) -Start (& $nis $trg) -Ssot $Ssot -HostState $HostOk) 'B3-PTP-OUTPUTS' $L226)[0]
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'READBACK_UNAVAILABLE' -and $e.observed -match 'NOT_IN_SSOT') "TRGTTIM not in the SSOT B3: $(Show-Pred $e), expected NOT_VERIFIED READBACK_UNAVAILABLE naming NOT_IN_SSOT"
+    $rf = @{ TRGTTIML0 = 3 }
+    $e = @(Get-Pred @(Get-AvbBaselinePredicates -State (& $nis $rf) -Start $start -Ssot $Ssot -HostState $HostOk) 'B3-PTP-OUTPUTS' $L226)[0]
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'OBSERVATION_FAILED' -and $e.observed -match 'READ_FAILED') "TRGTTIML0 read failed B3: $(Show-Pred $e), expected NOT_VERIFIED OBSERVATION_FAILED naming READ_FAILED"
+    $ts = @{ TSYNCTXCTL = 2; TSYNCRXCTL = 2; RXPBSIZE = 2; SRRCTL0 = 2 }
+    $e = @(Get-Pred @(Get-AvbBaselinePredicates -State (& $nis $ts) -Start (& $nis $ts) -Ssot $Ssot -HostState $HostOk) 'B8-TS-CONTROL' $L226)[0]
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'READBACK_UNAVAILABLE') "timestamp control registers not in the SSOT B8: $(Show-Pred $e), expected NOT_VERIFIED READBACK_UNAVAILABLE"
+
     # Host: a surviving test process tree is a confirmed deviation; the driver's registry values (#461) have no readback here.
     $h = @(@(Get-AvbBaselinePredicates -State $cur -Start $start -Ssot $Ssot -HostState @{ TreeEnded = $false; ServiceRunning = $true }) | Where-Object { $_.id -ceq 'B11-TEST-RESOURCES' })[0]
     Expect ($h.state -ceq 'UNHEALTHY' -and $h.required -ceq 'YES') "B11 with a surviving tree: $(Show-Pred $h), expected UNHEALTHY"
@@ -165,6 +180,8 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
     $g = $real.Fields['I210']
     Expect ($g -and @($g.TSAUXC_EN.Keys).Count -eq 0 -and $null -eq $g.TXQCTL_PREEMPTABLE) "I210 fields from i210_regs.h: TSAUXC enable bits '$(if ($g) { $g.TSAUXC_EN.Keys -join ',' })', expected none defined"
     Expect ($real.TasHwMode['OFF'] -eq 1 -and $real.TasHwRead['READ'] -eq 1) "TAS query values from avb_ioctl.h: OFF $($real.TasHwMode['OFF']), READ $($real.TasHwRead['READ'])"
+    $hs = $real.HwRegState
+    Expect ($hs -and $hs['VALID'] -eq 1 -and $hs['NOT_IN_SSOT'] -eq 2 -and $hs['READ_FAILED'] -eq 3 -and $hs['NO_MMIO'] -eq 4 -and $hs['NO_HAL'] -eq 5) "snapshot register states from avb_ioctl.h: $(if ($hs) { ($hs.GetEnumerator() | Sort-Object Value | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',' })"
 }
 
 Write-Host "TEST-TEST-ISOLATION-001: failed cases: $($script:failed)"

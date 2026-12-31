@@ -307,7 +307,7 @@ $script:AvbPredicateCauses = @('READBACK_UNAVAILABLE', 'OBSERVATION_FAILED', 'NE
 # field is no guess: the field stays undefined and the predicate that needs it is NOT_VERIFIED READBACK_UNAVAILABLE.
 function Get-AvbBaselineSsot {
     param([Parameter(Mandatory = $true)][string]$RepoRoot, [hashtable]$Supported = @{})
-    $out = @{ Caps = @{}; Supported = $Supported; Fields = @{}; TasHwRead = @{}; TasHwMode = @{}; TasQueryVersion = $null; TasQuerySize = $null; Error = '' }
+    $out = @{ Caps = @{}; Supported = $Supported; Fields = @{}; TasHwRead = @{}; TasHwMode = @{}; TasQueryVersion = $null; TasQuerySize = $null; HwRegState = @{}; Error = '' }
     $err = @()
     $read = { param([string]$Rel) $f = Join-Path $RepoRoot $Rel; if (Test-Path -LiteralPath $f) { [System.IO.File]::ReadAllText($f) } else { $null } }
     $intel = & $read 'external\intel_avb\lib\intel.h'
@@ -318,6 +318,7 @@ function Get-AvbBaselineSsot {
     else {
         foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_TAS_HWREAD_(\w+)\s+(\d+)u\b')) { $out.TasHwRead[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
         foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_TAS_HWMODE_(\w+)\s+(\d+)u\b')) { $out.TasHwMode[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+        foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_HWREG_STATE_(\w+)\s+(\d+)u\b')) { $out.HwRegState[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
         $v = [regex]::Match($ioctl, '(?m)^\s*#define\s+AVB_TAS_QUERY_VERSION\s+(\d+)u\b'); $z = [regex]::Match($ioctl, 'sizeof\(AVB_TAS_QUERY_HW_REQUEST\)\s*==\s*(\d+)')
         $out.TasQueryVersion = $(if ($v.Success) { [int]$v.Groups[1].Value }); $out.TasQuerySize = $(if ($z.Success) { [int]$z.Groups[1].Value })
     }
@@ -380,6 +381,14 @@ function Get-AvbBaselinePredicateList {
     $clockOf = { param($St, [string]$Luid) if ($St -and $Luid) { @($St.Clock | Where-Object { $_ -and [string]$_.Luid -ceq $Luid })[0] } }
     $field = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $hex = { param($v) if ($null -eq $v) { 'none' } else { '0x{0:X8}' -f [uint32]$v } }
+    # A snapshot register without a value: the driver's AVB_HWREG_STATE says why. NOT_IN_SSOT, NO_MMIO and NO_HAL: no
+    # readback exists (Unavailable). READ_FAILED, a state not in avb_ioctl.h or no state at all: the attempt failed.
+    $stName = @{}; if ($Ssot.ContainsKey('HwRegState')) { foreach ($k in @($Ssot.HwRegState.Keys)) { $stName[[int]$Ssot.HwRegState[$k]] = $k } }
+    $regMiss = { param($Entry, [string]$Reg, [string]$When)
+        $st = & $field (& $field $Entry 'RegisterStates') $Reg
+        if ($null -eq $st) { return [pscustomobject]@{ Unavailable = $false; Text = "$Reg not read$When$(if ($Entry -and $Entry.RegistersError) { ": $($Entry.RegistersError)" })" } }
+        $nm = if ($stName.ContainsKey([int]$st)) { $stName[[int]$st] } else { "state $st" }
+        return [pscustomobject]@{ Unavailable = ($nm -in @('NOT_IN_SSOT', 'NO_MMIO', 'NO_HAL')); Text = "$Reg not read${When}: $nm" } }
     $out = @()
     foreach ($a in @($hw.adapters)) {
         if (-not $a.did -or -not $Ssot.Supported.ContainsKey([string]$a.did)) { continue }   # not a test target of this driver
@@ -427,9 +436,9 @@ function Get-AvbBaselinePredicateList {
             $regs = & $field $ce 'Registers'; $sregs = & $field $se 'Registers'
             foreach ($r in 'TRGTTIML0', 'TRGTTIMH0', 'TRGTTIML1', 'TRGTTIMH1') {
                 $cv = & $field $regs $r; $sv = & $field $sregs $r
-                if ($null -eq $cv) { $f += "$r not read$(if ($ce.RegistersError) { ": $($ce.RegistersError)" })"; continue }
+                if ($null -eq $cv) { $m = & $regMiss $ce $r ''; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text }; continue }
                 if (-not $se) { $f += "${r}: no start observation"; continue }
-                if ($null -eq $sv) { $f += "$r not read at the start"; continue }
+                if ($null -eq $sv) { $m = & $regMiss $se $r ' at the start'; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text }; continue }
                 if ([uint32]$cv -ne [uint32]$sv) { $d += "$r $(& $hex $sv) -> $(& $hex $cv)" }
             }
             $ph = @(@(& $field $ce 'Samples') | Where-Object { $_ } | ForEach-Object { [long](& $field $_ 'phcNs') })
@@ -485,21 +494,27 @@ function Get-AvbBaselinePredicateList {
         & $add 'B10-PFC-VLAN' 'UNKNOWN' @{ Unavailable = @('PFC and VLAN configuration: no driver query (#405, #407)') } 'no driver query (#405, #407)' 'no capability bit defined for PFC or VLAN'
 
         # B8 timestamp control: read registers as at the start (Q5, exact); neutral values undefined; SRRCTL1/2 not mapped.
-        $ap = & $appl 'INTEL_CAP_BASIC_1588'; $d = @(); $f = @(); $n = @(); $obs = @()
+        $ap = & $appl 'INTEL_CAP_BASIC_1588'; $d = @(); $f = @(); $n = @(); $u = @(); $obs = @()
         if ($noClock) { $f += $noClock }
         else {
             $regs = & $field $ce 'Registers'; $sregs = & $field $se 'Registers'; $seen = 0
             foreach ($r in 'TSYNCTXCTL', 'TSYNCRXCTL', 'RXPBSIZE', 'SRRCTL0', 'SRRCTL1', 'SRRCTL2', 'SRRCTL3') {
                 $cv = & $field $regs $r; $sv = & $field $sregs $r
-                if ($null -eq $cv -and $null -eq $sv) { continue }
+                if ($null -eq $cv -and $null -eq $sv) {
+                    # Not in the snapshot request (SRRCTL1/2 have no AVB_HWREG id): skipped; a reported state is classified.
+                    if ($null -ne (& $field (& $field $ce 'RegisterStates') $r)) { $m = & $regMiss $ce $r ''; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text } }
+                    continue
+                }
                 $seen++
-                if ($null -eq $cv) { $f += "$r not read" } elseif (-not $se -or $null -eq $sv) { $f += "$r not read at the start" }
+                if ($null -eq $cv) { $m = & $regMiss $ce $r ''; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text } }
+                elseif (-not $se) { $f += "$r not read at the start" }
+                elseif ($null -eq $sv) { $m = & $regMiss $se $r ' at the start'; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text } }
                 elseif ([uint32]$cv -ne [uint32]$sv) { $d += "$r $(& $hex $sv) -> $(& $hex $cv)" } else { $obs += "$r=$(& $hex $cv)" }
             }
-            if ($seen -eq 0) { $f += "no timestamp control register read$(if ($ce.RegistersError) { ": $($ce.RegistersError)" })" }
+            if ($seen -eq 0 -and @($u).Count -eq 0) { $f += "no timestamp control register read$(if ($ce.RegistersError) { ": $($ce.RegistersError)" })" }
             $n += 'neutral timestamp control values not defined (decision Q5)'
         }
-        & $add 'B8-TS-CONTROL' $ap @{ Deviations = $d; Failed = $f; Undefined = $n } ((@($obs) + @($d) + @($f)) -join '; ') (& $applSrc 'INTEL_CAP_BASIC_1588' $ap)
+        & $add 'B8-TS-CONTROL' $ap @{ Deviations = $d; Failed = $f; Unavailable = $u; Undefined = $n } ((@($obs) + @($d) + @($f) + @($u)) -join '; ') (& $applSrc 'INTEL_CAP_BASIC_1588' $ap)
         $out += $script:__pl
     }
     # Host predicates. B11: the test's process tree ended, the driver service runs; the driver's registry fault and hold values
