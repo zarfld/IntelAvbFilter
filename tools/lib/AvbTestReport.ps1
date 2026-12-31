@@ -211,20 +211,27 @@ function Get-AvbPredicateProblems {
         $req = [string](& $get 'required'); $st = [string](& $get 'state'); $app = & $get 'applicable'
         if ($script:AvbPredicateRequired -cnotcontains $req) { $out += "predicate '$id' required '$req' is not one of $($script:AvbPredicateRequired -join '/')" }
         if ($script:AvbPredicateStates -cnotcontains $st) { $out += "predicate '$id' state '$st' is not one of $($script:AvbPredicateStates -join '/')" }
-        if ($app -isnot [bool]) { $out += "predicate '$id' applicable '$app' is not true or false" }
-        elseif (-not $app -and -not [string](& $get 'source')) { $out += "predicate '$id' is not applicable without the capability as its source" }
+        if ($app -isnot [bool] -and -not ($app -is [string] -and $app -ceq 'UNKNOWN')) { $out += "predicate '$id' applicable '$app' is not true, false or UNKNOWN" }
+        elseif ($app -is [bool] -and -not $app -and -not [string](& $get 'source')) { $out += "predicate '$id' is not applicable without the capability as its source" }
+        # Q11 (2026-12-30): NOT_VERIFIED names why - missing readback, a failed observation or an undefined neutral value.
+        if ($st -ceq 'NOT_VERIFIED' -and -not ($app -is [bool] -and -not $app) -and $script:AvbPredicateCauses -cnotcontains [string](& $get 'cause')) {
+            $out += "predicate '$id' NOT_VERIFIED without a cause (one of $($script:AvbPredicateCauses -join '/'))"
+        }
     }
     return $out
 }
 
 # A posttest (before any repair) or baseline-final (after the last action) record: one entry per predicate.
+# Extra: further fields of the boundary (for example the observation's duration and its start reference); never 'predicates'.
 function Write-AvbBaselinePredicates {
     param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][ValidateSet('posttest', 'baseline-final')][string]$Kind,
-          [object[]]$Predicates = @())
+          [object[]]$Predicates = @(), [System.Collections.IDictionary]$Extra = @{})
     if ($Report.Origin -ne 'baseline') { throw "a $Kind record is written by the baseline component, not by origin '$($Report.Origin)'" }
     $bad = @(Get-AvbPredicateProblems -Predicates $Predicates)
     if ($bad) { throw "$Kind record not written: $($bad -join '; ')" }
-    Write-AvbObservation $Report $Kind ([ordered]@{ predicates = @($Predicates) })
+    $f = [ordered]@{ predicates = @($Predicates) }
+    foreach ($k in @($Extra.Keys)) { if ($k -cne 'predicates') { $f[$k] = $Extra[$k] } }
+    Write-AvbObservation $Report $Kind $f
 }
 
 $script:AvbRecoveryDecisions = @('NOT_REQUIRED', 'REQUIRED', 'NOT_POSSIBLE')
@@ -278,6 +285,269 @@ function Get-AvbBaselineRecords {
         else { $r.Posttest += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
     }
     return $r
+}
+
+# --- Baseline predicates (WP3 step 3, #593; design 7.1, 7.4; #583 observe, #581 AC3) --------------------------------------
+# One observation of the runner (Get-AvbHilState: PnP adapters, the driver's GET_ADAPTER_IDENTITY / clock / snapshot entries and,
+# for adapters whose capability names TAS or frame preemption, TAS_QUERY_HW) becomes one entry per predicate B1-B12, per
+# supported adapter and for the host. Pure: it reads the state it is given and the SSOT values it is given; it never reads or
+# changes hardware and judges no gate (#543). Operator decisions 2026-12-30: Q5 exact comparisons with the session start, no
+# mask (#501, #513); Q11 applicability from the capability contract, unknown applicability and requiredness kept explicit;
+# R1 every applicable predicate required after every hardware invocation, whatever its safety class. The session start is
+# not assumed healthy: each entry also carries the state the same rule gives for the start observation (startState).
+#
+# NOT_VERIFIED always names its cause: READBACK_UNAVAILABLE (no read-only interface or SSOT definition for the state),
+# OBSERVATION_FAILED (a read was attempted and failed, partial, or its identity or comparison input was missing) or
+# NEUTRAL_UNDEFINED (read and unchanged, but no neutral value is defined, decision Q5). None of them is UNHEALTHY.
+$script:AvbPredicateCauses = @('READBACK_UNAVAILABLE', 'OBSERVATION_FAILED', 'NEUTRAL_UNDEFINED')
+
+# SSOT inputs of the predicates: INTEL_CAP_* bits (external/intel_avb/lib/intel.h), per family the TSAUXC enable bits and the
+# TXQCTL Preemptable bit (intel-ethernet-regs/gen/<family>_regs.h) and the TAS query values (include/avb_ioctl.h). Supported:
+# DID -> INTEL_DEV_* name as the runner derives it from AvbGetIntelDeviceType (Get-AvbHilSupportedDids). A missing file or
+# field is no guess: the field stays undefined and the predicate that needs it is NOT_VERIFIED READBACK_UNAVAILABLE.
+function Get-AvbBaselineSsot {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot, [hashtable]$Supported = @{})
+    $out = @{ Caps = @{}; Supported = $Supported; Fields = @{}; TasHwRead = @{}; TasHwMode = @{}; TasQueryVersion = $null; TasQuerySize = $null; HwRegState = @{}; Error = '' }
+    $err = @()
+    $read = { param([string]$Rel) $f = Join-Path $RepoRoot $Rel; if (Test-Path -LiteralPath $f) { [System.IO.File]::ReadAllText($f) } else { $null } }
+    $intel = & $read 'external\intel_avb\lib\intel.h'
+    if ($null -eq $intel) { $err += 'external/intel_avb/lib/intel.h missing' }
+    else { foreach ($m in [regex]::Matches($intel, '(?m)^\s*#define\s+(INTEL_CAP_\w+)\s+\(1\s*<<\s*(\d+)\)')) { $out.Caps[$m.Groups[1].Value] = [uint32](1 -shl [int]$m.Groups[2].Value) } }
+    $ioctl = & $read 'include\avb_ioctl.h'
+    if ($null -eq $ioctl) { $err += 'include/avb_ioctl.h missing' }
+    else {
+        foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_TAS_HWREAD_(\w+)\s+(\d+)u\b')) { $out.TasHwRead[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+        foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_TAS_HWMODE_(\w+)\s+(\d+)u\b')) { $out.TasHwMode[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+        foreach ($m in [regex]::Matches($ioctl, '(?m)^\s*#define\s+AVB_HWREG_STATE_(\w+)\s+(\d+)u\b')) { $out.HwRegState[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+        $v = [regex]::Match($ioctl, '(?m)^\s*#define\s+AVB_TAS_QUERY_VERSION\s+(\d+)u\b'); $z = [regex]::Match($ioctl, 'sizeof\(AVB_TAS_QUERY_HW_REQUEST\)\s*==\s*(\d+)')
+        $out.TasQueryVersion = $(if ($v.Success) { [int]$v.Groups[1].Value }); $out.TasQuerySize = $(if ($z.Success) { [int]$z.Groups[1].Value })
+    }
+    $mask = { param([string]$Text, [string]$Name)
+        $s = [regex]::Match($Text, "(?m)^\s*#define\s+${Name}_SHIFT\s+(\d+)\b"); $w = [regex]::Match($Text, "(?m)^\s*#define\s+${Name}_MASK\s+\(\(\(1ULL<<(\d+)\)-1ULL\)")
+        if ($s.Success -and $w.Success) { [uint32]((([uint64]1 -shl [int]$w.Groups[1].Value) - 1) -shl [int]$s.Groups[1].Value) } else { $null } }
+    foreach ($fam in @($Supported.Values | ForEach-Object { Get-AvbBaselineFamily ([string]$_) } | Where-Object { $_ } | Sort-Object -Unique)) {
+        $h = & $read ("intel-ethernet-regs\gen\{0}_regs.h" -f $fam.ToLowerInvariant())
+        $en = [ordered]@{}
+        if ($null -ne $h) {
+            foreach ($m in [regex]::Matches($h, "(?m)^\s*#define\s+${fam}_TSAUXC_(EN_\w+)_SHIFT\s+\d+")) { $v = & $mask $h "${fam}_TSAUXC_$($m.Groups[1].Value)"; if ($null -ne $v) { $en[$m.Groups[1].Value] = $v } }
+        }
+        $out.Fields[$fam] = @{ TSAUXC_EN = $en; TXQCTL_PREEMPTABLE = $(if ($null -ne $h) { & $mask $h "${fam}_TXQCTL_PREEMPTABLE" })
+                               TQAVCTRL_PREEMPT_ENA = $(if ($null -ne $h) { & $mask $h "${fam}_TQAVCTRL_PREEMPT_ENA" }); Header = ($null -ne $h) }
+    }
+    $out.Error = $err -join '; '
+    return $out
+}
+
+# The register family of an INTEL_DEV_* name (INTEL_DEV_I226_V -> I226); $null when the name has no family.
+function Get-AvbBaselineFamily { param([string]$Name) if ($Name -match '^INTEL_DEV_(I\d{3})') { return $Matches[1] } return $null }
+
+# One predicate entry. Requiredness follows applicability (R1): applicable -> YES, not applicable -> NO, UNKNOWN -> UNKNOWN.
+function New-AvbBaselinePredicate {
+    param([string]$Id, [string]$Scope, $Adapter, $Applicable, [string]$State, [string]$Cause, [string]$Observed, [string]$Source)
+    $req = if ($Applicable -is [bool]) { if ($Applicable) { 'YES' } else { 'NO' } } else { 'UNKNOWN' }
+    $e = [ordered]@{ id = $Id; scope = $Scope; adapter = $Adapter; applicable = $Applicable; required = $req; state = $State }
+    $e.cause = $(if ($State -ceq 'NOT_VERIFIED' -and -not ($Applicable -is [bool] -and -not $Applicable)) { $Cause } else { $null })   # null unless NOT_VERIFIED and not ruled out
+    $e.observed = $Observed; $e.source = $Source
+    return $e
+}
+
+# The state of parts: any confirmed deviation -> UNHEALTHY; otherwise a failed observation, then missing readback, then an
+# undefined neutral value -> NOT_VERIFIED with that cause; otherwise HEALTHY.
+function Resolve-AvbBaselineParts {
+    param([string[]]$Deviations = @(), [string[]]$Failed = @(), [string[]]$Unavailable = @(), [string[]]$Undefined = @())
+    if (@($Deviations).Count) { return @{ State = 'UNHEALTHY'; Cause = $null } }
+    if (@($Failed).Count) { return @{ State = 'NOT_VERIFIED'; Cause = 'OBSERVATION_FAILED' } }
+    if (@($Unavailable).Count) { return @{ State = 'NOT_VERIFIED'; Cause = 'READBACK_UNAVAILABLE' } }
+    if (@($Undefined).Count) { return @{ State = 'NOT_VERIFIED'; Cause = 'NEUTRAL_UNDEFINED' } }
+    return @{ State = 'HEALTHY'; Cause = $null }
+}
+
+function Get-AvbBaselinePredicates {
+    param([Parameter(Mandatory = $true)]$State, $Start, [Parameter(Mandatory = $true)][hashtable]$Ssot, [hashtable]$HostState = @{})
+    $list = @(Get-AvbBaselinePredicateList -State $State -Start $Start -Ssot $Ssot -HostState $HostState)
+    if ($null -eq $Start) { return $list }
+    # The same rule for the start observation against itself: the start's own state, never assumed healthy.
+    $atStart = @{}
+    foreach ($s in @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})) { $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $s.state }
+    foreach ($e in $list) { $k = "$($e.id)|$(Get-AvbBaselineKey $e)"; $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } else { 'NOT_OBSERVED' }) }
+    return $list
+}
+
+# Where an entry belongs: the adapter's NET_LUID, else its PnP instance; 'host' for the host predicates.
+function Get-AvbBaselineKey { param($Entry) if ($Entry.scope -ceq 'host') { return 'host' }; $a = $Entry.adapter; if ($a.luid) { return [string]$a.luid }; return [string]$a.instance }
+
+function Get-AvbBaselinePredicateList {
+    param($State, $Start, [hashtable]$Ssot, [hashtable]$HostState)
+    $hw = ConvertTo-AvbHardwareObservation -State $State -Phase 'end'
+    $clockOf = { param($St, [string]$Luid) if ($St -and $Luid) { @($St.Clock | Where-Object { $_ -and [string]$_.Luid -ceq $Luid })[0] } }
+    $field = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $hex = { param($v) if ($null -eq $v) { 'none' } else { '0x{0:X8}' -f [uint32]$v } }
+    # A snapshot register without a value: the driver's AVB_HWREG_STATE says why. NOT_IN_SSOT, NO_MMIO and NO_HAL: no
+    # readback exists (Unavailable). READ_FAILED, a state not in avb_ioctl.h or no state at all: the attempt failed.
+    $stName = @{}; if ($Ssot.ContainsKey('HwRegState')) { foreach ($k in @($Ssot.HwRegState.Keys)) { $stName[[int]$Ssot.HwRegState[$k]] = $k } }
+    $regMiss = { param($Entry, [string]$Reg, [string]$When)
+        $st = & $field (& $field $Entry 'RegisterStates') $Reg
+        if ($null -eq $st) { return [pscustomobject]@{ Unavailable = $false; Text = "$Reg not read$When$(if ($Entry -and $Entry.RegistersError) { ": $($Entry.RegistersError)" })" } }
+        $nm = if ($stName.ContainsKey([int]$st)) { $stName[[int]$st] } else { "state $st" }
+        return [pscustomobject]@{ Unavailable = ($nm -in @('NOT_IN_SSOT', 'NO_MMIO', 'NO_HAL')); Text = "$Reg not read${When}: $nm" } }
+    $out = @()
+    foreach ($a in @($hw.adapters)) {
+        if (-not $a.did -or -not $Ssot.Supported.ContainsKey([string]$a.did)) { continue }   # not a test target of this driver
+        $ref = [ordered]@{ luid = $a.luid; did = $a.did; instance = $a.instance }
+        $fam = Get-AvbBaselineFamily ([string]$Ssot.Supported[[string]$a.did])
+        $fields = if ($fam -and $Ssot.Fields.ContainsKey($fam)) { $Ssot.Fields[$fam] } else { @{ TSAUXC_EN = [ordered]@{}; TXQCTL_PREEMPTABLE = $null; TQAVCTRL_PREEMPT_ENA = $null } }
+        $ce = & $clockOf $State $a.luid
+        $se = & $clockOf $Start $a.luid
+        $caps = if ($null -ne $a.capabilities) { [Convert]::ToUInt32(([string]$a.capabilities).Substring(2), 16) } else { $null }
+        $capSrc = "GET_ADAPTER_IDENTITY capabilities $(& $hex $caps)"
+        $appl = { param([string]$Bit)
+            if ($null -eq $caps) { return 'UNKNOWN' }
+            if (-not $Ssot.Caps.ContainsKey($Bit)) { return 'UNKNOWN' }
+            return [bool]($caps -band $Ssot.Caps[$Bit]) }
+        $applSrc = { param([string]$Bit, $Ap) if ($Ap -is [bool]) { "$capSrc, $Bit $(if ($Ap) { 'set' } else { 'clear' })" } elseif ($null -eq $caps) { "capabilities not observed ($(if ($a.identityReason) { $a.identityReason } else { 'no driver entry' }))" } else { "$Bit not defined in the SSOT" } }
+        $add = { param([string]$Id, $Ap, [hashtable]$Parts, [string]$Observed, [string]$Source)
+            $r = Resolve-AvbBaselineParts @Parts
+            $script:__pl += ,(New-AvbBaselinePredicate -Id $Id -Scope 'adapter' -Adapter $ref -Applicable $Ap -State $r.State -Cause $r.Cause -Observed $Observed -Source $Source) }
+        $script:__pl = @()
+        $noClock = if (-not $ce) { 'no driver entry for this adapter' } elseif (-not $ce.Ok) { "clock state not read: $($ce.Error)" } else { $null }
+
+        # B1 adapter enabled (PnP, all adapters).
+        $d = @(); $f = @()
+        if (-not $a.instance) { $f += "no PnP instance ($($a.identityReason))" }
+        else {
+            if ([int]$a.problem -eq 22) { $d += 'disabled (problem 22)' }
+            if ([string]$a.adminStatus -ceq 'Down') { $d += 'administratively down' }
+            elseif ([string]$a.adminStatus -cne 'Up') { $f += "admin status $($a.adminStatus)" }
+        }
+        & $add 'B1-ENABLED' $true @{ Deviations = $d; Failed = $f } "problem=$($a.problem) admin=$($a.adminStatus) link=$($a.mediaStatus)" 'Get-PnpDevice, Get-NetAdapter'
+        # B2 filter usable: enumerated by the driver and the binding enabled.
+        $d = @(); $f = @()
+        if ($a.enumeratedByDriver -eq $false) { $d += 'not enumerated by the driver' } elseif ($a.enumeratedByDriver -ne $true) { $f += "driver enumeration not observed ($($a.identityReason))" }
+        if ([string]$a.filterBound -ceq 'False') { $d += 'IntelAvbFilter binding disabled' } elseif ([string]$a.filterBound -cne 'True') { $f += "binding $($a.filterBound)" }
+        & $add 'B2-FILTER' $true @{ Deviations = $d; Failed = $f } "enumerated=$($a.enumeratedByDriver) binding=$($a.filterBound)" 'GET_ADAPTER_IDENTITY, Get-NetAdapterBinding'
+
+        # B3 PTP test functions off: SSOT enable bits clear, target times as at the start (Q5, exact), the PHC running.
+        $ap = & $appl 'INTEL_CAP_BASIC_1588'; $d = @(); $f = @(); $u = @(); $obs = @()
+        if ($noClock) { $f += $noClock }
+        else {
+            $en = $fields.TSAUXC_EN
+            if (@($en.Keys).Count -eq 0) { $u += "TSAUXC enable bits: no SSOT field for $fam" }
+            else { foreach ($k in @($en.Keys)) { if ([uint32]$ce.Tsauxc -band [uint32]$en[$k]) { $d += "TSAUXC $k set" } } }
+            $obs += "TSAUXC=$(& $hex $ce.Tsauxc)"
+            $regs = & $field $ce 'Registers'; $sregs = & $field $se 'Registers'
+            foreach ($r in 'TRGTTIML0', 'TRGTTIMH0', 'TRGTTIML1', 'TRGTTIMH1') {
+                $cv = & $field $regs $r; $sv = & $field $sregs $r
+                if ($null -eq $cv) { $m = & $regMiss $ce $r ''; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text }; continue }
+                if (-not $se) { $f += "${r}: no start observation"; continue }
+                if ($null -eq $sv) { $m = & $regMiss $se $r ' at the start'; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text }; continue }
+                if ([uint32]$cv -ne [uint32]$sv) { $d += "$r $(& $hex $sv) -> $(& $hex $cv)" }
+            }
+            $ph = @(@(& $field $ce 'Samples') | Where-Object { $_ } | ForEach-Object { [long](& $field $_ 'phcNs') })
+            if ($ph.Count -lt 2) { $u += 'PHC running: fewer than two PHC samples' } elseif ($ph[-1] -le $ph[0]) { $d += "PHC not advancing ($($ph[0]) -> $($ph[-1]) ns)" }
+        }
+        & $add 'B3-PTP-OUTPUTS' $ap @{ Deviations = $d; Failed = $f; Unavailable = $u } ((@($obs) + @($d) + @($f) + @($u)) -join '; ') (& $applSrc 'INTEL_CAP_BASIC_1588' $ap)
+
+        # TAS_QUERY_HW state for B4 and B5a, selected by the capability (observer), never by the adapter model.
+        $tas = & $field $ce 'Tas'; $stas = & $field $se 'Tas'
+        $tasFail = { $x = @()
+            if ($noClock) { $x += $noClock }
+            elseif ($null -eq $tas) { $x += 'TAS_QUERY_HW not observed' }
+            elseif (-not $tas.Ok) { $x += "TAS_QUERY_HW: $($tas.Error)" }
+            elseif ($Ssot.TasHwRead.ContainsKey('READ') -and [int]$tas.HwRead -ne [int]$Ssot.TasHwRead['READ']) { $x += "TAS_QUERY_HW hw_read=$($tas.HwRead) (not a complete read)" }
+            elseif (-not $Ssot.TasHwRead.ContainsKey('READ')) { $x += 'AVB_TAS_HWREAD_READ not in the SSOT' }
+            return $x }   # the caller wraps it: @(& $tasFail)
+        # B4 TAS off: hardware mode OFF and the schedule registers as at the start (exact).
+        $ap = & $appl 'INTEL_CAP_TSN_TAS'; $d = @(); $f = @(& $tasFail); $obs = @()
+        if ($f.Count -eq 0) {
+            $mode = [int]$tas.HwMode
+            $obs += "hw_mode=$(@($Ssot.TasHwMode.Keys | Where-Object { $Ssot.TasHwMode[$_] -eq $mode })[0])($mode)"
+            if ($Ssot.TasHwMode.ContainsKey('TSN') -and $mode -eq $Ssot.TasHwMode['TSN']) { $d += 'TAS hardware mode TSN' }
+            elseif (-not ($Ssot.TasHwMode.ContainsKey('OFF') -and $mode -eq $Ssot.TasHwMode['OFF'])) { $f += "TAS hardware mode $mode not readable as OFF or TSN" }
+            if ($null -eq $stas -or -not $stas.Ok -or $null -eq $stas.Regs) { $f += 'TAS schedule registers: no start observation' }
+            else {
+                foreach ($r in 'qbvcyclet', 'qbvcyclet_s', 'stqt', 'endqt') {
+                    $cv = @($tas.Regs.$r) -join ','; $sv = @($stas.Regs.$r) -join ','
+                    if ($cv -cne $sv) { $d += "$r $sv -> $cv" }
+                }
+            }
+        }
+        & $add 'B4-TAS' $ap @{ Deviations = $d; Failed = $f } ((@($obs) + @($d) + @($f)) -join '; ') (& $applSrc 'INTEL_CAP_TSN_TAS' $ap)
+        # B5a frame preemption off, documented bits: TQAVCTRL PREEMPT_ENA and every TXQCTL Preemptable bit clear (SSOT
+        # fields, read by TAS_QUERY_HW; hw_read READ means every register valid). FP_CONFIG is B5b: B5a alone never shows
+        # that frame preemption was cleaned up.
+        $ap = & $appl 'INTEL_CAP_TSN_FP'; $d = @(); $f = @(& $tasFail); $u = @(); $obs = @()
+        if ($f.Count -eq 0) {
+            $pe = if ($fields.ContainsKey('TQAVCTRL_PREEMPT_ENA')) { $fields.TQAVCTRL_PREEMPT_ENA } else { $null }
+            if ($null -eq $pe) { $u += "TQAVCTRL PREEMPT_ENA: no SSOT field for $fam" }
+            elseif ([uint32]$tas.Regs.tqavctrl -band [uint32]$pe) { $d += "TQAVCTRL PREEMPT_ENA set (TQAVCTRL=$(& $hex $tas.Regs.tqavctrl))" }
+            else { $obs += "TQAVCTRL PREEMPT_ENA clear (TQAVCTRL=$(& $hex $tas.Regs.tqavctrl))" }
+            $pm = $fields.TXQCTL_PREEMPTABLE
+            if ($null -eq $pm) { $u += "TXQCTL PREEMPTABLE: no SSOT field for $fam" }
+            else {
+                $q = 0; $set = @(foreach ($t in @($tas.Regs.txqctl)) { if ([uint32]$t -band [uint32]$pm) { "q$q" }; $q++ })
+                if ($set.Count) { $d += "TXQCTL PREEMPTABLE set on $($set -join ',')" } else { $obs += 'TXQCTL PREEMPTABLE clear on every queue' }
+            }
+        }
+        & $add 'B5a-FP-DOCUMENTED' $ap @{ Deviations = $d; Failed = $f; Unavailable = $u } ((@($obs) + @($d) + @($f) + @($u)) -join '; ') (& $applSrc 'INTEL_CAP_TSN_FP' $ap)
+        # B5b, B7, B9: capability defined, no read-only query in the driver (design 7.2, 7.3).
+        foreach ($p in @(@('B5b-FP-DRIVER', 'INTEL_CAP_TSN_FP', 'FP_CONFIG enable bit: no read-only driver query (Release; Debug raw read not used)'),
+                         @('B7-PTM', 'INTEL_CAP_PCIe_PTM', 'PTM control bits in PCIe configuration space: no driver query'),
+                         @('B9-EEE', 'INTEL_CAP_EEE', 'EEE configuration: no driver query (#406)'))) {
+            $ap = & $appl $p[1]
+            & $add $p[0] $ap @{ Unavailable = @($p[2]) } $p[2] (& $applSrc $p[1] $ap)
+        }
+        # B6, B10: no capability bit is defined for CBS, PFC or VLAN - applicability unknown, not unsupported (Q11).
+        & $add 'B6-CBS' 'UNKNOWN' @{ Unavailable = @('queue shaping: only partly observable, no complete read-only query (#402)') } 'no complete read-only query (#402)' 'no capability bit defined for CBS'
+        & $add 'B10-PFC-VLAN' 'UNKNOWN' @{ Unavailable = @('PFC and VLAN configuration: no driver query (#405, #407)') } 'no driver query (#405, #407)' 'no capability bit defined for PFC or VLAN'
+
+        # B8 timestamp control: read registers as at the start (Q5, exact); neutral values undefined; SRRCTL1/2 not mapped.
+        $ap = & $appl 'INTEL_CAP_BASIC_1588'; $d = @(); $f = @(); $n = @(); $u = @(); $obs = @()
+        if ($noClock) { $f += $noClock }
+        else {
+            $regs = & $field $ce 'Registers'; $sregs = & $field $se 'Registers'; $seen = 0
+            foreach ($r in 'TSYNCTXCTL', 'TSYNCRXCTL', 'RXPBSIZE', 'SRRCTL0', 'SRRCTL1', 'SRRCTL2', 'SRRCTL3') {
+                $cv = & $field $regs $r; $sv = & $field $sregs $r
+                if ($null -eq $cv -and $null -eq $sv) {
+                    # Not in the snapshot request (SRRCTL1/2 have no AVB_HWREG id): skipped; a reported state is classified.
+                    if ($null -ne (& $field (& $field $ce 'RegisterStates') $r)) { $m = & $regMiss $ce $r ''; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text } }
+                    continue
+                }
+                $seen++
+                if ($null -eq $cv) { $m = & $regMiss $ce $r ''; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text } }
+                elseif (-not $se) { $f += "$r not read at the start" }
+                elseif ($null -eq $sv) { $m = & $regMiss $se $r ' at the start'; if ($m.Unavailable) { $u += $m.Text } else { $f += $m.Text } }
+                elseif ([uint32]$cv -ne [uint32]$sv) { $d += "$r $(& $hex $sv) -> $(& $hex $cv)" } else { $obs += "$r=$(& $hex $cv)" }
+            }
+            if ($seen -eq 0 -and @($u).Count -eq 0) { $f += "no timestamp control register read$(if ($ce.RegistersError) { ": $($ce.RegistersError)" })" }
+            $n += 'neutral timestamp control values not defined (decision Q5)'
+        }
+        & $add 'B8-TS-CONTROL' $ap @{ Deviations = $d; Failed = $f; Unavailable = $u; Undefined = $n } ((@($obs) + @($d) + @($f) + @($u)) -join '; ') (& $applSrc 'INTEL_CAP_BASIC_1588' $ap)
+        $out += $script:__pl
+    }
+    # Host predicates. B11: the test's process tree ended, the driver service runs; the driver's registry fault and hold values
+    # (#461) have no readback here. B12: the network observer (#562) owns the management connection; not read at this boundary.
+    $d = @(); $f = @(); $u = @('driver registry fault and hold values (#461): not read at this boundary')
+    # A part the runner did not observe (no tree check after a normal exit, no service query in the sandbox) is missing readback.
+    if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += 'process tree end not observed' }
+    if ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $false) { $d += 'driver service not running' } elseif (-not ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $true)) { $u += 'driver service state not observed' }
+    $r = Resolve-AvbBaselineParts -Deviations $d -Failed $f -Unavailable $u
+    $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter')
+    $out += ,(New-AvbBaselinePredicate -Id 'B12-MANAGEMENT' -Scope 'host' -Adapter $null -Applicable $true -State 'NOT_VERIFIED' -Cause 'READBACK_UNAVAILABLE' `
+                  -Observed 'management connection: observed by the network observer (#562), not read at this boundary' -Source 'design 7.4 B12')
+    return $out
+}
+
+# What the reset rule (design 7.5, decision Q12) would do with one list of predicates: NOT_REQUIRED only when every predicate
+# that is required (YES or UNKNOWN) is HEALTHY; otherwise REQUIRED, with confirmed deviations and missing verification named
+# apart (id@adapter key). It decides nothing about the gate.
+function Get-AvbRecoveryNeed {
+    param([object[]]$Predicates = @())
+    $req = @($Predicates | Where-Object { $_ -and [string]$_.required -cne 'NO' })
+    $conf = @($req | Where-Object { $_.state -ceq 'UNHEALTHY' } | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })
+    $unv = @($req | Where-Object { $_.state -ceq 'NOT_VERIFIED' } | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })
+    if ($conf.Count -eq 0 -and $unv.Count -eq 0) { return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Confirmed = @(); Unverified = @(); Reason = "every required predicate healthy ($($req.Count))" } }
+    $why = @(); if ($conf.Count) { $why += "confirmed deviation: $($conf -join ', ')" }; if ($unv.Count) { $why += "not verified: $($unv -join ', ')" }
+    return [pscustomobject]@{ Decision = 'REQUIRED'; Confirmed = $conf; Unverified = $unv; Reason = ($why -join '; ') }
 }
 
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,

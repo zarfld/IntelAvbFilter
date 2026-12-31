@@ -356,8 +356,41 @@ function New-AvbHilAdapter {
 # reads spanned 0.45-1.4 ms on hardware (logs/hil-baseline/hil-baseline-evidence-20261022_214259.json): rate uncertainty
 # >= 1.4e6 ppb without any mutation, so no restoration could ever be verified.  The reads stay on the adapter this
 # handle opened (OPEN_ADAPTER binds FileObject->FsContext, src/device.c).
+# TAS_QUERY_HW of one bound adapter (WP3 step 3, #593; layout include/avb_ioctl.h AVB_TAS_QUERY_HW_REQUEST, offsets as commented
+# there): read-only (FILE_READ_ACCESS, lookup 0). Ok false with the Win32 error when the driver refuses it - a failed observation,
+# never a state. Version and size come from the SSOT (Get-AvbBaselineSsot); without them the query is not sent.
+function Read-AvbHilTasState {
+    param([IntPtr]$Handle, [uint64]$LuidValue, [uint16]$DidValue, $Version, $Size)
+    $no = { param([string]$Why) [pscustomobject]@{ Ok = $false; Error = $Why; HwRead = $null; HwMode = $null; Regs = $null } }
+    if (-not $Version -or -not $Size -or $Size -lt 416) { return (& $no 'AVB_TAS_QUERY_VERSION or the request size not found in include/avb_ioctl.h') }
+    $IOCTL_TAS_QUERY_HW = [uint32]0x0017602C   # IOCTL_AVB_TAS_QUERY_HW, fn 0x80B, FILE_READ_ACCESS (include/avb_ioctl.h)
+    $q = New-Object byte[] ([int]$Size)
+    [System.Array]::Copy([System.BitConverter]::GetBytes([uint32]$Version), 0, $q, 0, 4)
+    [System.Array]::Copy([System.BitConverter]::GetBytes([uint32]$Size), 0, $q, 4, 4)
+    $ret = [uint32]0
+    if (-not [AvbHilIoctl]::DeviceIoControl($Handle, $IOCTL_TAS_QUERY_HW, $q, [uint32]$Size, $q, [uint32]$Size, [ref]$ret, [IntPtr]::Zero)) {
+        return (& $no "TAS_QUERY_HW failed (Win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))")
+    }
+    $u32 = { param([int]$At) [System.BitConverter]::ToUInt32($q, $At) }
+    if ([System.BitConverter]::ToUInt64($q, 16) -ne $LuidValue) { return (& $no ("TAS_QUERY_HW: net_luid 0x{0:X16} is not the bound adapter" -f [System.BitConverter]::ToUInt64($q, 16))) }
+    if ([System.BitConverter]::ToUInt16($q, 26) -ne $DidValue) { return (& $no ("TAS_QUERY_HW: device 0x{0:X4} is not the bound adapter" -f [System.BitConverter]::ToUInt16($q, 26))) }
+    # regs at 336: tqavctrl, baset_l, baset_h, qbvcyclet, qbvcyclet_s, stqt[4], endqt[4], txqctl[4], dtxmxpktsz, read_failed
+    $regs = [pscustomobject]@{ tqavctrl = (& $u32 336); qbvcyclet = (& $u32 348); qbvcyclet_s = (& $u32 352)
+                               stqt = @(0..3 | ForEach-Object { & $u32 (356 + 4 * $_) }); endqt = @(0..3 | ForEach-Object { & $u32 (372 + 4 * $_) })
+                               txqctl = @(0..3 | ForEach-Object { & $u32 (388 + 4 * $_) }); readFailed = (& $u32 408) }
+    return [pscustomobject]@{ Ok = $true; Error = ''; HwRead = [int](& $u32 32); HwMode = [int](& $u32 36); Regs = $regs }
+}
+
+# SSOT inputs of the baseline predicates, read once per run after the supported-adapter set is known (Get-AvbBaselineSsot).
+function Get-AvbHilBaselineSsot {
+    if ($null -eq $script:AvbBaselineSsotCache) { $script:AvbBaselineSsotCache = Get-AvbBaselineSsot -RepoRoot $repoRoot -Supported $(if ($script:HilSupported) { $script:HilSupported } else { @{} }) }
+    return $script:AvbBaselineSsotCache
+}
+
+# -Tas: also TAS_QUERY_HW for each adapter whose capability mask has INTEL_CAP_TSN_TAS or INTEL_CAP_TSN_FP (the baseline
+# observation, WP3 step 3); the selection is the capability contract, never the adapter model.
 function Get-AvbHilClockState {
-    param([int]$PhcReads = 1, [int]$PhcReadIntervalMs = 250)
+    param([int]$PhcReads = 1, [int]$PhcReadIntervalMs = 250, [switch]$Tas)
     $res = @{ Ok = $false; Error = ''; Entries = @() }
     if (-not ([System.Management.Automation.PSTypeName]'AvbHilIoctl').Type) {
         Add-Type -TypeDefinition @'
@@ -448,7 +481,7 @@ public static class AvbHilIoctl {
             # Register snapshot of the SAME bound adapter.  Only VALID entries of this adapter (device ID and NET_LUID
             # echoed) are kept; TIMINCA/TSAUXC come from GET_CLOCK_CONFIG above.  Any failure leaves Registers empty:
             # nothing built on a register can then be verified (fail closed), and RegistersError says why.
-            $regs = [ordered]@{}; $regErr = ''
+            $regs = [ordered]@{}; $regStates = [ordered]@{}; $regErr = ''
             $sn = New-Object byte[] 280   # AVB_HW_SNAPSHOT_REQUEST: 24-byte header + 16 x AVB_HWREG_ENTRY (id, offset, value, state)
             [System.Array]::Copy([System.BitConverter]::GetBytes([uint32]1), 0, $sn, 0, 4)   # AVB_HW_SNAPSHOT_VERSION
             if (-not [AvbHilIoctl]::DeviceIoControl($hb, $IOCTL_SNAP, $sn, 280, $sn, 280, [ref]$ret, [IntPtr]::Zero)) {
@@ -463,14 +496,23 @@ public static class AvbHilIoctl {
                 for ($k = 0; $k -lt [Math]::Min(16, [System.BitConverter]::ToUInt32($sn, 4)); $k++) {
                     $at = 24 + 16 * $k
                     $rid = [int][System.BitConverter]::ToUInt32($sn, $at)
-                    if ([System.BitConverter]::ToUInt32($sn, $at + 12) -ne 1 -or -not $regNames.Contains($rid)) { continue }   # AVB_HWREG_STATE_VALID only
-                    if ($regNames[$rid] -in @('TIMINCA', 'TSAUXC')) { continue }
+                    if (-not $regNames.Contains($rid) -or $regNames[$rid] -in @('TIMINCA', 'TSAUXC')) { continue }
+                    $rst = [System.BitConverter]::ToUInt32($sn, $at + 12)
+                    # AVB_HWREG_STATE_VALID only gives a value; any other state is kept, so the baseline can tell a
+                    # register this family has no readback for (NOT_IN_SSOT, NO_MMIO, NO_HAL) from a failed read.
+                    if ($rst -ne 1) { $regStates[$regNames[$rid]] = [int]$rst; continue }
                     $regs[$regNames[$rid]] = [System.BitConverter]::ToUInt32($sn, $at + 8)
                 }
             }
+            $tasObs = $null
+            if ($Tas) {
+                $ss = Get-AvbHilBaselineSsot
+                $tasMask = [uint32]0; foreach ($cb in 'INTEL_CAP_TSN_TAS', 'INTEL_CAP_TSN_FP') { if ($ss.Caps.ContainsKey($cb)) { $tasMask = $tasMask -bor [uint32]$ss.Caps[$cb] } }
+                if ([uint32]$idn.Caps -band $tasMask) { $tasObs = Read-AvbHilTasState -Handle $hb -LuidValue $idn.LuidValue -DidValue $didv -Version $ss.TasQueryVersion -Size $ss.TasQuerySize }
+            }
             $entries += [pscustomobject]@{ Index = $i; Did = $did; Luid = $luid; IfIndex = $idn.IfIndex; Mac = $idn.Mac; Ok = $true; Error = ''
                                            Timinca = [System.BitConverter]::ToUInt32($first, 8); Tsauxc = [System.BitConverter]::ToUInt32($first, 12)
-                                           Samples = $samples; Registers = $regs; RegistersError = $regErr }
+                                           Samples = $samples; Registers = $regs; RegisterStates = $regStates; RegistersError = $regErr; Tas = $tasObs }
             } finally {
                 [void][AvbHilIoctl]::CloseHandle($hb)
             }
@@ -515,6 +557,7 @@ function Get-AvbHilSandboxState {
                                  Timinca = [uint32]$c.Timinca; Tsauxc = [uint32]$c.Tsauxc; Error = ''; Samples = $samples
                                  Registers = (Get-AvbHilRegs $c); RegistersError = $(if ($c.PSObject.Properties['Registers']) { '' } else { 'sandbox: no snapshot registers' }) }
         # Optional identity (as the hardware observer reports it): Luid, InstanceId.  Absent = enumeration position only.
+        if ($c.PSObject.Properties['Tas']) { $sc | Add-Member -NotePropertyName Tas -NotePropertyValue $c.Tas }   # optional TAS_QUERY_HW fixture (WP3 step 3)
         foreach ($idField in 'Luid', 'InstanceId') { if ($c.PSObject.Properties[$idField]) { $sc | Add-Member -NotePropertyName $idField -NotePropertyValue ([string]$c.$idField) } }   # not $f: QPC frequency above
         # Optional Capabilities: the INTEL_CAP_* mask as GET_ADAPTER_IDENTITY reports it.  Absent = not reported.
         if ($c.PSObject.Properties['Capabilities']) { $sc | Add-Member -NotePropertyName Capabilities -NotePropertyValue ([uint32]$c.Capabilities) }
@@ -524,7 +567,7 @@ function Get-AvbHilSandboxState {
 }
 
 function Get-AvbHilState {
-    param([int]$PhcReads = 1)
+    param([int]$PhcReads = 1, [switch]$Tas)
     if ($script:IsSandbox) { return (Get-AvbHilSandboxState -PhcReads $PhcReads) }
     $st = @{ Ok = $true; Error = ''; Adapters = @(); ClockOk = $false; ClockError = ''; Clock = @() }
     $pnp = @()
@@ -554,7 +597,7 @@ function Get-AvbHilState {
         $list += New-AvbHilAdapter ([string]$d.InstanceId) ([string]$d.Status) $problem $admin $media $fb $name
     }
     $st.Adapters = $list
-    $ck = Get-AvbHilClockState -PhcReads $PhcReads
+    $ck = Get-AvbHilClockState -PhcReads $PhcReads -Tas:$Tas
     # Physical identity: the driver's base-miniport NET_LUID mapped to exactly one Intel PnP instance (Get-NetAdapter
     # NetLuid).  No or several matches -> no InstanceId -> IdentityVerified stays false (never guessed from the DID).
     $byLuid = @{}
@@ -1390,8 +1433,9 @@ function Invoke-HilBaseline {
         Set-HilBaselineMissing "supported-adapter set unavailable: $($_.Exception.Message)"
         return
     }
-    $b = Get-AvbHilState
+    $b = Get-AvbHilState -Tas   # -Tas: the start reference of the baseline predicates (WP3 step 3); the comparisons ignore it
     $script:HilBaseline = $b
+    $script:AvbBaselineSuiteStart = $b
     $script:HwObsStart = ConvertTo-AvbHardwareObservation -State $b -Phase 'start'   # present hardware (#444 AC6, #592 F3)
     if (-not $b.Ok) {
         Add-HilFailureRecord -Display 'HIL-BASELINE' -Status 'INFRA_FAILURE' -Stem 'TC-INFRA-STATE' `
@@ -2602,8 +2646,51 @@ function Invoke-AvbTestWorkItem {
         # class and no restoration duty; a change it would leave is still seen by the next check and the end-of-suite comparison.
         if ($IsHardwareSuite -and -not $itemOffline) {
             Invoke-HilPostTestCheck -Display $exeName -Class $hilClass -TimedOut $timedOut -Output $combined
+            Invoke-AvbBaselineBoundary -Display $exeName -TimedOut $timedOut
         }
         if ($failFastStop) { $script:AvbFailFastStop = $true; return }
+}
+
+# The restoration boundary of one hardware invocation, observation only (WP3 step 3, #593; design 7.4, 7.5, 8; #583 observe):
+# after the test process has ended and the existing post-test check, one observation (adapters, driver entries, two PHC samples,
+# TAS_QUERY_HW where the capability names it) becomes the predicates B1-B12 (Get-AvbBaselinePredicates), compared exactly with the
+# original session start (decision Q5) or, without a session record, with this suite's start. Written into the test's journal as
+# origin 'baseline': posttest, the recovery decision the reset rule (Q12) would take, and baseline-final. Step 3 performs no
+# restoration, so baseline-final is the same observation. Nothing here changes a verdict, an exit code, the JUnit or the
+# dispatch of the next test; a failure of this step is named on the console and leaves the records missing (visible).
+function Invoke-AvbBaselineBoundary {
+    param([string]$Display, [bool]$TimedOut)
+    if (-not $journalFile) { return }
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $cur = Get-AvbHilState -PhcReads 2 -Tas
+        $obsMs = [int]$sw.ElapsedMilliseconds
+        $hostState = @{}
+        if ($TimedOut) { $hostState.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
+        if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $hostState.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
+        $useSession = $script:HilSession -and $script:HilSession.baseline
+        $start = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
+        $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($start) { "suite start ($Suite/$Configuration)" } else { 'none' }
+        $preds = @(Get-AvbBaselinePredicates -State $cur -Start $start -Ssot (Get-AvbHilBaselineSsot) -HostState $hostState)
+        $need = Get-AvbRecoveryNeed -Predicates $preds
+        $clsMs = [int]$sw.ElapsedMilliseconds - $obsMs
+        $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
+        $extra = [ordered]@{ boundary = 'invocation'; startReference = $startRef; observationMs = $obsMs; classificationMs = $clsMs }
+        Write-AvbBaselinePredicates -Report $bl -Kind 'posttest' -Predicates $preds -Extra $extra
+        $why = if ($need.Decision -ceq 'NOT_REQUIRED') { $need.Reason } else { "$($need.Reason) --- restoration not performed: WP3 step 3 observes only (reset rule Q12 from step 4)" }
+        Write-AvbRecoveryDecision -Report $bl -Decision $need.Decision -Reason $why
+        Write-AvbBaselinePredicates -Report $bl -Kind 'baseline-final' -Predicates $preds -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef; sameObservationAs = 'posttest'; reason = 'no restoration action in step 3' })
+        Update-AvbInvocationReport -JournalPath $journalFile
+        $req = @($preds | Where-Object { $_.required -cne 'NO' })
+        $cnt = { param([string]$S) @($req | Where-Object { $_.state -ceq $S }).Count }
+        $causes = (@($req | Where-Object { $_.state -ceq 'NOT_VERIFIED' } | Group-Object { $_.cause } | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ')
+        Write-Host ("  [BASELINE] after {0}: {1} required predicates: {2} healthy, {3} unhealthy, {4} not verified ({5}); Q12 would restore: {6} ({7} confirmed, {8} unverified); observation {9} ms, start {10}" -f `
+                    $Display, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $(if ($need.Decision -ceq 'REQUIRED') { 'yes' } else { 'no' }),
+                    @($need.Confirmed).Count, @($need.Unverified).Count, $obsMs, $startRef) -ForegroundColor DarkCyan
+        foreach ($c in @($need.Confirmed)) { $e = @($preds | Where-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" -ceq $c })[0]; Write-Host "  [BASELINE:UNHEALTHY] $c --- $($e.observed)" -ForegroundColor Yellow }
+    } catch {
+        Write-Host ("  [BASELINE:ERROR] after {0}: baseline observation not recorded --- {1}" -f $Display, ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Red
+    }
 }
 
 # The canonical report of the current invocation (#592): its journal with the records of the test and of this executor,

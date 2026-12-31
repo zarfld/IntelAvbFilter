@@ -1348,6 +1348,27 @@ tc_check 'TEST-HILGATE-021-cleanup-failure-never-blocks-later-tests-and-is-no-sa
 $sB = Read-State $rB
 $a125 = @($sB.adapters | Where-Object { $_.InstanceId -match 'DEV_125B' })[0]
 tc_check 'TEST-HILGATE-022-runner-never-restores-or-enables-the-adapter' (($a125.Problem -eq 22) -and ($a125.AdminStatus -eq 'Down')) ("final 125B: problem={0} admin={1}" -f $a125.Problem, $a125.AdminStatus)
+# 121 (#593 WP3 step 3, observation only): the baseline boundary after each hardware invocation writes posttest,
+#      recovery-decision and baseline-final (origin baseline) into the test's journal, and its report entry shows them. After
+#      the disabler the disabled I226 is B1-ENABLED UNHEALTHY and the decision REQUIRED; the test's own verdict stays PASSED
+#      and nothing is restored (022 above). The report entry is matched by its Entry ending (a script entry is 'ps1:<path>').
+$why121 = @()
+$invB = @(Get-ResultsDocs $rB | ForEach-Object { @($_.report.invocations) } | Where-Object { [string]$_.Entry -like '*test_sbfake_disabler.ps1' })
+if ($invB.Count -ne 1) { $why121 += "report entries of the disabler: $($invB.Count), expected 1" }
+else {
+    $blB = Get-Prop $invB[0] 'Baseline'
+    $ptB = @(Get-Prop $blB 'Posttest' | Where-Object { $_ }); $dcB = @(Get-Prop $blB 'Decisions' | Where-Object { $_ }); $fnB = @(Get-Prop $blB 'Final' | Where-Object { $_ }); $prB = @(Get-Prop $blB 'Problems' | Where-Object { $_ })
+    if ($ptB.Count -ne 1 -or $dcB.Count -ne 1 -or $fnB.Count -ne 1) { $why121 += "baseline records: posttest $($ptB.Count), decision $($dcB.Count), final $($fnB.Count), expected 1 each" }
+    if ($prB.Count) { $why121 += "baseline record problems: $($prB -join '; ')" }
+    if ($ptB.Count -eq 1) {
+        $b1B = @(@($ptB[0].predicates) | Where-Object { $_.id -eq 'B1-ENABLED' -and $_.adapter -and [string]$_.adapter.instance -match 'DEV_125B' })
+        if ($b1B.Count -ne 1 -or $b1B[0].state -ne 'UNHEALTHY' -or $b1B[0].required -ne 'YES') { $why121 += "B1-ENABLED of the disabled 125B: $(ConvertTo-Json @($b1B) -Compress -Depth 4)" }
+    }
+    if ($dcB.Count -eq 1 -and $dcB[0].decision -ne 'REQUIRED') { $why121 += "recovery decision $($dcB[0].decision), expected REQUIRED" }
+}
+if ($rB.Out -match '\[BASELINE:ERROR\]') { $why121 += "boundary error: $(@([regex]::Matches($rB.Out, '\[BASELINE:ERROR\][^\r\n]*') | ForEach-Object { $_.Value }) -join ' | ')" }
+if ($disB.Count -ne 1 -or (Get-Prop $disB[0] 'verdict') -ne 'PASSED') { $why121 += 'the disabler verdict is not PASSED' }
+tc_check 'TEST-HILGATE-121-baseline-boundary-records-the-observation-and-changes-no-verdict' ($why121.Count -eq 0) (($why121 -join ' ### ') + ' ### ' + (Tail $rB))
 # 103 (#458): cleanup history in the same run is no veto for an Unsafe entry either - attended, no authorization string,
 #      after an earlier test's CLEANUP:FAILED, the Unsafe entry is dispatched and attempts its own setup.
 tc_check 'TEST-HILGATE-103-unsafe-dispatched-after-an-in-run-cleanup-failure' `
