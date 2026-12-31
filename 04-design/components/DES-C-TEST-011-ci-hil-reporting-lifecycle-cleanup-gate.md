@@ -781,27 +781,54 @@ difference from the session start in these registers counts as `UNHEALTHY`, also
 B10, and the I210, I217 and I219 at B6, B9 and B10. B7, B9 and B10 use the session start and not the previous test, because
 otherwise gap A6 would return.
 
-### 7.5 Reset rule
+### 7.5 Reset rule (Q12 revised by the operator, 2026-12-31)
 
-After each hardware test process the runner reads the baseline.
+After each hardware test process the runner reads the baseline (section 7.7). The decision is taken per adapter from the
+required predicates (`required` `YES` or `UNKNOWN`, R1):
 
-- **Verified healthy:** nothing to do.
-- **Anything else:** reset the affected adapter once (disable, enable), wait for it, read the baseline again, record the result.
+| Observation | Recovery decision |
+|---|---|
+| `HEALTHY` | No restoration required |
+| Not applicable | No restoration required |
+| `UNHEALTHY` | Simplest effective, supported restoration of the affected adapter |
+| `NOT_VERIFIED`, readback unavailable | No reset solely because verification is unavailable |
+| `NOT_VERIFIED`, observation failed unexpectedly | Restore only where evidence indicates a recoverable condition |
 
-Then the next test starts, whatever the result. Nothing turns red at this point: the result is only recorded, and the test's own
-verdict stays as the test reported it. The gate judges the records once, after all executables have finished (section 8).
+A reset cannot compensate for a missing observation interface. Required unverified predicates stay `NOT_VERIFIED` and
+prevent a positive cleanup-gate result (section 8). This replaces the rule of 2026-12-21 ("not verified healthy means
+one reset").
 
-There is one reset function for all features, no list of special cases, no
-second attempt and no per-feature command. "Anything else" includes a state that could not be verified, as #583 requires.
+**Conflict with #583, to be recorded there by the operator:** #583 says "if not verified or unhealthy, attempt the simplest
+supported effective recovery". The revision narrows that: a state that cannot be read is no reason for a reset, because a
+reset cannot be shown to be effective for it. Until the operator's comment is on #583, the issue text and this section
+disagree.
+
+The restoration is one bounded reset of the affected adapter (disable, enable) through the existing bounded helper
+(`Invoke-AvbAdapterAdminChange`, #510), then the same observation as before, independently, recorded as
+`recovery-attempt` and `baseline-final`. No second attempt, no per-feature or per-model command, no register write. Then
+the next test starts, whatever the result. Nothing turns red at this point: the gate judges the records after all
+executables (section 8). The test's own initialization and cleanup stay the test's.
 
 After the reset the runner waits, with one time limit, until the adapter is found again by its interface GUID, the driver
 reports the hardware as ready and the link is up again, if it was up before. The second read uses the same function as the
 first. The return code of the reset is recorded, but only the second read counts.
 
-- **Cost today:** some states cannot be read (section 7.4), so the reset runs after nearly every hardware test. It becomes rare
-  when the driver can report these states; the rule stays the same. The pilot measures the time.
-- **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured. If
-  a state is still unhealthy after the reset, that is recorded for the gate at the end.
+**Proposed for decision (not decided):**
+
+- **P-a, `NEUTRAL_UNDEFINED`:** treated like readback unavailable (no reset): the value was read and is unchanged, but no
+  neutral value is defined (Q5).
+- **P-b, recoverable observation failure:** evidence of a recoverable condition is a failure of this adapter's own read
+  while PnP shows it present and enabled and the driver still enumerates it (for example `GET_CLOCK_CONFIG` or the
+  snapshot failing, or `hw_state` not READY). Not recoverable by a reset, so no reset: no start observation, a failure of
+  every adapter at once (driver or handle), an interface the driver does not implement.
+- **P-c, deviation already present at session start:** a deviation part identical to the session-start observation is
+  not a target of the reset at this boundary. It stays `UNHEALTHY` in `baseline-final`, so the gate fails; it is never
+  made healthy. Reason: evidence that a reset reproduces it (I226 B3, section 7.7). Without P-c the I226 alone triggers a
+  reset after every test.
+- **P-d, management adapter (Q3):** `NOT_POSSIBLE` with reason, as section 7.6.
+
+- **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
+  before step 4.
 - **PHC restart:** recorded as information, never as a cleanup failure, which agrees with #361.
 
 ### 7.6 When a repair is not allowed
@@ -876,9 +903,63 @@ incomplete TAS read is `OBSERVATION_FAILED`, a family without the field is `READ
 that frame preemption was cleaned up; B5b (`FP_CONFIG`) stays `NOT_VERIFIED`. Hardware confirmation of the correction is
 recorded below when done.
 
+**Origin of the I226 B3 deviation at session start (investigated 2026-12-31).** The driver's own PTP initialization
+sets `EN_CLK0` on the I226 (`init_ptp_reported`, `devices/intel_i226_impl.c` step 4: read TSAUXC, clear bit 31, set
+`EN_CLK0`). Hardware evidence that this is the state right after attach: in HIL run 51910632328 the driver was installed
+fresh, and the second test of the run (`test_ioctl_simple`, read-only) already saw `TSAUXC=0x78000004` with
+`SYSTIM=0x29B34DB13D` (about 179 s after the PHC seed). The same value is seen in every local run. So the deviation is not
+a test leftover; a reset is expected to reproduce it (expected, not yet observed: no adapter reset ran in these runs).
+Whether `EN_CLK0` is needed by the driver (its comment calls bit 2 "auto-adjust") or is a clock output that the
+initialization should leave off is a driver question; B3 keeps it `UNHEALTHY` until it is decided.
+
+**Expected resets under the revised Q12** (from the step 3 records; no reset ran): applied literally, 170 of 170
+boundaries (the I226 B3 deviation is always present). With P-c, between 12 boundaries (only 5 + 7 tests introduce a
+deviation that was not there before, if each reset removes it) and 155 (if resets remove nothing, deviations persist).
+Step 4 measures where reality lies.
+
 **Known gaps, not repaired here.** The I210, I217 and
 I219 headers define no TSAUXC enable field, so B3 on them rests on target times and the PHC only. B11 does not read the
 driver registry (#461), B12 not the management connection (#562). Release on hardware is not observed.
+
+### 7.8 Step 4 plan and acceptance criteria (proposed 2026-12-31, not approved)
+
+**Before implementation:** PR #604 merged; decisions P-a to P-d (section 7.5), Q9 (which deviation the hardware test may
+create on purpose) and the thresholds below; the operator's comment on #583.
+
+**Sequence, one branch from master:**
+
+1. Offline, RED then GREEN: TC-ISOLATION-03 (decision per adapter from the table and P-a to P-d), TC-ISOLATION-04
+   (`recovery-attempt` and an independent `baseline-final` for settled, not settled and timed-out resets, from injected
+   helper results), TC-ISOLATION-05 (dispatch, verdicts, exit codes and JUnit unchanged by any restoration). The CI
+   sandbox case TEST-HILGATE-121 is extended: the disabled fake adapter is reset and `baseline-final` is `HEALTHY`.
+2. Implementation in `Invoke-AvbBaselineBoundary`: the decision from the step 3 observation; for `REQUIRED`, one
+   disable and enable of the affected adapter through `Invoke-AvbAdapterAdminChange` (#510, bounded, the only place with
+   adapter cmdlets), the settle wait of section 7.5, then `Get-AvbHilState` again. The runner's start text "never enables,
+   disables or rebinds an adapter" changes with it. Local and CI runner keep their own policies and share these functions;
+   normal CI stays without hardware.
+3. Hardware, Debug, targeted first (operator-approved operation): the deliberate deviation of Q9 on a non-management
+   adapter, RED before the implementation (`REQUIRED`, no attempt) and GREEN after. Then HardwareUnit and
+   HardwareIntegration in Debug to measure; Release after that.
+
+**Effectiveness, measured from the records** (per predicate and adapter, never per model):
+
+| # | Criterion | Target |
+|---|---|---|
+| E1 | Triggering: an attempt exactly where section 7.5 requires one, none elsewhere | 100 % and 0, checked from every journal |
+| E2 | Independent verification: every attempt is followed by a `baseline-final` from a new observation | 100 % |
+| E3 | Deliberate deviation of Q9: `HEALTHY` in `baseline-final` after the reset | Every run |
+| E4 | Effectiveness per predicate: cleared / attempted, reported; a deviation the reset does not clear stays `UNHEALTHY` | Reported, no minimum; 0 % for one predicate means a capability-driven action is needed (S6) |
+| E5 | No influence on test results: outcomes, case verdicts, exit codes and JUnit as without restoration | No difference (TC-ISOLATION-05; hardware: verdicts come only from test records) |
+| E6 | A reset that does not settle: `settled` false, recorded, next test starts, no second attempt | Every occurrence |
+
+**Runtime overhead:**
+
+| # | Criterion | Proposed threshold |
+|---|---|---|
+| T1 | Duration of each reset (disable, enable, settle, observation) recorded; median and maximum reported per adapter | Always |
+| T2 | One bound per reset (the helper's limit plus the settle limit); exceeding it is E6, never a hang | Always |
+| T3 | Added time of observation and restoration per configuration, against the step 3 run (Unit 46 min, Integration 35 min) | At most 25 % (about 20 min) |
+| T4 | One configuration's HIL job, both suites, stays below the job limit with margin | At most 240 of 300 min |
 
 ## 8. Cleanup gate
 
@@ -1266,7 +1347,7 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q10 | Who assigns IDs to programs without any? | Open | Proposed in each migration pull request, approved by review; no TEST issue is invented | WP5 |
 | Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **Decided 2026-12-30** | Applicability from capabilities, the actual driver implementation and the observation interfaces that exist. Missing readback is never unhealthy. A missing capability bit for a feature that has no defined bit is no proof of non-support: such a predicate stays applicability `UNKNOWN` (B6, B10). Original recommendation: not applicable only with two proofs (`NOT_IMPLEMENTED` and no raw register write in Release) | – |
 | R1 | When is a baseline predicate required? | **Decided 2026-12-30** | Every applicable predicate after every hardware invocation, independent of the safety class; `UNKNOWN` requiredness is counted like `YES` | – |
-| Q12 | Reset for a state that no query can return? | **Decided 2026-12-21:** keep it simple | One rule: not verified healthy means one reset (section 7.5). This follows #583 without an exception | – |
+| Q12 | Reset for a state that no query can return? | **Revised by the operator 2026-12-31** | Per section 7.5: only `UNHEALTHY` (and evidenced recoverable observation failures) lead to one bounded adapter reset; missing readback never does and stays `NOT_VERIFIED`. Replaces the decision of 2026-12-21 (one reset for anything not verified healthy). P-a to P-d open | Step 4 |
 
 Scope decisions from the reconciliation (section 13). The operator approved the design with these recommendations and decided S1 on 2026-12-21.
 
