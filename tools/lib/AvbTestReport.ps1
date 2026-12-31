@@ -378,8 +378,14 @@ function Get-AvbBaselinePredicates {
     if ($null -eq $Start) { return $list }
     # The same rule for the start observation against itself: the start's own state, never assumed healthy.
     $atStart = @{}
-    foreach ($s in @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})) { $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $s.state }
-    foreach ($e in $list) { $k = "$($e.id)|$(Get-AvbBaselineKey $e)"; $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } else { 'NOT_OBSERVED' }) }
+    # An adapter without a driver entry (disabled) has no NET_LUID and is keyed by its PnP instance: the instance is the stable
+    # identity, so an adapter disabled at the start and enabled now still finds its start state (option A, 2026-12-31).
+    foreach ($s in @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})) {
+        $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $s.state
+        if ($s.scope -cne 'host' -and $s.adapter.instance) { $atStart["$($s.id)|inst|$($s.adapter.instance)"] = $s.state } }
+    foreach ($e in $list) {
+        $k = "$($e.id)|$(Get-AvbBaselineKey $e)"; $ki = if ($e.scope -cne 'host' -and $e.adapter.instance) { "$($e.id)|inst|$($e.adapter.instance)" } else { $null }
+        $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } elseif ($ki -and $atStart.ContainsKey($ki)) { $atStart[$ki] } else { 'NOT_OBSERVED' }) }
     return $list
 }
 
@@ -389,7 +395,7 @@ function Get-AvbBaselineKey { param($Entry) if ($Entry.scope -ceq 'host') { retu
 function Get-AvbBaselinePredicateList {
     param($State, $Start, [hashtable]$Ssot, [hashtable]$HostState)
     $hw = ConvertTo-AvbHardwareObservation -State $State -Phase 'end'
-    $clockOf = { param($St, [string]$Luid) if ($St -and $Luid) { @($St.Clock | Where-Object { $_ -and [string]$_.Luid -ceq $Luid })[0] } }
+    $clockOf = { param($St, [string]$Luid) if ($St -and $Luid) { @($St.Clock | Where-Object { $_ -and [string]$_.Luid -ceq $Luid }) | Select-Object -First 1 } }
     $field = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $hex = { param($v) if ($null -eq $v) { 'none' } else { '0x{0:X8}' -f [uint32]$v } }
     # A snapshot register without a value: the driver's AVB_HWREG_STATE says why. NOT_IN_SSOT, NO_MMIO and NO_HAL: no
@@ -613,6 +619,10 @@ function Get-AvbRecoverableEvidence {
 #     adapter restoration.
 #   NOT_VERIFIED: READBACK_UNAVAILABLE never (a reset cannot verify it), NEUTRAL_UNDEFINED never (P-a), OBSERVATION_FAILED
 #     only with evidence of a recoverable condition (P-b, Get-AvbRecoverableEvidence).
+#   Option A (operator 2026-12-31): an adapter whose B1 was already UNHEALTHY at the session start (disabled there) is never
+#     enabled or bound by the runner: none of its parts is eligible; B1 stays UNHEALTHY. An adapter disabled during the tests
+#     stays eligible. A B2 part (binding disabled, not enumerated) is never eligible: no supported operation restores a
+#     binding here, and an adapter reset is not assumed to rebind.
 #   7.6 (Conditions.TreeEnded false, LockHeld false, Unsettled text): no part is eligible.
 #   Decision: REQUIRED when a part is eligible (Targets = its adapters); NOT_POSSIBLE when a restoration is needed (an
 #   unhealthy part, or an evidenced observation failure) but none is eligible; NOT_REQUIRED otherwise, also when required
@@ -622,6 +632,9 @@ function Get-AvbRecoveryDecision {
     $req = @($Predicates | Where-Object { $_ -and [string]$_.required -cne 'NO' })
     $mgmt = if ($Conditions.ContainsKey('ManagementKeys')) { @($Conditions.ManagementKeys | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
     $parts = [System.Collections.Generic.List[object]]::new(); $needed = 0
+    $offAtStart = @{}; foreach ($b in @($req | Where-Object { [string]$_.id -ceq 'B1-ENABLED' -and [string]$_.startState -ceq 'UNHEALTHY' })) { $offAtStart[(Get-AvbBaselineKey $b)] = $true }
+    $offWhy = 'the adapter was disabled at the session start: the runner never enables or binds an adapter it found disabled (option A)'
+    $bindWhy = 'filter binding: no supported operation restores it here, and an adapter reset is not assumed to rebind (option A)'
     $newPart = { param($P, [string]$Key, $Dev, [bool]$Eligible, [bool]$Need, [string]$Why)
         $parts.Add([ordered]@{ predicate = [string]$P.id; adapter = $Key; state = [string]$P.state; cause = $P.cause; deviation = $Dev; needed = $Need; eligible = $Eligible; reason = $Why }) }
     foreach ($p in $req) {
@@ -631,6 +644,8 @@ function Get-AvbRecoveryDecision {
             foreach ($dv in $devs) {
                 $needed++
                 if ($isHost) { & $newPart $p $key $dv $false $true 'host predicate: no adapter restoration applies'; continue }
+                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $dv $false $true $offWhy; continue }
+                if ([string]$p.id -ceq 'B2-FILTER') { & $newPart $p $key $dv $false $true $bindWhy; continue }
                 $sk = "$($p.id)@$key|$dv"
                 if ($Suppressed.ContainsKey($sk)) { & $newPart $p $key $dv $false $true "P-c: the same deviation part came back after a settled, independently observed reset: $($Suppressed[$sk])"; continue }
                 if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true 'the adapter carries the management connection: no reset (P-d, pending Q3)'; continue }
@@ -646,6 +661,7 @@ function Get-AvbRecoveryDecision {
                 $ev = if ($isHost) { $null } else { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter }
                 if (-not $ev) { & $newPart $p $key $null $false $false 'observation failed, no evidence of a recoverable condition (P-b); stays NOT_VERIFIED'; break }
                 $needed++
+                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $null $false $true "observation failed, $ev; $offWhy"; break }
                 if ($mgmt -ccontains $key) { & $newPart $p $key $null $false $true "observation failed, $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; break }
                 & $newPart $p $key $null $true $true "observation failed after one repeat; evidence of a recoverable condition: $ev (P-b)"
             }

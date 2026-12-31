@@ -329,6 +329,43 @@ Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed dev
     # (l) Predicates with required NO (not applicable) never become parts.
     Expect (@(@($d.Parts) | Where-Object { $_.adapter -ceq $L210 -and $_.predicate -ceq 'B4-TAS' }).Count -eq 0) "a not-applicable predicate became a part: $(& $show $d)"
 
+    # Option A (operator 2026-12-31): an adapter disabled at the session start is never enabled or bound by the runner. Its B1 stays
+    # UNHEALTHY and none of its parts is eligible; the decision says why. An adapter disabled during the tests stays eligible.
+    # A lost filter binding needs its own supported operation: an adapter reset is not assumed to restore it.
+    $offStart = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210 -Problem 22 -Admin 'Down')) @((& $healthy226))
+    $predsFrom = { param($st, $from) @(Get-AvbBaselinePredicates -State $st -Start $from -Ssot $Ssot -HostState $HostOk) }
+    # (n) Disabled at the start and now: B1 UNHEALTHY, not eligible (option A), the decision NOT_POSSIBLE with that reason.
+    $p = & $predsFrom $offStart $offStart
+    $b1 = @($p | Where-Object { $_.id -ceq 'B1-ENABLED' -and $_.adapter.instance -ceq $I210 })[0]
+    Expect ($b1 -and $b1.state -ceq 'UNHEALTHY' -and $b1.startState -ceq 'UNHEALTHY') "B1 of the I210 disabled at the start: $(Show-Pred $b1) startState=$(if ($b1) { $b1.startState })"
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $offStart
+    $pt = @(@($d.Parts) | Where-Object { $_.adapter -ceq $I210 -and $_.needed })
+    Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and @($d.Targets).Count -eq 0) "disabled at the start: $(& $show $d), expected NOT_POSSIBLE without a target"
+    Expect ($pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'option A' }).Count -eq 0) "parts of the adapter disabled at the start: $(ConvertTo-Json $pt -Compress -Depth 4)"
+    Expect ($d.Reason -match 'disabled at the session start') "decision reason names the start state: '$($d.Reason)'"
+    Expect ($b1.state -ceq 'UNHEALTHY') "the decision changed B1: $($b1.state)"
+    # (o) Enabled at the start, disabled during the tests: the B1 part stays eligible (Q12), the adapter is a target.
+    $offNow = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210 -Problem 22 -Admin 'Down')) @((& $healthy226))
+    $p = & $predsFrom $offNow $start
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $offNow
+    $pt = @(& $partOf $d 'B1-ENABLED' $I210)
+    Expect ($d.Decision -ceq 'REQUIRED' -and @($d.Targets) -ccontains $I210) "disabled during the tests: $(& $show $d), expected REQUIRED with target $I210"
+    Expect ($pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $true }).Count -eq 0) "B1 part of the adapter disabled during the tests: $(ConvertTo-Json $pt -Compress -Depth 4)"
+    # (p) A disabled filter binding alone: needed, not eligible for an adapter reset, NOT_POSSIBLE.
+    $unb = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210 -Bound 'False')) @((& $healthy226), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210))
+    $p = & $predsFrom $unb $start
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $unb
+    $pt = @(& $partOf $d 'B2-FILTER' $L210)
+    Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $false -and $pt[0].needed -eq $true -and [string]$pt[0].reason -match 'binding') "B2 part of a disabled binding: $(ConvertTo-Json $pt -Compress -Depth 4)"
+    Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and @($d.Targets).Count -eq 0) "disabled binding only: $(& $show $d), expected NOT_POSSIBLE"
+    # (q) Disabled at the start, enabled since and now with a confirmed deviation: still not eligible (option A), never a target.
+    $i226Off = New-FxState @((New-FxPnp $I226 -Problem 22 -Admin 'Down'), (New-FxPnp $I210)) @((New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210))
+    $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2))
+    $p = & $predsFrom $st $i226Off
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $st
+    $pt = @(& $partOf $d 'B4-TAS' $L226)
+    Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match 'option A' -and @($d.Targets) -notcontains $L226) "TSN on an adapter disabled at the start: $(& $show $d)"
+
     # (m) The decision record keeps its parts and targets; a part without a reason or eligibility is a record problem.
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso03_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
