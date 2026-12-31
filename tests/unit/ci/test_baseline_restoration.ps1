@@ -366,6 +366,44 @@ Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed dev
     $pt = @(& $partOf $d 'B4-TAS' $L226)
     Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match 'option A' -and @($d.Targets) -notcontains $L226) "TSN on an adapter disabled at the start: $(& $show $d)"
 
+    # Pre-push review (operator 2026-12-31). (r) Unbound at the start and still unbound (no driver entry): preserved like a disabled
+    #     adapter (option A) - no part eligible, also not through the P-b evidence "the driver does not enumerate it".
+    $unbS = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210 -Bound 'False')) @((& $healthy226))
+    $p = & $predsFrom $unbS $unbS
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $unbS
+    $pt = @(@($d.Parts) | Where-Object { $_.adapter -ceq $I210 -and $_.needed })
+    Expect (@($d.Targets) -notcontains $I210 -and $pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'option A' }).Count -eq 0) "unbound at the start: $(& $show $d)"
+    # (r2) Unbound at the start and disabled during the run: the B1 deviation that would be eligible for an adapter bound at the
+    #      start is not, because the adapter was found unbound (option A covers B2 at the start, not only B1).
+    $unbOff = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210 -Bound 'False' -Problem 22 -Admin 'Down')) @((& $healthy226))
+    $p = & $predsFrom $unbOff $unbS
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $unbOff
+    $pt = @(& $partOf $d 'B1-ENABLED' $I210)
+    Expect (@($d.Targets) -notcontains $I210 -and $pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'unbound at the session start' }).Count -eq 0) "unbound at the start, disabled now: $(& $show $d)"
+    # (s) Bound at the start, binding disabled now (so no driver entry): a missing binding is no driver-readiness evidence (P-b);
+    #     nothing of the I210 is eligible.
+    $unbN = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210 -Bound 'False')) @((& $healthy226))
+    $p = & $predsFrom $unbN $start
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $unbN
+    $pt = @(@($d.Parts) | Where-Object { $_.adapter -ceq $I210 })
+    Expect (@($d.Targets) -notcontains $I210 -and @($pt | Where-Object { $_.eligible -ne $false }).Count -eq 0 -and $d.Decision -ceq 'NOT_POSSIBLE') "binding disabled during the run: $(& $show $d)"
+    Expect ($null -eq (Get-AvbRecoverableEvidence -State $unbN -Adapter ([ordered]@{ luid = ''; instance = $I210 }))) 'a disabled binding counted as evidence of a recoverable driver-readiness condition'
+    # (t) Bound and enabled, but the driver does not enumerate the adapter (driver readiness): the B2 part is eligible with that
+    #     evidence - distinct from a missing binding.
+    $notEn = New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((& $healthy226))
+    $p = & $predsFrom $notEn $start
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $notEn
+    $pt = @(@($d.Parts) | Where-Object { $_.predicate -ceq 'B2-FILTER' -and $_.adapter -ceq $I210 -and $_.deviation -ceq 'not enumerated by the driver' })
+    Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $true -and [string]$pt[0].reason -match 'driver does not' -and @($d.Targets) -ccontains $I210) "bound, enabled, not enumerated: $(& $show $d)"
+    # (u) P-d and quiescence: an unresolved management interface or a live competing operation blocks every reset, with the reason.
+    $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)); $p = & $predsOf $st
+    foreach ($c in @(@{ ManagementUnresolved = 'no adapter for interface index 7' }, @{ LiveOperation = 'pid 4711 from test_x timed out is still running' })) {
+        $d = Get-AvbRecoveryDecision -Predicates $p -State $st -Conditions $c
+        $k = @($c.Keys)[0]; $txt = [string]$c[$k]
+        $pt = @(& $partOf $d 'B4-TAS' $L226)
+        Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and $pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match [regex]::Escape($txt)) "${k}: $(& $show $d)"
+    }
+
     # (m) The decision record keeps its parts and targets; a part without a reason or eligibility is a record problem.
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso03_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null

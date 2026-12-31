@@ -613,7 +613,9 @@ function Get-AvbRecoverableEvidence {
     $ce = if ($luid) { @(& $get $State 'Clock') | Where-Object { $_ -and [string]$_.Luid -ceq $luid } | Select-Object -First 1 } else { $null }
     if ($ce -and -not $ce.Ok -and [string]$ce.Error -match '\(Win32 21\)') { return "the driver reports the hardware not ready ($($ce.Error)) while PnP shows the adapter present and enabled" }
     $row = @((ConvertTo-AvbHardwareObservation -State $State -Phase 'end').adapters) | Where-Object { [string]$_.instance -ceq $inst } | Select-Object -First 1
-    if ($row -and $row.enumeratedByDriver -eq $false) { return 'PnP enumerates the adapter (present, enabled) but the driver does not' }
+    # Only with the filter binding enabled: without a binding the driver cannot enumerate the adapter, which is a missing
+    # binding (its own operation, option A), not a driver-readiness condition (operator 2026-12-31).
+    if ($row -and $row.enumeratedByDriver -eq $false -and [string]$pnp.FilterBound -ceq 'True') { return 'PnP enumerates the adapter (present, enabled, filter bound) but the driver does not' }
     return $null
 }
 
@@ -631,7 +633,10 @@ function Get-AvbRecoverableEvidence {
 #     enabled or bound by the runner: none of its parts is eligible; B1 stays UNHEALTHY. An adapter disabled during the tests
 #     stays eligible. A B2 part (binding disabled, not enumerated) is never eligible: no supported operation restores a
 #     binding here, and an adapter reset is not assumed to rebind.
-#   7.6 (Conditions.TreeEnded false, LockHeld false, Unsettled text): no part is eligible.
+#   B2: a disabled binding is never eligible; 'not enumerated by the driver' only with driver-readiness evidence (binding
+#     enabled, adapter present and up; Get-AvbRecoverableEvidence). Option A covers B2 already UNHEALTHY at the start (unbound).
+#   7.6 (Conditions.TreeEnded false, LockHeld false, Unsettled text, LiveOperation text) and P-d (ManagementUnresolved text):
+#     no part is eligible.
 #   Decision: REQUIRED when a part is eligible (Targets = its adapters); NOT_POSSIBLE when a restoration is needed (an
 #   unhealthy part, or an evidenced observation failure) but none is eligible; NOT_REQUIRED otherwise, also when required
 #   predicates stay NOT_VERIFIED: that is no verified healthy baseline, and the reason says so.
@@ -640,8 +645,11 @@ function Get-AvbRecoveryDecision {
     $req = @($Predicates | Where-Object { $_ -and [string]$_.required -cne 'NO' })
     $mgmt = if ($Conditions.ContainsKey('ManagementKeys')) { @($Conditions.ManagementKeys | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
     $parts = [System.Collections.Generic.List[object]]::new(); $needed = 0
-    $offAtStart = @{}; foreach ($b in @($req | Where-Object { [string]$_.id -ceq 'B1-ENABLED' -and [string]$_.startState -ceq 'UNHEALTHY' })) { $offAtStart[(Get-AvbBaselineKey $b)] = $true }
-    $offWhy = 'the adapter was disabled at the session start: the runner never enables or binds an adapter it found disabled (option A)'
+    # Option A: B1 or B2 already UNHEALTHY at the start = disabled or unbound there; the runner leaves such an adapter as found.
+    $offAtStart = @{}
+    foreach ($b in @($req | Where-Object { [string]$_.id -in 'B2-FILTER', 'B1-ENABLED' -and [string]$_.startState -ceq 'UNHEALTHY' } | Sort-Object { [string]$_.id } -Descending)) {
+        $offAtStart[(Get-AvbBaselineKey $b)] = $(if ([string]$b.id -ceq 'B1-ENABLED') { 'the adapter was disabled at the session start: the runner never enables or binds an adapter it found disabled (option A)' }
+                                                 else { 'the adapter was unbound at the session start (B2): the runner never binds or resets an adapter it found unbound (option A)' }) }
     $bindWhy = 'filter binding: no supported operation restores it here, and an adapter reset is not assumed to rebind (option A)'
     $newPart = { param($P, [string]$Key, $Dev, [bool]$Eligible, [bool]$Need, [string]$Why)
         $parts.Add([ordered]@{ predicate = [string]$P.id; adapter = $Key; state = [string]$P.state; cause = $P.cause; deviation = $Dev; needed = $Need; eligible = $Eligible; reason = $Why }) }
@@ -652,8 +660,13 @@ function Get-AvbRecoveryDecision {
             foreach ($dv in $devs) {
                 $needed++
                 if ($isHost) { & $newPart $p $key $dv $false $true 'host predicate: no adapter restoration applies'; continue }
-                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $dv $false $true $offWhy; continue }
-                if ([string]$p.id -ceq 'B2-FILTER') { & $newPart $p $key $dv $false $true $bindWhy; continue }
+                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $dv $false $true $offAtStart[$key]; continue }
+                if ([string]$p.id -ceq 'B2-FILTER') {   # a missing binding is not a driver-readiness condition (operator 2026-12-31)
+                    $ev = if ($dv -ceq 'not enumerated by the driver') { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter } else { $null }
+                    if (-not $ev) { & $newPart $p $key $dv $false $true $bindWhy; continue }
+                    if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true "driver readiness: $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; continue }
+                    & $newPart $p $key $dv $true $true "driver readiness: $ev (P-b)"; continue
+                }
                 $sk = "$($p.id)@$key|$dv"
                 if ($Suppressed.ContainsKey($sk)) { & $newPart $p $key $dv $false $true "P-c: the same deviation part came back after a settled, independently observed reset: $($Suppressed[$sk])"; continue }
                 if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true 'the adapter carries the management connection: no reset (P-d, pending Q3)'; continue }
@@ -669,7 +682,7 @@ function Get-AvbRecoveryDecision {
                 $ev = if ($isHost) { $null } else { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter }
                 if (-not $ev) { & $newPart $p $key $null $false $false 'observation failed, no evidence of a recoverable condition (P-b); stays NOT_VERIFIED'; break }
                 $needed++
-                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $null $false $true "observation failed, $ev; $offWhy"; break }
+                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $null $false $true "observation failed, $ev; $($offAtStart[$key])"; break }
                 if ($mgmt -ccontains $key) { & $newPart $p $key $null $false $true "observation failed, $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; break }
                 & $newPart $p $key $null $true $true "observation failed after one repeat; evidence of a recoverable condition: $ev (P-b)"
             }
@@ -679,6 +692,8 @@ function Get-AvbRecoveryDecision {
     if ($Conditions.ContainsKey('TreeEnded') -and $Conditions.TreeEnded -eq $false) { $block += 'the test process tree has not ended (7.6)' }
     if ($Conditions.ContainsKey('LockHeld') -and $Conditions.LockHeld -eq $false) { $block += 'the HIL lock is no longer held by this run (7.6)' }
     if ($Conditions.ContainsKey('Unsettled') -and $Conditions.Unsettled) { $block += "an earlier disable or enable has not settled: $($Conditions.Unsettled) (7.6)" }
+    if ($Conditions.ContainsKey('LiveOperation') -and $Conditions.LiveOperation) { $block += "$($Conditions.LiveOperation) (7.6, quiescence)" }
+    if ($Conditions.ContainsKey('ManagementUnresolved') -and $Conditions.ManagementUnresolved) { $block += "management interface not resolved: $($Conditions.ManagementUnresolved) (P-d: no reset while it may be a test adapter)" }
     if ($block) { foreach ($pt in $parts) { if ($pt.eligible) { $pt.eligible = $false; $pt.reason = "$($pt.reason); not attempted: $($block -join '; ')" } } }
     $elig = @($parts | Where-Object { $_.eligible })
     $loc = { param($x) "$($x.predicate)@$($x.adapter)$(if ($x.deviation) { " ($($x.deviation))" })" }
