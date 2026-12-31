@@ -1424,7 +1424,7 @@ function Set-HilBaselineMissing([string]$Why) {
 }
 
 function Invoke-HilBaseline {
-    Write-Step "HIL safety gate: adapter + PHC baseline (observation only; the runner never enables, disables or rebinds an adapter)"
+    Write-Step "HIL safety gate: adapter + PHC baseline (observation; an adapter unavailable here is never enabled or rebound by the runner; after a test only the reset rule Q12 may reset one)"
     try {
         $script:HilSupported = Get-AvbHilSupportedDids
     } catch {
@@ -1469,7 +1469,7 @@ function Invoke-HilBaseline {
         if ($why.Count -gt 0) {
             $tag = if ($blocked) { 'BLOCKED' } else { 'INFRA_FAILURE' }
             Add-HilFailureRecord -Display ("adapter {0}" -f $a.Did) -Status $tag -Stem 'TC-INFRA-ADAPTER' `
-                -Line ("[{0}] TC-INFRA-ADAPTER-001/adapter:{1}: DID {2} ({3}) {4}: {5} --- supported adapter unavailable; the runner never enables or rebinds adapters, restore it manually to regain coverage" -f `
+                -Line ("[{0}] TC-INFRA-ADAPTER-001/adapter:{1}: DID {2} ({3}) {4}: {5} --- supported adapter unavailable; the runner never enables or rebinds an adapter it finds unavailable (option A), restore it manually to regain coverage" -f `
                        $tag, $n, $a.Did, $script:HilSupported[$a.Did], $a.InstanceId, ($why -join ', '))
         } else {
             $healthy += $a.Did
@@ -1981,8 +1981,9 @@ function Start-AvbTestRun {
     # ===========================
     # HIL safety gate + state integrity (#343)
     # ===========================
-    # OBSERVATION ONLY: the runner never enables, disables, restarts or rebinds an adapter, a binding or the
-    # driver.  A supported adapter that is unavailable is reported (BLOCKED / INFRA_FAILURE) and left as found.
+    # The runner never enables or rebinds an adapter, a binding or the driver it finds unavailable: a supported adapter
+    # that is unavailable is reported (BLOCKED / INFRA_FAILURE) and left as found (option A, 2026-12-31).  The only
+    # runner intervention is the bounded reset after a test under the reset rule Q12 (Invoke-AvbBaselineBoundary).
     #
     #   baseline   supported-DID set from the SSOT (AvbGetIntelDeviceType + intel_pci_ids.h), PnP status /
     #              problem code, NetAdapter admin status, IntelAvbFilter binding, and per-adapter TIMINCA/TSAUXC
@@ -2651,45 +2652,127 @@ function Invoke-AvbTestWorkItem {
         if ($failFastStop) { $script:AvbFailFastStop = $true; return }
 }
 
-# The restoration boundary of one hardware invocation, observation only (WP3 step 3, #593; design 7.4, 7.5, 8; #583 observe):
-# after the test process has ended and the existing post-test check, one observation (adapters, driver entries, two PHC samples,
-# TAS_QUERY_HW where the capability names it) becomes the predicates B1-B12 (Get-AvbBaselinePredicates), compared exactly with the
-# original session start (decision Q5) or, without a session record, with this suite's start. Written into the test's journal as
-# origin 'baseline': posttest, the recovery decision the reset rule (Q12) would take, and baseline-final. Step 3 performs no
-# restoration, so baseline-final is the same observation. Nothing here changes a verdict, an exit code, the JUnit or the
+# WP3 step 4 bounds (design 7.8, T2): each administrative change of the bounded helper (as the #510 deployment uses it) and
+# the wait for the adapter to be back after the enable. The restoration memory (P-c, 7.6) lives for this Run-Tests process.
+$script:AvbResetAdminSeconds = 60
+$script:AvbResetSettleSeconds = 60
+$script:AvbRestorationSession = @{}
+
+# The keys (PnP instance, NET_LUID) of the adapter carrying the runner's management connection (P-d): the adapter of the
+# lowest-metric default route (DriverDeploy.ps1 New-AvbRealSystem.ManagementAdapter). None in the sandbox or without a route.
+function Get-AvbBaselineManagementKeys {
+    param($State)
+    if ($script:IsSandbox -or $null -eq $State) { return @() }
+    $alias = & (New-AvbRealSystem).ManagementAdapter
+    if (-not $alias) { return @() }
+    $keys = @()
+    foreach ($a in @($State.Adapters | Where-Object { $_ -and [string]$_.Name -ceq [string]$alias })) {
+        $keys += [string]$a.InstanceId
+        foreach ($c in @($State.Clock | Where-Object { $_ -and [string](Get-AvbHilEntryField $_ 'InstanceId') -ceq [string]$a.InstanceId })) { $keys += [string](Get-AvbHilEntryField $c 'Luid') }
+    }
+    return @($keys | Where-Object { $_ } | Select-Object -Unique)
+}
+
+# One bounded reset of one adapter (reset rule Q12; design 7.5, 7.8; WP3 step 4): disable, then enable - the enable is sent
+# whatever the disable returned - through the bounded helper of the #510 deployment (Invoke-AvbAdapterAdminChange, the only
+# code that may contain the adapter cmdlets), each change bounded by AvbResetAdminSeconds; then at most AvbResetSettleSeconds
+# for the adapter to be back: present, problem 0, administratively up, its link up when it was up at the start, and a
+# readable driver entry when it has a NET_LUID. Settled only when both helper runs settled AND that state was observed.
+# In the sandbox the reset is an edit of the sandbox state file (problem 0, OK, admin Up): no adapter is administered.
+function Invoke-AvbBaselineAdapterReset {
+    param([string]$Key, $Adapter, $State, $Start)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $inst = if ($Adapter) { [string]$Adapter.instance } else { '' }
+    $pnp = @($State.Adapters | Where-Object { $_ -and $inst -and [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1
+    $name = if ($pnp) { [string]$pnp.Name } else { '' }
+    if (-not $name) { return @{ Action = "reset of $Key"; Ok = $false; Settled = $true; NativeResult = "no adapter name for PnP instance '$inst': nothing sent"; DurationMs = [int]$sw.ElapsedMilliseconds; Detail = '' } }
+    $action = "disable+enable of '$name' ($Key)"
+    if ($script:IsSandbox) {
+        $sf = $env:AVB_TEST_ADAPTER_STATE_FILE
+        $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+        $sa = @($j.adapters | Where-Object { [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1
+        if (-not $sa) { return @{ Action = $action; Ok = $false; Settled = $true; NativeResult = "sandbox: instance '$inst' not in the state file: nothing changed"; DurationMs = [int]$sw.ElapsedMilliseconds; Detail = '' } }
+        $sa.Problem = 0; $sa.PnpStatus = 'OK'; $sa.AdminStatus = 'Up'
+        ($j | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8
+        return @{ Action = $action; Ok = $true; Settled = $true; NativeResult = 'sandbox: state file edited (problem 0, admin Up); no adapter administered'; DurationMs = [int]$sw.ElapsedMilliseconds; Detail = '' }
+    }
+    $dis = Invoke-AvbAdapterAdminChange -Name $name -Enabled $false -TimeoutSeconds $script:AvbResetAdminSeconds
+    $en = Invoke-AvbAdapterAdminChange -Name $name -Enabled $true -TimeoutSeconds $script:AvbResetAdminSeconds
+    $sa = if ($Start) { @($Start.Adapters | Where-Object { $_ -and [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1 } else { $null }
+    $linkWas = ($sa -and [string]$sa.MediaStatus -ceq 'Up')
+    $luid = if ($Adapter) { [string]$Adapter.luid } else { '' }
+    $t0 = $sw.ElapsedMilliseconds; $ready = $false; $why = 'not observed'
+    while ($true) {
+        $s = Get-AvbHilState
+        $p = @($s.Adapters | Where-Object { $_ -and [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1
+        $miss = @()
+        if (-not $p) { $miss += 'adapter not present' }
+        else {
+            if ([int]$p.Problem -ne 0) { $miss += "problem $($p.Problem)" }
+            if ([string]$p.AdminStatus -cne 'Up') { $miss += "admin $($p.AdminStatus)" }
+            if ($linkWas -and [string]$p.MediaStatus -cne 'Up') { $miss += "link $($p.MediaStatus)" }
+        }
+        if ($luid) {
+            $c = @($s.Clock | Where-Object { $_ -and [string](Get-AvbHilEntryField $_ 'Luid') -ceq $luid }) | Select-Object -First 1
+            if (-not $c -or -not (Get-AvbHilEntryField $c 'Ok')) { $miss += 'driver entry not readable' }
+        }
+        if ($miss.Count -eq 0) { $ready = $true; break }
+        $why = $miss -join ', '
+        if (($sw.ElapsedMilliseconds - $t0) -ge ($script:AvbResetSettleSeconds * 1000)) { break }
+        Start-Sleep -Seconds 1
+    }
+    $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)
+    $settle = if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $($script:AvbResetSettleSeconds) s): $why" }
+    return @{ Action = $action; Ok = ($dis.Ok -and $en.Ok); Settled = ($dis.Settled -and $en.Settled -and $ready)
+              NativeResult = "$($dis.Detail); $($en.Detail); settle: $settle"; DurationMs = [int]$sw.ElapsedMilliseconds
+              Detail = "disable $($dis.ElapsedMs) ms, enable $($en.ElapsedMs) ms" }
+}
+
+# The restoration boundary of one hardware invocation (WP3 step 4, #593; design 7.4, 7.5, 8; reset rule Q12 revised
+# 2026-12-31, P-a to P-e, option A): after the test process has ended and the existing post-test check, Invoke-AvbBaselineRestoration
+# observes (adapters, driver entries, two PHC samples, TAS_QUERY_HW where the capability names it), classifies B1-B12 against
+# the original session start (or, without a session record, this suite's start), decides, performs at most one bounded reset per
+# target adapter (Invoke-AvbBaselineAdapterReset) and observes again independently. Records into the test's journal (origin
+# baseline). Attribution (operator 2026-12-31): after a reset attempt the independent observation becomes the comparison
+# reference of the next invocation's post-test check ($script:HilBaseline), so a runner intervention is never a later test's
+# cleanup failure; the session start record is never changed. Nothing here changes a verdict, an exit code, the JUnit or the
 # dispatch of the next test; a failure of this step is named on the console and leaves the records missing (visible).
 function Invoke-AvbBaselineBoundary {
     param([string]$Display, [bool]$TimedOut)
     if (-not $journalFile) { return }
     try {
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $cur = Get-AvbHilState -PhcReads 2 -Tas
-        $obsMs = [int]$sw.ElapsedMilliseconds
-        $hostState = @{}
-        if ($TimedOut) { $hostState.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
-        if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $hostState.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
+        $blHost = @{}
+        if ($TimedOut) { $blHost.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
+        if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $blHost.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
         $useSession = $script:HilSession -and $script:HilSession.baseline
-        $start = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
-        $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($start) { "suite start ($Suite/$Configuration)" } else { 'none' }
-        $preds = @(Get-AvbBaselinePredicates -State $cur -Start $start -Ssot (Get-AvbHilBaselineSsot) -HostState $hostState)
-        $need = Get-AvbRecoveryNeed -Predicates $preds
-        $clsMs = [int]$sw.ElapsedMilliseconds - $obsMs
+        $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
+        $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($blStart) { "suite start ($Suite/$Configuration)" } else { 'none' }
+        $blSsot = Get-AvbHilBaselineSsot
+        # Real hardware only: the bounded adapter administration of the #510 deployment (Invoke-AvbAdapterAdminChange) and its
+        # management-route rule (New-AvbRealSystem), loaded into this function's scope, so the reset and the management lookup
+        # called from here see them. The sandbox administers no adapter and the test fixtures copy only the runner's libraries.
+        if (-not $script:IsSandbox) { . (Join-Path $PSScriptRoot 'DriverDeploy.ps1') }
+        $cond = @{ ManagementKeys = @(Get-AvbBaselineManagementKeys -State $script:HilBaseline); LockHeld = [bool](Test-AvbHilLockStillOwned).Ok }
+        if ($blHost.ContainsKey('TreeEnded')) { $cond.TreeEnded = $blHost.TreeEnded }
+        $observe = { Get-AvbHilState -PhcReads 2 -Tas }
+        $classify = { param($St) @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $blHost) }
+        $reset = { param([string]$Key, $Adapter, $State) Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
-        $extra = [ordered]@{ boundary = 'invocation'; startReference = $startRef; observationMs = $obsMs; classificationMs = $clsMs }
-        Write-AvbBaselinePredicates -Report $bl -Kind 'posttest' -Predicates $preds -Extra $extra
-        $why = if ($need.Decision -ceq 'NOT_REQUIRED') { $need.Reason } else { "$($need.Reason) --- restoration not performed: WP3 step 3 observes only (reset rule Q12 from step 4)" }
-        Write-AvbRecoveryDecision -Report $bl -Decision $need.Decision -Reason $why
-        Write-AvbBaselinePredicates -Report $bl -Kind 'baseline-final' -Predicates $preds -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef; sameObservationAs = 'posttest'; reason = 'no restoration action in step 3' })
+        $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
+                   -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef })
+        if (@($res.Attempts).Count -gt 0 -and $res.FinalState) { $script:HilBaseline = $res.FinalState }
         Update-AvbInvocationReport -JournalPath $journalFile
-        $req = @($preds | Where-Object { $_.required -cne 'NO' })
+        $req = @($res.Final | Where-Object { $_.required -cne 'NO' })
         $cnt = { param([string]$S) @($req | Where-Object { $_.state -ceq $S }).Count }
         $causes = (@($req | Where-Object { $_.state -ceq 'NOT_VERIFIED' } | Group-Object { $_.cause } | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ')
-        Write-Host ("  [BASELINE] after {0}: {1} required predicates: {2} healthy, {3} unhealthy, {4} not verified ({5}); Q12 would restore: {6} ({7} confirmed, {8} unverified); observation {9} ms, start {10}" -f `
-                    $Display, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $(if ($need.Decision -ceq 'REQUIRED') { 'yes' } else { 'no' }),
-                    @($need.Confirmed).Count, @($need.Unverified).Count, $obsMs, $startRef) -ForegroundColor DarkCyan
-        foreach ($c in @($need.Confirmed)) { $e = @($preds | Where-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" -ceq $c })[0]; Write-Host "  [BASELINE:UNHEALTHY] $c --- $($e.observed)" -ForegroundColor Yellow }
+        $dec = $res.Decision
+        Write-Host ("  [BASELINE] after {0}: decision {1}, {2} reset attempt(s); final: {3} required predicates: {4} healthy, {5} unhealthy, {6} not verified ({7}); start {8}" -f `
+                    $Display, $dec.Decision, @($res.Attempts).Count, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $startRef) -ForegroundColor DarkCyan
+        if ($dec.Decision -cne 'NOT_REQUIRED') { Write-Host "  [BASELINE:DECISION] $($dec.Decision): $($dec.Reason)" -ForegroundColor Yellow }
+        foreach ($at in @($res.Attempts)) { Write-Host ("  [BASELINE:RESET] {0}: ok={1} settled={2} {3}" -f $at.Key, $at.Ok, $at.Settled, $at.Detail) -ForegroundColor $(if ($at.Ok -and $at.Settled) { 'DarkCyan' } else { 'Red' }) }
+        foreach ($e in @($req | Where-Object { $_.state -ceq 'UNHEALTHY' })) { Write-Host "  [BASELINE:UNHEALTHY] $($e.id)@$(Get-AvbBaselineKey $e) --- $($e.observed)" -ForegroundColor Yellow }
     } catch {
-        Write-Host ("  [BASELINE:ERROR] after {0}: baseline observation not recorded --- {1}" -f $Display, ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Red
+        Write-Host ("  [BASELINE:ERROR] after {0}: baseline boundary not completed --- {1}" -f $Display, ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Red
     }
 }
 
