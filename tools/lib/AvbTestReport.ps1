@@ -253,12 +253,14 @@ function Write-AvbRecoveryDecision {
 # settled, and the duration. Only the second read (baseline-final) counts; nothing here says the repair succeeded.
 function Write-AvbRecoveryAttempt {
     param([Parameter(Mandatory = $true)]$Report, [string]$Action, [Parameter(Mandatory = $true)][bool]$Ok, [string]$NativeResult,
-          [Parameter(Mandatory = $true)][bool]$Settled, [Parameter(Mandatory = $true)][int]$DurationMs)
+          [Parameter(Mandatory = $true)][bool]$Settled, [Parameter(Mandatory = $true)][int]$DurationMs, [object[]]$Steps = @())
     if ($Report.Origin -ne 'baseline') { throw "a recovery-attempt record is written by the baseline component, not by origin '$($Report.Origin)'" }
     if (-not $Action) { throw 'recovery attempt without an action' }
     if (-not $NativeResult) { throw "recovery attempt '$Action' without its native result" }
     if ($DurationMs -lt 0) { throw "recovery attempt '$Action' with a negative duration ($DurationMs ms)" }
-    Write-AvbObservation $Report 'recovery-attempt' ([ordered]@{ action = $Action; ok = $Ok; nativeResult = $NativeResult; settled = $Settled; durationMs = $DurationMs })
+    $rec = [ordered]@{ action = $Action; ok = $Ok; nativeResult = $NativeResult; settled = $Settled; durationMs = $DurationMs }
+    if (@($Steps | Where-Object { $_ }).Count) { $rec.steps = @($Steps | Where-Object { $_ }) }   # identity, lock, disable, enable, settle: each its own result
+    Write-AvbObservation $Report 'recovery-attempt' $rec
 }
 
 # The baseline records of one journal's runner observations, in journal order, and the problems of the others.
@@ -284,8 +286,10 @@ function Get-AvbBaselineRecords {
             $bad = @(foreach ($k in 'ok', 'settled') { if ((& $f $k) -isnot [bool]) { "$k '$(& $f $k)' is not true or false" } })
             if ($null -eq (& $f 'nativeResult') -or "$(& $f 'nativeResult')" -eq '') { $bad += 'no native result' }
             $ms = & $f 'durationMs'; if ($ms -isnot [int] -and $ms -isnot [long] -or $ms -lt 0) { $bad += "duration '$ms' is not a non-negative number of ms" }
+            $sts = if ($o.PSObject.Properties['steps']) { @($o.steps | Where-Object { $_ }) } else { @() }
+            $i = 0; foreach ($s in $sts) { $i++; if (-not ($s.PSObject.Properties['step'] -and [string]$s.step) -or -not ($s.PSObject.Properties['ok'] -and $s.ok -is [bool])) { $bad += "step $i without a name or without ok true/false" } }
             if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
-            $r.Attempts += [pscustomobject]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms }; continue
+            $r.Attempts += [pscustomobject]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms; steps = $sts }; continue
         }
         $bad = @(Get-AvbPredicateProblems -Predicates $(if ($o.PSObject.Properties['predicates']) { @($o.predicates) } else { @() }))
         if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
@@ -772,7 +776,8 @@ function Invoke-AvbBaselineRestoration {
         $nat = [string](& $get 'NativeResult'); if (-not $nat) { $nat = 'no native result reported' }
         $okv = ((& $get 'Ok') -eq $true); $setv = ((& $get 'Settled') -eq $true)
         $dms = & $get 'DurationMs'; if ($null -eq $dms) { $dms = $sw.ElapsedMilliseconds - $t0 }
-        Write-AvbRecoveryAttempt -Report $Report -Action $act -Ok $okv -NativeResult $nat -Settled $setv -DurationMs ([int]$dms)
+        $stp = @(& $get 'Steps')
+        Write-AvbRecoveryAttempt -Report $Report -Action $act -Ok $okv -NativeResult $nat -Settled $setv -DurationMs ([int]$dms) -Steps $stp
         $atts += [pscustomobject]@{ Key = $key; Ok = $okv; Settled = $setv; Seq = $Report.Seq; Detail = [string](& $get 'Detail') }
         if (-not $setv) { $Session['Unsettled'] = "$act at $Boundary did not settle: $nat" }
     }
@@ -786,6 +791,70 @@ function Invoke-AvbBaselineRestoration {
         if ($a -and $a.Ok -and $a.Settled -and $again.ContainsKey($k)) { $Session['Suppressed'][$k] = "reset of $($pt.adapter) at $Boundary (attempt record $($a.Seq)) completed, settled and was re-observed with the same deviation" }
     }
     return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State }
+}
+
+# One bounded reset of one adapter (reset rule Q12, design 7.5 and 7.8; WP3 step 4, pre-push review 2026-12-31), with injected
+# actions so every path is testable offline (TC-ISOLATION-06); the runner passes the real ones (Invoke-AvbBaselineAdapterReset).
+#   Before anything is sent: the adapter's name from the posttest observation (by PnP instance), that name still belongs to that
+#   PnP instance (IdentityOf), and the HIL lock is still held (LockHeld). A failed check sends nothing: not ok, settled.
+#   Disable, then enable - the enable is sent whatever the disable returned or threw. AdminChange { param($Name, [bool]$Enabled) }
+#   returns @{ Ok; Settled; Detail; ElapsedMs } (Invoke-AvbAdapterAdminChange, bounded per change); a throw is a failed,
+#   unsettled step (its work may still run).
+#   Settle: observations (Observe) until the adapter is back - present, problem 0, admin Up, its link Up when it was Up at the
+#   start, and the driver entry of its NET_LUID readable - or SettleSeconds have passed.
+#   Ok = both changes returned ok; Settled = both changes settled AND the adapter was observed back. Every step is recorded
+#   with its own result in Steps: identity, lock, disable, enable, settle.
+function Invoke-AvbAdapterResetSequence {
+    param([string]$Key, $Adapter, $State, $Start, [Parameter(Mandatory = $true)][scriptblock]$IdentityOf, [Parameter(Mandatory = $true)][scriptblock]$LockHeld,
+          [Parameter(Mandatory = $true)][scriptblock]$AdminChange, [Parameter(Mandatory = $true)][scriptblock]$Observe, [int]$SettleSeconds = 60,
+          [scriptblock]$Sleep = { Start-Sleep -Seconds 1 })
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $steps = [System.Collections.Generic.List[object]]::new()
+    $done = { param([string]$Action, [bool]$Ok, [bool]$Settled)
+        [pscustomobject]@{ Action = $Action; Ok = $Ok; Settled = $Settled; NativeResult = ((@($steps) | ForEach-Object { "$($_.step): $($_.detail)" }) -join '; ')
+                           DurationMs = [int]$sw.ElapsedMilliseconds; Detail = ((@($steps) | ForEach-Object { "$($_.step)=$(if ($_.ok) { 'ok' } else { 'FAILED' })" }) -join ' '); Steps = @($steps) } }
+    $inst = [string](& $get $Adapter 'instance'); $luid = [string](& $get $Adapter 'luid')
+    $pnp = @(& $get $State 'Adapters') | Where-Object { $_ -and $inst -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1
+    $name = if ($pnp) { [string]$pnp.Name } else { '' }
+    if (-not $name) { $steps.Add([ordered]@{ step = 'resolve'; ok = $false; detail = "no adapter name for PnP instance '$inst' in the observation: nothing sent" }); return (& $done "reset of $Key" $false $true) }
+    $action = "disable+enable of '$name' ($Key)"
+    $now = try { [string](& $IdentityOf $name) } catch { "identity query failed: $($_.Exception.Message)" }
+    if ($now -ine $inst) { $steps.Add([ordered]@{ step = 'identity'; ok = $false; detail = "the name '$name' now belongs to '$now', not to '$inst': nothing sent" }); return (& $done $action $false $true) }
+    $steps.Add([ordered]@{ step = 'identity'; ok = $true; detail = "'$name' is $inst" })
+    $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
+    if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
+    $change = { param([bool]$En)
+        $r = try { & $AdminChange $name $En } catch { @{ Ok = $false; Settled = $false; Detail = "threw: $($_.Exception.Message)"; ElapsedMs = $null } }
+        [ordered]@{ step = $(if ($En) { 'enable' } else { 'disable' }); ok = ((& $get $r 'Ok') -eq $true); settled = ((& $get $r 'Settled') -eq $true); detail = [string](& $get $r 'Detail'); durationMs = (& $get $r 'ElapsedMs') } }
+    $dis = & $change $false; $steps.Add($dis)
+    $en = & $change $true; $steps.Add($en)
+    $sa = if ($Start) { @(& $get $Start 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1 } else { $null }
+    $linkWas = [bool]($sa -and [string]$sa.MediaStatus -ceq 'Up')
+    $t0 = $sw.ElapsedMilliseconds; $ready = $false; $why = 'not observed'
+    while ($true) {
+        $s = try { & $Observe } catch { $null }
+        $miss = @()
+        $p = if ($s) { @(& $get $s 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1 } else { $null }
+        if (-not $s) { $miss += 'observation failed' }
+        elseif (-not $p) { $miss += 'adapter not present' }
+        else {
+            if ([int]$p.Problem -ne 0) { $miss += "problem $($p.Problem)" }
+            if ([string]$p.AdminStatus -cne 'Up') { $miss += "admin $($p.AdminStatus)" }
+            if ($linkWas -and [string]$p.MediaStatus -cne 'Up') { $miss += "link $($p.MediaStatus)" }
+            if ($luid) {
+                $c = @(& $get $s 'Clock') | Where-Object { $_ -and [string](& $get $_ 'Luid') -ceq $luid } | Select-Object -First 1
+                if (-not $c -or -not (& $get $c 'Ok')) { $miss += "driver entry of $luid not readable" }
+            }
+        }
+        if ($miss.Count -eq 0) { $ready = $true; break }
+        $why = $miss -join ', '
+        if (($sw.ElapsedMilliseconds - $t0) -ge ($SettleSeconds * 1000)) { break }
+        & $Sleep
+    }
+    $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)
+    $steps.Add([ordered]@{ step = 'settle'; ok = $ready; detail = $(if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $SettleSeconds s): $why" }); durationMs = [int]($sw.ElapsedMilliseconds - $t0) })
+    return (& $done $action ($dis.ok -and $en.ok) ($dis.settled -and $en.settled -and $ready))
 }
 
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,

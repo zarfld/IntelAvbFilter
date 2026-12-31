@@ -25,6 +25,11 @@
 # not settle, P-c across boundaries of one session, the bounded repeat of P-b and a reset that throws. The reset is a fixture:
 # what a real disable and enable does to an adapter is measured on hardware only.
 #
+# TC-ISOLATION-06 (WP3 step 4, #593; pre-push review 2026-12-31): one bounded adapter reset sequence with injected actions:
+# identity, lock and name are checked before anything is sent; disable and enable are separate steps (the enable always sent);
+# settle within one bound; every failure path recorded per step. Fixture actions only: no adapter is administered, and a
+# GREEN result says nothing about real hardware.
+#
 # TC-ISOLATION-05 (WP3 step 4, #593; E5): restoration never touches a test result. The same test journal with and without a full
 # restoration boundary appended gives the same outcome, case verdicts, counts, exit code and JUnit.
 
@@ -554,6 +559,68 @@ Invoke-Case 'TC-ISOLATION-05' 'restoration records change no outcome, case verdi
         Expect ($xa -ceq $xb) "JUnit differs:`n$xa`n---`n$xb"
         Expect ($exit -eq 1 -and $ra.Outcome -cne 'PASSED') "fixture sanity: exit $exit, outcome $($ra.Outcome) (one FAIL case expected)"
     } finally { $env:AVB_TEST_JOURNAL = $oldJ; Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked before sending; disable and enable recorded apart, the enable always sent; one settle bound; every failure path recorded' {
+    $inst = $I210; $name = 'fx210'
+    $pnpUp = [pscustomobject]@{ InstanceId = $inst; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = $name }
+    $pnpDn = [pscustomobject]@{ InstanceId = $inst; PnpStatus = 'Error'; Problem = 22; AdminStatus = 'Down'; MediaStatus = 'Disconnected'; FilterBound = 'True'; Name = $name }
+    $clk = [pscustomobject]@{ Luid = $L210; InstanceId = $inst; Ok = $true; Error = '' }
+    $stUp = [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @($clk) }
+    $stDn = [pscustomobject]@{ Ok = $true; Adapters = @($pnpDn); Clock = @() }
+    $stNoClk = [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @() }
+    $ad = [ordered]@{ luid = $L210; instance = $inst }
+    $ok = @{ Ok = $true; Settled = $true; Detail = 'COMPLETED exit=0'; ElapsedMs = 900 }
+    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2)
+        $calls = [System.Collections.Generic.List[string]]::new(); $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($o in $Obs) { $q.Enqueue($o) }
+        $adm = { param([string]$N, [bool]$E) $calls.Add("$(if ($E) { 'enable' } else { 'disable' }) $N"); $x = if ($E) { $En } else { $Dis }; if ($x -is [string]) { throw $x }; $x }.GetNewClosure()
+        $obsSb = { $calls.Add('observe'); if ($q.Count -gt 1) { $q.Dequeue() } else { $q.Peek() } }.GetNewClosure()
+        $idf = { param([string]$N) $calls.Add("identity $N"); $Ident }.GetNewClosure()
+        $lk = { @{ Ok = $Lock; Why = $(if ($Lock) { '' } else { 'owner changed' }) } }.GetNewClosure()
+        $r = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $State -Start $stUp -IdentityOf $idf -LockHeld $lk -AdminChange $adm -Observe $obsSb -SettleSeconds $Settle -Sleep { }
+        [pscustomobject]@{ R = $r; Calls = @($calls) } }
+    $stepOf = { param($r, [string]$S) @(@($r.Steps) | Where-Object { $_.step -ceq $S }) | Select-Object -First 1 }
+    # (a) disable and enable complete, the adapter is back at the second observation: ok, settled, three steps.
+    $x = & $run $ok $ok @($stDn, $stUp)
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $true -and ((@($x.R.Steps) | ForEach-Object { $_.step }) -join ',') -ceq 'identity,disable,enable,settle') "happy path: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    Expect ((($x.Calls | Where-Object { $_ -match '^(disable|enable)' }) -join ',') -ceq "disable $name,enable $name") "calls: $($x.Calls -join ',')"
+    # (b) the disable fails: the enable is still sent; not ok; both steps recorded with their own result.
+    $x = & $run @{ Ok = $false; Settled = $true; Detail = 'FAILED exit=2 err=access denied'; ElapsedMs = 300 } $ok @($stUp)
+    Expect ($x.R.Ok -eq $false -and @($x.Calls | Where-Object { $_ -like 'enable*' }).Count -eq 1 -and (& $stepOf $x.R 'disable').ok -eq $false -and (& $stepOf $x.R 'enable').ok -eq $true -and [string](& $stepOf $x.R 'disable').detail -match 'access denied') "failed disable: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (c) the enable fails and the adapter stays down: not ok, not settled, the settle step names why.
+    $x = & $run $ok @{ Ok = $false; Settled = $true; Detail = 'FAILED exit=2'; ElapsedMs = 300 } @($stDn) -Settle 0
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $false -and (& $stepOf $x.R 'enable').ok -eq $false -and (& $stepOf $x.R 'settle').ok -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'problem 22') "failed enable: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (d) the disable times out (its work may still run): the enable is sent, the reset is never settled even if the adapter is back.
+    $x = & $run @{ Ok = $false; Settled = $false; Detail = 'TIMEOUT'; ElapsedMs = 60000 } $ok @($stUp)
+    Expect ($x.R.Settled -eq $false -and @($x.Calls | Where-Object { $_ -like 'enable*' }).Count -eq 1 -and (& $stepOf $x.R 'disable').settled -eq $false) "timed-out disable: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (e) the disable throws: recorded as failed and unsettled, the enable is still sent.
+    $x = & $run 'helper could not start' $ok @($stUp)
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $false -and @($x.Calls | Where-Object { $_ -like 'enable*' }).Count -eq 1 -and [string](& $stepOf $x.R 'disable').detail -match 'could not start') "throwing disable: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (f) the name now belongs to another device: nothing is sent; not ok, settled (no work requested).
+    $x = & $run $ok $ok @($stUp) -Ident 'PCI\VEN_8086&DEV_15BB\OTHER'
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and (& $stepOf $x.R 'identity').ok -eq $false) "identity mismatch: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    # (g) the lock is no longer held: nothing is sent.
+    $x = & $run $ok $ok @($stUp) -Lock $false
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and [string]$x.R.NativeResult -match 'owner changed') "lock lost: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (h) the observation has no adapter of that instance: no name, nothing sent.
+    $x = & $run $ok $ok @($stUp) -State ([pscustomobject]@{ Ok = $true; Adapters = @(); Clock = @() })
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(identity|disable|enable)' }).Count -eq 0) "no name: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (i) back in PnP, but the driver entry of its NET_LUID does not return within the bound: not settled, named.
+    $x = & $run $ok $ok @($stNoClk) -Settle 0
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'driver entry') "no driver entry after the reset: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (j) the attempt record keeps its steps; a step without ok true/false is a record problem.
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso06_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $x = & $run @{ Ok = $false; Settled = $true; Detail = 'FAILED'; ElapsedMs = 1 } $ok @($stUp)
+        $rep = New-AvbTestReport -Program 'fx' -JournalPath (Join-Path $tmp 'fx.journal.jsonl') -Origin 'baseline'
+        Write-AvbRecoveryAttempt -Report $rep -Action $x.R.Action -Ok $x.R.Ok -NativeResult $x.R.NativeResult -Settled $x.R.Settled -DurationMs $x.R.DurationMs -Steps $x.R.Steps
+        $obsL = @(Get-Content -LiteralPath (Join-Path $tmp 'fx.journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+        $rr = Get-AvbBaselineRecords -Observations $obsL
+        Expect (@($rr.Problems).Count -eq 0 -and @($rr.Attempts).Count -eq 1 -and ((@($rr.Attempts[0].steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',') -ceq 'identity=True,disable=False,enable=True,settle=True') "attempt steps round trip: $(ConvertTo-Json @($rr.Attempts) -Compress -Depth 4) problems [$(@($rr.Problems) -join '; ')]"
+        $bad = [pscustomobject]@{ kind = 'recovery-attempt'; seq = 4; origin = [pscustomobject]@{ type = 'baseline' }; action = 'x'; ok = $false; nativeResult = 'x'; settled = $true; durationMs = 1; steps = @([pscustomobject]@{ step = 'disable'; ok = 'no' }) }
+        Expect (@((Get-AvbBaselineRecords -Observations @($bad)).Problems | Where-Object { $_ -match 'step' }).Count -gt 0) 'a step without ok true/false was accepted'
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "TEST-TEST-ISOLATION-001: failed cases: $($script:failed)"
