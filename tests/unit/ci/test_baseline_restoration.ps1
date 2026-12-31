@@ -19,6 +19,9 @@
 # observe, classify and reset functions: the record order, an independent baseline-final after every attempt, a reset that does
 # not settle, P-c across boundaries of one session, the bounded repeat of P-b and a reset that throws. The reset is a fixture:
 # what a real disable and enable does to an adapter is measured on hardware only.
+#
+# TC-ISOLATION-05 (WP3 step 4, #593; E5): restoration never touches a test result. The same test journal with and without a full
+# restoration boundary appended gives the same outcome, case verdicts, counts, exit code and JUnit.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -391,6 +394,43 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
         $r = & $run 'b9' @((& $ok)) $good @{}
         Expect ((($r.Calls) -join ',') -ceq 'observe' -and (($r.Kinds) -join ',') -ceq 'posttest,recovery-decision,baseline-final') "nothing to restore: calls $($r.Calls -join ','), kinds $($r.Kinds -join ',')"
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Invoke-Case 'TC-ISOLATION-05' 'restoration records change no outcome, case verdict, count, exit code or JUnit of the test they follow (E5)' {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso05_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $oldJ = $env:AVB_TEST_JOURNAL
+    try {
+        $ja = Join-Path $tmp 'plain.journal.jsonl'; $jb = Join-Path $tmp 'restored.journal.jsonl'
+        $ad = New-AvbReportAdapter -Index 0 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid ([uint64]$L226)
+        $tr = New-AvbTestReport -Program 'fx_iso05' -JournalPath $ja -Origin 'test'
+        Write-AvbReportInit $tr -Outcome SUCCESS
+        Start-AvbReportCase $tr -Tc 'TC-FX05-001' -Adapter $ad; Write-AvbReportAssert $tr -Ok $true -What 'a' -Expected 1 -Actual 1; Complete-AvbReportCase $tr -Verdict PASS -NtStatus 0 -Win32Error 0
+        Start-AvbReportCase $tr -Tc 'TC-FX05-002' -Adapter $ad; Write-AvbReportAssert $tr -Ok $false -What 'b' -Expected 1 -Actual 2; Complete-AvbReportCase $tr -Verdict FAIL -NtStatus 0 -Reason 'mismatch'
+        Write-AvbReportCleanup $tr -Outcome FAILED -Required YES -Detail 'TAS left on'
+        $exit = Complete-AvbTestReport $tr
+        $er = New-AvbTestReport -Program 'fx_iso05' -JournalPath $ja -Origin 'executor'
+        Write-AvbObservation -Report $er -Kind 'process' -Fields ([ordered]@{ state = 'EXITED'; exitCode = $exit; treeEnded = $null; budgetExceeded = $false; durationSeconds = 1.5 })
+        Copy-Item -LiteralPath $ja -Destination $jb
+        # The full boundary on the copy: TSN left on, REQUIRED, a reset that does not settle, an independent final observation.
+        $q = [System.Collections.Generic.Queue[object]]::new()
+        foreach ($m in 2, 2) { $q.Enqueue((New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode $m)), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)))) }
+        $bl = New-AvbTestReport -Program 'fx_iso05' -JournalPath $jb -Origin 'baseline'
+        $res = Invoke-AvbBaselineRestoration -Report $bl -Observe { $q.Dequeue() }.GetNewClosure() -Classify { param($st) @(Get-AvbBaselinePredicates -State $st -Start $start -Ssot $Ssot -HostState $HostOk) } `
+                   -Reset { param($k, $a) @{ Action = 'disable+enable fx'; Ok = $false; NativeResult = 'enable status=TIMEOUT'; Settled = $false; DurationMs = 61000 } } -Session @{} -Boundary 'iso05'
+        Expect ($res.Decision.Decision -ceq 'REQUIRED' -and @($res.Attempts).Count -eq 1) "the copy did not get a restoration attempt: $($res.Decision.Decision) attempts $(@($res.Attempts).Count)"
+        $ra = Get-AvbInvocationReport -Entry 'fx_iso05' -JournalPath $ja -ProcessId $PID -RunnerProcessId $PID
+        $rb = Get-AvbInvocationReport -Entry 'fx_iso05' -JournalPath $jb -ProcessId $PID -RunnerProcessId $PID
+        Expect (@($rb.Baseline.Attempts).Count -eq 1 -and @($rb.Baseline.Final).Count -eq 1 -and @($rb.Baseline.Problems).Count -eq 0) "baseline records of the restored journal: $(ConvertTo-Json $rb.Baseline -Compress -Depth 3)"
+        $sig = { param($r) "outcome=$($r.Outcome) evidence=$($r.EvidenceComplete) problems=[$(@($r.Problems) -join '; ')] cases=$((@($r.Cases | ForEach-Object { "$($_.tc):$($_.verdict)" })) -join ',') cleanup=$((@($r.Cleanup | ForEach-Object { $_.outcome })) -join ',') exit=$($r.Process.exitCode)" }
+        Expect ((& $sig $ra) -ceq (& $sig $rb)) "invocation results differ:`n             plain    $(& $sig $ra)`n             restored $(& $sig $rb)"
+        $ca = Get-AvbReportCounts -Invocations @($ra); $cb = Get-AvbReportCounts -Invocations @($rb)
+        Expect ((ConvertTo-Json $ca -Compress) -ceq (ConvertTo-Json $cb -Compress)) "counts differ: $(ConvertTo-Json $ca -Compress) / $(ConvertTo-Json $cb -Compress)"
+        $xa = ConvertTo-AvbJUnitXml -Invocations @($ra) -Suite 'fx' -EvidenceClass 'OFFLINE'; $xb = ConvertTo-AvbJUnitXml -Invocations @($rb) -Suite 'fx' -EvidenceClass 'OFFLINE'
+        $xb = $xb.Replace($jb, $ja).Replace('restored.journal.jsonl', 'plain.journal.jsonl')
+        Expect ($xa -ceq $xb) "JUnit differs:`n$xa`n---`n$xb"
+        Expect ($exit -eq 1 -and $ra.Outcome -cne 'PASSED') "fixture sanity: exit $exit, outcome $($ra.Outcome) (one FAIL case expected)"
+    } finally { $env:AVB_TEST_JOURNAL = $oldJ; Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "TEST-TEST-ISOLATION-001: failed cases: $($script:failed)"
