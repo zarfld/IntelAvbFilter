@@ -850,7 +850,13 @@ none. No baseline error, no baseline problem, no change to any verdict.
 - **Correction found by this run:** B3 on the I219 showed `OBSERVATION_FAILED` 170 times. The SSOT defines no TRGTTIM
   register for the I219, so the driver reports those snapshot entries as not VALID, and the runner had discarded that
   state. Since `49db7e9` the runner keeps it: `NOT_IN_SSOT`, `NO_MMIO` and `NO_HAL` are `READBACK_UNAVAILABLE`,
-  `READ_FAILED` or no state is `OBSERVATION_FAILED`. Hardware confirmation of that commit is pending.
+  `READ_FAILED` or no state is `OBSERVATION_FAILED`. Confirmed on hardware 2026-12-31 (Debug, `device_open_test`, run
+  `RunTests_Debug_20261231_095238`): B3 on the I219 is `READBACK_UNAVAILABLE` with TRGTTIM `NOT_IN_SSOT`.
+- **Effect of the same correction on B8:** SRRCTL0 to SRRCTL3 (and RXPBSIZE on the I219) are `NOT_IN_SSOT` on all three
+  adapters. Before `49db7e9` they were skipped without a trace; now they are named, and an unchanged B8 is
+  `READBACK_UNAVAILABLE` instead of `NEUTRAL_UNDEFINED`, by the existing order of causes (failed, unavailable,
+  undefined). A changed register is still `UNHEALTHY`. The B8 counts in the table above are from the run before the
+  correction.
 - **Q12 would restore at all 170 boundaries.** Each had at least one confirmed deviation and at least one unverified
   predicate. 155 had a deviation that was not there at session start; the I226 B3 deviation was present from the start.
   Without any confirmed deviation, the unverified predicates alone (B6, B10, B11, B12 and the missing readbacks) would
