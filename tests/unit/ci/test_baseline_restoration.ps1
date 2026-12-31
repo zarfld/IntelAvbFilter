@@ -469,6 +469,8 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
         $r = & $run 'b8' @((& $fail31), (& $ok)) $good $ses
         $pts = @($r.Lines | Where-Object { $_.kind -ceq 'posttest' })
         Expect ($pts.Count -eq 2 -and $pts[1].repeatOf -eq $pts[0].seq -and @($r.Calls | Where-Object { $_ -like 'reset*' }).Count -eq 0 -and $r.Left -eq 0) "P-b repeat: posttest $($pts.Count), calls $($r.Calls -join ',')"
+        $rp = @($r.Rec.Posttest)
+        Expect ($rp.Count -eq 2 -and -not $rp[0].PSObject.Properties['repeatOf'] -and $rp[1].PSObject.Properties['repeatOf'] -and $rp[1].repeatOf -eq $rp[0].seq -and [string]$rp[1].reason -match 'P-b') "the report projection keeps the repeat: $(ConvertTo-Json $rp -Compress -Depth 2)"
         $dc = @($r.Rec.Decisions); Expect ($dc.Count -eq 1 -and $dc[0].decision -ceq 'NOT_REQUIRED') "decision after a successful repeat: $(ConvertTo-Json $dc -Compress -Depth 3)"
         $fin = $r.Lines | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
         Expect ($fin -and $fin.sameObservationAs -ceq 'posttest' -and $fin.observedSeq -eq $pts[1].seq) "baseline-final names the repeated observation: $(ConvertTo-Json $fin -Compress -Depth 2)"

@@ -290,7 +290,15 @@ function Get-AvbBaselineRecords {
         $bad = @(Get-AvbPredicateProblems -Predicates $(if ($o.PSObject.Properties['predicates']) { @($o.predicates) } else { @() }))
         if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
         if ($o.kind -eq 'baseline-final') { $r.Final += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
-        else { $r.Posttest += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
+        else {
+            $pt = [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) }
+            if ($o.PSObject.Properties['repeatOf']) {   # the one bounded repeat of a failed observation (P-b) names the posttest it repeats
+                if (@($r.Posttest | Where-Object { $_.seq -eq $o.repeatOf }).Count -ne 1) { $r.Problems += "${at}: repeatOf $($o.repeatOf) names no earlier posttest"; continue }
+                $pt | Add-Member -NotePropertyName repeatOf -NotePropertyValue $o.repeatOf
+                $pt | Add-Member -NotePropertyName reason -NotePropertyValue $(if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' })
+            }
+            $r.Posttest += $pt
+        }
     }
     return $r
 }
