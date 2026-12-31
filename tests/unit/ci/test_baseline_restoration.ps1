@@ -39,15 +39,15 @@ $capsI210 = 0x1 -bor 0x2 -bor 0x80
 # Synthetic SSOT, so the cases do not move with the generated headers. Case 'ssot' checks the loader on the real headers.
 $Ssot = @{ Caps = @{ INTEL_CAP_BASIC_1588 = 0x1; INTEL_CAP_TSN_TAS = 0x4; INTEL_CAP_TSN_FP = 0x8; INTEL_CAP_PCIe_PTM = 0x10; INTEL_CAP_EEE = 0x100 }
            Supported = @{ '0x125B' = 'INTEL_DEV_I226_V'; '0x1533' = 'INTEL_DEV_I210_AT' }
-           Fields = @{ I226 = @{ TSAUXC_EN = [ordered]@{ EN_TT0 = 0x1; EN_CLK0 = 0x4; EN_TT1 = 0x10 }; TXQCTL_PREEMPTABLE = 0x8 }
-                       I210 = @{ TSAUXC_EN = [ordered]@{}; TXQCTL_PREEMPTABLE = $null } }
+           Fields = @{ I226 = @{ TSAUXC_EN = [ordered]@{ EN_TT0 = 0x1; EN_CLK0 = 0x4; EN_TT1 = 0x10 }; TXQCTL_PREEMPTABLE = 0x8; TQAVCTRL_PREEMPT_ENA = 0x2 }
+                       I210 = @{ TSAUXC_EN = [ordered]@{}; TXQCTL_PREEMPTABLE = $null; TQAVCTRL_PREEMPT_ENA = $null } }
            TasHwRead = @{ READ = 1; NOT_RUNNING = 2; PARTIAL = 3; NO_MMIO = 4 }; TasHwMode = @{ OFF = 1; TSN = 2; UNREADABLE = 3 }
            HwRegState = @{ VALID = 1; NOT_IN_SSOT = 2; READ_FAILED = 3; NO_MMIO = 4; NO_HAL = 5 }; Error = '' }
 
-function New-FxTas { param([int]$Mode = 1, [int]$HwRead = 1, [uint32[]]$Stqt = @(0, 0, 0, 0), [uint32[]]$Txqctl = @(0, 0, 0, 0), [string]$Error = '')
+function New-FxTas { param([int]$Mode = 1, [int]$HwRead = 1, [uint32[]]$Stqt = @(0, 0, 0, 0), [uint32[]]$Txqctl = @(0, 0, 0, 0), [string]$Error = '', [uint32]$Tqavctrl = 0)
     if ($Error) { return [pscustomobject]@{ Ok = $false; Error = $Error; HwRead = $null; HwMode = $null; Regs = $null } }
     return [pscustomobject]@{ Ok = $true; Error = ''; HwRead = $HwRead; HwMode = $Mode
-                              Regs = [pscustomobject]@{ tqavctrl = 0; qbvcyclet = 1000000; qbvcyclet_s = 1000000; stqt = $Stqt; endqt = @(0, 0, 0, 0); txqctl = $Txqctl; readFailed = 0 } } }
+                              Regs = [pscustomobject]@{ tqavctrl = $Tqavctrl; qbvcyclet = 1000000; qbvcyclet_s = 1000000; stqt = $Stqt; endqt = @(0, 0, 0, 0); txqctl = $Txqctl; readFailed = 0 } } }
 function New-FxClock { param([string]$Luid, [string]$Did, [string]$Inst, $Caps, [uint32]$Tsauxc = 0, [hashtable]$Regs = @{}, $Tas = $null, [long[]]$Phc = @(1000, 2000), [bool]$Ok = $true, [hashtable]$States = @{})
     $r = [ordered]@{ TSYNCTXCTL = 0x10; TSYNCRXCTL = 0x1A; RXPBSIZE = 0xA2; SRRCTL0 = 0x02000402; TRGTTIML0 = 0; TRGTTIMH0 = 0; TRGTTIML1 = 0; TRGTTIMH1 = 0 }
     foreach ($k in $Regs.Keys) { $r[$k] = $Regs[$k] }
@@ -87,9 +87,25 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
         $e = @(Get-Pred $p $id $L226)[0]
         Expect ($e.applicable -eq $true -and $e.required -ceq 'YES' -and $e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'READBACK_UNAVAILABLE') "I226 ${id}: $(Show-Pred $e), expected applicable, YES, NOT_VERIFIED READBACK_UNAVAILABLE"
     }
-    # B5a: the Preemptable bits are read and clear, but PREEMPT_ENA has no SSOT field: missing readback, not unhealthy.
+    # B5a: TQAVCTRL PREEMPT_ENA (SSOT field) and every TXQCTL Preemptable bit read and clear: healthy. B5b (FP_CONFIG)
+    # stays separately NOT_VERIFIED: B5a alone never shows that frame preemption was cleaned up.
     $e = @(Get-Pred $p 'B5a-FP-DOCUMENTED' $L226)[0]
-    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'READBACK_UNAVAILABLE' -and $e.observed -match 'PREEMPTABLE') "I226 B5a: $(Show-Pred $e), expected NOT_VERIFIED READBACK_UNAVAILABLE with the Preemptable bits observed"
+    Expect ($e.state -ceq 'HEALTHY' -and $e.observed -match 'PREEMPT_ENA clear' -and $e.observed -match 'PREEMPTABLE clear') "I226 B5a both parts clear: $(Show-Pred $e), expected HEALTHY naming PREEMPT_ENA and PREEMPTABLE clear"
+    $e = @(Get-Pred $p 'B5b-FP-DRIVER' $L226)[0]
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'READBACK_UNAVAILABLE') "I226 B5b while B5a is healthy: $(Show-Pred $e), expected NOT_VERIFIED READBACK_UNAVAILABLE"
+    $b5 = { param($Tas, $S = $Ssot) @(Get-Pred @(Get-AvbBaselinePredicates -State (New-FxState @((New-FxPnp $I226)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas $Tas))) -Start $start -Ssot $S -HostState $HostOk) 'B5a-FP-DOCUMENTED' $L226)[0] }
+    $e = & $b5 (New-FxTas -Tqavctrl 0x2)
+    Expect ($e.state -ceq 'UNHEALTHY' -and $e.observed -match 'PREEMPT_ENA set') "B5a PREEMPT_ENA set: $(Show-Pred $e), expected UNHEALTHY naming PREEMPT_ENA"
+    $e = & $b5 (New-FxTas -Txqctl @(0, 0, 8, 0))
+    Expect ($e.state -ceq 'UNHEALTHY' -and $e.observed -match 'q2') "B5a queue 2 Preemptable: $(Show-Pred $e), expected UNHEALTHY naming q2"
+    $e = & $b5 (New-FxTas -HwRead 3)
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'OBSERVATION_FAILED') "B5a incomplete TAS read: $(Show-Pred $e), expected NOT_VERIFIED OBSERVATION_FAILED"
+    $e = & $b5 (New-FxTas -Error 'TAS_QUERY_HW failed (Win32 50)')
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'OBSERVATION_FAILED') "B5a TAS query failed: $(Show-Pred $e), expected NOT_VERIFIED OBSERVATION_FAILED"
+    $noPe = @{}; foreach ($k in $Ssot.Keys) { $noPe[$k] = $Ssot[$k] }
+    $noPe.Fields = @{ I226 = @{ TSAUXC_EN = $Ssot.Fields.I226.TSAUXC_EN; TXQCTL_PREEMPTABLE = 0x8; TQAVCTRL_PREEMPT_ENA = $null }; I210 = $Ssot.Fields.I210 }
+    $e = & $b5 (New-FxTas) $noPe
+    Expect ($e.state -ceq 'NOT_VERIFIED' -and $e.cause -ceq 'READBACK_UNAVAILABLE' -and $e.observed -match 'PREEMPT_ENA') "B5a without an SSOT PREEMPT_ENA field: $(Show-Pred $e), expected NOT_VERIFIED READBACK_UNAVAILABLE naming PREEMPT_ENA"
     # No capability bit is defined for CBS, PFC or VLAN: applicability and requiredness UNKNOWN, kept (Q11).
     foreach ($l in $L226, $L210) { foreach ($id in 'B6-CBS', 'B10-PFC-VLAN') {
         $e = @(Get-Pred $p $id $l)[0]
@@ -176,6 +192,7 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
     Expect (-not $real.Error) "SSOT loader error: $($real.Error)"
     Expect ($real.Caps['INTEL_CAP_TSN_TAS'] -eq 4 -and $real.Caps['INTEL_CAP_EEE'] -eq 256) "capability bits from intel.h: TSN_TAS $($real.Caps['INTEL_CAP_TSN_TAS']), EEE $($real.Caps['INTEL_CAP_EEE'])"
     $f = $real.Fields['I226']
+    Expect ($f -and $f.TQAVCTRL_PREEMPT_ENA -eq 2) "I226 TQAVCTRL PREEMPT_ENA from i226_regs.h: $(if ($f) { $f.TQAVCTRL_PREEMPT_ENA }), expected 2 (bit 1)"
     Expect ($f -and $f.TSAUXC_EN['EN_TT0'] -eq 1 -and $f.TSAUXC_EN['EN_CLK0'] -eq 4 -and $f.TXQCTL_PREEMPTABLE -eq 8) "I226 fields from i226_regs.h: $(if ($f) { ($f.TSAUXC_EN.Keys -join ','), $f.TXQCTL_PREEMPTABLE })"
     $g = $real.Fields['I210']
     Expect ($g -and @($g.TSAUXC_EN.Keys).Count -eq 0 -and $null -eq $g.TXQCTL_PREEMPTABLE) "I210 fields from i210_regs.h: TSAUXC enable bits '$(if ($g) { $g.TSAUXC_EN.Keys -join ',' })', expected none defined"

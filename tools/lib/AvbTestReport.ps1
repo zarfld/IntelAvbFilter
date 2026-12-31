@@ -331,7 +331,8 @@ function Get-AvbBaselineSsot {
         if ($null -ne $h) {
             foreach ($m in [regex]::Matches($h, "(?m)^\s*#define\s+${fam}_TSAUXC_(EN_\w+)_SHIFT\s+\d+")) { $v = & $mask $h "${fam}_TSAUXC_$($m.Groups[1].Value)"; if ($null -ne $v) { $en[$m.Groups[1].Value] = $v } }
         }
-        $out.Fields[$fam] = @{ TSAUXC_EN = $en; TXQCTL_PREEMPTABLE = $(if ($null -ne $h) { & $mask $h "${fam}_TXQCTL_PREEMPTABLE" }); Header = ($null -ne $h) }
+        $out.Fields[$fam] = @{ TSAUXC_EN = $en; TXQCTL_PREEMPTABLE = $(if ($null -ne $h) { & $mask $h "${fam}_TXQCTL_PREEMPTABLE" })
+                               TQAVCTRL_PREEMPT_ENA = $(if ($null -ne $h) { & $mask $h "${fam}_TQAVCTRL_PREEMPT_ENA" }); Header = ($null -ne $h) }
     }
     $out.Error = $err -join '; '
     return $out
@@ -394,7 +395,7 @@ function Get-AvbBaselinePredicateList {
         if (-not $a.did -or -not $Ssot.Supported.ContainsKey([string]$a.did)) { continue }   # not a test target of this driver
         $ref = [ordered]@{ luid = $a.luid; did = $a.did; instance = $a.instance }
         $fam = Get-AvbBaselineFamily ([string]$Ssot.Supported[[string]$a.did])
-        $fields = if ($fam -and $Ssot.Fields.ContainsKey($fam)) { $Ssot.Fields[$fam] } else { @{ TSAUXC_EN = [ordered]@{}; TXQCTL_PREEMPTABLE = $null } }
+        $fields = if ($fam -and $Ssot.Fields.ContainsKey($fam)) { $Ssot.Fields[$fam] } else { @{ TSAUXC_EN = [ordered]@{}; TXQCTL_PREEMPTABLE = $null; TQAVCTRL_PREEMPT_ENA = $null } }
         $ce = & $clockOf $State $a.luid
         $se = & $clockOf $Start $a.luid
         $caps = if ($null -ne $a.capabilities) { [Convert]::ToUInt32(([string]$a.capabilities).Substring(2), 16) } else { $null }
@@ -471,9 +472,15 @@ function Get-AvbBaselinePredicateList {
             }
         }
         & $add 'B4-TAS' $ap @{ Deviations = $d; Failed = $f } ((@($obs) + @($d) + @($f)) -join '; ') (& $applSrc 'INTEL_CAP_TSN_TAS' $ap)
-        # B5a frame preemption off, documented bits: TXQCTL Preemptable (SSOT) clear; PREEMPT_ENA has no SSOT field.
-        $ap = & $appl 'INTEL_CAP_TSN_FP'; $d = @(); $f = @(& $tasFail); $u = @('TQAVCTRL PREEMPT_ENA: no SSOT field'); $obs = @()
+        # B5a frame preemption off, documented bits: TQAVCTRL PREEMPT_ENA and every TXQCTL Preemptable bit clear (SSOT
+        # fields, read by TAS_QUERY_HW; hw_read READ means every register valid). FP_CONFIG is B5b: B5a alone never shows
+        # that frame preemption was cleaned up.
+        $ap = & $appl 'INTEL_CAP_TSN_FP'; $d = @(); $f = @(& $tasFail); $u = @(); $obs = @()
         if ($f.Count -eq 0) {
+            $pe = if ($fields.ContainsKey('TQAVCTRL_PREEMPT_ENA')) { $fields.TQAVCTRL_PREEMPT_ENA } else { $null }
+            if ($null -eq $pe) { $u += "TQAVCTRL PREEMPT_ENA: no SSOT field for $fam" }
+            elseif ([uint32]$tas.Regs.tqavctrl -band [uint32]$pe) { $d += "TQAVCTRL PREEMPT_ENA set (TQAVCTRL=$(& $hex $tas.Regs.tqavctrl))" }
+            else { $obs += "TQAVCTRL PREEMPT_ENA clear (TQAVCTRL=$(& $hex $tas.Regs.tqavctrl))" }
             $pm = $fields.TXQCTL_PREEMPTABLE
             if ($null -eq $pm) { $u += "TXQCTL PREEMPTABLE: no SSOT field for $fam" }
             else {
