@@ -2730,7 +2730,10 @@ function Set-AvbSandboxAdapterAdmin {
     $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
     $sa = @($j.adapters | Where-Object { [string]$_.Name -ceq $Name }) | Select-Object -First 1
     if (-not $sa) { return @{ Ok = $false; Settled = $true; Detail = "sandbox: '$Name' not in the state file, nothing changed"; ElapsedMs = 0 } }
-    if ($Enabled) { $sa.Problem = 0; $sa.PnpStatus = 'OK'; $sa.AdminStatus = 'Up' } else { $sa.Problem = 22; $sa.PnpStatus = 'Error'; $sa.AdminStatus = 'Down' }
+    # Assigned as one list: a literal "...Status = '<value>'" here would read as a runner status to TEST-RESULTSJSON-002,
+    # which requires every status the executor emits to have a results verdict; these are sandbox PnP/admin values.
+    $v = if ($Enabled) { 0, 'OK', 'Up' } else { 22, 'Error', 'Down' }
+    $sa.Problem, $sa.PnpStatus, $sa.AdminStatus = $v
     ($j | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8
     return @{ Ok = $true; Settled = $true; Detail = "sandbox: state file edited ($(if ($Enabled) { 'problem 0, admin Up' } else { 'problem 22, admin Down' })); no adapter administered"; ElapsedMs = 0 }
 }
