@@ -400,6 +400,21 @@ Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed dev
     $d = Get-AvbRecoveryDecision -Predicates $p -State $notEn
     $pt = @(@($d.Parts) | Where-Object { $_.predicate -ceq 'B2-FILTER' -and $_.adapter -ceq $I210 -and $_.deviation -ceq 'not enumerated by the driver' })
     Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $true -and [string]$pt[0].reason -match 'driver does not' -and @($d.Targets) -ccontains $I210) "bound, enabled, not enumerated: $(& $show $d)"
+    # (t2) Bound and enabled at the session start, but not enumerated by the driver already there (PR #606 review r5116041415):
+    #      B2 was UNHEALTHY at the start for driver readiness, not for a missing binding. Option A covers only an adapter found
+    #      disabled or unbound; this pre-existing recoverable deviation stays eligible (P-c), with the start evidence kept.
+    $p = & $predsFrom $notEn $notEn
+    $b2 = @($p | Where-Object { $_.id -ceq 'B2-FILTER' -and $_.adapter.instance -ceq $I210 })[0]
+    Expect ($b2 -and $b2.startState -ceq 'UNHEALTHY' -and @($b2.startDeviations) -ccontains 'not enumerated by the driver' -and @($b2.startDeviations) -cnotcontains 'IntelAvbFilter binding disabled') "start evidence of B2 not kept: $(Show-Pred $b2) startDeviations=$(if ($b2) { ConvertTo-Json @($b2.startDeviations) -Compress })"
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $notEn
+    $pt = @(@($d.Parts) | Where-Object { $_.predicate -ceq 'B2-FILTER' -and $_.adapter -ceq $I210 -and $_.deviation -ceq 'not enumerated by the driver' })
+    Expect ($pt.Count -eq 1 -and $pt[0].eligible -eq $true -and [string]$pt[0].reason -notmatch 'option A' -and @($d.Targets) -ccontains $I210) "not enumerated already at the start, bound and enabled: $(& $show $d)"
+    # (t3) A B2 start state without recorded start deviations (a record from before they were kept): the start binding is
+    #      unknown, so the adapter is treated as found unbound (fail-closed, option A): nothing of it is eligible.
+    $p = @(& $predsFrom $notEn $notEn | ForEach-Object { if ($_.id -ceq 'B2-FILTER' -and $_.adapter.instance -ceq $I210) { $_.Remove('startDeviations') }; $_ })
+    $d = Get-AvbRecoveryDecision -Predicates $p -State $notEn
+    $pt = @(@($d.Parts) | Where-Object { $_.adapter -ceq $I210 -and $_.needed })
+    Expect (@($d.Targets) -notcontains $I210 -and $pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'option A' }).Count -eq 0) "B2 start binding unknown: $(& $show $d)"
     # (u) P-d and quiescence: an unresolved management interface or a live competing operation blocks every reset, with the reason.
     $st = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)); $p = & $predsOf $st
     foreach ($c in @(@{ ManagementUnresolved = 'no adapter for interface index 7' }, @{ LiveOperation = 'pid 4711 from test_x timed out is still running' })) {

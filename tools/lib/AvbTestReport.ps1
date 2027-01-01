@@ -394,12 +394,17 @@ function Get-AvbBaselinePredicates {
     $atStart = @{}
     # An adapter without a driver entry (disabled) has no NET_LUID and is keyed by its PnP instance: the instance is the stable
     # identity, so an adapter disabled at the start and enabled now still finds its start state (option A, 2026-12-31).
+    # The start entry's deviation parts are kept with its state (startDeviations): B2 UNHEALTHY at the start is either a disabled
+    # binding or driver readiness, and only the first is "found unbound" (PR #606 review r5116041415).
     foreach ($s in @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})) {
-        $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $s.state
-        if ($s.scope -cne 'host' -and $s.adapter.instance) { $atStart["$($s.id)|inst|$($s.adapter.instance)"] = $s.state } }
+        $at = @{ State = $s.state; Deviations = @(Get-AvbPredicateDeviations $s) }
+        $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $at
+        if ($s.scope -cne 'host' -and $s.adapter.instance) { $atStart["$($s.id)|inst|$($s.adapter.instance)"] = $at } }
     foreach ($e in $list) {
         $k = "$($e.id)|$(Get-AvbBaselineKey $e)"; $ki = if ($e.scope -cne 'host' -and $e.adapter.instance) { "$($e.id)|inst|$($e.adapter.instance)" } else { $null }
-        $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } elseif ($ki -and $atStart.ContainsKey($ki)) { $atStart[$ki] } else { 'NOT_OBSERVED' }) }
+        $at = if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } elseif ($ki -and $atStart.ContainsKey($ki)) { $atStart[$ki] } else { $null }
+        $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($at) { $at.State } else { 'NOT_OBSERVED' })
+        if ($at) { $e.startDeviations = @($at.Deviations) } }
     return $list
 }
 
@@ -651,9 +656,14 @@ function Get-AvbRecoveryDecision {
     $req = @($Predicates | Where-Object { $_ -and [string]$_.required -cne 'NO' })
     $mgmt = if ($Conditions.ContainsKey('ManagementKeys')) { @($Conditions.ManagementKeys | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
     $parts = [System.Collections.Generic.List[object]]::new(); $needed = 0
-    # Option A: B1 or B2 already UNHEALTHY at the start = disabled or unbound there; the runner leaves such an adapter as found.
+    # Option A: B1 already UNHEALTHY at the start = disabled there; B2 UNHEALTHY at the start with its binding disabled there =
+    # unbound. The runner leaves such an adapter as found. B2 UNHEALTHY at the start only because the driver did not enumerate a
+    # bound, enabled adapter is driver readiness, a pre-existing deviation under P-c (PR #606 review r5116041415). Without
+    # recorded start deviations the start binding is unknown: treated as unbound (fail-closed).
+    $unboundAtStart = { param($B) $has = if ($B -is [System.Collections.IDictionary]) { $B.Contains('startDeviations') } else { [bool]$B.PSObject.Properties['startDeviations'] }
+                        (-not $has) -or (@($B.startDeviations) -ccontains 'IntelAvbFilter binding disabled') }
     $offAtStart = @{}
-    foreach ($b in @($req | Where-Object { [string]$_.id -in 'B2-FILTER', 'B1-ENABLED' -and [string]$_.startState -ceq 'UNHEALTHY' } | Sort-Object { [string]$_.id } -Descending)) {
+    foreach ($b in @($req | Where-Object { [string]$_.startState -ceq 'UNHEALTHY' -and ([string]$_.id -ceq 'B1-ENABLED' -or ([string]$_.id -ceq 'B2-FILTER' -and (& $unboundAtStart $_))) } | Sort-Object { [string]$_.id } -Descending)) {
         $offAtStart[(Get-AvbBaselineKey $b)] = $(if ([string]$b.id -ceq 'B1-ENABLED') { 'the adapter was disabled at the session start: the runner never enables or binds an adapter it found disabled (option A)' }
                                                  else { 'the adapter was unbound at the session start (B2): the runner never binds or resets an adapter it found unbound (option A)' }) }
     $bindWhy = 'filter binding: no supported operation restores it here, and an adapter reset is not assumed to rebind (option A)'
