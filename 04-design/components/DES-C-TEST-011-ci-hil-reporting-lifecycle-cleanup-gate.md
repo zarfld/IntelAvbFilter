@@ -837,7 +837,9 @@ reset is attempted.
   interface with an established non-loopback TCP connection. An interface that cannot be resolved to a hardware adapter
   (no adapter, a virtual interface whose physical adapter is unknown, a query error) blocks every reset of the boundary.
   On the development machine both the I226 and the I210 carry a default route with equal metric (all established
-  connections use the I210), so neither is reset there.
+  connections use the I210), so neither is reset there. P-d is checked again immediately before each reset on the current
+  observation (operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or NET_LUID
+  among the management keys, means nothing is sent for that adapter (step `management`, TC-ISOLATION-06/-07).
 - **P-e, approved 2026-12-31:** the recovery decision lists its parts with `eligible` true or false and the reason or
   evidence (for example "reset of 0x0006008006000000 at boundary N, settled and re-observed, showed TSAUXC EN_CLK0
   again"), separately from predicate health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay.
@@ -971,7 +973,9 @@ driver registry (#461), B12 not the management connection (#562). Release on har
   settle bound;
 - the runner wiring (TC-ISOLATION-07, the runner's own functions in sandbox mode): `Invoke-AvbBaselineAdapterReset` only
   through that sequence, `Get-AvbBaselineConditions` (fail-closed management, lock, live operation, tree ended),
-  `Set-AvbBaselineReferenceAfterRestoration` (attribution), `Invoke-AvbBaselineBoundary`.
+  `Set-AvbBaselineReferenceAfterRestoration` (attribution), `Invoke-AvbBaselineBoundary`;
+- a reset that does not settle stops the remaining resets of the same boundary; each gets a `recovery-attempt` record
+  with nothing sent and the reason (operator 2027-01-01; TC-ISOLATION-07 (p)).
 
 TEST-HILGATE-022 and -121 are changed for Q12 and option A. They run only in CI and have not run yet. No hardware run has
 been made with step 4. `DriverDeploy.ps1` is loaded inside the boundary on real hardware only: the sandbox administers no
