@@ -667,14 +667,14 @@ function Get-AvbRecoveryDecision {
                 $needed++
                 if ($isHost) { & $newPart $p $key $dv $false $true 'host predicate: no adapter restoration applies'; continue }
                 if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $dv $false $true $offAtStart[$key]; continue }
+                $sk = "$($p.id)@$key|$dv"
+                if ($Suppressed.ContainsKey($sk)) { & $newPart $p $key $dv $false $true "P-c: the same deviation part came back after a settled, independently observed reset: $($Suppressed[$sk])"; continue }
                 if ([string]$p.id -ceq 'B2-FILTER') {   # a missing binding is not a driver-readiness condition (operator 2026-12-31)
                     $ev = if ($dv -ceq 'not enumerated by the driver') { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter } else { $null }
                     if (-not $ev) { & $newPart $p $key $dv $false $true $bindWhy; continue }
                     if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true "driver readiness: $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; continue }
                     & $newPart $p $key $dv $true $true "driver readiness: $ev (P-b)"; continue
                 }
-                $sk = "$($p.id)@$key|$dv"
-                if ($Suppressed.ContainsKey($sk)) { & $newPart $p $key $dv $false $true "P-c: the same deviation part came back after a settled, independently observed reset: $($Suppressed[$sk])"; continue }
                 if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true 'the adapter carries the management connection: no reset (P-d, pending Q3)'; continue }
                 & $newPart $p $key $dv $true $true 'confirmed deviation (Q12)'
             }
@@ -860,10 +860,8 @@ function Invoke-AvbAdapterResetSequence {
             if ([int]$p.Problem -ne 0) { $miss += "problem $($p.Problem)" }
             if ([string]$p.AdminStatus -cne 'Up') { $miss += "admin $($p.AdminStatus)" }
             if ($linkWas -and [string]$p.MediaStatus -cne 'Up') { $miss += "link $($p.MediaStatus)" }
-            if ($luid) {
-                $c = @(& $get $s 'Clock') | Where-Object { $_ -and [string](& $get $_ 'Luid') -ceq $luid } | Select-Object -First 1
-                if (-not $c -or -not (& $get $c 'Ok')) { $miss += "driver entry of $luid not readable" }
-            }
+            $c = @(@(& $get $s 'Clock') | Where-Object { $_ -and $(if ($luid) { [string](& $get $_ 'Luid') -ceq $luid } else { [string](& $get $_ 'InstanceId') -ieq $inst }) })
+            if ($c.Count -ne 1 -or -not (& $get $c[0] 'Ok')) { $miss += "driver entry for $inst not uniquely readable" }
         }
         if ($miss.Count -eq 0) { $ready = $true; break }
         $why = $miss -join ', '
