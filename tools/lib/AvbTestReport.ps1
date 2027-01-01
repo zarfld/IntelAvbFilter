@@ -773,7 +773,14 @@ function Restore-AvbRestorationMemory {
     $bUtc = if ($Before) { [datetime]::Parse($Before, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
     $list = @()
     foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -like '*.journal_*.jsonl' })) {
-        $recs = try { @(Get-Content -LiteralPath $f.FullName -ErrorAction Stop | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }) } catch { $out.Problems += "$($f.Name): $($_.Exception.Message)"; continue }
+        # Record by record: an interrupted write leaves the valid records before it (PR #606 review r5118331043); the rest is
+        # reported as incomplete, never silently dropped.
+        $lines = try { @(Get-Content -LiteralPath $f.FullName -ErrorAction Stop) } catch { $out.Problems += "$($f.Name): not readable: $($_.Exception.Message)"; continue }
+        $recs = @(); $ln = 0
+        foreach ($l in $lines) {
+            $ln++; if (-not $l.Trim()) { continue }
+            try { $recs += ($l | ConvertFrom-Json) } catch { $out.Problems += "$($f.Name): incomplete from line ${ln} of $($lines.Count) (not parsed: $($_.Exception.Message -replace '\s+', ' ')); the $($recs.Count) record(s) before it are used"; break }
+        }
         $bl = @($recs | Where-Object { $_.PSObject.Properties['origin'] -and $_.origin -and [string]$_.origin.type -ceq 'baseline' } | Sort-Object { [int]$_.seq })
         $pts = @($bl | Where-Object { [string]$_.kind -ceq 'posttest' })
         if ($pts.Count -eq 0 -or [string]$pts[0].startReference -cne $StartReference) { continue }

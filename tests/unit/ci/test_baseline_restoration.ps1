@@ -945,6 +945,15 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dE -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 2 -and $mem['Suppressed'].Count -eq 0 -and $s1['Suppressed'].Count -eq 0) "cleared part kept: rebuilt $(ConvertTo-Json $mem -Compress -Depth 4), live $(ConvertTo-Json $s1 -Compress -Depth 4)"
 
+        # (g) The journal of (a) cut inside its last record (an interrupted write; PR #606 review r5118331043): the valid records
+        #     before it still count - the unsettled attempt is kept - and the incomplete rest is reported.
+        $dG = Join-Path $tmp 'g'; New-Item -ItemType Directory -Path $dG | Out-Null
+        $src = @(Get-ChildItem -LiteralPath (Join-Path $dA 'HardwareUnit') -Filter '*.journal_*.jsonl')[0]
+        $ln = @(Get-Content -LiteralPath $src.FullName | Where-Object { $_.Trim() })
+        Set-Content -LiteralPath (Join-Path $dG $src.Name) -Value (@($ln[0..($ln.Count - 2)]) + @($ln[-1].Substring(0, [int]($ln[-1].Length / 2)))) -Encoding UTF8
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dG -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'did not settle' -and @($r.Problems).Count -eq 1 -and [string]@($r.Problems)[0] -match 'incomplete') "truncated journal: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
         # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
         $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
         $f = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = $T; $script:AvbRestorationSession = @{}
