@@ -533,8 +533,10 @@ Invoke-Case 'TC-ISOLATION-05' 'restoration records change no outcome, case verdi
         $ad = New-AvbReportAdapter -Index 0 -VendorId 0x8086 -DeviceId 0x125B -Capabilities 0x1C3 -NetLuid ([uint64]$L226)
         $tr = New-AvbTestReport -Program 'fx_iso05' -JournalPath $ja -Origin 'test'
         Write-AvbReportInit $tr -Outcome SUCCESS
-        Start-AvbReportCase $tr -Tc 'TC-FX05-001' -Adapter $ad; Write-AvbReportAssert $tr -Ok $true -What 'a' -Expected 1 -Actual 1; Complete-AvbReportCase $tr -Verdict PASS -NtStatus 0 -Win32Error 0
-        Start-AvbReportCase $tr -Tc 'TC-FX05-002' -Adapter $ad; Write-AvbReportAssert $tr -Ok $false -What 'b' -Expected 1 -Actual 2; Complete-AvbReportCase $tr -Verdict FAIL -NtStatus 0 -Reason 'mismatch'
+        # The fixture's verdict lines go to the information stream (6>$null): the runner that starts this test reads its
+        # console, and a fixture line such as '[FAIL] TC-FX05-002' would be counted as a case of this test (CI 53125071000).
+        Start-AvbReportCase $tr -Tc 'TC-FX05-001' -Adapter $ad; Write-AvbReportAssert $tr -Ok $true -What 'a' -Expected 1 -Actual 1; Complete-AvbReportCase $tr -Verdict PASS -NtStatus 0 -Win32Error 0 6>$null
+        Start-AvbReportCase $tr -Tc 'TC-FX05-002' -Adapter $ad; Write-AvbReportAssert $tr -Ok $false -What 'b' -Expected 1 -Actual 2; Complete-AvbReportCase $tr -Verdict FAIL -NtStatus 0 -Reason 'mismatch' 6>$null
         Write-AvbReportCleanup $tr -Outcome FAILED -Required YES -Detail 'TAS left on'
         $exit = Complete-AvbTestReport $tr
         $er = New-AvbTestReport -Program 'fx_iso05' -JournalPath $ja -Origin 'executor'
