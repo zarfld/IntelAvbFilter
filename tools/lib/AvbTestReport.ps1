@@ -802,6 +802,11 @@ function Restore-AvbRestorationMemory {
             if ($a.settled -ne $true -and -not $Session['Unsettled']) { $Session['Unsettled'] = "$($a.action) at $boundary did not settle: $($a.nativeResult) (earlier suite of this session, $($j.Name))" }
         }
         $fin = @($bl | Where-Object { [string]$_.kind -ceq 'baseline-final' }) | Select-Object -Last 1
+        # The suite ended inside the boundary (PR #606 review r5118331076): a target without its attempt record and no baseline-final.
+        # An attempt is written when its reset returns, so the outcome of that target's reset is unknown: not settled (7.6).
+        if ($ar.Count -lt $tg.Count -and -not $fin -and -not $Session['Unsettled']) {
+            $Session['Unsettled'] = "reset of $($tg[$ar.Count]) at $boundary has no completion record: the suite ended during the boundary, its outcome is unknown (earlier suite of this session, $($j.Name))"
+        }
         if ($fin) { Add-AvbRestorationMemory -Session $Session -Parts @($dec.parts) -Attempts $atts -FinalPreds @($fin.predicates) -Boundary $boundary }
     }
     $out.Unsettled = [string]$Session['Unsettled']; $out.Suppressed = $Session['Suppressed'].Count

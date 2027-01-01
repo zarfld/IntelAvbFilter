@@ -954,6 +954,17 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $mem = @{}
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dG -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'did not settle' -and @($r.Problems).Count -eq 1 -and [string]@($r.Problems)[0] -match 'incomplete') "truncated journal: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        # (h) The suite ended during a reset (PR #606 review r5118331076): its journal has the REQUIRED decision with its target
+        #     but no recovery-attempt and no baseline-final. The action's outcome is unknown: treated as not settled.
+        $dH = Join-Path $tmp 'h'; New-Item -ItemType Directory -Path $dH | Out-Null
+        $srcB = @(Get-ChildItem -LiteralPath (Join-Path $dB 'HardwareUnit') -Filter '*.journal_*.jsonl')[0]
+        $lb = @(Get-Content -LiteralPath $srcB.FullName | Where-Object { $_.Trim() })
+        $cut = @(); foreach ($l in $lb) { $cut += $l; if (($l | ConvertFrom-Json).kind -eq 'recovery-decision') { break } }
+        Set-Content -LiteralPath (Join-Path $dH $srcB.Name) -Value $cut -Encoding UTF8
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'no completion record' -and [string]$mem['Unsettled'] -match [regex]::Escape($L226) -and $mem['Suppressed'].Count -eq 0) "suite ended during a reset: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+
         # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
         $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
         $f = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = $T; $script:AvbRestorationSession = @{}
