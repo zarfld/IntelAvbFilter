@@ -832,6 +832,12 @@ reset is attempted.
   suppressed: it stays `UNHEALTHY` in `posttest`, `baseline-final` and the gate. Other deviations of the adapter stay
   eligible. Nothing is carried over from earlier sessions.
 - **P-d, approved for this step, pending Q3:** the management adapter gets `NOT_POSSIBLE` with the reason (section 7.6).
+  Fail-closed (operator, pre-push review 2026-12-31: "including unresolved interface identity; do not rely solely on an
+  assumed default route"): management is every interface with a default route (IPv4 and IPv6, any metric) and every
+  interface with an established non-loopback TCP connection. An interface that cannot be resolved to a hardware adapter
+  (no adapter, a virtual interface whose physical adapter is unknown, a query error) blocks every reset of the boundary.
+  On the development machine both the I226 and the I210 carry a default route with equal metric (all established
+  connections use the I210), so neither is reset there.
 - **P-e, approved 2026-12-31:** the recovery decision lists its parts with `eligible` true or false and the reason or
   evidence (for example "reset of 0x0006008006000000 at boundary N, settled and re-observed, showed TSAUXC EN_CLK0
   again"), separately from predicate health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay.
@@ -960,15 +966,22 @@ driver registry (#461), B12 not the management connection (#562). Release on har
 
 - TC-ISOLATION-03 to -05, each red first;
 - option A, `FinalState`, and the P-b repeat in the report projection;
-- the runner wiring (`Invoke-AvbBaselineAdapterReset`, `Get-AvbBaselineManagementKeys`, `Invoke-AvbBaselineBoundary`).
+- the reset sequence `Invoke-AvbAdapterResetSequence` (TC-ISOLATION-06): name, identity and HIL lock checked before
+  anything is sent; disable and enable recorded apart in the `steps` of `recovery-attempt`, the enable always sent; one
+  settle bound;
+- the runner wiring (TC-ISOLATION-07, the runner's own functions in sandbox mode): `Invoke-AvbBaselineAdapterReset` only
+  through that sequence, `Get-AvbBaselineConditions` (fail-closed management, lock, live operation, tree ended),
+  `Set-AvbBaselineReferenceAfterRestoration` (attribution), `Invoke-AvbBaselineBoundary`.
 
 TEST-HILGATE-022 and -121 are changed for Q12 and option A. They run only in CI and have not run yet. No hardware run has
 been made with step 4. `DriverDeploy.ps1` is loaded inside the boundary on real hardware only: the sandbox administers no
 adapter, and six test fixtures copy only the runner's own libraries.
 
-**Expected on real hardware, not yet observed:** the I226's B3 (`EN_CLK0`) is unhealthy from the session start, so the
-first boundary resets the I226. If the reset brings `EN_CLK0` back, P-c suppresses further resets for that part. B4 (TAS
-left in TSN mode) is reset where it occurs. Each reset takes the I226 down for its duration.
+**Expected on real hardware, not yet observed:** the I226's B3 (`EN_CLK0`) is unhealthy from the session start. Where
+the I226 is not a management interface, the first boundary resets it; if the reset brings `EN_CLK0` back, P-c suppresses
+further resets for that part, and B4 (TAS left in TSN mode) is reset where it occurs. Each reset takes the adapter down
+for its duration. On the development machine the I226 carries a default route, so the decision is `NOT_POSSIBLE` (P-d)
+for it there and no reset of it happens.
 
 **Before implementation:** PR #604 merged; the operator's approval of this design for step 4, including P-e and the
 evidence list of P-b; Q9 (hardware fault injection, separate approval); the operator's comment on #583.
