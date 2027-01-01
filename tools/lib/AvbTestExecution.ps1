@@ -2785,7 +2785,20 @@ function Invoke-AvbBaselineBoundary {
     $blFlags = @{ ResetSent = $false; HandedOver = $false }
     try {
         $blHost = @{}
+        $treeWhy = ''
         if ($TimedOut) { $blHost.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
+        else {
+            # A normal exit can leave processes the test started (PR #606 review r5116041401): observed here, nothing killed. One
+            # still running = the tree has not ended (7.6, B11); an unobservable tree blocks the reset as a live operation.
+            $runV = Get-Variable -Name run -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+            $itemStart = if ($script:AvbItem -and $script:AvbItem.StartedUtc) { [datetime]::Parse([string]$script:AvbItem.StartedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
+            if ($runV -and $runV.ProcessId -and $itemStart) {
+                $tq = Get-AvbSurvivingDescendants -RootId ([int]$runV.ProcessId) -NotBefore $itemStart
+                if (-not $tq.Ok) { $treeWhy = "the process tree of $Display is not observable after its exit: $($tq.Error)" }
+                elseif (@($tq.Alive).Count) { $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its exit: $(@($tq.Names) -join ', ')" }
+                else { $blHost.TreeEnded = $true }
+            }
+        }
         if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $blHost.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
         $useSession = $script:HilSession -and $script:HilSession.baseline
         $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
@@ -2796,6 +2809,7 @@ function Invoke-AvbBaselineBoundary {
         # test fixtures copy only the runner's libraries. Management (P-d, fail-closed), lock and live operation: Get-AvbBaselineConditions.
         if (-not $script:IsSandbox) { . (Join-Path $PSScriptRoot 'DriverDeploy.ps1') }
         $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
+        if ($treeWhy) { $cond.LiveOperation = (@($(if ($cond.ContainsKey('LiveOperation')) { $cond.LiveOperation }), $treeWhy) | Where-Object { $_ }) -join '; ' }
         $observe = { Get-AvbHilState -PhcReads 2 -Tas }
         $classify = { param($St) @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $blHost) }
         $reset = { param([string]$Key, $Adapter, $State) $blFlags.ResetSent = $true; Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }

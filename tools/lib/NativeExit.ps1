@@ -72,6 +72,29 @@ function Stop-AvbProcessTree {
     return @{ Ok = ($rootGone -and $alive.Count -eq 0); Detail = $detail; Alive = @(@($(if (-not $rootGone) { $Process.Id })) + @($alive) | Where-Object { $_ }) }
 }
 
+# After a NORMAL exit of a test (PR #606 review r5116041401; design 7.6): the processes it started that still run. A child keeps
+# its ParentProcessId after its parent exited; NotBefore (the test's start) keeps a reused PID out. conhost.exe is left out: it
+# is the console host of a process, not an operation of the test, and it may outlive the test by moments; a conhost kept alive
+# by a real child comes with that child, which is found. Nothing is killed. @{ Ok; Alive (PIDs); Names; Error }.
+function Get-AvbSurvivingDescendants {
+    param([Parameter(Mandatory)][int]$RootId, [Parameter(Mandatory)][datetime]$NotBefore)
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate, Name) }
+    catch { return @{ Ok = $false; Alive = @(); Names = @(); Error = $_.Exception.Message } }
+    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $todo = @($RootId)
+    while ($todo.Count -gt 0) {
+        $next = @()
+        foreach ($p in $todo) {
+            foreach ($c in @($all | Where-Object { [int]$_.ParentProcessId -eq $p -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $nb })) {
+                $id = [int]$c.ProcessId
+                if ($alive -contains $id -or [string]$c.Name -ieq 'conhost.exe') { continue }
+                $alive += $id; $names += "$($c.Name) pid $id"; $next += $id
+            }
+        }
+        $todo = $next
+    }
+    return @{ Ok = $true; Alive = $alive; Names = $names; Error = '' }
+}
+
 # Incremental capture of one redirected stream (#458, PR #485 r4629829999), plain PowerShell (no compiled helper: a
 # per-process Add-Type cost about 250 ms in every runner start).  One ReadAsync is outstanding per stream; the runner
 # collects completed reads while it polls the process (Update-AvbStreamCapture) and waits for EOF only for a bounded

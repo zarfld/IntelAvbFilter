@@ -835,6 +835,31 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         & $mod { Set-Item -Path function:script:Get-AvbBaselinePredicates -Value $script:Iso07Pred; $script:journalFile = $null }
         Expect ($sr.Calls -ge 2 -and (& $sfProblem) -eq 0 -and -not $sr.Same -and $sr.Ok -and $sr.Problem -eq 0) "boundary threw after the reset: reference unchanged=$($sr.Same) ok=$($sr.Ok) problem=$($sr.Problem) (state file $(& $sfProblem)), classify calls $($sr.Calls)"
 
+        # (v)/(w) a test that exited normally but left a process it started running (PR #606 review r5116041401): the boundary
+        #     sees it (7.6: the process tree has not ended) and sends no reset; B11 names it. Nothing is killed. Without a
+        #     surviving child the tree end is observed and the reset goes ahead. The test process: cmd.exe, its child: ping.
+        $tree = { param([bool]$Leave, [string]$Name)
+            & $write 0; $s0 = & $mod { Get-AvbHilState }; & $write 22
+            $t0 = (Get-Date).ToUniversalTime().ToString('o')
+            $cmdArgs = if ($Leave) { @('/c', 'start', '/b', 'ping.exe', '-n', '40', '127.0.0.1') } else { @('/c', 'exit', '0') }
+            $pp = Start-Process -FilePath cmd.exe -ArgumentList $cmdArgs -WindowStyle Hidden -PassThru
+            [void]$pp.WaitForExit(20000)
+            $jpT = Join-Path $tmp "$Name.journal.jsonl"
+            & $mod { param($S0, $Jp, [int]$P, [string]$T) $script:AvbBaselineSuiteStart = $S0; $script:HilBaseline = $S0; $script:journalFile = $Jp
+                     $script:run = [pscustomobject]@{ ProcessId = $P }; $script:AvbItem = @{ StartedUtc = $T } } $s0 $jpT $pp.Id $t0
+            $null = & $mod { param($N) Invoke-AvbBaselineBoundary -Display $N -TimedOut $false } $Name 6>&1
+            & $mod { $script:journalFile = $null; $script:run = $null; $script:AvbItem = $null }
+            $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($pp.Id)" -ErrorAction SilentlyContinue)
+            foreach ($k in $kids) { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction SilentlyContinue }
+            $recs = @(Get-Content -LiteralPath $jpT | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+            $dec = @($recs | Where-Object { $_.kind -eq 'recovery-decision' })[0]
+            $b11 = @(@(@($recs | Where-Object { $_.kind -eq 'posttest' })[-1].predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0]
+            [pscustomobject]@{ Problem = (& $sfProblem); Kids = $kids.Count; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = "$($b11.state) $($b11.observed)" } }
+        $v = & $tree $true 'fx_child'
+        Expect ($v.Kids -ge 1 -and $v.Problem -eq 22 -and $v.Decision -ceq 'NOT_POSSIBLE' -and $v.Reason -match 'process tree has not ended' -and $v.B11 -match 'did not end') "child still running after a normal exit: kids $($v.Kids) problem $($v.Problem) decision $($v.Decision) '$($v.Reason)' B11 '$($v.B11)'"
+        $w = & $tree $false 'fx_nochild'
+        Expect ($w.Kids -eq 0 -and $w.Problem -eq 0 -and $w.Decision -ceq 'REQUIRED' -and $w.B11 -notmatch 'process tree end not observed|did not end') "no child after a normal exit: kids $($w.Kids) problem $($w.Problem) decision $($w.Decision) B11 '$($w.B11)'"
+
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
         $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
