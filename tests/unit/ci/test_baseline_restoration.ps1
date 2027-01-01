@@ -970,6 +970,13 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $mem = @{}
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'no completion record' -and [string]$mem['Unsettled'] -match [regex]::Escape($L226) -and $mem['Suppressed'].Count -eq 0) "suite ended during a reset: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        # (h2) The attempt record was lost but a later baseline-final was written (PR #606 review r5118434336): the final
+        #      observation does not show that the reset settled - still no completion record, still the unsettled stop.
+        $dH2 = Join-Path $tmp 'h2'; New-Item -ItemType Directory -Path $dH2 | Out-Null
+        Set-Content -LiteralPath (Join-Path $dH2 $srcB.Name) -Value @($lb | Where-Object { ($_ | ConvertFrom-Json).kind -ne 'recovery-attempt' }) -Encoding UTF8
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH2 -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'no completion record' -and $mem['Suppressed'].Count -eq 0) "lost attempt record before a final: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
 
         # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
         $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
