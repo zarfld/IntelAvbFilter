@@ -1381,7 +1381,13 @@ else {
     }
     if ($atB.Count -eq 1 -and ($atB[0].ok -ne $true -or $atB[0].settled -ne $true)) { $why121 += "reset attempt: $(ConvertTo-Json $atB[0] -Compress -Depth 3)" }
     if ($fnB.Count -eq 1) {
-        if ($fnB[0].PSObject.Properties['sameObservationAs'] -or $fnB[0].afterAttempt -ne 1) { $why121 += "baseline-final after the reset is not its own observation: $(ConvertTo-Json $fnB[0] -Compress -Depth 2)" }
+        # sameObservationAs/afterAttempt are fields of the journal record; the report entry's projection carries only seq and
+        # predicates (Get-AvbBaselineRecords), so the record is read from the disabler's journal (CI 53125071000: the
+        # projection read threw PropertyNotFoundStrict and ended the script after 022).
+        $jrB = [string](Get-Prop $invB[0] 'Journal')
+        $fjB = @(if ($jrB -and (Test-Path -LiteralPath $jrB)) { Get-Content -LiteralPath $jrB | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { (Get-Prop $_ 'kind') -eq 'baseline-final' -and (Get-Prop $_ 'seq') -eq $fnB[0].seq } })
+        if ($fjB.Count -ne 1) { $why121 += "baseline-final record $($fnB[0].seq) not found once in the disabler's journal '$jrB' ($($fjB.Count))" }
+        elseif ((Get-Prop $fjB[0] 'sameObservationAs') -or (Get-Prop $fjB[0] 'afterAttempt') -ne 1) { $why121 += "baseline-final after the reset is not its own observation: $(ConvertTo-Json $fjB[0] -Compress -Depth 2)" }
         $f125 = @(& $b1Of $fnB[0] 'DEV_125B')
         if ($f125.Count -ne 1 -or $f125[0].state -ne 'HEALTHY') { $why121 += "baseline-final B1-ENABLED of the reset 125B: $(ConvertTo-Json @($f125) -Compress -Depth 4)" }
     }
