@@ -2204,6 +2204,8 @@ function Start-AvbTestRun {
             }
         }
         if ($HilSessionNote) { Write-Note $HilSessionNote }
+        # The restoration memory of this session's earlier suites (design 7.5, 7.6; PR #606 review r5116041394).
+        if ($PriorResultsDir) { $null = Restore-AvbSessionRestorationMemory -Dir $PriorResultsDir }
 
         # Left behind only if this process dies before Complete-AvbRun; a later suite reports it and checks this pid for
         # liveness (Get-AvbPriorEvidence, #458).  Next to
@@ -2657,6 +2659,21 @@ function Invoke-AvbTestWorkItem {
 $script:AvbResetAdminSeconds = 60
 $script:AvbResetSettleSeconds = 60
 $script:AvbRestorationSession = @{}
+
+# At the run start, once the session is known (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled
+# stop hold for the whole session, and an earlier suite of this session ran in another process. Its memory is rebuilt from its
+# journals under -PriorResultsDir (Restore-AvbRestorationMemory: only this session, only journals from before this run). Without a
+# session record (no lock owner, or a local suite with its own session) there is nothing to carry. The session record is unchanged.
+function Restore-AvbSessionRestorationMemory {
+    param([string]$Dir)
+    if (-not $Dir -or -not $script:HilSession -or -not $script:HilSession.sessionId) { return $null }
+    $r = Restore-AvbRestorationMemory -Session $script:AvbRestorationSession -Dir $Dir -StartReference "session $($script:HilSession.sessionId)" -Before $script:AvbRunStartedUtc
+    if ($r.Journals -gt 0 -or @($r.Problems).Count -gt 0) {
+        Write-Host ("  [BASELINE:MEMORY] session {0}: {1} earlier journal(s) replayed; unsettled: {2}; P-c parts: {3}{4}" -f $script:HilSession.sessionId, $r.Journals,
+                    $(if ($r.Unsettled) { $r.Unsettled } else { 'none' }), $r.Suppressed, $(if (@($r.Problems).Count) { "; unreadable: $(@($r.Problems) -join '; ')" })) -ForegroundColor DarkCyan
+    }
+    return $r
+}
 
 # P-d, fail-closed (operator 2026-12-31: "protects the actual management interface, including unresolved interface
 # identity; do not rely solely on an assumed default route"): the management interfaces are EVERY interface that carries a

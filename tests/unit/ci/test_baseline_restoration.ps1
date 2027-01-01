@@ -878,5 +878,87 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
     }
 }
 
+# TC-ISOLATION-08 (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled stop hold for the whole session
+# (design 7.5, 7.6), but each suite runs in its own process (hil.yml: HardwareUnit, then HardwareIntegration with one session id).
+# The next suite rebuilds the memory from the earlier suites' journals of the same session (Restore-AvbRestorationMemory) - nothing
+# of another session and nothing of this run - and the runner does so at its start (Restore-AvbSessionRestorationMemory).
+Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from the earlier suites'' journals: unsettled stop and P-c carry over; another session, this run and a cleared part do not' {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso08_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $lib = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'
+    try {
+        $tsn = { New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2)), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+        $ok = { New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((& $healthy226), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+        $classify = { param($st) @(Get-AvbBaselinePredicates -State $st -Start $start -Ssot $Ssot -HostState $HostOk) }
+        $good = @{ Action = "disable+enable 'fx226'"; Ok = $true; NativeResult = 'disable COMPLETED; enable COMPLETED'; Settled = $true; DurationMs = 4000; Detail = '' }
+        $unset = @{ Action = "disable+enable 'fx226'"; Ok = $true; NativeResult = 'settle: link not back after 60 s'; Settled = $false; DurationMs = 64000; Detail = '' }
+        # One boundary of one suite, its journal named as the runner names it, under Dir.
+        $bound = { param([string]$Dir, [string]$Name, [string]$Ref, [object[]]$States, $Res, [hashtable]$Session)
+            if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir | Out-Null }
+            $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($s in $States) { $q.Enqueue($s) }
+            $calls = [System.Collections.Generic.List[string]]::new()
+            $obs = { if ($q.Count -eq 0) { throw 'fixture: observation queue exhausted' }; $q.Dequeue() }.GetNewClosure()
+            $rst = { param([string]$Key, $Adapter) $calls.Add("reset $Key"); $Res }.GetNewClosure()
+            $jp = Join-Path $Dir "$Name.journal_20270101_000000.jsonl"
+            $rep = New-AvbTestReport -Program $Name -JournalPath $jp -Origin 'baseline'
+            $out = Invoke-AvbBaselineRestoration -Report $rep -Observe $obs -Classify $classify -Reset $rst -Session $Session -Boundary $Name -Extra ([ordered]@{ boundary = 'invocation'; startReference = $Ref })
+            [pscustomobject]@{ Out = $out; Calls = @($calls); Lines = @(Get-Content -LiteralPath $jp | ForEach-Object { $_ | ConvertFrom-Json }) } }
+        $now = { (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o') }
+        $pc = "B4-TAS@$L226|TAS hardware mode TSN"
+
+        # (a) Suite 1 of session S: a reset that did not settle. Suite 2 (a new process, empty memory) rebuilds it: no reset is sent.
+        $dA = Join-Path $tmp 'a'
+        $null = & $bound (Join-Path $dA 'HardwareUnit') 'u1' 'session S' @((& $tsn), (& $tsn)) $unset @{}
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dA -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'did not settle' -and [string]$mem['Unsettled'] -match 'u1' -and [string]$mem['Unsettled'] -match 'earlier suite') "unsettled not rebuilt: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        $x = & $bound (Join-Path $dA 'HardwareIntegration') 'i1' 'session S' @((& $tsn), (& $tsn)) $good $mem
+        # An unsettled reset of an earlier boundary enters the decision as the 7.6 condition: NOT_POSSIBLE, named, nothing sent.
+        $at = @($x.Lines | Where-Object { $_.kind -ceq 'recovery-attempt' })
+        Expect ($x.Calls.Count -eq 0 -and $at.Count -eq 0 -and $x.Out.Decision.Decision -ceq 'NOT_POSSIBLE' -and [string]$x.Out.Decision.Reason -match 'did not settle' -and [string]$x.Out.Decision.Reason -match 'u1') "suite 2 after an unsettled reset in suite 1: calls $($x.Calls -join ','); decision $($x.Out.Decision.Decision) '$($x.Out.Decision.Reason)'"
+
+        # (b) Suite 1: a settled reset, the same deviation again (P-c learned). Suite 2 rebuilds it: that part is not eligible, no reset.
+        $dB = Join-Path $tmp 'b'
+        $null = & $bound (Join-Path $dB 'HardwareUnit') 'u1' 'session S' @((& $tsn), (& $tsn)) $good @{}
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dB -StartReference 'session S' -Before (& $now)
+        Expect ($r.Suppressed -eq 1 -and $mem['Suppressed'].ContainsKey($pc) -and -not $mem['Unsettled']) "P-c not rebuilt: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        $x = & $bound (Join-Path $dB 'HardwareIntegration') 'i1' 'session S' @((& $tsn)) $good $mem
+        $pt = @(@($x.Out.Decision.Parts) | Where-Object { $_.predicate -ceq 'B4-TAS' -and $_.adapter -ceq $L226 })
+        Expect ($x.Calls.Count -eq 0 -and $pt.Count -eq 1 -and $pt[0].eligible -eq $false -and [string]$pt[0].reason -match 'P-c') "suite 2 after P-c in suite 1: calls $($x.Calls -join ','); parts $(ConvertTo-Json $pt -Compress -Depth 3)"
+
+        # (c) Another session: nothing replayed. (d) A journal written after this run's start: not replayed.
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dA -StartReference 'session T' -Before (& $now)
+        Expect ($r.Journals -eq 0 -and -not $mem['Unsettled'] -and $mem['Suppressed'].Count -eq 0) "another session replayed: $(ConvertTo-Json $r -Compress)"
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dA -StartReference 'session S' -Before '2026-01-01T00:00:00.0000000Z'
+        Expect ($r.Journals -eq 0 -and -not $mem['Unsettled']) "a journal of this run replayed: $(ConvertTo-Json $r -Compress)"
+
+        # (e) A later boundary of suite 1 no longer shows the part: the rebuilt memory of it ends there, as in the live boundary.
+        $dE = Join-Path $tmp 'e'
+        $s1 = @{}
+        $null = & $bound (Join-Path $dE 'HardwareUnit') 'u1' 'session S' @((& $tsn), (& $tsn)) $good $s1
+        Start-Sleep -Milliseconds 50
+        $null = & $bound (Join-Path $dE 'HardwareUnit') 'u2' 'session S' @((& $ok)) $good $s1
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dE -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 2 -and $mem['Suppressed'].Count -eq 0 -and $s1['Suppressed'].Count -eq 0) "cleared part kept: rebuilt $(ConvertTo-Json $mem -Compress -Depth 4), live $(ConvertTo-Json $s1 -Compress -Depth 4)"
+
+        # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
+        $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+        $f = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = $T; $script:AvbRestorationSession = @{}
+                      $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
+                      $a = [string]$script:AvbRestorationSession['Unsettled']
+                      $script:HilSession = $null; $script:AvbRestorationSession = @{}
+                      $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
+                      @{ WithSession = $a; Without = [string]$script:AvbRestorationSession['Unsettled'] } } $dA (& $now)
+        Expect ($f.WithSession -match 'did not settle' -and -not $f.Without) "runner start: with session '$($f.WithSession)', without session '$($f.Without)'"
+    } finally {
+        Remove-Module -Name AvbIso08 -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "TEST-TEST-ISOLATION-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

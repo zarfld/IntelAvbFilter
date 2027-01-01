@@ -730,6 +730,77 @@ function Get-AvbRecoveryDecision {
     return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Reason = $why; Parts = @($parts); Targets = @(); Confirmed = $conf; Unverified = $unv }
 }
 
+# The restoration memory of a session (design 7.5 P-c, 7.6), shared by the live boundary (Invoke-AvbBaselineRestoration) and its
+# rebuild from earlier journals of the same session (Restore-AvbRestorationMemory). Keys: "predicate@adapter|deviation part".
+function Get-AvbPredicatePartKeys {
+    param([object[]]$Preds = @())
+    $h = @{}; foreach ($q in @($Preds | Where-Object { $_ })) { foreach ($d in @(Get-AvbPredicateDeviations $q)) { $h["$($q.id)@$(Get-AvbBaselineKey $q)|$d"] = $true } }; $h
+}
+# P-c: the memory of a part ends at a posttest that no longer shows it (materially different state).
+function Limit-AvbRestorationMemory {
+    param([Parameter(Mandatory = $true)][hashtable]$Session, [object[]]$Preds = @())
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $now = Get-AvbPredicatePartKeys -Preds $Preds
+    foreach ($k in @($Session['Suppressed'].Keys)) { if (-not $now.ContainsKey($k)) { $Session['Suppressed'].Remove($k) } }
+}
+# P-c: an eligible part of a target whose reset completed and settled, shown again by the independent observation after it.
+# Attempts: @{ Key; Ok; Settled; Seq }.
+function Add-AvbRestorationMemory {
+    param([Parameter(Mandatory = $true)][hashtable]$Session, [object[]]$Parts = @(), [object[]]$Attempts = @(), [object[]]$FinalPreds = @(), [string]$Boundary = '')
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $again = Get-AvbPredicatePartKeys -Preds $FinalPreds
+    foreach ($pt in @($Parts | Where-Object { $_ -and $_.eligible -and $_.deviation })) {
+        $a = @($Attempts | Where-Object { $_ -and [string]$_.Key -ceq [string]$pt.adapter }) | Select-Object -First 1
+        $k = "$($pt.predicate)@$($pt.adapter)|$($pt.deviation)"
+        if ($a -and $a.Ok -and $a.Settled -and $again.ContainsKey($k)) { $Session['Suppressed'][$k] = "reset of $($pt.adapter) at $Boundary (attempt record $($a.Seq)) completed, settled and was re-observed with the same deviation" }
+    }
+}
+
+# The memory of the session's earlier suites (PR #606 review r5116041394): P-c and the unsettled stop hold for the whole session
+# (design 7.5, 7.6), but each suite runs in its own process (hil.yml: HardwareUnit, then HardwareIntegration, one session id).
+# Rebuilt by replaying, in the order of their records, the baseline records of every journal (*.journal_*.jsonl) under Dir whose
+# posttest names this session (StartReference, "session <id>") and that was written before Before (this run's start): nothing of
+# another session and nothing of this run. Per journal: its last posttest limits the memory; a REQUIRED decision's attempts map to
+# its targets in order (the boundary writes one attempt per target, in that order); an attempt that did not settle sets Unsettled
+# (the first one found); its baseline-final after the attempts teaches P-c - the same rules as the live boundary. The session
+# record is never changed. Returns @{ Journals (replayed); Unsettled; Suppressed (count); Problems (unreadable journals) }.
+function Restore-AvbRestorationMemory {
+    param([Parameter(Mandatory = $true)][hashtable]$Session, [Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)][string]$StartReference,
+          [string]$Before = '')
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $out = @{ Journals = 0; Unsettled = ''; Suppressed = 0; Problems = @() }
+    if (-not (Test-Path -LiteralPath $Dir)) { return $out }
+    $bUtc = if ($Before) { [datetime]::Parse($Before, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
+    $list = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -like '*.journal_*.jsonl' })) {
+        $recs = try { @(Get-Content -LiteralPath $f.FullName -ErrorAction Stop | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }) } catch { $out.Problems += "$($f.Name): $($_.Exception.Message)"; continue }
+        $bl = @($recs | Where-Object { $_.PSObject.Properties['origin'] -and $_.origin -and [string]$_.origin.type -ceq 'baseline' } | Sort-Object { [int]$_.seq })
+        $pts = @($bl | Where-Object { [string]$_.kind -ceq 'posttest' })
+        if ($pts.Count -eq 0 -or [string]$pts[0].startReference -cne $StartReference) { continue }
+        $first = [datetime]::Parse([string]$bl[0].utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        if ($bUtc -and $first -ge $bUtc) { continue }
+        $list += [pscustomobject]@{ First = $first; Name = $f.Name; Records = $bl }
+    }
+    foreach ($j in @($list | Sort-Object First)) {
+        $bl = $j.Records; $out.Journals++
+        $boundary = [string]$bl[0].program
+        Limit-AvbRestorationMemory -Session $Session -Preds @(@($bl | Where-Object { [string]$_.kind -ceq 'posttest' })[-1].predicates)
+        $dec = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-decision' }) | Select-Object -First 1
+        if (-not $dec -or [string]$dec.decision -cne 'REQUIRED') { continue }
+        $tg = @($dec.targets); $atts = @()
+        $ar = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-attempt' })
+        for ($i = 0; $i -lt $ar.Count; $i++) {
+            $a = $ar[$i]
+            $atts += [pscustomobject]@{ Key = $(if ($i -lt $tg.Count) { [string]$tg[$i] } else { '' }); Ok = ($a.ok -eq $true); Settled = ($a.settled -eq $true); Seq = $a.seq }
+            if ($a.settled -ne $true -and -not $Session['Unsettled']) { $Session['Unsettled'] = "$($a.action) at $boundary did not settle: $($a.nativeResult) (earlier suite of this session, $($j.Name))" }
+        }
+        $fin = @($bl | Where-Object { [string]$_.kind -ceq 'baseline-final' }) | Select-Object -Last 1
+        if ($fin) { Add-AvbRestorationMemory -Session $Session -Parts @($dec.parts) -Attempts $atts -FinalPreds @($fin.predicates) -Boundary $boundary }
+    }
+    $out.Unsettled = [string]$Session['Unsettled']; $out.Suppressed = $Session['Suppressed'].Count
+    return $out
+}
+
 # One restoration boundary (design 7.5, 8; WP3 step 4, #593): observation, the reset rule's decision, at most one bounded reset per
 # target adapter, and an independent observation after it. Injected, so the sequence is testable without hardware: Observe {} ->
 # state; Classify { param($State) } -> predicates; Reset { param($Key, $Adapter, $State) } -> @{ Action; Ok; NativeResult; Settled;
@@ -753,7 +824,6 @@ function Invoke-AvbBaselineRestoration {
     $look = { $t0 = $sw.ElapsedMilliseconds; $s = & $Observe; $t1 = $sw.ElapsedMilliseconds; $pl = @(& $Classify $s)
               [pscustomobject]@{ State = $s; Preds = $pl; ObsMs = [int]($t1 - $t0); ClsMs = [int]($sw.ElapsedMilliseconds - $t1) } }
     $ex = { param([System.Collections.IDictionary]$More) $x = [ordered]@{}; foreach ($k in @($Extra.Keys)) { $x[$k] = $Extra[$k] }; foreach ($k in @($More.Keys)) { $x[$k] = $More[$k] }; $x }
-    $partsOf = { param([object[]]$Preds) $h = @{}; foreach ($q in @($Preds)) { foreach ($d in @(Get-AvbPredicateDeviations $q)) { $h["$($q.id)@$(Get-AvbBaselineKey $q)|$d"] = $true } }; $h }
 
     $o = & $look
     Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs }))
@@ -766,8 +836,7 @@ function Invoke-AvbBaselineRestoration {
             reason = "P-b: one repeat of a failed observation ($((@($failed | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })) -join ', '))" }))
         $postSeq = $Report.Seq
     }
-    $now = & $partsOf $o.Preds
-    foreach ($k in @($Session['Suppressed'].Keys)) { if (-not $now.ContainsKey($k)) { $Session['Suppressed'].Remove($k) } }   # materially different state
+    Limit-AvbRestorationMemory -Session $Session -Preds $o.Preds   # materially different state
 
     $cond = @{}; foreach ($k in @($Conditions.Keys)) { $cond[$k] = $Conditions[$k] }
     if ($Session['Unsettled']) { $cond['Unsettled'] = $Session['Unsettled'] }
@@ -803,12 +872,7 @@ function Invoke-AvbBaselineRestoration {
     $f = & $look
     Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $ex ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
         reason = 'independent observation after the restoration attempt' }))
-    $again = & $partsOf $f.Preds
-    foreach ($pt in @($dec.Parts | Where-Object { $_.eligible -and $_.deviation })) {
-        $a = @($atts | Where-Object { $_.Key -ceq $pt.adapter }) | Select-Object -First 1
-        $k = "$($pt.predicate)@$($pt.adapter)|$($pt.deviation)"
-        if ($a -and $a.Ok -and $a.Settled -and $again.ContainsKey($k)) { $Session['Suppressed'][$k] = "reset of $($pt.adapter) at $Boundary (attempt record $($a.Seq)) completed, settled and was re-observed with the same deviation" }
-    }
+    Add-AvbRestorationMemory -Session $Session -Parts @($dec.Parts) -Attempts $atts -FinalPreds $f.Preds -Boundary $Boundary
     return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State }
 }
 
