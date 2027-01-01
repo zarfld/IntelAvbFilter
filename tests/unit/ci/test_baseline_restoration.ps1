@@ -742,7 +742,7 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $nv = & $mod { @{ Ok = [bool]$script:HilBaseline.Ok; Missing = [string]$script:HilBaselineMissing } }
         Expect (-not $nv.Ok -and $nv.Missing -match "after the runner's reset after fx_lost") "unobservable after a reset: ok=$($nv.Ok) missing '$($nv.Missing)'"
 
-        # (q)-(r) two adapters disabled during the run, through the real restoration sequence with the runner's reset
+        # (p)-(r) two adapters disabled during the run, through the real restoration sequence with the runner's reset
         #     (operator 2027-01-01): an unsettled first reset stops every further reset of the boundary; a management role
         #     that appears after the decision, or a management interface that becomes unresolved, stops that reset.
         $iC = 'PCI\VEN_8086&DEV_1533&SUBSYS_0000&REV_03\ISO07C'
@@ -763,6 +763,17 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $attOf = { param([string]$Jp) @((Get-AvbBaselineRecords -Observations @(Get-Content -LiteralPath $Jp | ForEach-Object { $_ | ConvertFrom-Json })).Attempts) }
         $stp = { param($A) (@($A.steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',' }
         $noHook = { param($K) }
+        # (p) the first reset does not settle (its link stays down, bound 0 s): the second adapter is not reset, the reason recorded.
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22 'Disconnected' 'Disconnected'
+        & $mod { $script:AvbResetSettleSeconds = 0 }
+        $jp = Join-Path $tmp 'p.journal.jsonl'
+        $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $noHook $jp
+        & $mod { $script:AvbResetSettleSeconds = 60 }
+        $at = @(& $attOf $jp); $pb = & $probs
+        Expect ($res.Decision.Decision -ceq 'REQUIRED' -and @($res.Decision.Targets).Count -eq 2 -and $at.Count -eq 2 -and $at[0].settled -eq $false -and (& $stp $at[0]) -match 'disable=True,enable=True,settle=False' -and
+                (& $stp $at[1]) -ceq 'unsettled=False' -and $at[1].ok -eq $false -and $at[1].settled -eq $true -and [string]$at[1].nativeResult -match 'did not settle' -and ($pb.A + $pb.C) -eq 22) `
+               "unsettled first reset: decision $($res.Decision.Decision) ($($res.Decision.Reason)) targets $(@($res.Decision.Targets).Count); attempts $(($at | ForEach-Object { "[$(& $stp $_) ok=$($_.ok) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
         # (q) the first reset makes the other adapter a management interface: that adapter is not reset.
         & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22

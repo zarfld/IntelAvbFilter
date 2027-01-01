@@ -728,7 +728,8 @@ function Get-AvbRecoveryDecision {
 # with repeatOf when P-b repeats a failed observation once), recovery-decision, one recovery-attempt per reset, baseline-final.
 #   - Only baseline-final after an attempt is a new observation (E2); without an attempt it names the posttest it repeats.
 #   - A reset is never repeated in the boundary. A throwing reset is a failed, unsettled attempt. A reset that does not settle
-#     (E6) blocks further attempts in the session (7.6) and teaches P-c nothing.
+#     (E6) blocks every further attempt in the session (7.6), the remaining targets of this boundary included: each gets a
+#     recovery-attempt record with nothing sent and the reason (operator 2027-01-01); it teaches P-c nothing.
 #   - P-c: a part of a target that the independent observation shows again after a completed, settled reset is remembered with
 #     that evidence; the memory of a part ends at a posttest that no longer shows it. Nothing outlives the session.
 # Changes no verdict, exit code or dispatch. Returns the decision, the final predicates, the attempts and FinalState: the
@@ -769,6 +770,12 @@ function Invoke-AvbBaselineRestoration {
 
     $atts = @()
     foreach ($key in @($dec.Targets)) {
+        if ($Session['Unsettled']) {
+            $nat = "not performed: $($Session['Unsettled']) (7.6: no further reset after one that did not settle)"
+            Write-AvbRecoveryAttempt -Report $Report -Action "reset of $key" -Ok $false -NativeResult $nat -Settled $true -DurationMs 0 -Steps @([ordered]@{ step = 'unsettled'; ok = $false; detail = $nat })
+            $atts += [pscustomobject]@{ Key = $key; Ok = $false; Settled = $true; Seq = $Report.Seq; Detail = 'not performed: an earlier reset did not settle' }
+            continue
+        }
         $ad = @($o.Preds | Where-Object { [string]$_.scope -ceq 'adapter' -and (Get-AvbBaselineKey $_) -ceq $key }) | Select-Object -First 1
         $t0 = $sw.ElapsedMilliseconds
         try { $r = & $Reset $key $(if ($ad) { $ad.adapter }) $o.State }
