@@ -623,5 +623,127 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# TC-ISOLATION-07 (runner integration, operator 2026-12-31): the runner's own functions (tools/lib/AvbTestExecution.ps1,
+# loaded as a module exactly as Run-Tests-CI.ps1 loads it, in sandbox mode: adapters from a state file, no adapter
+# administered) - the reset goes only through the tested sequence (identity, lock, disable/enable apart, settle), the
+# decision conditions carry fail-closed P-d, the lock and a live operation, and after a reset the next test's comparison
+# reference is the observation after it (no false cleanup attribution). (g) is static: no other reset path in the runner.
+Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequence, fail-closed management, lock and live operation in the conditions, reference handed over after a reset' {
+    $lib = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso07_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $oldSf = $env:AVB_TEST_ADAPTER_STATE_FILE
+    try {
+        $sf = Join-Path $tmp 'state.json'; $env:AVB_TEST_ADAPTER_STATE_FILE = $sf
+        $iA = 'PCI\VEN_8086&DEV_125B&SUBSYS_0000&REV_04\ISO07A'; $iB = 'PCI\VEN_8086&DEV_125B&SUBSYS_0000&REV_04\ISO07B'
+        $write = { param([int]$Problem, [string]$Inst = $iA, $Mgmt = $null)
+            $o = [ordered]@{ adapters = @([ordered]@{ InstanceId = $Inst; PnpStatus = $(if ($Problem) { 'Error' } else { 'OK' }); Problem = $Problem; AdminStatus = $(if ($Problem) { 'Down' } else { 'Up' })
+                                                      MediaStatus = 'Disconnected'; FilterBound = 'True'; Name = 'SB I226' })
+                             clock = @([ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0; Tsauxc = 0; Luid = '0x0007'; InstanceId = $Inst }) }
+            if ($null -ne $Mgmt) { $o.management = @($Mgmt) }
+            ($o | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8 }
+        $sfProblem = { [int](@((Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json).adapters)[0].Problem) }
+        $mod = New-Module -Name AvbIso07 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+        & $mod { param($R) $script:IsSandbox = $true; $script:repoRoot = $R; $script:HilSupported = Get-AvbHilSupportedDids   # as the run start sets them
+                 $script:HilLiveOps = @(); $script:HilBaselineMissing = ''; $script:Iso07Lock = @{ Ok = $true; Why = '' }
+                 function script:Test-AvbHilLockStillOwned { $script:Iso07Lock } } $RepoRoot
+        $ad = @{ instance = $iA; luid = '0x0007' }
+        $steps = { param($R) (@($R.Steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',' }
+
+        # (a) a reset through the runner: the sequence's steps, the adapter back (state file edited, no adapter administered).
+        & $write 22
+        $st = & $mod { Get-AvbHilState }
+        $r = & $mod { param($K, $A, $S) Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } '0x0007' $ad $st
+        Expect ($r.Ok -and $r.Settled -and (& $steps $r) -ceq 'identity=True,disable=True,enable=True,settle=True' -and (& $sfProblem) -eq 0) "runner reset: ok=$($r.Ok) settled=$($r.Settled) steps $(& $steps $r) problem $(& $sfProblem)"
+        # (b) the lock is no longer held: nothing sent, the adapter stays as it is.
+        & $write 22; $st = & $mod { Get-AvbHilState }
+        & $mod { $script:Iso07Lock = @{ Ok = $false; Why = 'owner changed (iso07)' } }
+        $r = & $mod { param($K, $A, $S) Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } '0x0007' $ad $st
+        & $mod { $script:Iso07Lock = @{ Ok = $true; Why = '' } }
+        Expect (-not $r.Ok -and (& $steps $r) -ceq 'identity=True,lock=False' -and (& $sfProblem) -eq 22) "lock lost: ok=$($r.Ok) steps $(& $steps $r) problem $(& $sfProblem)"
+        # (c) the name now names another PnP instance: nothing sent.
+        & $write 22; $st = & $mod { Get-AvbHilState }
+        & $write 22 $iB
+        $r = & $mod { param($K, $A, $S) Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } '0x0007' $ad $st
+        Expect (-not $r.Ok -and (& $steps $r) -ceq 'identity=False' -and (& $sfProblem) -eq 22) "identity changed: ok=$($r.Ok) steps $(& $steps $r) problem $(& $sfProblem)"
+
+        # (d) management resolution, fail-closed.
+        & $write 0; $st = & $mod { Get-AvbHilState }
+        $res = { param($I, $E = @()) & $mod { param($S, $I, $E) Resolve-AvbBaselineManagement -State $S -Interfaces $I -Errors $E } $st $I $E }
+        $m = & $res @(@{ Index = 8; Source = 'default route 0.0.0.0/0'; Pnp = $iA.ToLowerInvariant(); Hardware = $true })
+        Expect ((@($m.Keys) -contains $iA.ToLowerInvariant()) -and (@($m.Keys) -contains '0x0007') -and -not $m.Unresolved) "hardware interface: keys $(@($m.Keys) -join ',') unresolved '$($m.Unresolved)'"
+        $m = & $res @(@{ Index = 14; Source = 'default route ::/0'; Pnp = 'SWD\MSRRAS\MS_NDISWANIP'; Hardware = $false })
+        Expect ([string]$m.Unresolved -match 'not a hardware interface') "virtual interface not unresolved: '$($m.Unresolved)'"
+        $m = & $res @(@{ Index = 20; Source = 'established connection'; Pnp = ''; Hardware = $false })
+        Expect ([string]$m.Unresolved -match 'no adapter found') "interface without adapter not unresolved: '$($m.Unresolved)'"
+        $m = & $res @() @('connections not readable: iso07')
+        Expect ([string]$m.Unresolved -match 'connections not readable' -and @($m.Keys).Count -eq 0) "query error not unresolved: '$($m.Unresolved)'"
+        $m = & $res @()
+        Expect (@($m.Keys).Count -eq 0 -and -not $m.Unresolved) "no management interface: keys $(@($m.Keys) -join ',') unresolved '$($m.Unresolved)'"
+
+        # (e) the conditions the boundary passes to the decision.
+        $cond = { param($H = @{}) & $mod { param($S, $H) Get-AvbBaselineConditions -State $S -HostState $H } $st $H }
+        & $write 0
+        $c = & $cond
+        Expect ($c.LockHeld -eq $true -and @($c.ManagementKeys).Count -eq 0 -and -not $c.ContainsKey('ManagementUnresolved') -and -not $c.ContainsKey('LiveOperation') -and -not $c.ContainsKey('TreeEnded')) "plain conditions: $(ConvertTo-Json $c -Compress)"
+        & $write 0 $iA @(@{ Index = 8; Source = 'default route 0.0.0.0/0'; Pnp = $iA; Hardware = $true })
+        $c = & $cond
+        Expect ((@($c.ManagementKeys) -contains $iA) -and (@($c.ManagementKeys) -contains '0x0007') -and -not $c.ContainsKey('ManagementUnresolved')) "management adapter: $(ConvertTo-Json $c -Compress)"
+        & $write 0 $iA @(@{ Index = 14; Source = 'default route ::/0'; Pnp = 'SWD\MSRRAS\MS_NDISWANIP'; Hardware = $false })
+        $c = & $cond
+        Expect ($c.ContainsKey('ManagementUnresolved') -and [string]$c.ManagementUnresolved -match 'not a hardware interface') "unresolved management: $(ConvertTo-Json $c -Compress)"
+        # The real classification (healthy at the start, disabled now) with these conditions: no reset while a management
+        # interface is unresolved; the same predicates with the plain conditions are REQUIRED (the adapter is the target).
+        $startOk = & $mod { Get-AvbHilState }; & $write 22; $stDis = & $mod { Get-AvbHilState }
+        $pr = & $mod { param($S, $B) @(Get-AvbBaselinePredicates -State $S -Start $B -Ssot (Get-AvbHilBaselineSsot) -HostState @{ ServiceRunning = $true }) } $stDis $startOk
+        $dec = Get-AvbRecoveryDecision -Predicates $pr -State $stDis -Conditions $c
+        $decOk = Get-AvbRecoveryDecision -Predicates $pr -State $stDis -Conditions @{ ManagementKeys = @(); LockHeld = $true }
+        Expect ($decOk.Decision -ceq 'REQUIRED' -and $dec.Decision -cne 'REQUIRED' -and @($dec.Targets).Count -eq 0 -and [string]$dec.Reason -match 'management interface not resolved') "decision with an unresolved management interface: $($dec.Decision) '$($dec.Reason)' (plain conditions: $($decOk.Decision))"
+        & $write 0
+        & $mod { $p = Get-Process -Id $PID; $script:HilLiveOps = @(@{ pid = $PID; origin = 'iso07'; startTimeUtc = $p.StartTime.ToUniversalTime().ToString('o') }) }
+        $c = & $cond @{ TreeEnded = $false }
+        & $mod { $script:HilLiveOps = @() }
+        Expect ([string]$c.LiveOperation -match 'live competing operation' -and $c.TreeEnded -eq $false) "live operation / tree: $(ConvertTo-Json $c -Compress)"
+        & $mod { $script:Iso07Lock = @{ Ok = $false; Why = 'x' } }
+        $c = & $cond
+        & $mod { $script:Iso07Lock = @{ Ok = $true; Why = '' } }
+        Expect ($c.LockHeld -eq $false) "lock not held: $(ConvertTo-Json $c -Compress)"
+
+        # (f)/(h) attribution: after a reset the observation after it is the next test's reference, so the next comparison
+        # shows no difference; without an attempt the reference is unchanged; an unobservable state becomes NOT_VERIFIED.
+        & $write 22; $before = & $mod { Get-AvbHilState }
+        & $mod { param($B) $script:HilBaseline = $B } $before
+        $r = & $mod { param($K, $A, $S) Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } '0x0007' $ad $before
+        $after = & $mod { Get-AvbHilState }
+        & $mod { param($F) Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'x' }); FinalState = $F }) -Display 'fx_reset' } $after
+        $diff = & $mod { @((Compare-AvbHilState $script:HilBaseline (Get-AvbHilState)).Diffs) }
+        Expect (@($diff).Count -eq 0) "next test's comparison after a runner reset shows: $(@($diff) -join '; ')"
+        & $mod { param($B) $script:HilBaseline = $B } $before
+        & $mod { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(); FinalState = $null }) -Display 'fx_none' }
+        $same = & $mod { param($B) [object]::ReferenceEquals($script:HilBaseline, $B) } $before
+        Expect ($same) 'the reference changed without a reset attempt'
+        Remove-Item -LiteralPath $sf -Force
+        & $mod { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'x' }); FinalState = [pscustomobject]@{ Ok = $false; Error = 'x' } }) -Display 'fx_lost' }
+        $nv = & $mod { @{ Ok = [bool]$script:HilBaseline.Ok; Missing = [string]$script:HilBaselineMissing } }
+        Expect (-not $nv.Ok -and $nv.Missing -match "after the runner's reset after fx_lost") "unobservable after a reset: ok=$($nv.Ok) missing '$($nv.Missing)'"
+
+        # (g) static: the runner has no other reset path.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
+        $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $fnOf = { param($n) $p = $n.Parent; while ($p -and $p -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $p = $p.Parent }; if ($p) { $p.Name } else { '' } }
+        $at = { param([string]$Name) @($cmds | Where-Object { $_.GetCommandName() -ieq $Name } | ForEach-Object { & $fnOf $_ }) }
+        $adm = & $at 'Invoke-AvbAdapterAdminChange'; $rst = & $at 'Invoke-AvbBaselineAdapterReset'; $seq = & $at 'Invoke-AvbAdapterResetSequence'
+        $raw = @($cmds | Where-Object { $_.GetCommandName() -match '^(Disable|Enable|Restart|Set)-NetAdapter' })
+        $old = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AvbBaselineManagementKeys' }, $true))
+        Expect ((($adm | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineAdapterReset' -and (($rst | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineBoundary' -and
+                (($seq | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineAdapterReset' -and $raw.Count -eq 0 -and $old.Count -eq 0) `
+               "reset paths (static): admin change in [$($adm -join ',')], reset in [$($rst -join ',')], sequence in [$($seq -join ',')], adapter cmdlets $($raw.Count), old management lookup $($old.Count)"
+    } finally {
+        $env:AVB_TEST_ADAPTER_STATE_FILE = $oldSf
+        Remove-Module -Name AvbIso07 -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "TEST-TEST-ISOLATION-001: failed cases: $($script:failed)"
 exit ([int]($script:failed -gt 0))

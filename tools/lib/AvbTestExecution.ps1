@@ -2658,74 +2658,108 @@ $script:AvbResetAdminSeconds = 60
 $script:AvbResetSettleSeconds = 60
 $script:AvbRestorationSession = @{}
 
-# The keys (PnP instance, NET_LUID) of the adapter carrying the runner's management connection (P-d): the adapter of the
-# lowest-metric default route (DriverDeploy.ps1 New-AvbRealSystem.ManagementAdapter). None in the sandbox or without a route.
-function Get-AvbBaselineManagementKeys {
-    param($State)
-    if ($script:IsSandbox -or $null -eq $State) { return @() }
-    $alias = & (New-AvbRealSystem).ManagementAdapter
-    if (-not $alias) { return @() }
-    $keys = @()
-    foreach ($a in @($State.Adapters | Where-Object { $_ -and [string]$_.Name -ceq [string]$alias })) {
-        $keys += [string]$a.InstanceId
-        foreach ($c in @($State.Clock | Where-Object { $_ -and [string](Get-AvbHilEntryField $_ 'InstanceId') -ceq [string]$a.InstanceId })) { $keys += [string](Get-AvbHilEntryField $c 'Luid') }
+# P-d, fail-closed (operator 2026-12-31: "protects the actual management interface, including unresolved interface
+# identity; do not rely solely on an assumed default route"): the management interfaces are EVERY interface that carries a
+# default route (IPv4 and IPv6, any metric) and every interface with an established non-loopback TCP connection. Each is
+# resolved to its adapter's PnP instance and NET_LUID (ManagementKeys: that adapter is never reset). An interface that cannot
+# be resolved - no adapter, or not a hardware interface (the physical adapter below it is unknown), or a query error - is
+# ManagementUnresolved, and that blocks every reset of the boundary (Get-AvbRecoveryDecision). Interfaces: @{ Index; Source;
+# Pnp; Hardware } (the sandbox reads them from the optional 'management' list of its state file; none = no management).
+function Resolve-AvbBaselineManagement {
+    param($State, [object[]]$Interfaces = @(), [string[]]$Errors = @())
+    $keys = @(); $unres = @($Errors | Where-Object { $_ })
+    foreach ($i in @($Interfaces | Where-Object { $_ })) {
+        $pnp = [string](Get-AvbHilEntryField $i 'Pnp'); $src = [string](Get-AvbHilEntryField $i 'Source'); $ix = Get-AvbHilEntryField $i 'Index'
+        if (-not $pnp) { $unres += "interface $ix ($src): no adapter found"; continue }
+        if ((Get-AvbHilEntryField $i 'Hardware') -ne $true) { $unres += "interface $ix ($src): '$pnp' is not a hardware interface, the adapter below it is unknown"; continue }
+        $keys += $pnp
+        if ($State) { foreach ($c in @($State.Clock | Where-Object { $_ -and [string](Get-AvbHilEntryField $_ 'InstanceId') -ieq $pnp })) { $keys += [string](Get-AvbHilEntryField $c 'Luid') } }
     }
-    return @($keys | Where-Object { $_ } | Select-Object -Unique)
+    return @{ Keys = @($keys | Where-Object { $_ } | Select-Object -Unique); Unresolved = (@($unres | Select-Object -Unique) -join '; ') }
 }
-
-# One bounded reset of one adapter (reset rule Q12; design 7.5, 7.8; WP3 step 4): disable, then enable - the enable is sent
-# whatever the disable returned - through the bounded helper of the #510 deployment (Invoke-AvbAdapterAdminChange, the only
-# code that may contain the adapter cmdlets), each change bounded by AvbResetAdminSeconds; then at most AvbResetSettleSeconds
-# for the adapter to be back: present, problem 0, administratively up, its link up when it was up at the start, and a
-# readable driver entry when it has a NET_LUID. Settled only when both helper runs settled AND that state was observed.
-# In the sandbox the reset is an edit of the sandbox state file (problem 0, OK, admin Up): no adapter is administered.
-function Invoke-AvbBaselineAdapterReset {
-    param([string]$Key, $Adapter, $State, $Start)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $inst = if ($Adapter) { [string]$Adapter.instance } else { '' }
-    $pnp = @($State.Adapters | Where-Object { $_ -and $inst -and [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1
-    $name = if ($pnp) { [string]$pnp.Name } else { '' }
-    if (-not $name) { return @{ Action = "reset of $Key"; Ok = $false; Settled = $true; NativeResult = "no adapter name for PnP instance '$inst': nothing sent"; DurationMs = [int]$sw.ElapsedMilliseconds; Detail = '' } }
-    $action = "disable+enable of '$name' ($Key)"
+function Get-AvbBaselineManagementInterfaces {
     if ($script:IsSandbox) {
         $sf = $env:AVB_TEST_ADAPTER_STATE_FILE
+        if (-not $sf -or -not (Test-Path -LiteralPath $sf)) { return @{ Interfaces = @(); Errors = @("sandbox state file not found: '$sf'") } }
         $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
-        $sa = @($j.adapters | Where-Object { [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1
-        if (-not $sa) { return @{ Action = $action; Ok = $false; Settled = $true; NativeResult = "sandbox: instance '$inst' not in the state file: nothing changed"; DurationMs = [int]$sw.ElapsedMilliseconds; Detail = '' } }
-        $sa.Problem = 0; $sa.PnpStatus = 'OK'; $sa.AdminStatus = 'Up'
-        ($j | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8
-        return @{ Action = $action; Ok = $true; Settled = $true; NativeResult = 'sandbox: state file edited (problem 0, admin Up); no adapter administered'; DurationMs = [int]$sw.ElapsedMilliseconds; Detail = '' }
+        return @{ Interfaces = @(if ($j.PSObject.Properties['management']) { @($j.management) }); Errors = @() }
     }
-    $dis = Invoke-AvbAdapterAdminChange -Name $name -Enabled $false -TimeoutSeconds $script:AvbResetAdminSeconds
-    $en = Invoke-AvbAdapterAdminChange -Name $name -Enabled $true -TimeoutSeconds $script:AvbResetAdminSeconds
-    $sa = if ($Start) { @($Start.Adapters | Where-Object { $_ -and [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1 } else { $null }
-    $linkWas = ($sa -and [string]$sa.MediaStatus -ceq 'Up')
-    $luid = if ($Adapter) { [string]$Adapter.luid } else { '' }
-    $t0 = $sw.ElapsedMilliseconds; $ready = $false; $why = 'not observed'
-    while ($true) {
+    $src = @{}; $err = @()
+    $add = { param([int]$Ix, [string]$Why) if (-not $src.ContainsKey($Ix)) { $src[$Ix] = @() }; if ($src[$Ix] -notcontains $Why) { $src[$Ix] += $Why } }
+    try { foreach ($r in @(Get-NetRoute -ErrorAction Stop | Where-Object { [string]$_.DestinationPrefix -in '0.0.0.0/0', '::/0' })) { & $add ([int]$r.ifIndex) "default route $($r.DestinationPrefix)" } }
+    catch { $err += "default routes not readable: $($_.Exception.Message)" }
+    try {
+        $byAddr = @{}; foreach ($a in @(Get-NetIPAddress -ErrorAction Stop)) { $byAddr[([string]$a.IPAddress -replace '%.*$', '')] = [int]$a.InterfaceIndex }
+        foreach ($c in @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { [string]$_.State -eq 'Established' })) {
+            $la = ([string]$c.LocalAddress -replace '^::ffff:', '') -replace '%.*$', ''
+            if ($la -match '^127\.' -or $la -eq '::1') { continue }
+            if ($byAddr.ContainsKey($la)) { & $add $byAddr[$la] 'established connection' } else { $err += "established connection from $la`: no interface has that address" }
+        }
+    } catch { $err += "connections not readable: $($_.Exception.Message)" }
+    $ifs = foreach ($ix in @($src.Keys | Sort-Object)) {
+        $na = Get-NetAdapter -InterfaceIndex $ix -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -First 1
+        @{ Index = $ix; Source = ($src[$ix] -join ', '); Pnp = $(if ($na) { [string]$na.PnPDeviceID } else { '' }); Hardware = $(if ($na) { [bool]$na.HardwareInterface } else { $false }) }
+    }
+    return @{ Interfaces = @($ifs); Errors = @($err | Select-Object -Unique) }
+}
+
+# The conditions of one boundary's recovery decision (Get-AvbRecoveryDecision; 7.6 and P-d): management keys and any
+# unresolved management interface (fail-closed), the HIL lock, a live competing operation (quiescence), and whether a
+# timed-out test tree ended.
+function Get-AvbBaselineConditions {
+    param($State, [hashtable]$HostState = @{})
+    $mi = Get-AvbBaselineManagementInterfaces
+    $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
+    $cond = @{ ManagementKeys = @($m.Keys); LockHeld = [bool](Test-AvbHilLockStillOwned).Ok }
+    if ($m.Unresolved) { $cond.ManagementUnresolved = $m.Unresolved }
+    $live = Get-AvbHilLiveConflict
+    if ($live) { $cond.LiveOperation = $live }
+    if ($HostState.ContainsKey('TreeEnded')) { $cond.TreeEnded = $HostState.TreeEnded }
+    return $cond
+}
+
+# One bounded reset of one adapter (reset rule Q12; design 7.5, 7.8; WP3 step 4): ONLY through the tested sequence
+# Invoke-AvbAdapterResetSequence (AvbTestReport.ps1, TC-ISOLATION-06) - identity (a fresh observation: the name still names
+# the same PnP instance) and the HIL lock before anything is sent, disable then enable recorded apart (the enable always
+# sent), one settle bound. The admin change is the bounded helper of the #510 deployment (Invoke-AvbAdapterAdminChange, the
+# only code that may contain the adapter cmdlets), each change bounded by AvbResetAdminSeconds; settle AvbResetSettleSeconds.
+# In the sandbox the admin change is an edit of the sandbox state file: no adapter is administered.
+function Set-AvbSandboxAdapterAdmin {
+    param([string]$Name, [bool]$Enabled)
+    $sf = $env:AVB_TEST_ADAPTER_STATE_FILE
+    $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+    $sa = @($j.adapters | Where-Object { [string]$_.Name -ceq $Name }) | Select-Object -First 1
+    if (-not $sa) { return @{ Ok = $false; Settled = $true; Detail = "sandbox: '$Name' not in the state file, nothing changed"; ElapsedMs = 0 } }
+    if ($Enabled) { $sa.Problem = 0; $sa.PnpStatus = 'OK'; $sa.AdminStatus = 'Up' } else { $sa.Problem = 22; $sa.PnpStatus = 'Error'; $sa.AdminStatus = 'Down' }
+    ($j | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8
+    return @{ Ok = $true; Settled = $true; Detail = "sandbox: state file edited ($(if ($Enabled) { 'problem 0, admin Up' } else { 'problem 22, admin Down' })); no adapter administered"; ElapsedMs = 0 }
+}
+function Invoke-AvbBaselineAdapterReset {
+    param([string]$Key, $Adapter, $State, $Start)
+    $identity = { param([string]$Name)
         $s = Get-AvbHilState
-        $p = @($s.Adapters | Where-Object { $_ -and [string]$_.InstanceId -ceq $inst }) | Select-Object -First 1
-        $miss = @()
-        if (-not $p) { $miss += 'adapter not present' }
-        else {
-            if ([int]$p.Problem -ne 0) { $miss += "problem $($p.Problem)" }
-            if ([string]$p.AdminStatus -cne 'Up') { $miss += "admin $($p.AdminStatus)" }
-            if ($linkWas -and [string]$p.MediaStatus -cne 'Up') { $miss += "link $($p.MediaStatus)" }
-        }
-        if ($luid) {
-            $c = @($s.Clock | Where-Object { $_ -and [string](Get-AvbHilEntryField $_ 'Luid') -ceq $luid }) | Select-Object -First 1
-            if (-not $c -or -not (Get-AvbHilEntryField $c 'Ok')) { $miss += 'driver entry not readable' }
-        }
-        if ($miss.Count -eq 0) { $ready = $true; break }
-        $why = $miss -join ', '
-        if (($sw.ElapsedMilliseconds - $t0) -ge ($script:AvbResetSettleSeconds * 1000)) { break }
-        Start-Sleep -Seconds 1
-    }
-    $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)
-    $settle = if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $($script:AvbResetSettleSeconds) s): $why" }
-    return @{ Action = $action; Ok = ($dis.Ok -and $en.Ok); Settled = ($dis.Settled -and $en.Settled -and $ready)
-              NativeResult = "$($dis.Detail); $($en.Detail); settle: $settle"; DurationMs = [int]$sw.ElapsedMilliseconds
-              Detail = "disable $($dis.ElapsedMs) ms, enable $($en.ElapsedMs) ms" }
+        if (-not $s.Ok) { return "adapter state not observable: $($s.Error)" }
+        $m = @($s.Adapters | Where-Object { $_ -and [string]$_.Name -ceq $Name })
+        if ($m.Count -ne 1) { return "$($m.Count) adapters named '$Name'" }
+        return [string]($m | Select-Object -First 1).InstanceId }
+    $admin = if ($script:IsSandbox) { { param([string]$N, [bool]$E) Set-AvbSandboxAdapterAdmin -Name $N -Enabled $E } }
+             else { { param([string]$N, [bool]$E) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $script:AvbResetAdminSeconds } }
+    return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } `
+                -AdminChange $admin -Observe { Get-AvbHilState } -SettleSeconds $script:AvbResetSettleSeconds)
+}
+
+# Attribution (operator 2026-12-31): after a reset attempt, the independent observation becomes the comparison reference of
+# the next invocation's post-test check, so a runner intervention is never a later test's cleanup failure; the session
+# start record is never changed. Without a usable observation after the attempt, one fresh observation is taken; if the
+# state is still not observable, it becomes the reference with its reason, and the next check is NOT_VERIFIED - never a
+# failure attributed to the next test. Without an attempt the reference stays as the post-test check left it.
+function Set-AvbBaselineReferenceAfterRestoration {
+    param($Result, [string]$Display)
+    if (@($Result.Attempts).Count -eq 0) { return }
+    $ref = $Result.FinalState
+    if (-not ($ref -and $ref.Ok)) { $ref = Get-AvbHilState }
+    $script:HilBaseline = $ref
+    if (-not $ref.Ok) { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($ref.Error)" }
 }
 
 # The restoration boundary of one hardware invocation (WP3 step 4, #593; design 7.4, 7.5, 8; reset rule Q12 revised
@@ -2748,19 +2782,18 @@ function Invoke-AvbBaselineBoundary {
         $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
         $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($blStart) { "suite start ($Suite/$Configuration)" } else { 'none' }
         $blSsot = Get-AvbHilBaselineSsot
-        # Real hardware only: the bounded adapter administration of the #510 deployment (Invoke-AvbAdapterAdminChange) and its
-        # management-route rule (New-AvbRealSystem), loaded into this function's scope, so the reset and the management lookup
-        # called from here see them. The sandbox administers no adapter and the test fixtures copy only the runner's libraries.
+        # Real hardware only: the bounded adapter administration of the #510 deployment (Invoke-AvbAdapterAdminChange), loaded
+        # into this function's scope, so the reset sequence called from here sees it. The sandbox administers no adapter and the
+        # test fixtures copy only the runner's libraries. Management (P-d, fail-closed), lock and live operation: Get-AvbBaselineConditions.
         if (-not $script:IsSandbox) { . (Join-Path $PSScriptRoot 'DriverDeploy.ps1') }
-        $cond = @{ ManagementKeys = @(Get-AvbBaselineManagementKeys -State $script:HilBaseline); LockHeld = [bool](Test-AvbHilLockStillOwned).Ok }
-        if ($blHost.ContainsKey('TreeEnded')) { $cond.TreeEnded = $blHost.TreeEnded }
+        $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
         $observe = { Get-AvbHilState -PhcReads 2 -Tas }
         $classify = { param($St) @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $blHost) }
         $reset = { param([string]$Key, $Adapter, $State) Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
         $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
                    -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef })
-        if (@($res.Attempts).Count -gt 0 -and $res.FinalState) { $script:HilBaseline = $res.FinalState }
+        Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display
         Update-AvbInvocationReport -JournalPath $journalFile
         $req = @($res.Final | Where-Object { $_.required -cne 'NO' })
         $cnt = { param([string]$S) @($req | Where-Object { $_.state -ceq $S }).Count }
@@ -2769,6 +2802,7 @@ function Invoke-AvbBaselineBoundary {
         Write-Host ("  [BASELINE] after {0}: decision {1}, {2} reset attempt(s); final: {3} required predicates: {4} healthy, {5} unhealthy, {6} not verified ({7}); start {8}" -f `
                     $Display, $dec.Decision, @($res.Attempts).Count, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $startRef) -ForegroundColor DarkCyan
         if ($dec.Decision -cne 'NOT_REQUIRED') { Write-Host "  [BASELINE:DECISION] $($dec.Decision): $($dec.Reason)" -ForegroundColor Yellow }
+        foreach ($k in 'ManagementUnresolved', 'LiveOperation') { if ($cond.ContainsKey($k) -and $cond[$k]) { Write-Host "  [BASELINE:BLOCK] ${k}: $($cond[$k])" -ForegroundColor Yellow } }
         foreach ($at in @($res.Attempts)) { Write-Host ("  [BASELINE:RESET] {0}: ok={1} settled={2} {3}" -f $at.Key, $at.Ok, $at.Settled, $at.Detail) -ForegroundColor $(if ($at.Ok -and $at.Settled) { 'DarkCyan' } else { 'Red' }) }
         foreach ($e in @($req | Where-Object { $_.state -ceq 'UNHEALTHY' })) { Write-Host "  [BASELINE:UNHEALTHY] $($e.id)@$(Get-AvbBaselineKey $e) --- $($e.observed)" -ForegroundColor Yellow }
     } catch {
