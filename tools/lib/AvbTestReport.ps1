@@ -289,7 +289,9 @@ function Get-AvbBaselineRecords {
             $sts = if ($o.PSObject.Properties['steps']) { @($o.steps | Where-Object { $_ }) } else { @() }
             $i = 0; foreach ($s in $sts) { $i++; if (-not ($s.PSObject.Properties['step'] -and [string]$s.step) -or -not ($s.PSObject.Properties['ok'] -and $s.ok -is [bool])) { $bad += "step $i without a name or without ok true/false" } }
             if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
-            $r.Attempts += [pscustomobject]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms; steps = $sts }; continue
+            $pa = [ordered]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms }
+            if ($o.PSObject.Properties['steps']) { $pa.steps = $sts }   # only as written: the collector derives no field (TC-ISOLATION-IF-03)
+            $r.Attempts += [pscustomobject]$pa; continue
         }
         $bad = @(Get-AvbPredicateProblems -Predicates $(if ($o.PSObject.Properties['predicates']) { @($o.predicates) } else { @() }))
         if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
