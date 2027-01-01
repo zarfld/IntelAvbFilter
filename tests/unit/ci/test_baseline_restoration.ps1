@@ -816,6 +816,25 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         Expect ($res.Decision.Decision -ceq 'REQUIRED' -and $at.Count -eq 2 -and @($at | Where-Object { (& $stp $_) -cne 'identity=True,management=False' -or [string]$_.nativeResult -notmatch 'not resolved' }).Count -eq 0 -and $pb.A -eq 22 -and $pb.C -eq 22) `
                "management unresolved before sending: decision $($res.Decision.Decision); attempts $(($at | ForEach-Object { "[$(& $stp $_) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
 
+        # (s) the boundary itself (Invoke-AvbBaselineBoundary) throws after a reset changed the adapter (PR #606 review
+        #     r5116041574): here the classification of the final observation. The next test's reference must still be the
+        #     state after the runner's reset, never the reference from before it (no false cleanup attribution).
+        & $write 0; $st0 = & $mod { Get-AvbHilState }
+        & $write 22; $stDis = & $mod { Get-AvbHilState }
+        $jp = Join-Path $tmp 's.journal.jsonl'
+        & $mod { param($S0, $SD, $Jp) $script:Suite = 'HardwareUnit'; $script:Configuration = 'Debug'; $script:HilSession = $null
+                 $script:AvbBaselineSuiteStart = $S0; $script:HilBaseline = $SD; $script:journalFile = $Jp
+                 $script:Iso07Pred = ${function:Get-AvbBaselinePredicates}; $script:Iso07PredCalls = 0
+                 # Throws only once the reset has enabled the adapter again (state file), so the posttest and its P-b repeat pass.
+                 function script:Get-AvbBaselinePredicates { $script:Iso07PredCalls++
+                     if ([int](@((Get-Content -LiteralPath $env:AVB_TEST_ADAPTER_STATE_FILE -Raw | ConvertFrom-Json).adapters)[0].Problem) -eq 0) { throw 'iso07: classification of the final observation failed' }
+                     & $script:Iso07Pred @args } } $st0 $stDis $jp
+        $null = & $mod { Invoke-AvbBaselineBoundary -Display 'fx_throw' -TimedOut $false } 6>&1
+        $sr = & $mod { param($SD) @{ Same = [object]::ReferenceEquals($script:HilBaseline, $SD); Ok = [bool]($script:HilBaseline -and $script:HilBaseline.Ok)
+                                     Problem = [int](@($script:HilBaseline.Adapters)[0].Problem); Calls = $script:Iso07PredCalls } } $stDis
+        & $mod { Set-Item -Path function:script:Get-AvbBaselinePredicates -Value $script:Iso07Pred; $script:journalFile = $null }
+        Expect ($sr.Calls -ge 2 -and (& $sfProblem) -eq 0 -and -not $sr.Same -and $sr.Ok -and $sr.Problem -eq 0) "boundary threw after the reset: reference unchanged=$($sr.Same) ok=$($sr.Ok) problem=$($sr.Problem) (state file $(& $sfProblem)), classify calls $($sr.Calls)"
+
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
         $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))

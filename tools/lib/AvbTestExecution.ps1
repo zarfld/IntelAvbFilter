@@ -2779,6 +2779,10 @@ function Set-AvbBaselineReferenceAfterRestoration {
 function Invoke-AvbBaselineBoundary {
     param([string]$Display, [bool]$TimedOut)
     if (-not $journalFile) { return }
+    # A reset sent here changes the hardware whatever happens after it: if the boundary then fails before the reference is handed
+    # over, the finally below observes anew and hands that over, so the next test is never judged against the state before the
+    # runner's intervention (PR #606 review r5116041574).
+    $blFlags = @{ ResetSent = $false; HandedOver = $false }
     try {
         $blHost = @{}
         if ($TimedOut) { $blHost.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
@@ -2794,11 +2798,11 @@ function Invoke-AvbBaselineBoundary {
         $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
         $observe = { Get-AvbHilState -PhcReads 2 -Tas }
         $classify = { param($St) @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $blHost) }
-        $reset = { param([string]$Key, $Adapter, $State) Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
+        $reset = { param([string]$Key, $Adapter, $State) $blFlags.ResetSent = $true; Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
         $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
                    -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef })
-        Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display
+        Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display; $blFlags.HandedOver = $true
         Update-AvbInvocationReport -JournalPath $journalFile
         $req = @($res.Final | Where-Object { $_.required -cne 'NO' })
         $cnt = { param([string]$S) @($req | Where-Object { $_.state -ceq $S }).Count }
@@ -2812,6 +2816,11 @@ function Invoke-AvbBaselineBoundary {
         foreach ($e in @($req | Where-Object { $_.state -ceq 'UNHEALTHY' })) { Write-Host "  [BASELINE:UNHEALTHY] $($e.id)@$(Get-AvbBaselineKey $e) --- $($e.observed)" -ForegroundColor Yellow }
     } catch {
         Write-Host ("  [BASELINE:ERROR] after {0}: baseline boundary not completed --- {1}" -f $Display, ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Red
+    } finally {
+        if ($blFlags.ResetSent -and -not $blFlags.HandedOver) {
+            try { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'boundary failed after a reset' }); FinalState = $null }) -Display $Display }
+            catch { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($_.Exception.Message)" }
+        }
     }
 }
 
