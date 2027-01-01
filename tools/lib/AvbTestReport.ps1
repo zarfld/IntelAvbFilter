@@ -863,9 +863,11 @@ function Invoke-AvbAdapterResetSequence {
             $c = @(@(& $get $s 'Clock') | Where-Object { $_ -and $(if ($luid) { [string](& $get $_ 'Luid') -ceq $luid } else { [string](& $get $_ 'InstanceId') -ieq $inst }) })
             if ($c.Count -ne 1 -or -not (& $get $c[0] 'Ok')) { $miss += "driver entry for $inst not uniquely readable" }
         }
-        if ($miss.Count -eq 0) { $ready = $true; break }
-        $why = $miss -join ', '
-        if (($sw.ElapsedMilliseconds - $t0) -ge ($SettleSeconds * 1000)) { break }
+        # Back only if this observation returned within the bound (PR #606 review r5116041431): a later one is no settle.
+        $late = ($sw.ElapsedMilliseconds - $t0) -gt ($SettleSeconds * 1000)
+        if ($miss.Count -eq 0 -and -not $late) { $ready = $true; break }
+        $why = if ($miss.Count -eq 0) { 'observed back only after the bound' } else { $miss -join ', ' }
+        if ($late -or ($sw.ElapsedMilliseconds - $t0) -ge ($SettleSeconds * 1000)) { break }
         & $Sleep
     }
     $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)

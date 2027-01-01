@@ -573,10 +573,10 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     $stNoClk = [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @() }
     $ad = [ordered]@{ luid = $L210; instance = $inst }
     $ok = @{ Ok = $true; Settled = $true; Detail = 'COMPLETED exit=0'; ElapsedMs = 900 }
-    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' })
+    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' }, [int]$ObsDelayMs = 0)
         $calls = [System.Collections.Generic.List[string]]::new(); $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($o in $Obs) { $q.Enqueue($o) }
         $adm = { param([string]$N, [bool]$E) $calls.Add("$(if ($E) { 'enable' } else { 'disable' }) $N"); $x = if ($E) { $En } else { $Dis }; if ($x -is [string]) { throw $x }; $x }.GetNewClosure()
-        $obsSb = { $calls.Add('observe'); if ($q.Count -gt 1) { $q.Dequeue() } else { $q.Peek() } }.GetNewClosure()
+        $obsSb = { $calls.Add('observe'); if ($ObsDelayMs -gt 0) { Start-Sleep -Milliseconds $ObsDelayMs }; if ($q.Count -gt 1) { $q.Dequeue() } else { $q.Peek() } }.GetNewClosure()
         $idf = { param([string]$N) $calls.Add("identity $N"); $Ident }.GetNewClosure()
         $lk = { @{ Ok = $Lock; Why = $(if ($Lock) { '' } else { 'owner changed' }) } }.GetNewClosure()
         $mg = { $calls.Add('management'); if ($Mgmt -is [string]) { throw $Mgmt }; $Mgmt }.GetNewClosure()
@@ -611,6 +611,10 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     # (i) back in PnP, but the driver entry of its NET_LUID does not return within the bound: not settled, named.
     $x = & $run $ok $ok @($stNoClk) -Settle 0
     Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'driver entry') "no driver entry after the reset: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (p) the observation that finds the adapter back returns only after the settle bound (PR #606 review r5116041431): the
+    #     adapter was not observed back within the bound, so the reset is not settled and the settle step says so.
+    $x = & $run $ok $ok @($stUp) -Settle 1 -ObsDelayMs 1300
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and (& $stepOf $x.R 'settle').ok -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'after the bound') "observation returned after the settle bound: $(ConvertTo-Json $x.R -Compress -Depth 4)"
     # (k)-(o) P-d again immediately before sending (operator 2027-01-01): the current management observation. Unresolved, the
     #     target's PnP instance or its NET_LUID among the management keys, or a failed query: nothing sent, recorded.
     $noSend = { param($x, [string]$Why) $x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and
