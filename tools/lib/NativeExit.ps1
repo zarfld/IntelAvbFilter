@@ -79,8 +79,8 @@ function Stop-AvbProcessTree {
 function Get-AvbSurvivingDescendants {
     param([Parameter(Mandatory)][int]$RootId, [Parameter(Mandatory)][datetime]$NotBefore)
     try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate, Name) }
-    catch { return @{ Ok = $false; Alive = @(); Names = @(); Error = $_.Exception.Message } }
-    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $todo = @($RootId)
+    catch { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = $_.Exception.Message } }
+    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $procs = @(); $todo = @($RootId)
     while ($todo.Count -gt 0) {
         $next = @()
         foreach ($p in $todo) {
@@ -88,11 +88,12 @@ function Get-AvbSurvivingDescendants {
                 $id = [int]$c.ProcessId
                 if ($alive -contains $id -or [string]$c.Name -ieq 'conhost.exe') { continue }
                 $alive += $id; $names += "$($c.Name) pid $id"; $next += $id
+                $procs += ,([ordered]@{ pid = $id; name = [string]$c.Name; startTimeUtc = $c.CreationDate.ToUniversalTime().ToString('o') })
             }
         }
         $todo = $next
     }
-    return @{ Ok = $true; Alive = $alive; Names = $names; Error = '' }
+    return @{ Ok = $true; Alive = $alive; Names = $names; Procs = $procs; Error = '' }
 }
 
 # Incremental capture of one redirected stream (#458, PR #485 r4629829999), plain PowerShell (no compiled helper: a

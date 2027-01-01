@@ -2812,7 +2812,12 @@ function Invoke-AvbBaselineBoundary {
             if ($runV -and $runV.ProcessId -and $itemStart) {
                 $tq = Get-AvbSurvivingDescendants -RootId ([int]$runV.ProcessId) -NotBefore $itemStart
                 if (-not $tq.Ok) { $treeWhy = "the process tree of $Display is not observable after its exit: $($tq.Error)" }
-                elseif (@($tq.Alive).Count) { $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its exit: $(@($tq.Names) -join ', ')" }
+                elseif (@($tq.Alive).Count) {
+                    $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its exit: $(@($tq.Names) -join ', ')"
+                    # Also a live operation for every later non-ReadOnly item and boundary while they run (PR #606 review r5118331011):
+                    # the same tracking as a timed-out tree's survivors (PID + start time, re-checked by Get-AvbHilLiveConflict).
+                    foreach ($sp in @($tq.Procs)) { $script:HilLiveOps += ,([ordered]@{ pid = [int]$sp.pid; name = [string]$sp.name; startTimeUtc = [string]$sp.startTimeUtc; notAfterUtc = ''; origin = "$Display (exited, process left running)" }) }
+                }
                 else { $blHost.TreeEnded = $true }
             }
         }
