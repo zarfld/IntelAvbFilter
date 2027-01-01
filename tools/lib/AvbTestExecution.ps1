@@ -2744,7 +2744,9 @@ function Invoke-AvbBaselineAdapterReset {
         return [string]($m | Select-Object -First 1).InstanceId }
     $admin = if ($script:IsSandbox) { { param([string]$N, [bool]$E) Set-AvbSandboxAdapterAdmin -Name $N -Enabled $E } }
              else { { param([string]$N, [bool]$E) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $script:AvbResetAdminSeconds } }
-    return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } `
+    # P-d again immediately before sending: the current management interfaces, mapped with this observation (operator 2027-01-01).
+    $mgmt = { $mi = Get-AvbBaselineManagementInterfaces; Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors) }
+    return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } -Management $mgmt `
                 -AdminChange $admin -Observe { Get-AvbHilState } -SettleSeconds $script:AvbResetSettleSeconds)
 }
 

@@ -798,7 +798,9 @@ function Invoke-AvbBaselineRestoration {
 # One bounded reset of one adapter (reset rule Q12, design 7.5 and 7.8; WP3 step 4, pre-push review 2026-12-31), with injected
 # actions so every path is testable offline (TC-ISOLATION-06); the runner passes the real ones (Invoke-AvbBaselineAdapterReset).
 #   Before anything is sent: the adapter's name from the posttest observation (by PnP instance), that name still belongs to that
-#   PnP instance (IdentityOf), and the HIL lock is still held (LockHeld). A failed check sends nothing: not ok, settled.
+#   PnP instance (IdentityOf), the HIL lock is still held (LockHeld), and P-d again on the current observation (Management ->
+#   @{ Keys; Unresolved }, operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or
+#   NET_LUID among the management keys, or a failed query. A failed check sends nothing: not ok, settled.
 #   Disable, then enable - the enable is sent whatever the disable returned or threw. AdminChange { param($Name, [bool]$Enabled) }
 #   returns @{ Ok; Settled; Detail; ElapsedMs } (Invoke-AvbAdapterAdminChange, bounded per change); a throw is a failed,
 #   unsettled step (its work may still run).
@@ -808,7 +810,8 @@ function Invoke-AvbBaselineRestoration {
 #   with its own result in Steps: identity, lock, disable, enable, settle.
 function Invoke-AvbAdapterResetSequence {
     param([string]$Key, $Adapter, $State, $Start, [Parameter(Mandatory = $true)][scriptblock]$IdentityOf, [Parameter(Mandatory = $true)][scriptblock]$LockHeld,
-          [Parameter(Mandatory = $true)][scriptblock]$AdminChange, [Parameter(Mandatory = $true)][scriptblock]$Observe, [int]$SettleSeconds = 60,
+          [Parameter(Mandatory = $true)][scriptblock]$Management, [Parameter(Mandatory = $true)][scriptblock]$AdminChange,
+          [Parameter(Mandatory = $true)][scriptblock]$Observe, [int]$SettleSeconds = 60,
           [scriptblock]$Sleep = { Start-Sleep -Seconds 1 })
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
@@ -826,6 +829,12 @@ function Invoke-AvbAdapterResetSequence {
     $steps.Add([ordered]@{ step = 'identity'; ok = $true; detail = "'$name' is $inst" })
     $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
     if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
+    $mg = try { & $Management } catch { @{ Keys = @(); Unresolved = "management query failed: $($_.Exception.Message)" } }
+    $mu = [string](& $get $mg 'Unresolved')
+    $hit = @(@(& $get $mg 'Keys') | Where-Object { $_ } | ForEach-Object { [string]$_ } | Where-Object { $_ -ieq $inst -or ($luid -and $_ -ieq $luid) })
+    if ($mu) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "management interface not resolved: $mu; nothing sent (P-d)" }); return (& $done $action $false $true) }
+    if ($hit.Count) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the adapter carries a management interface now ($($hit -join ', ')); nothing sent (P-d)" }); return (& $done $action $false $true) }
+    $steps.Add([ordered]@{ step = 'management'; ok = $true; detail = 'not a management interface in the current observation' })
     $change = { param([bool]$En)
         $r = try { & $AdminChange $name $En } catch { @{ Ok = $false; Settled = $false; Detail = "threw: $($_.Exception.Message)"; ElapsedMs = $null } }
         [ordered]@{ step = $(if ($En) { 'enable' } else { 'disable' }); ok = ((& $get $r 'Ok') -eq $true); settled = ((& $get $r 'Settled') -eq $true); detail = [string](& $get $r 'Detail'); durationMs = (& $get $r 'ElapsedMs') } }

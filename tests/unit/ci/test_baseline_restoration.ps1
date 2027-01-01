@@ -571,18 +571,19 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     $stNoClk = [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @() }
     $ad = [ordered]@{ luid = $L210; instance = $inst }
     $ok = @{ Ok = $true; Settled = $true; Detail = 'COMPLETED exit=0'; ElapsedMs = 900 }
-    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2)
+    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' })
         $calls = [System.Collections.Generic.List[string]]::new(); $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($o in $Obs) { $q.Enqueue($o) }
         $adm = { param([string]$N, [bool]$E) $calls.Add("$(if ($E) { 'enable' } else { 'disable' }) $N"); $x = if ($E) { $En } else { $Dis }; if ($x -is [string]) { throw $x }; $x }.GetNewClosure()
         $obsSb = { $calls.Add('observe'); if ($q.Count -gt 1) { $q.Dequeue() } else { $q.Peek() } }.GetNewClosure()
         $idf = { param([string]$N) $calls.Add("identity $N"); $Ident }.GetNewClosure()
         $lk = { @{ Ok = $Lock; Why = $(if ($Lock) { '' } else { 'owner changed' }) } }.GetNewClosure()
-        $r = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $State -Start $stUp -IdentityOf $idf -LockHeld $lk -AdminChange $adm -Observe $obsSb -SettleSeconds $Settle -Sleep { }
+        $mg = { $calls.Add('management'); if ($Mgmt -is [string]) { throw $Mgmt }; $Mgmt }.GetNewClosure()
+        $r = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $State -Start $stUp -IdentityOf $idf -LockHeld $lk -Management $mg -AdminChange $adm -Observe $obsSb -SettleSeconds $Settle -Sleep { }
         [pscustomobject]@{ R = $r; Calls = @($calls) } }
     $stepOf = { param($r, [string]$S) @(@($r.Steps) | Where-Object { $_.step -ceq $S }) | Select-Object -First 1 }
     # (a) disable and enable complete, the adapter is back at the second observation: ok, settled, three steps.
     $x = & $run $ok $ok @($stDn, $stUp)
-    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $true -and ((@($x.R.Steps) | ForEach-Object { $_.step }) -join ',') -ceq 'identity,disable,enable,settle') "happy path: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $true -and ((@($x.R.Steps) | ForEach-Object { $_.step }) -join ',') -ceq 'identity,management,disable,enable,settle') "happy path: $(ConvertTo-Json $x.R -Compress -Depth 4)"
     Expect ((($x.Calls | Where-Object { $_ -match '^(disable|enable)' }) -join ',') -ceq "disable $name,enable $name") "calls: $($x.Calls -join ',')"
     # (b) the disable fails: the enable is still sent; not ok; both steps recorded with their own result.
     $x = & $run @{ Ok = $false; Settled = $true; Detail = 'FAILED exit=2 err=access denied'; ElapsedMs = 300 } $ok @($stUp)
@@ -608,6 +609,20 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     # (i) back in PnP, but the driver entry of its NET_LUID does not return within the bound: not settled, named.
     $x = & $run $ok $ok @($stNoClk) -Settle 0
     Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'driver entry') "no driver entry after the reset: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (k)-(o) P-d again immediately before sending (operator 2027-01-01): the current management observation. Unresolved, the
+    #     target's PnP instance or its NET_LUID among the management keys, or a failed query: nothing sent, recorded.
+    $noSend = { param($x, [string]$Why) $x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and
+                (& $stepOf $x.R 'management').ok -eq $false -and [string](& $stepOf $x.R 'management').detail -match $Why }
+    $x = & $run $ok $ok @($stUp) -Mgmt @{ Keys = @(); Unresolved = "interface 14 (default route ::/0): 'SWD\X' is not a hardware interface" }
+    Expect (& $noSend $x 'not resolved') "management unresolved before sending: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    $x = & $run $ok $ok @($stUp) -Mgmt @{ Keys = @($inst.ToLowerInvariant()); Unresolved = '' }
+    Expect (& $noSend $x 'management') "target instance is management now: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    $x = & $run $ok $ok @($stUp) -Mgmt @{ Keys = @($L210); Unresolved = '' }
+    Expect (& $noSend $x 'management') "target NET_LUID is management now: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    $x = & $run $ok $ok @($stUp) -Mgmt 'route table unreadable'
+    Expect (& $noSend $x 'route table unreadable') "management query throws: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    $x = & $run $ok $ok @($stDn, $stUp) -Mgmt @{ Keys = @('PCI\VEN_8086&DEV_1533&SUBSYS_0000&REV_03\OTHER', '0x0009'); Unresolved = '' }
+    Expect ($x.R.Ok -and $x.R.Settled -and (& $stepOf $x.R 'management').ok -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 2) "another adapter is management: $(ConvertTo-Json $x.R -Compress -Depth 4)"
     # (j) the attempt record keeps its steps; a step without ok true/false is a record problem.
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso06_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -617,7 +632,7 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
         Write-AvbRecoveryAttempt -Report $rep -Action $x.R.Action -Ok $x.R.Ok -NativeResult $x.R.NativeResult -Settled $x.R.Settled -DurationMs $x.R.DurationMs -Steps $x.R.Steps
         $obsL = @(Get-Content -LiteralPath (Join-Path $tmp 'fx.journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
         $rr = Get-AvbBaselineRecords -Observations $obsL
-        Expect (@($rr.Problems).Count -eq 0 -and @($rr.Attempts).Count -eq 1 -and ((@($rr.Attempts[0].steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',') -ceq 'identity=True,disable=False,enable=True,settle=True') "attempt steps round trip: $(ConvertTo-Json @($rr.Attempts) -Compress -Depth 4) problems [$(@($rr.Problems) -join '; ')]"
+        Expect (@($rr.Problems).Count -eq 0 -and @($rr.Attempts).Count -eq 1 -and ((@($rr.Attempts[0].steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',') -ceq 'identity=True,management=True,disable=False,enable=True,settle=True') "attempt steps round trip: $(ConvertTo-Json @($rr.Attempts) -Compress -Depth 4) problems [$(@($rr.Problems) -join '; ')]"
         $bad = [pscustomobject]@{ kind = 'recovery-attempt'; seq = 4; origin = [pscustomobject]@{ type = 'baseline' }; action = 'x'; ok = $false; nativeResult = 'x'; settled = $true; durationMs = 1; steps = @([pscustomobject]@{ step = 'disable'; ok = 'no' }) }
         Expect (@((Get-AvbBaselineRecords -Observations @($bad)).Problems | Where-Object { $_ -match 'step' }).Count -gt 0) 'a step without ok true/false was accepted'
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -654,7 +669,7 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         & $write 22
         $st = & $mod { Get-AvbHilState }
         $r = & $mod { param($K, $A, $S) Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } '0x0007' $ad $st
-        Expect ($r.Ok -and $r.Settled -and (& $steps $r) -ceq 'identity=True,disable=True,enable=True,settle=True' -and (& $sfProblem) -eq 0) "runner reset: ok=$($r.Ok) settled=$($r.Settled) steps $(& $steps $r) problem $(& $sfProblem)"
+        Expect ($r.Ok -and $r.Settled -and (& $steps $r) -ceq 'identity=True,management=True,disable=True,enable=True,settle=True' -and (& $sfProblem) -eq 0) "runner reset: ok=$($r.Ok) settled=$($r.Settled) steps $(& $steps $r) problem $(& $sfProblem)"
         # (b) the lock is no longer held: nothing sent, the adapter stays as it is.
         & $write 22; $st = & $mod { Get-AvbHilState }
         & $mod { $script:Iso07Lock = @{ Ok = $false; Why = 'owner changed (iso07)' } }
@@ -726,6 +741,48 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         & $mod { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'x' }); FinalState = [pscustomobject]@{ Ok = $false; Error = 'x' } }) -Display 'fx_lost' }
         $nv = & $mod { @{ Ok = [bool]$script:HilBaseline.Ok; Missing = [string]$script:HilBaselineMissing } }
         Expect (-not $nv.Ok -and $nv.Missing -match "after the runner's reset after fx_lost") "unobservable after a reset: ok=$($nv.Ok) missing '$($nv.Missing)'"
+
+        # (q)-(r) two adapters disabled during the run, through the real restoration sequence with the runner's reset
+        #     (operator 2027-01-01): an unsettled first reset stops every further reset of the boundary; a management role
+        #     that appears after the decision, or a management interface that becomes unresolved, stops that reset.
+        $iC = 'PCI\VEN_8086&DEV_1533&SUBSYS_0000&REV_03\ISO07C'
+        $w2 = { param([int]$PA, [int]$PC, [string]$MA = 'Up', [string]$MC = 'Up', $Mgmt = $null)
+            $one = { param($I, $P, $Med, $N) [ordered]@{ InstanceId = $I; PnpStatus = $(if ($P) { 'Error' } else { 'OK' }); Problem = $P; AdminStatus = $(if ($P) { 'Down' } else { 'Up' }); MediaStatus = $Med; FilterBound = 'True'; Name = $N } }
+            $o = [ordered]@{ adapters = @((& $one $iA $PA $MA 'SB I226'), (& $one $iC $PC $MC 'SB I210'))
+                             clock = @([ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0; Tsauxc = 0; Luid = '0x0007'; InstanceId = $iA }, [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0; Tsauxc = 0; Luid = '0x0008'; InstanceId = $iC }) }
+            if ($null -ne $Mgmt) { $o.management = @($Mgmt) }
+            ($o | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8 }
+        $setMgmt = { param($Mgmt) $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json; $j | Add-Member -NotePropertyName management -NotePropertyValue @($Mgmt) -Force; ($j | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8 }
+        $probs = { $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json; @{ A = [int](@($j.adapters | Where-Object { $_.InstanceId -eq $iA })[0].Problem); C = [int](@($j.adapters | Where-Object { $_.InstanceId -eq $iC })[0].Problem) } }
+        $restore = { param($Start, $Cond, $Hook, [string]$Jp)
+            & $mod { param($Start, $Cond, $Hook, $Jp)
+                $rep = New-AvbTestReport -Program 'fx07' -JournalPath $Jp -Origin 'baseline'; $ssot = Get-AvbHilBaselineSsot
+                $rs = { param([string]$K, $A, $S) $r = Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $Start; & $Hook $K; $r }
+                Invoke-AvbBaselineRestoration -Report $rep -Observe { Get-AvbHilState } -Classify { param($S) @(Get-AvbBaselinePredicates -State $S -Start $Start -Ssot $ssot -HostState @{ ServiceRunning = $true }) } `
+                    -Reset $rs -Session @{} -Conditions $Cond -Boundary 'fx07' } $Start $Cond $Hook $Jp }
+        $attOf = { param([string]$Jp) @((Get-AvbBaselineRecords -Observations @(Get-Content -LiteralPath $Jp | ForEach-Object { $_ | ConvertFrom-Json })).Attempts) }
+        $stp = { param($A) (@($A.steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',' }
+        $noHook = { param($K) }
+        # (q) the first reset makes the other adapter a management interface: that adapter is not reset.
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $hk = @{ n = 0 }
+        $hook = { param($K) $hk.n++; if ($hk.n -eq 1) { $other = if ($K -ieq $iA) { $iC } else { $iA }; & $setMgmt @(@{ Index = 30; Source = 'default route 0.0.0.0/0'; Pnp = $other; Hardware = $true }) } }.GetNewClosure()
+        $jp = Join-Path $tmp 'q.journal.jsonl'
+        $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $hook $jp
+        $at = @(& $attOf $jp); $pb = & $probs
+        Expect ($at.Count -eq 2 -and $at[0].ok -and $at[0].settled -and (& $stp $at[1]) -ceq 'identity=True,management=False' -and [string]$at[1].nativeResult -match 'management' -and ($pb.A + $pb.C) -eq 22) `
+               "management role after the first reset: attempts $(($at | ForEach-Object { "[$(& $stp $_) ok=$($_.ok) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
+        # (r) management resolved at the decision, unresolved before sending (no adapter for the interface): no reset at all.
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $cnd = & $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }
+        & $setMgmt @(@{ Index = 31; Source = 'established connection'; Pnp = ''; Hardware = $false })
+        $jp = Join-Path $tmp 'r.journal.jsonl'
+        $res = & $restore $st0 $cnd $noHook $jp
+        $at = @(& $attOf $jp); $pb = & $probs
+        Expect ($res.Decision.Decision -ceq 'REQUIRED' -and $at.Count -eq 2 -and @($at | Where-Object { (& $stp $_) -cne 'identity=True,management=False' -or [string]$_.nativeResult -notmatch 'not resolved' }).Count -eq 0 -and $pb.A -eq 22 -and $pb.C -eq 22) `
+               "management unresolved before sending: decision $($res.Decision.Decision); attempts $(($at | ForEach-Object { "[$(& $stp $_) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
 
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
