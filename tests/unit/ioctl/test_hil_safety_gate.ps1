@@ -1168,8 +1168,12 @@ function New-StateFile([string]$Path, [switch]$AllSupportedEnabled) {
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_15B7&SUBSYS_00008086&REV_31\SB03'; PnpStatus = 'Error'; Problem = 22; AdminStatus = 'Down'; MediaStatus = 'Disabled'; FilterBound = 'Unknown'; Name = 'SB I219' },
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_1539&SUBSYS_00008086&REV_03\SB04'; PnpStatus = 'OK';    Problem = 0;  AdminStatus = 'Up';   MediaStatus = 'Up'; FilterBound = 'False'; Name = 'SB I211' }
         )
+        # The I226 entry carries the identity the production observer reports (Get-AvbHilState): its NET_LUID, and the PnP
+        # instance that NET_LUID maps to uniquely. Without it the reset of the I226 (022/121) can never settle, because the
+        # settle needs exactly one readable driver entry of the target (de9412a, PR #606 review r5116041452). The I210 entry
+        # stays keyed by its enumeration position, the legacy form 025 and 041 still check (TIMINCA and TSAUXC of the "driver index 1" entry).
         clock = @(
-            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x08000000; Tsauxc = 0 },
+            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x08000000; Tsauxc = 0; Luid = '0x0006008001250000'; InstanceId = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\SB01' },
             [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0 }
         )
     }
