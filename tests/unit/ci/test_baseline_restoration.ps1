@@ -1154,7 +1154,9 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
             $re = & $mod { param($L) $script:HilLiveOps = @($L); $c = Get-AvbHilLiveConflict 6>$null; [string]$c } @($rm.Live)
             $pings = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $t0 })
             foreach ($k in $pings) { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction SilentlyContinue }
-            foreach ($k in $pings) { try { (Get-Process -Id ([int]$k.ProcessId) -ErrorAction Stop).WaitForExit(5000) | Out-Null } catch { } }
+            # The waiting process object is disposed: an exited process with an open handle stays listed without a readable start
+            # time, which the live-operation check rightly reports as still running (seen 2027-01-02 as a timing failure of (v)).
+            foreach ($k in $pings) { try { $gp = Get-Process -Id ([int]$k.ProcessId) -ErrorAction Stop; try { $null = $gp.WaitForExit(5000) } finally { $gp.Dispose() } } catch { } }
             $after = & $mod { $c = Get-AvbHilLiveConflict 6>$null; $script:HilLiveOps = @(); [string]$c }
             $dec = @($recs | Where-Object { $_.kind -eq 'recovery-decision' })[0]
             $ptSv = @(if ($pt0.PSObject.Properties['survivors']) { @($pt0.survivors) })
