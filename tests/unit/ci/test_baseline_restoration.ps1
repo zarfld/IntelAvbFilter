@@ -27,7 +27,9 @@
 #
 # TC-ISOLATION-06 (WP3 step 4, #593; pre-push review 2026-12-31): one bounded adapter reset sequence with injected actions:
 # identity, lock and name are checked before anything is sent; disable and enable are separate steps (the enable always sent);
-# settle within one bound; every failure path recorded per step. Fixture actions only: no adapter is administered, and a
+# settle within one bound; every failure path recorded per step. The settle needs exactly one readable driver entry of the
+# target: by its NET_LUID, or without one by its verified PnP instance (de9412a, PR #606 review r5116041452). Fixture actions
+# only: no adapter is administered, and a
 # GREEN result says nothing about real hardware.
 #
 # TC-ISOLATION-05 (WP3 step 4, #593; E5): restoration never touches a test result. The same test journal with and without a full
@@ -588,14 +590,14 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     $stNoClk = [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @() }
     $ad = [ordered]@{ luid = $L210; instance = $inst }
     $ok = @{ Ok = $true; Settled = $true; Detail = 'COMPLETED exit=0'; ElapsedMs = 900 }
-    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' }, [int]$ObsDelayMs = 0)
+    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' }, [int]$ObsDelayMs = 0, $Ad = $ad)
         $calls = [System.Collections.Generic.List[string]]::new(); $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($o in $Obs) { $q.Enqueue($o) }
         $adm = { param([string]$N, [bool]$E) $calls.Add("$(if ($E) { 'enable' } else { 'disable' }) $N"); $x = if ($E) { $En } else { $Dis }; if ($x -is [string]) { throw $x }; $x }.GetNewClosure()
         $obsSb = { $calls.Add('observe'); if ($ObsDelayMs -gt 0) { Start-Sleep -Milliseconds $ObsDelayMs }; if ($q.Count -gt 1) { $q.Dequeue() } else { $q.Peek() } }.GetNewClosure()
         $idf = { param([string]$N) $calls.Add("identity $N"); $Ident }.GetNewClosure()
         $lk = { @{ Ok = $Lock; Why = $(if ($Lock) { '' } else { 'owner changed' }) } }.GetNewClosure()
         $mg = { $calls.Add('management'); if ($Mgmt -is [string]) { throw $Mgmt }; $Mgmt }.GetNewClosure()
-        $r = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $State -Start $stUp -IdentityOf $idf -LockHeld $lk -Management $mg -AdminChange $adm -Observe $obsSb -SettleSeconds $Settle -Sleep { }
+        $r = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $Ad -State $State -Start $stUp -IdentityOf $idf -LockHeld $lk -Management $mg -AdminChange $adm -Observe $obsSb -SettleSeconds $Settle -Sleep { }
         [pscustomobject]@{ R = $r; Calls = @($calls) } }
     $stepOf = { param($r, [string]$S) @(@($r.Steps) | Where-Object { $_.step -ceq $S }) | Select-Object -First 1 }
     # (a) disable and enable complete, the adapter is back at the second observation: ok, settled, three steps.
@@ -630,6 +632,38 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     #     adapter was not observed back within the bound, so the reset is not settled and the settle step says so.
     $x = & $run $ok $ok @($stUp) -Settle 1 -ObsDelayMs 1300
     Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and (& $stepOf $x.R 'settle').ok -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'after the bound') "observation returned after the settle bound: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (s)-(w) a target without a NET_LUID (an adapter the driver did not enumerate at the posttest; de9412a, PR #606 review
+    #     r5116041452): settled only with exactly one readable driver entry whose verified PnP instance is the target's.
+    #     The production observer gives each entry the instance its NET_LUID maps to uniquely (Get-AvbHilLiveState).
+    $adNo = [ordered]@{ luid = ''; instance = $inst }
+    $ent = { param([string]$Luid, [string]$Inst, [bool]$Ok = $true) [pscustomobject]@{ Luid = $Luid; InstanceId = $Inst; Ok = $Ok; Error = $(if ($Ok) { '' } else { 'read failed' }) } }
+    $stWith = { param([object[]]$Clock) [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @($Clock) } }
+    $notBack = { param($x) $x.R.Ok -eq $true -and $x.R.Settled -eq $false -and (& $stepOf $x.R 'settle').ok -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'driver entry' }
+    # (s) exactly one readable entry of the verified instance: settled.
+    $x = & $run $ok $ok @($stDn, (& $stWith @((& $ent '0x0000000000000099' $inst)))) -Ad $adNo
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $true -and (& $stepOf $x.R 'settle').ok -eq $true) "no LUID, one readable entry of the instance: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (t) no driver entry at all: not settled.
+    $x = & $run $ok $ok @((& $stWith @())) -Ad $adNo -Settle 0
+    Expect (& $notBack $x) "no LUID, no driver entry: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (u) the only entry belongs to another instance, or carries none (its NET_LUID not uniquely mapped): not settled.
+    $x = & $run $ok $ok @((& $stWith @((& $ent '0x0000000000000099' 'PCI\VEN_8086&DEV_1533&SUBSYS_0000&REV_03\OTHER')))) -Ad $adNo -Settle 0
+    Expect (& $notBack $x) "no LUID, entry of another instance: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    $x = & $run $ok $ok @((& $stWith @((& $ent '0x0000000000000099' '')))) -Ad $adNo -Settle 0
+    Expect (& $notBack $x) "no LUID, entry without a verified instance: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (v) two entries name the instance: ambiguous, not settled.
+    $x = & $run $ok $ok @((& $stWith @((& $ent '0x0000000000000099' $inst), (& $ent '0x0000000000000098' $inst)))) -Ad $adNo -Settle 0
+    Expect (& $notBack $x) "no LUID, two entries of the instance: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (w) the one entry of the instance is not readable: not settled.
+    $x = & $run $ok $ok @((& $stWith @((& $ent '0x0000000000000099' $inst $false)))) -Ad $adNo -Settle 0
+    Expect (& $notBack $x) "no LUID, unreadable entry: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (y) with a NET_LUID the entry is found by it alone: an entry of that NET_LUID without an instance settles; an entry of the
+    #     instance under another NET_LUID does not (no fall-back to the instance when the NET_LUID is known).
+    $x = & $run $ok $ok @($stDn, (& $stWith @((& $ent $L210 '')))) 
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $true) "LUID path, entry without an instance: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    $x = & $run $ok $ok @((& $stWith @((& $ent '0x0000000000000099' $inst)))) -Settle 0
+    Expect (& $notBack $x) "LUID path, the instance's entry under another NET_LUID: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    $x = & $run $ok $ok @((& $stWith @((& $ent $L210 $inst), (& $ent $L210 $inst)))) -Settle 0
+    Expect (& $notBack $x) "LUID path, two entries of the NET_LUID: $(ConvertTo-Json $x.R -Compress -Depth 4)"
     # (k)-(o) P-d again immediately before sending (operator 2027-01-01): the current management observation. Unresolved, the
     #     target's PnP instance or its NET_LUID among the management keys, or a failed query: nothing sent, recorded.
     $noSend = { param($x, [string]$Why) $x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and
