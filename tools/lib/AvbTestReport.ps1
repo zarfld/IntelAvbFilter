@@ -401,18 +401,26 @@ function Get-AvbBaselinePredicates {
     # observation keeps its predicates with the start's identity, applicability and requiredness, NOT_VERIFIED with the observation
     # failure (OBSERVATION_FAILED, the reason in observed) - never healthy, no hardware state invented. An adapter the start does not
     # name stays unknown (Invoke-AvbBaselineRestoration reports that uncertainty when no adapter is known at all).
+    # The same for an observation that succeeded but no longer lists an adapter of the start (PR #606 review r5121722919): State.Ok
+    # says the enumeration ran, not that every session adapter was found. The start's predicate is present when the current list
+    # has it for the same adapter - its NET_LUID or its PnP instance (a disabled adapter has no NET_LUID, option A) - otherwise it
+    # is kept NOT_VERIFIED as missing from this observation.
     $stOk = if ($State -is [System.Collections.IDictionary]) { $State['Ok'] -eq $true } else { $null -ne $State -and $State.Ok -eq $true }
-    if (-not $stOk) {
+    $why = if ($stOk) { 'the adapter is missing from this observation (neither PnP nor the driver lists it)' } else {
         $stl = if ($State -is [System.Collections.IDictionary]) { [string]$State['Stalled'] } elseif ($null -ne $State -and $State.PSObject.Properties['Stalled']) { [string]$State.Stalled } else { '' }
         $err = if ($State -is [System.Collections.IDictionary]) { [string]$State['Error'] } elseif ($null -ne $State -and $State.PSObject.Properties['Error']) { [string]$State.Error } else { 'no state' }
-        $why = if ($stl) { "the observation did not return: $stl" } else { $err }
-        $have = @{}; foreach ($e in $list) { if ($e.scope -cne 'host') { $have["$($e.id)|$(Get-AvbBaselineKey $e)"] = $true } }
-        foreach ($s0 in @($startList | Where-Object { $_.scope -ceq 'adapter' })) {
-            if ($have.ContainsKey("$($s0.id)|$(Get-AvbBaselineKey $s0)")) { continue }
-            $ref = [ordered]@{ luid = $s0.adapter.luid; did = $s0.adapter.did; instance = $s0.adapter.instance }
-            $list += ,(New-AvbBaselinePredicate -Id $s0.id -Scope 'adapter' -Adapter $ref -Applicable $s0.applicable -State 'NOT_VERIFIED' -Cause 'OBSERVATION_FAILED' `
-                           -Observed "not observed: $why" -Source "$($s0.source); identity and applicability from the start observation - the current state was not observed")
-        }
+        if ($stl) { "the observation did not return: $stl" } else { $err } }
+    $have = @{}
+    foreach ($e in @($list | Where-Object { $_.scope -cne 'host' -and $_.adapter })) {
+        if ($e.adapter.luid) { $have["$($e.id)|l|$($e.adapter.luid)"] = $true }
+        if ($e.adapter.instance) { $have["$($e.id)|i|$(([string]$e.adapter.instance).ToUpperInvariant())"] = $true }
+    }
+    foreach ($s0 in @($startList | Where-Object { $_.scope -ceq 'adapter' -and $_.adapter })) {
+        if (($s0.adapter.luid -and $have.ContainsKey("$($s0.id)|l|$($s0.adapter.luid)")) -or
+            ($s0.adapter.instance -and $have.ContainsKey("$($s0.id)|i|$(([string]$s0.adapter.instance).ToUpperInvariant())"))) { continue }
+        $ref = [ordered]@{ luid = $s0.adapter.luid; did = $s0.adapter.did; instance = $s0.adapter.instance }
+        $list += ,(New-AvbBaselinePredicate -Id $s0.id -Scope 'adapter' -Adapter $ref -Applicable $s0.applicable -State 'NOT_VERIFIED' -Cause 'OBSERVATION_FAILED' `
+                       -Observed "not observed: $why" -Source "$($s0.source); identity and applicability from the start observation - the current state was not observed")
     }
     # The same rule for the start observation against itself: the start's own state, never assumed healthy.
     $atStart = @{}

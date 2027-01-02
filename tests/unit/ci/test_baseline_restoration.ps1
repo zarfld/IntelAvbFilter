@@ -228,6 +228,25 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
                     ($s0.required -ceq 'NO' -or $e[0].cause -ceq 'OBSERVATION_FAILED')
             Expect $good "unobserved state ($why) $id on $l`: $(if ($e.Count) { Show-Pred $e[0] } else { '(none)' }); start $(Show-Pred $s0)" } }
     }
+    # (u3) an observation that succeeded but no longer lists an adapter of the start (PR #606 review r5121722919): State.Ok says the
+    #      enumeration ran, not that every session adapter was found. The I210, gone from PnP and from the driver, keeps every
+    #      predicate of the start - NOT_VERIFIED, OBSERVATION_FAILED, "missing from this observation" - never dropped, never healthy.
+    $gone = New-FxState @((New-FxPnp $I226)) @((& $healthy226))
+    $p = @(Get-AvbBaselinePredicates -State $gone -Start $start -Ssot $Ssot -HostState $HostOk)
+    $bad = @(Get-AvbPredicateProblems -Predicates $p)
+    Expect ($bad.Count -eq 0) "(u3) the predicates do not validate: $($bad -join '; ')"
+    foreach ($id in $ids) {
+        $e = @(Get-Pred $p $id $L210); $s0 = @(Get-Pred $sl $id $L210)[0]
+        Expect ($e.Count -eq 1 -and $e[0].state -ceq 'NOT_VERIFIED' -and $e[0].observed -match 'missing from this observation' -and $e[0].required -ceq $s0.required -and
+                "$($e[0].applicable)" -ceq "$($s0.applicable)" -and ($s0.required -ceq 'NO' -or $e[0].cause -ceq 'OBSERVATION_FAILED')) "(u3) missing I210 $id`: $(if ($e.Count) { Show-Pred $e[0] } else { '(none)' })"
+        $n = @(Get-Pred $p $id $L226).Count; Expect ($n -eq 1) "(u3) present I226 $id`: $n entries, expected 1"
+    }
+    # (u4) an adapter disabled now (PnP lists it, the driver does not; keyed by its PnP instance, no NET_LUID) is present, not
+    #      missing: its own predicates (B1 UNHEALTHY), no second set from the start.
+    $dis = New-FxState @((New-FxPnp $I226 -Problem 22 -Admin 'Disabled'), (New-FxPnp $I210)) @((New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210))
+    $p = @(Get-AvbBaselinePredicates -State $dis -Start $start -Ssot $Ssot -HostState $HostOk)
+    $b1 = @($p | Where-Object { $_.id -ceq 'B1-ENABLED' -and $_.adapter -and ([string]$_.adapter.instance -ieq $I226 -or [string]$_.adapter.luid -ceq $L226) })
+    Expect ($b1.Count -eq 1 -and $b1[0].state -ceq 'UNHEALTHY' -and $b1[0].observed -notmatch 'missing from this observation') "(u4) disabled I226 B1: $(@($b1 | ForEach-Object { Show-Pred $_ }) -join ' | ')"
     # The SSOT loader on the real headers: capability bits from intel.h, field masks from the generated register headers.
     # The supported-device map comes from the runner (Get-AvbHilSupportedDids, from AvbGetIntelDeviceType); names as defined there.
     $real = Get-AvbBaselineSsot -RepoRoot $RepoRoot -Supported @{ '0x125B' = 'INTEL_DEV_I226_V'; '0x1533' = 'INTEL_DEV_I210_AT' }
