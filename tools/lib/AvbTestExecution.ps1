@@ -2668,6 +2668,7 @@ function Restore-AvbSessionRestorationMemory {
     param([string]$Dir)
     if (-not $Dir -or -not $script:HilSession -or -not $script:HilSession.sessionId) { return $null }
     $r = Restore-AvbRestorationMemory -Session $script:AvbRestorationSession -Dir $Dir -StartReference "session $($script:HilSession.sessionId)" -Before $script:AvbRunStartedUtc
+    $script:HilLiveOps += @($r.Live)   # re-checked for liveness (PID + start time) before each non-ReadOnly item and boundary
     if ($r.Journals -gt 0 -or @($r.Problems).Count -gt 0) {
         Write-Host ("  [BASELINE:MEMORY] session {0}: {1} earlier journal(s) replayed; unsettled: {2}; P-c parts: {3}{4}" -f $script:HilSession.sessionId, $r.Journals,
                     $(if ($r.Unsettled) { $r.Unsettled } else { 'none' }), $r.Suppressed, $(if (@($r.Problems).Count) { "; unreadable: $(@($r.Problems) -join '; ')" })) -ForegroundColor DarkCyan
@@ -2802,7 +2803,7 @@ function Invoke-AvbBaselineBoundary {
     $blFlags = @{ ResetSent = $false; HandedOver = $false }
     try {
         $blHost = @{}
-        $treeWhy = ''
+        $treeWhy = ''; $blSurv = @()
         if ($TimedOut) { $blHost.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
         else {
             # A normal exit can leave processes the test started (PR #606 review r5116041401): observed here, nothing killed. One
@@ -2816,6 +2817,7 @@ function Invoke-AvbBaselineBoundary {
                     $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its exit: $(@($tq.Names) -join ', ')"
                     # Also a live operation for every later non-ReadOnly item and boundary while they run (PR #606 review r5118331011):
                     # the same tracking as a timed-out tree's survivors (PID + start time, re-checked by Get-AvbHilLiveConflict).
+                    $blSurv = @($tq.Procs)
                     foreach ($sp in @($tq.Procs)) { $script:HilLiveOps += ,([ordered]@{ pid = [int]$sp.pid; name = [string]$sp.name; startTimeUtc = [string]$sp.startTimeUtc; notAfterUtc = ''; origin = "$Display (exited, process left running)" }) }
                 }
                 else { $blHost.TreeEnded = $true }
@@ -2837,7 +2839,7 @@ function Invoke-AvbBaselineBoundary {
         $reset = { param([string]$Key, $Adapter, $State) $blFlags.ResetSent = $true; Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
         $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
-                   -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef })
+                   -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef }) -Survivors $blSurv
         Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display; $blFlags.HandedOver = $true
         Update-AvbInvocationReport -JournalPath $journalFile
         $req = @($res.Final | Where-Object { $_.required -cne 'NO' })

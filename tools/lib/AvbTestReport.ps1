@@ -768,7 +768,7 @@ function Restore-AvbRestorationMemory {
     param([Parameter(Mandatory = $true)][hashtable]$Session, [Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)][string]$StartReference,
           [string]$Before = '')
     if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
-    $out = @{ Journals = 0; Unsettled = ''; Suppressed = 0; Problems = @() }
+    $out = @{ Journals = 0; Unsettled = ''; Suppressed = 0; Problems = @(); Live = @() }
     if (-not (Test-Path -LiteralPath $Dir)) { return $out }
     $bUtc = if ($Before) { [datetime]::Parse($Before, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
     $list = @()
@@ -791,6 +791,11 @@ function Restore-AvbRestorationMemory {
     foreach ($j in @($list | Sort-Object First)) {
         $bl = $j.Records; $out.Journals++
         $boundary = [string]$bl[0].program
+        # Processes a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): a live
+        # operation for this suite while they run (Get-AvbHilLiveConflict re-checks PID + start time before each use).
+        foreach ($p in @($bl | Where-Object { [string]$_.kind -ceq 'posttest' -and $_.PSObject.Properties['survivors'] })) {
+            foreach ($s in @($p.survivors | Where-Object { $_ })) { $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = "$boundary (earlier suite of this session, exited, process left running)" }) }
+        }
         Limit-AvbRestorationMemory -Session $Session -Preds @(@($bl | Where-Object { [string]$_.kind -ceq 'posttest' })[-1].predicates)
         $dec = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-decision' }) | Select-Object -First 1
         if (-not $dec -or [string]$dec.decision -cne 'REQUIRED') { continue }
@@ -831,7 +836,7 @@ function Restore-AvbRestorationMemory {
 function Invoke-AvbBaselineRestoration {
     param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][scriptblock]$Observe, [Parameter(Mandatory = $true)][scriptblock]$Classify,
           [Parameter(Mandatory = $true)][scriptblock]$Reset, [hashtable]$Session = @{}, [hashtable]$Conditions = @{}, [string]$Boundary = '',
-          [System.Collections.IDictionary]$Extra = @{})
+          [System.Collections.IDictionary]$Extra = @{}, [object[]]$Survivors = @())
     if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $look = { $t0 = $sw.ElapsedMilliseconds; $s = & $Observe; $t1 = $sw.ElapsedMilliseconds; $pl = @(& $Classify $s)
@@ -839,7 +844,9 @@ function Invoke-AvbBaselineRestoration {
     $ex = { param([System.Collections.IDictionary]$More) $x = [ordered]@{}; foreach ($k in @($Extra.Keys)) { $x[$k] = $Extra[$k] }; foreach ($k in @($More.Keys)) { $x[$k] = $More[$k] }; $x }
 
     $o = & $look
-    Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs }))
+    $px = [ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs }
+    if (@($Survivors | Where-Object { $_ }).Count) { $px.survivors = @($Survivors | Where-Object { $_ }) }   # carried to later suites (r5118434306)
+    Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex $px)
     $postSeq = $Report.Seq
     $failed = @($o.Preds | Where-Object { [string]$_.required -cne 'NO' -and $_.state -ceq 'NOT_VERIFIED' -and [string]$_.cause -ceq 'OBSERVATION_FAILED' })
     if ($failed.Count) {   # P-b: one bounded repeat with the same function; both observations are recorded

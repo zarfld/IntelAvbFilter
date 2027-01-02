@@ -908,13 +908,15 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
             $after = & $mod { $c = Get-AvbHilLiveConflict 6>$null; $script:HilLiveOps = @(); [string]$c }
             $recs = @(Get-Content -LiteralPath $jpT | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
             $dec = @($recs | Where-Object { $_.kind -eq 'recovery-decision' })[0]
+            $ptSv = @(@($recs | Where-Object { $_.kind -eq 'posttest' })[0] | ForEach-Object { if ($_.PSObject.Properties['survivors']) { @($_.survivors) } })
             $b11 = @(@(@($recs | Where-Object { $_.kind -eq 'posttest' })[-1].predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0]
-            [pscustomobject]@{ Problem = (& $sfProblem); Kids = $kids.Count; KidIds = @($kids | ForEach-Object { [int]$_.ProcessId }); Live = $live; After = $after; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = "$($b11.state) $($b11.observed)" } }
+            [pscustomobject]@{ Problem = (& $sfProblem); Kids = $kids.Count; KidIds = @($kids | ForEach-Object { [int]$_.ProcessId }); Live = $live; PtSurvivors = @($ptSv | ForEach-Object { "$($_.name) $($_.pid) $($_.startTimeUtc)" }); After = $after; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = "$($b11.state) $($b11.observed)" } }
         & $mod { $script:HilLiveOps = @() }
         $v = & $tree $true 'fx_child'
         Expect ($v.Kids -ge 1 -and $v.Live.Ops -ge 1 -and $v.Live.Conflict -match 'ping' -and $v.Live.Conflict -match 'fx_child' -and -not $v.After) "survivor not a live operation for later items: ops $($v.Live.Ops) conflict '$($v.Live.Conflict)' after kill '$($v.After)' kids $(@($v.KidIds) -join ',')"
         Expect ($v.Kids -ge 1 -and $v.Problem -eq 22 -and $v.Decision -ceq 'NOT_POSSIBLE' -and $v.Reason -match 'process tree has not ended' -and $v.B11 -match 'did not end') "child still running after a normal exit: kids $($v.Kids) problem $($v.Problem) decision $($v.Decision) '$($v.Reason)' B11 '$($v.B11)'"
         $w = & $tree $false 'fx_nochild'
+        Expect (@($v.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1 -and @($w.PtSurvivors).Count -eq 0) "posttest survivors for later suites: with child '$(@($v.PtSurvivors) -join '; ')', without '$(@($w.PtSurvivors) -join '; ')'"
         Expect ($w.Live.Ops -eq 0 -and -not $w.Live.Conflict) "no child but a live operation: ops $($w.Live.Ops) conflict '$($w.Live.Conflict)'"
         Expect ($w.Kids -eq 0 -and $w.Problem -eq 0 -and $w.Decision -ceq 'REQUIRED' -and $w.B11 -notmatch 'process tree end not observed|did not end') "no child after a normal exit: kids $($w.Kids) problem $($w.Problem) decision $($w.Decision) B11 '$($w.B11)'"
 
@@ -951,7 +953,7 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $good = @{ Action = "disable+enable 'fx226'"; Ok = $true; NativeResult = 'disable COMPLETED; enable COMPLETED'; Settled = $true; DurationMs = 4000; Detail = '' }
         $unset = @{ Action = "disable+enable 'fx226'"; Ok = $true; NativeResult = 'settle: link not back after 60 s'; Settled = $false; DurationMs = 64000; Detail = '' }
         # One boundary of one suite, its journal named as the runner names it, under Dir.
-        $bound = { param([string]$Dir, [string]$Name, [string]$Ref, [object[]]$States, $Res, [hashtable]$Session)
+        $bound = { param([string]$Dir, [string]$Name, [string]$Ref, [object[]]$States, $Res, [hashtable]$Session, [object[]]$Survivors = @())
             if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir | Out-Null }
             $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($s in $States) { $q.Enqueue($s) }
             $calls = [System.Collections.Generic.List[string]]::new()
@@ -959,7 +961,8 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
             $rst = { param([string]$Key, $Adapter) $calls.Add("reset $Key"); $Res }.GetNewClosure()
             $jp = Join-Path $Dir "$Name.journal_20270101_000000.jsonl"
             $rep = New-AvbTestReport -Program $Name -JournalPath $jp -Origin 'baseline'
-            $out = Invoke-AvbBaselineRestoration -Report $rep -Observe $obs -Classify $classify -Reset $rst -Session $Session -Boundary $Name -Extra ([ordered]@{ boundary = 'invocation'; startReference = $Ref })
+            $sx = @{}; if ($Survivors.Count) { $sx.Survivors = $Survivors }
+            $out = Invoke-AvbBaselineRestoration -Report $rep -Observe $obs -Classify $classify -Reset $rst -Session $Session -Boundary $Name @sx -Extra ([ordered]@{ boundary = 'invocation'; startReference = $Ref })
             [pscustomobject]@{ Out = $out; Calls = @($calls); Lines = @(Get-Content -LiteralPath $jp | ForEach-Object { $_ | ConvertFrom-Json }) } }
         $now = { (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o') }
         $pc = "B4-TAS@$L226|TAS hardware mode TSN"
@@ -1029,6 +1032,16 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $mem = @{}
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH2 -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'no completion record' -and $mem['Suppressed'].Count -eq 0) "lost attempt record before a final: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        # (i) A process that a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): the
+        #     posttest records it (PID, name, start time); the replay returns it as a live operation for the next suite.
+        $dI = Join-Path $tmp 'i'
+        $sv = @([ordered]@{ pid = 4242; name = 'worker.exe'; startTimeUtc = '2027-01-01T10:00:00.0000000Z' })
+        $null = & $bound (Join-Path $dI 'HardwareUnit') 'u9' 'session S' @((& $ok)) $good @{} $sv
+        $pt = @(@(Get-ChildItem -LiteralPath (Join-Path $dI 'HardwareUnit') -Filter '*.jsonl' | ForEach-Object { Get-Content -LiteralPath $_.FullName } | ForEach-Object { $_ | ConvertFrom-Json }) | Where-Object { $_.kind -eq 'posttest' })[0]
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dI -StartReference 'session S' -Before (& $now)
+        $lv = @(if ($r.Contains('Live')) { $r.Live })
+        Expect ($pt.PSObject.Properties['survivors'] -and @($pt.survivors)[0].pid -eq 4242 -and $lv.Count -eq 1 -and $lv[0].pid -eq 4242 -and [string]$lv[0].startTimeUtc -match '2027-01-01T10:00' -and [string]$lv[0].origin -match 'u9') "survivor not carried to the next suite: posttest $(ConvertTo-Json $pt.survivors -Compress), live $(ConvertTo-Json $lv -Compress)"
 
         # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
         $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
@@ -1039,6 +1052,11 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
                       $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
                       @{ WithSession = $a; Without = [string]$script:AvbRestorationSession['Unsettled'] } } $dA (& $now)
         Expect ($f.WithSession -match 'did not settle' -and -not $f.Without) "runner start: with session '$($f.WithSession)', without session '$($f.Without)'"
+        # ... and the processes of (i) become live operations of the new runner (r5118434306).
+        $fl = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = $T; $script:AvbRestorationSession = @{}; $script:HilLiveOps = @()
+                       $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
+                       $l = @($script:HilLiveOps); $script:HilSession = $null; $script:HilLiveOps = @(); $l } $dI (& $now)
+        Expect (@($fl).Count -eq 1 -and @($fl)[0].pid -eq 4242 -and [string]@($fl)[0].origin -match 'u9') "runner start: live operations $(ConvertTo-Json @($fl) -Compress)"
     } finally {
         Remove-Module -Name AvbIso08 -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
