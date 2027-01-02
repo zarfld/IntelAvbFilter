@@ -956,38 +956,69 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $pb = & $probs
         Expect (($pb.A + $pb.C) -eq 22 -and @($res.Attempts).Count -ge 1 -and $res.PSObject.Properties['Stopped'] -and [string]$res.Stopped -match 'journal' -and $null -ne $res.FinalState) "journal not writable after the first reset: problems A=$($pb.A) C=$($pb.C) attempts $(@($res.Attempts).Count) stopped '$(if ($res.PSObject.Properties['Stopped']) { $res.Stopped })' final $($null -ne $res.FinalState)"
 
-        # (v)/(w) a test that exited normally but left a process it started running (PR #606 review r5116041401): the boundary
-        #     sees it (7.6: the process tree has not ended) and sends no reset; B11 names it. Nothing is killed. Without a
-        #     surviving child the tree end is observed and the reset goes ahead. The test process: cmd.exe, its child: ping.
-        $tree = { param([bool]$Leave, [string]$Name)
+        # (v)/(w)/(v2)/(v3)/(v4) process ownership (PR #606 reviews r5116041401, r5118331111; design 7.6): the test process starts
+        #     through the runner's executor (Invoke-AvbTestProcess), in the job the runner joined before its first test, so every
+        #     process it creates is the job's from its creation - also a worker whose launcher exited before it (test -> launcher
+        #     -> worker). After a normal exit the boundary asks the job, not the parent chain: a surviving process means the tree
+        #     has not ended (7.6, B11), no reset, nothing killed; it is a live operation for later items and, through the posttest
+        #     record, for the next suite (replayed, re-checked by PID and start time). Ownership not established, or the job not
+        #     readable: quiescence unknown, no reset, the reason recorded. The test: cmd.exe; the survivor: ping.exe (killed here).
+        & $mod { if (Get-Command Initialize-AvbProcessOwnership -ErrorAction SilentlyContinue) { $null = Initialize-AvbProcessOwnership } }
+        $tree = { param([string]$Mode, [string]$Name, $Job = $null, [switch]$BreakQuery)
             & $write 0; $s0 = & $mod { Get-AvbHilState }; & $write 22
-            $t0 = (Get-Date).ToUniversalTime().ToString('o')
-            $cmdArgs = if ($Leave) { @('/c', 'start', '/b', 'ping.exe', '-n', '40', '127.0.0.1') } else { @('/c', 'exit', '0') }
-            $pp = Start-Process -FilePath cmd.exe -ArgumentList $cmdArgs -WindowStyle Hidden -PassThru
-            [void]$pp.WaitForExit(20000)
-            $jpT = Join-Path $tmp "$Name.journal.jsonl"
-            & $mod { param($S0, $Jp, [int]$P, [string]$T) $script:AvbBaselineSuiteStart = $S0; $script:HilBaseline = $S0; $script:journalFile = $Jp
-                     $script:run = [pscustomobject]@{ ProcessId = $P }; $script:AvbItem = @{ StartedUtc = $T } } $s0 $jpT $pp.Id $t0
+            $t0 = (Get-Date).ToUniversalTime()
+            $arg = switch ($Mode) { 'child' { '/c start "" /b ping.exe -n 40 127.0.0.1' } 'chain' { '/c start "" /b cmd.exe /c start "" /b ping.exe -n 40 127.0.0.1' } default { '/c exit 0' } }
+            $dT = Join-Path $tmp $Name; New-Item -ItemType Directory -Path $dT -Force | Out-Null
+            $jpT = Join-Path $dT "$Name.journal_20270101_000000.jsonl"
+            $saved = & $mod { $script:AvbProcJob }
+            if ($Job) { & $mod { param($J) $script:AvbProcJob = $J } $Job }
+            $rv = & $mod { param($A) Invoke-AvbTestProcess -Path 'cmd.exe' -ArgumentText $A -TimeoutSeconds 30 -OutEofMs 1500 -ErrEofMs 500 } $arg
+            Start-Sleep -Milliseconds 1500   # 'chain': the launcher has started the worker and exited
+            if ($BreakQuery) { & $mod { $script:AvbProcJob = @{ Ok = $true; Handle = [IntPtr]::Zero; Error = '' } } }
+            & $mod { param($S0, $Jp, $R, [string]$T) $script:AvbBaselineSuiteStart = $S0; $script:HilBaseline = $S0; $script:journalFile = $Jp
+                     $script:run = $R; $script:AvbItem = @{ StartedUtc = $T } } $s0 $jpT $rv $t0.ToString('o')
             $null = & $mod { param($N) Invoke-AvbBaselineBoundary -Display $N -TimedOut $false } $Name 6>&1
+            & $mod { param($J) $script:AvbProcJob = $J } $saved
             # Later items (PR #606 review r5118331011): the surviving process is a live operation for them while it runs.
             $live = & $mod { $script:journalFile = $null; $script:run = $null; $script:AvbItem = $null; $c = Get-AvbHilLiveConflict 6>$null; [pscustomobject]@{ Ops = @($script:HilLiveOps).Count; Conflict = [string]$c } }
-            $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($pp.Id)" -ErrorAction SilentlyContinue)
-            foreach ($k in $kids) { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction SilentlyContinue }
-            foreach ($k in $kids) { try { (Get-Process -Id ([int]$k.ProcessId) -ErrorAction Stop).WaitForExit(5000) | Out-Null } catch { } }
-            $after = & $mod { $c = Get-AvbHilLiveConflict 6>$null; $script:HilLiveOps = @(); [string]$c }
+            & $mod { $script:HilLiveOps = @() }
             $recs = @(Get-Content -LiteralPath $jpT | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+            $pt0 = @($recs | Where-Object { $_.kind -eq 'posttest' })[0]
+            # The next suite (PR #606 review r5118434306): the replay of this journal gives the survivors back; re-checked while they run.
+            $rm = Restore-AvbRestorationMemory -Session @{} -Dir $dT -StartReference ([string]$pt0.startReference) -Before (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o')
+            $re = & $mod { param($L) $script:HilLiveOps = @($L); $c = Get-AvbHilLiveConflict 6>$null; [string]$c } @($rm.Live)
+            $pings = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $t0 })
+            foreach ($k in $pings) { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction SilentlyContinue }
+            foreach ($k in $pings) { try { (Get-Process -Id ([int]$k.ProcessId) -ErrorAction Stop).WaitForExit(5000) | Out-Null } catch { } }
+            $after = & $mod { $c = Get-AvbHilLiveConflict 6>$null; $script:HilLiveOps = @(); [string]$c }
             $dec = @($recs | Where-Object { $_.kind -eq 'recovery-decision' })[0]
-            $ptSv = @(@($recs | Where-Object { $_.kind -eq 'posttest' })[0] | ForEach-Object { if ($_.PSObject.Properties['survivors']) { @($_.survivors) } })
+            $ptSv = @(if ($pt0.PSObject.Properties['survivors']) { @($pt0.survivors) })
             $b11 = @(@(@($recs | Where-Object { $_.kind -eq 'posttest' })[-1].predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0]
-            [pscustomobject]@{ Problem = (& $sfProblem); Kids = $kids.Count; KidIds = @($kids | ForEach-Object { [int]$_.ProcessId }); Live = $live; PtSurvivors = @($ptSv | ForEach-Object { "$($_.name) $($_.pid) $($_.startTimeUtc)" }); After = $after; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = "$($b11.state) $($b11.observed)" } }
+            $own = if ($rv.PSObject.Properties['Ownership']) { $rv.Ownership } else { $null }
+            [pscustomobject]@{ Problem = (& $sfProblem); Kids = $pings.Count; Own = $own; Live = $live; PtSurvivors = @($ptSv | ForEach-Object { "$($_.name) $($_.pid) $($_.startTimeUtc)" })
+                               Replayed = @($rm.Live).Count; Recheck = $re; After = $after; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = [string]$b11.observed } }
+        $tx = { param($x) "kids $($x.Kids) problem $($x.Problem) decision $($x.Decision) ($($x.Reason)) B11 '$($x.B11)' own $(ConvertTo-Json $x.Own -Compress) live $($x.Live.Ops) '$($x.Live.Conflict)' survivors '$(@($x.PtSurvivors) -join '; ')' replayed $($x.Replayed) recheck '$($x.Recheck)' after '$($x.After)'" }
         & $mod { $script:HilLiveOps = @() }
-        $v = & $tree $true 'fx_child'
-        Expect ($v.Kids -ge 1 -and $v.Live.Ops -ge 1 -and $v.Live.Conflict -match 'ping' -and $v.Live.Conflict -match 'fx_child' -and -not $v.After) "survivor not a live operation for later items: ops $($v.Live.Ops) conflict '$($v.Live.Conflict)' after kill '$($v.After)' kids $(@($v.KidIds) -join ',')"
-        Expect ($v.Kids -ge 1 -and $v.Problem -eq 22 -and $v.Decision -ceq 'NOT_POSSIBLE' -and $v.Reason -match 'process tree has not ended' -and $v.B11 -match 'did not end') "child still running after a normal exit: kids $($v.Kids) problem $($v.Problem) decision $($v.Decision) '$($v.Reason)' B11 '$($v.B11)'"
-        $w = & $tree $false 'fx_nochild'
-        Expect (@($v.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1 -and @($w.PtSurvivors).Count -eq 0) "posttest survivors for later suites: with child '$(@($v.PtSurvivors) -join '; ')', without '$(@($w.PtSurvivors) -join '; ')'"
-        Expect ($w.Live.Ops -eq 0 -and -not $w.Live.Conflict) "no child but a live operation: ops $($w.Live.Ops) conflict '$($w.Live.Conflict)'"
-        Expect ($w.Kids -eq 0 -and $w.Problem -eq 0 -and $w.Decision -ceq 'REQUIRED' -and $w.B11 -notmatch 'process tree end not observed|did not end') "no child after a normal exit: kids $($w.Kids) problem $($w.Problem) decision $($w.Decision) B11 '$($w.B11)'"
+        # (w) no process left: ownership established for the test from its creation, the tree end observed, the reset goes ahead.
+        $w = & $tree 'none' 'fx_nochild'
+        Expect ($w.Own -and $w.Own.Ok -eq $true -and $w.Kids -eq 0 -and $w.Problem -eq 0 -and $w.Decision -ceq 'REQUIRED' -and $w.B11 -notmatch 'process tree end not observed|did not end' -and
+                @($w.PtSurvivors).Count -eq 0 -and $w.Live.Ops -eq 0 -and -not $w.Live.Conflict) "no child after a normal exit: $(& $tx $w)"
+        # (v) a child still running after the test's normal exit.
+        $v = & $tree 'child' 'fx_child'
+        Expect ($v.Kids -ge 1 -and $v.Problem -eq 22 -and $v.Decision -ceq 'NOT_POSSIBLE' -and $v.Reason -match 'process tree has not ended' -and $v.B11 -match 'did not end' -and
+                $v.Live.Conflict -match 'ping' -and $v.Live.Conflict -match 'fx_child' -and -not $v.After -and @($v.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1) "child still running after a normal exit: $(& $tx $v)"
+        # (v2) test -> launcher -> worker, both ancestors exited before the worker: the worker is the test's survivor all the same,
+        #      and the next suite gets it back from the posttest record, re-checked while it runs and dropped once it has ended.
+        $v2 = & $tree 'chain' 'fx_chain'
+        Expect ($v2.Kids -ge 1 -and $v2.Problem -eq 22 -and $v2.Decision -ceq 'NOT_POSSIBLE' -and $v2.Reason -match 'process tree has not ended' -and $v2.B11 -match 'did not end' -and
+                $v2.Live.Conflict -match 'ping' -and @($v2.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1 -and
+                $v2.Replayed -ge 1 -and $v2.Recheck -match 'ping' -and -not $v2.After) "worker of an exited launcher: $(& $tx $v2)"
+        # (v3) ownership not established (the job could not be joined): quiescence unknown, no reset, the reason recorded.
+        $v3 = & $tree 'none' 'fx_noown' @{ Ok = $false; Handle = [IntPtr]::Zero; Error = 'injected: AssignProcessToJobObject failed' }
+        Expect ($v3.Own -and $v3.Own.Ok -eq $false -and $v3.Problem -eq 22 -and $v3.Decision -ceq 'NOT_POSSIBLE' -and $v3.Reason -match 'not owned' -and $v3.Reason -match 'injected') "ownership not established: $(& $tx $v3)"
+        # (v4) the job cannot be read at the boundary: the tree end is not observable, no reset.
+        $v4 = & $tree 'none' 'fx_noquery' -BreakQuery
+        Expect ($v4.Problem -eq 22 -and $v4.Decision -ceq 'NOT_POSSIBLE' -and $v4.Reason -match 'not observable') "job not readable: $(& $tx $v4)"
 
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)

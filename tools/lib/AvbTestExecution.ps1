@@ -2844,25 +2844,33 @@ function Invoke-AvbBaselineBoundary {
     try {
         $blHost = @{}
         $treeWhy = ''; $blSurv = @()
-        if ($TimedOut) { $blHost.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
-        else {
-            # A normal exit can leave processes the test started (PR #606 review r5116041401): observed here, nothing killed. One
-            # still running = the tree has not ended (7.6, B11); an unobservable tree blocks the reset as a live operation.
-            $runV = Get-Variable -Name run -Scope Script -ValueOnly -ErrorAction SilentlyContinue
-            $itemStart = if ($script:AvbItem -and $script:AvbItem.StartedUtc) { [datetime]::Parse([string]$script:AvbItem.StartedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
-            if ($runV -and $runV.ProcessId -and $itemStart) {
-                $tq = Get-AvbSurvivingDescendants -RootId ([int]$runV.ProcessId) -NotBefore $itemStart
-                if (-not $tq.Ok) { $treeWhy = "the process tree of $Display is not observable after its exit: $($tq.Error)" }
+        # Quiescence of the test's processes (design 7.6; PR #606 reviews r5116041401, r5118331111): the processes of the runner's
+        # job started since the test started, whatever their parent chain (a worker of an exited launcher included), after a
+        # normal exit and after a timeout's termination alike. Nothing is killed here. A survivor = the tree has not ended (B11),
+        # and a live operation for later items and, through the posttest record, later suites. Ownership not established, or the
+        # job not readable: quiescence is unknown (B11 not observed) and blocks the reset as a live operation, with the reason.
+        $termOk = if ($TimedOut) { [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) } else { $true }
+        $runV = Get-Variable -Name run -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        $itemStart = if ($script:AvbItem -and $script:AvbItem.StartedUtc) { [datetime]::Parse([string]$script:AvbItem.StartedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
+        $own = if ($runV -and $runV.PSObject.Properties['Ownership']) { $runV.Ownership } else { $null }
+        if ($runV -and $runV.ProcessId -and $itemStart) {
+            if (-not ($own -and $own.Ok)) {
+                $treeWhy = "the processes of $Display are not owned by the runner: $(if ($own) { $own.Detail } else { 'no ownership record' }); quiescence not established"
+            }
+            else {
+                $tq = Get-AvbOwnedSurvivors -NotBefore $itemStart
+                if (-not $tq.Ok) { $treeWhy = "the process tree of $Display is not observable after its end: $($tq.Error)" }
                 elseif (@($tq.Alive).Count) {
-                    $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its exit: $(@($tq.Names) -join ', ')"
+                    $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its $(if ($TimedOut) { 'termination' } else { 'exit' }): $(@($tq.Names) -join ', ')"
                     # Also a live operation for every later non-ReadOnly item and boundary while they run (PR #606 review r5118331011):
                     # the same tracking as a timed-out tree's survivors (PID + start time, re-checked by Get-AvbHilLiveConflict).
                     $blSurv = @($tq.Procs)
-                    foreach ($sp in @($tq.Procs)) { $script:HilLiveOps += ,([ordered]@{ pid = [int]$sp.pid; name = [string]$sp.name; startTimeUtc = [string]$sp.startTimeUtc; notAfterUtc = ''; origin = "$Display (exited, process left running)" }) }
+                    foreach ($sp in @($tq.Procs)) { $script:HilLiveOps += ,([ordered]@{ pid = [int]$sp.pid; name = [string]$sp.name; startTimeUtc = [string]$sp.startTimeUtc; notAfterUtc = ''; origin = "$Display ($(if ($TimedOut) { 'terminated' } else { 'exited' }), process left running)" }) }
                 }
-                else { $blHost.TreeEnded = $true }
+                else { $blHost.TreeEnded = $termOk }
             }
         }
+        elseif ($TimedOut) { $blHost.TreeEnded = $termOk }
         if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $blHost.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
         $useSession = $script:HilSession -and $script:HilSession.baseline
         $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }

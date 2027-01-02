@@ -72,26 +72,82 @@ function Stop-AvbProcessTree {
     return @{ Ok = ($rootGone -and $alive.Count -eq 0); Detail = $detail; Alive = @(@($(if (-not $rootGone) { $Process.Id })) + @($alive) | Where-Object { $_ }) }
 }
 
-# After a NORMAL exit of a test (PR #606 review r5116041401; design 7.6): the processes it started that still run. A child keeps
-# its ParentProcessId after its parent exited; NotBefore (the test's start) keeps a reused PID out. conhost.exe is left out: it
-# is the console host of a process, not an operation of the test, and it may outlive the test by moments; a conhost kept alive
-# by a real child comes with that child, which is found. Nothing is killed. @{ Ok; Alive (PIDs); Names; Error }.
-function Get-AvbSurvivingDescendants {
-    param([Parameter(Mandatory)][int]$RootId, [Parameter(Mandatory)][datetime]$NotBefore)
-    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate, Name) }
-    catch { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = $_.Exception.Message } }
-    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $procs = @(); $todo = @($RootId)
-    while ($todo.Count -gt 0) {
-        $next = @()
-        foreach ($p in $todo) {
-            foreach ($c in @($all | Where-Object { [int]$_.ParentProcessId -eq $p -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $nb })) {
-                $id = [int]$c.ProcessId
-                if ($alive -contains $id -or [string]$c.Name -ieq 'conhost.exe') { continue }
-                $alive += $id; $names += "$($c.Name) pid $id"; $next += $id
-                $procs += ,([ordered]@{ pid = $id; name = [string]$c.Name; startTimeUtc = $c.CreationDate.ToUniversalTime().ToString('o') })
-            }
+# Process ownership of the runner (PR #606 review r5118331111; design 7.6). Before it starts its first test the runner joins one
+# job object of its own (Initialize-AvbProcessOwnership, called by Invoke-AvbTestProcess). Windows makes every process the runner
+# creates a member of that job when it is created - before its first instruction - and every process those create, also after
+# their parents have exited (test -> launcher -> worker). So the job, not the parent chain, says which processes a test left
+# running: ownership is established before the test can start a descendant. The job has no limits: no kill on close, no
+# breakaway, nothing is ever terminated through it. A runner that is already in a job (CI, an IDE) joins it nested (Windows 8+).
+# If joining fails, ownership is not established: every invocation says so, and the restoration boundary sends no reset.
+$script:AvbProcJob = $null
+function Initialize-AvbProcessOwnership {
+    if ($script:AvbProcJob) { return $script:AvbProcJob }
+    try {
+        if (-not ('AvbProcessJob' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class AvbProcessJob {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, out int returned);
+    // JobObjectBasicProcessIdList (3): the member PIDs (grows the buffer until they fit).
+    public static int[] Members(IntPtr job) {
+        for (int n = 256; n <= 65536; n *= 4) {
+            int size = 8 + IntPtr.Size * n; IntPtr b = Marshal.AllocHGlobal(size);
+            try {
+                int r; bool ok = QueryInformationJobObject(job, 3, b, size, out r);
+                int assigned = Marshal.ReadInt32(b, 0), listed = Marshal.ReadInt32(b, 4);
+                if (!ok && Marshal.GetLastWin32Error() != 234) throw new System.ComponentModel.Win32Exception();
+                if (ok && listed >= assigned) { int[] o = new int[listed]; for (int i = 0; i < listed; i++) o[i] = (int)Marshal.ReadIntPtr(b, 8 + IntPtr.Size * i).ToInt64(); return o; }
+            } finally { Marshal.FreeHGlobal(b); }
         }
-        $todo = $next
+        throw new InvalidOperationException("job member list did not fit 65536 entries");
+    }
+}
+"@
+        }
+        $h = [AvbProcessJob]::CreateJobObject([IntPtr]::Zero, $null)
+        if ($h -eq [IntPtr]::Zero) { throw "CreateJobObject failed: Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+        if (-not [AvbProcessJob]::AssignProcessToJobObject($h, [AvbProcessJob]::GetCurrentProcess())) { throw "AssignProcessToJobObject (runner pid $PID) failed: Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+        $script:AvbProcJob = @{ Ok = $true; Handle = $h; Error = '' }
+    } catch { $script:AvbProcJob = @{ Ok = $false; Handle = [IntPtr]::Zero; Error = $_.Exception.Message } }
+    return $script:AvbProcJob
+}
+
+# Whether a started process is a member of the runner's job (Invoke-AvbTestProcess, right after the start). The runner never
+# assigns a test process: a member was created in the job. @{ Ok; Detail }.
+function Test-AvbProcessOwned {
+    param([Parameter(Mandatory)][System.Diagnostics.Process]$Process)
+    $j = $script:AvbProcJob
+    if (-not ($j -and $j.Ok)) { return @{ Ok = $false; Detail = "not owned: the runner's job was not established ($(if ($j) { $j.Error } else { 'never initialized' }))" } }
+    try {
+        $in = $false
+        if (-not [AvbProcessJob]::IsProcessInJob($Process.Handle, $j.Handle, [ref]$in)) { throw "IsProcessInJob failed: Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+        if ($in) { return @{ Ok = $true; Detail = "pid $($Process.Id) created in the runner's job" } }
+        return @{ Ok = $false; Detail = "not owned: pid $($Process.Id) is not in the runner's job (created outside it)" }
+    } catch { return @{ Ok = $false; Detail = "not owned: membership of pid $($Process.Id) not readable: $($_.Exception.Message)" } }
+}
+
+# After a test (design 7.6; PR #606 reviews r5116041401, r5118331111): the processes of the runner's job created at or after
+# NotBefore (the test's start) that still run - whatever their parent chain. The runner itself is left out; conhost.exe too: it is
+# the console host of a process, not an operation of the test, and may outlive it by moments (a conhost kept alive by a real
+# survivor comes with that survivor, which is found). Nothing is killed. @{ Ok; Alive (PIDs); Names; Procs; Error }.
+function Get-AvbOwnedSurvivors {
+    param([Parameter(Mandatory)][datetime]$NotBefore)
+    $j = $script:AvbProcJob
+    if (-not ($j -and $j.Ok)) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "the runner's job was not established ($(if ($j) { $j.Error } else { 'never initialized' }))" } }
+    try {
+        if ($j.Handle -eq [IntPtr]::Zero) { throw 'no job handle' }
+        $ids = @([AvbProcessJob]::Members($j.Handle) | Where-Object { $_ -ne $PID })
+        $all = if ($ids.Count) { @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $ids -contains [int]$_.ProcessId } | Select-Object ProcessId, CreationDate, Name) } else { @() }
+    } catch { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "job members not readable: $($_.Exception.Message)" } }
+    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $procs = @()
+    foreach ($c in @($all | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $nb -and [string]$_.Name -ine 'conhost.exe' })) {
+        $id = [int]$c.ProcessId
+        $alive += $id; $names += "$($c.Name) pid $id"
+        $procs += ,([ordered]@{ pid = $id; name = [string]$c.Name; startTimeUtc = $c.CreationDate.ToUniversalTime().ToString('o') })
     }
     return @{ Ok = $true; Alive = $alive; Names = $names; Procs = $procs; Error = '' }
 }
@@ -152,7 +208,8 @@ function Wait-AvbStreamCapture {
 #   missing EOF is noted after it - never a placeholder instead of the evidence.
 # Returns TimedOut; Termination ($null without a timeout); ExitCode (-999 on timeout); ProcessExit ($null on timeout);
 # Output (stdout, then "`n" + stderr when there is any, then the capture note); OutEof; ErrEof; ProcessId;
-# DurationSeconds (start to collected output, 3 decimals).
+# DurationSeconds (start to collected output, 3 decimals); Ownership @{ Ok; Detail } (the test process a member of the runner's job
+# from its creation, PR #606 review r5118331111).
 function Invoke-AvbTestProcess {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -195,8 +252,10 @@ function Invoke-AvbTestProcess {
     if ($TargetDid) { $psi.EnvironmentVariables['AVB_HIL_TARGET_DID'] = $TargetDid }
     $psi.EnvironmentVariables.Remove('AVB_TEST_JOURNAL')
     if ($Journal) { $psi.EnvironmentVariables['AVB_TEST_JOURNAL'] = $Journal }
+    $null = Initialize-AvbProcessOwnership   # once per runner, before its first test (PR #606 review r5118331111)
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = [System.Diagnostics.Process]::Start($psi)
+    $owned = Test-AvbProcessOwned -Process $proc
     if ($null -ne $OnStarted) { [void](& $OnStarted $proc) }
 
     $outCap = New-AvbStreamCapture -Reader $proc.StandardOutput
@@ -231,6 +290,7 @@ function Invoke-AvbTestProcess {
         OutEof          = $outEof
         ErrEof          = $errEof
         ProcessId       = $proc.Id
+        Ownership       = $owned
         DurationSeconds = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
     }
 }
