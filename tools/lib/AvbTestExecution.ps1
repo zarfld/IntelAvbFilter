@@ -622,17 +622,30 @@ function Get-AvbHilState {
 # may be inside the driver); the next observation starts a new one, which loads this library once (about 1 s, inside the bound).
 # Returns the state, or an unobservable state whose Stalled names the bound. AvbObserveScript is the worker's call (TC-ISOLATION-07
 # replaces it by one that does not return). Nothing is terminated and no test is bounded by this.
+# At most one worker is outstanding (operator 2027-01-02): while an abandoned worker has not returned, every call returns at once,
+# stalled, naming it - no competing query beside it and no accumulating workers. Once it has returned, it is disposed (it is no
+# longer running) and the next call starts a new worker.
 $script:AvbObserveWorker = $null
+$script:AvbObserveAbandoned = $null   # @{ Ps; Handle; SinceUtc; Bound } of the worker that did not return
 $script:AvbObserveScriptDefault = 'param($PhcReads, $Tas) Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
 $script:AvbObserveScript = $script:AvbObserveScriptDefault
 function Invoke-AvbBoundedObservation {
     param([Parameter(Mandatory = $true)][int]$TimeoutMs, [int]$PhcReads = 1, [switch]$Tas)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $unobs = { param([string]$Why, [bool]$Stall) $u = @{ Ok = $false; Error = $Why; Adapters = @(); ClockOk = $false; ClockError = $Why; Clock = @() }; if ($Stall) { $u.Stalled = $Why }; $u }
-    $done = { param($Ps, $H)   # waits for the rest of the bound; a worker that did not return is dropped, not stopped
+    $done = { param($Ps, $H)   # waits for the rest of the bound; a worker that did not return is kept as abandoned, not stopped
         if ($H.AsyncWaitHandle.WaitOne([int][Math]::Max(1, $TimeoutMs - $sw.ElapsedMilliseconds))) { return $true }
         $script:AvbObserveWorker = $null
+        $script:AvbObserveAbandoned = @{ Ps = $Ps; Handle = $H; SinceUtc = [datetime]::UtcNow.ToString('o'); Bound = $TimeoutMs }
         return $false }
+    $ab = $script:AvbObserveAbandoned
+    if ($ab) {
+        if (-not $ab.Handle.IsCompleted) {
+            return (& $unobs "an earlier observation (abandoned at its bound of $($ab.Bound) ms, $($ab.SinceUtc)) has not returned: no new observation is started beside it (a device query may still be running in this process)" $true) }
+        try { $null = $ab.Ps.EndInvoke($ab.Handle) } catch { }   # it returned late; its result belongs to no one
+        try { $ab.Ps.Runspace.Dispose(); $ab.Ps.Dispose() } catch { }
+        $script:AvbObserveAbandoned = $null
+    }
     if (-not $script:AvbObserveWorker) {
         $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
         $ps = [powershell]::Create(); $ps.Runspace = $rs

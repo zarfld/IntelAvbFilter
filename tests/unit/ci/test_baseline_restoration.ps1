@@ -875,29 +875,39 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         Expect ($res.Decision.Decision -ceq 'REQUIRED' -and @($res.Decision.Targets).Count -eq 2 -and $at.Count -eq 2 -and $at[0].settled -eq $false -and (& $stp $at[0]) -match 'disable=True,enable=True,settle=False' -and
                 (& $stp $at[1]) -ceq 'unsettled=False' -and $at[1].ok -eq $false -and $at[1].settled -eq $true -and [string]$at[1].nativeResult -match 'did not settle' -and ($pb.A + $pb.C) -eq 22) `
                "unsettled first reset: decision $($res.Decision.Decision) ($($res.Decision.Reason)) targets $(@($res.Decision.Targets).Count); attempts $(($at | ForEach-Object { "[$(& $stp $_) ok=$($_.ok) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
+        # An abandoned observation worker that has not returned blocks every new observation (p3): cases after an injected stall
+        # wait for it first (the injected call returns after a few seconds; nothing is stopped).
+        $drainObs = { & $mod { $a = Get-Variable -Name AvbObserveAbandoned -Scope Script -ValueOnly -ErrorAction SilentlyContinue; if ($a) { $null = $a.Handle.AsyncWaitHandle.WaitOne(60000) } } }
         # (p2) the runner's settle observation does not return (PR #606 review r5116041431): it runs in a worker runspace with a
         #      real bound, so control comes back at the settle bound; the reset is not settled, the second adapter is not reset.
         #      Injected: the worker's call sleeps once the state file shows the first adapter enabled again (sandbox; no adapter).
         & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
-        $stallCall = 'param($PhcReads, $Tas) if ((Get-Content -LiteralPath $env:AVB_TEST_ADAPTER_STATE_FILE -Raw) -match ''"Problem":\s*0\b'') { Start-Sleep -Seconds 40 }; Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
+        $stallCall = 'param($PhcReads, $Tas) if ((Get-Content -LiteralPath $env:AVB_TEST_ADAPTER_STATE_FILE -Raw) -match ''"Problem":\s*0\b'') { Start-Sleep -Seconds 8 }; Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
         & $mod { param($C) $script:AvbResetSettleSeconds = 3; $script:AvbObserveScript = $C } $stallCall
         $jp = Join-Path $tmp 'p2.journal.jsonl'; $swp = [Diagnostics.Stopwatch]::StartNew()
         try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $noHook $jp }
         finally { & $mod { $script:AvbResetSettleSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault } }
-        $el = $swp.Elapsed.TotalSeconds; $at = @(& $attOf $jp); $pb = & $probs
+        $el = $swp.Elapsed.TotalSeconds; & $drainObs; $at = @(& $attOf $jp); $pb = & $probs
         $sd = if ($at.Count) { [string](@($at[0].steps) | Where-Object { $_.step -ceq 'settle' } | Select-Object -First 1).detail } else { '' }
         Expect ($at.Count -eq 2 -and $at[0].settled -eq $false -and $sd -match 'did not return' -and (& $stp $at[1]) -ceq 'unsettled=False' -and $pb.A -eq 0 -and $pb.C -eq 22 -and $el -lt 25) `
                "stalled settle observation: $([Math]::Round($el, 1)) s; attempts $(($at | ForEach-Object { "[$(& $stp $_) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
         # (p3) the bounded observation itself: the same state as Get-AvbHilState when it returns; control back at the bound when it
-        #      does not (Stalled, not observable), and the next call works again with a new worker.
+        #      does not (Stalled, not observable). While that worker has not returned, no second one is started (operator 2027-01-02:
+        #      no competing query, no accumulating workers): the next call returns at once, stalled, naming the outstanding one, and
+        #      creates no runspace. Once the worker has returned, the next call observes again. Nothing is stopped.
         & $w2 0 0
         $bo = & $mod { $d = Get-AvbHilState; $b = Invoke-AvbBoundedObservation -TimeoutMs 30000; @{ D = $d; B = $b } }
         Expect ($bo.B.Ok -and -not $bo.B['Stalled'] -and @($bo.B.Adapters).Count -eq @($bo.D.Adapters).Count -and @($bo.B.Clock).Count -eq @($bo.D.Clock).Count -and [string]@($bo.B.Clock)[1].InstanceId -ceq $iC) "bounded observation: $(ConvertTo-Json $bo.B -Compress -Depth 3)"
-        $bs = & $mod { param($C) $script:AvbObserveScript = 'param($PhcReads, $Tas) Start-Sleep -Seconds 40'; $sw = [Diagnostics.Stopwatch]::StartNew()
+        $bs = & $mod { $script:AvbObserveScript = 'param($PhcReads, $Tas) Start-Sleep -Seconds 5'; $sw = [Diagnostics.Stopwatch]::StartNew()
                        $b = Invoke-AvbBoundedObservation -TimeoutMs 1500; $ms = $sw.ElapsedMilliseconds
-                       $script:AvbObserveScript = $script:AvbObserveScriptDefault; $n = Invoke-AvbBoundedObservation -TimeoutMs 30000; @{ B = $b; Ms = $ms; N = $n } } ''
-        Expect (-not $bs.B.Ok -and [string]$bs.B['Stalled'] -match 'did not return within 1500 ms' -and $bs.Ms -lt 6000 -and $bs.N.Ok -and -not $bs.N['Stalled']) "stalled bounded observation: $($bs.Ms) ms $(ConvertTo-Json $bs.B -Compress -Depth 2); next ok=$($bs.N.Ok)"
+                       $script:AvbObserveScript = $script:AvbObserveScriptDefault
+                       $r0 = @(Get-Runspace).Count; $sw.Restart(); $c = Invoke-AvbBoundedObservation -TimeoutMs 30000; $cms = $sw.ElapsedMilliseconds; $r1 = @(Get-Runspace).Count
+                       Start-Sleep -Seconds 5; $n = Invoke-AvbBoundedObservation -TimeoutMs 30000
+                       @{ B = $b; Ms = $ms; C = $c; CMs = $cms; R0 = $r0; R1 = $r1; N = $n } }
+        Expect (-not $bs.B.Ok -and [string]$bs.B['Stalled'] -match 'did not return within 1500 ms' -and $bs.Ms -lt 6000) "stalled bounded observation: $($bs.Ms) ms $(ConvertTo-Json $bs.B -Compress -Depth 2)"
+        Expect (-not $bs.C.Ok -and [string]$bs.C['Stalled'] -match 'has not returned' -and $bs.CMs -lt 1000 -and $bs.R1 -eq $bs.R0) "call while the first is outstanding: $($bs.CMs) ms, runspaces $($bs.R0) -> $($bs.R1), $(ConvertTo-Json $bs.C -Compress -Depth 2)"
+        Expect ($bs.N.Ok -and -not $bs.N['Stalled']) "call after the outstanding worker returned: $(ConvertTo-Json $bs.N -Compress -Depth 2)"
         # (q) the first reset makes the other adapter a management interface: that adapter is not reset.
         & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
