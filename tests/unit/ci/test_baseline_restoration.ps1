@@ -626,7 +626,7 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     $stNoClk = [pscustomobject]@{ Ok = $true; Adapters = @($pnpUp); Clock = @() }
     $ad = [ordered]@{ luid = $L210; instance = $inst }
     $ok = @{ Ok = $true; Settled = $true; Detail = 'COMPLETED exit=0'; ElapsedMs = 900 }
-    $run = { param($Dis, $En, [object[]]$Obs, [string]$Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' }, [int]$ObsDelayMs = 0, $Ad = $ad)
+    $run = { param($Dis, $En, [object[]]$Obs, $Ident = $inst, [bool]$Lock = $true, $State = $stUp, [int]$Settle = 2, $Mgmt = @{ Keys = @(); Unresolved = '' }, [int]$ObsDelayMs = 0, $Ad = $ad)
         $calls = [System.Collections.Generic.List[string]]::new(); $q = [System.Collections.Generic.Queue[object]]::new(); foreach ($o in $Obs) { $q.Enqueue($o) }
         $adm = { param([string]$N, [bool]$E) $calls.Add("$(if ($E) { 'enable' } else { 'disable' }) $N"); $x = if ($E) { $En } else { $Dis }; if ($x -is [string]) { throw $x }; $x }.GetNewClosure()
         $obsSb = { $calls.Add('observe'); if ($ObsDelayMs -gt 0) { Start-Sleep -Milliseconds $ObsDelayMs }; if ($q.Count -gt 1) { $q.Dequeue() } else { $q.Peek() } }.GetNewClosure()
@@ -706,6 +706,12 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     $stl = @{ Ok = $false; Error = 'stalled'; Adapters = @(); ClockOk = $false; ClockError = 'stalled'; Clock = @(); Stalled = 'the observation did not return within 1800 ms' }
     $x = & $run $ok $ok @($stl) -Settle 30
     Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'did not return' -and @($x.Calls | Where-Object { $_ -eq 'observe' }).Count -eq 1) "stalled settle observation: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    # (z2) the identity observation did not return within its bound (PR #606 review r5121170817; the runner's identity callback
+    #      passes its Stalled on): nothing sent, and the reset is NOT settled - a device query of this process is still outstanding,
+    #      so the restoration stops every further reset (7.6) and its attempt record says not settled (replayed by later suites).
+    $x = & $run $ok $ok @($stUp) -Ident @{ Stalled = 'the observation did not return within 60000 ms' }
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $false -and [string]$x.R.Stalled -match 'did not return' -and (& $stepOf $x.R 'identity').ok -eq $false -and
+            [string](& $stepOf $x.R 'identity').detail -match 'did not return' -and @($x.Calls | Where-Object { $_ -match '^(disable|enable|management)' }).Count -eq 0) "stalled identity observation: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
     $bArg = [System.Collections.Generic.List[object]]::new()
     $rArg = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -IdentityOf { param($N) $inst } -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } `
                -AdminChange { param($N, $E) $ok } -Observe { param($TimeoutMs) $bArg.Add($TimeoutMs); $stUp }.GetNewClosure() -SettleSeconds 5 -Sleep { }
@@ -892,6 +898,20 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $sd = if ($at.Count) { [string](@($at[0].steps) | Where-Object { $_.step -ceq 'settle' } | Select-Object -First 1).detail } else { '' }
         Expect ($at.Count -eq 2 -and $at[0].settled -eq $false -and $sd -match 'did not return' -and (& $stp $at[1]) -ceq 'unsettled=False' -and $pb.A -eq 0 -and $pb.C -eq 22 -and $el -lt 25) `
                "stalled settle observation: $([Math]::Round($el, 1)) s; attempts $(($at | ForEach-Object { "[$(& $stp $_) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
+        # (p4) the runner's identity observation before sending does not return (PR #606 review r5121170817): nothing is sent to
+        #      either adapter, the first attempt is recorded NOT settled with the stall, and the second adapter is not reset (7.6).
+        #      Injected: the worker's call sleeps for the observations without TAS (identity, settle); the posttest runs in-process.
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        & $mod { $script:AvbObserveSeconds = 2; $script:AvbObserveScript = 'param($PhcReads, $Tas) if (-not $Tas) { Start-Sleep -Seconds 6 }; Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas' }
+        $jp = Join-Path $tmp 'p4.journal.jsonl'; $swp = [Diagnostics.Stopwatch]::StartNew()
+        try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $noHook $jp }
+        finally { & $mod { $script:AvbObserveSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault } }
+        $el = $swp.Elapsed.TotalSeconds; & $drainObs; $at = @(& $attOf $jp); $pb = & $probs
+        $idd = if ($at.Count) { [string](@($at[0].steps) | Where-Object { $_.step -ceq 'identity' } | Select-Object -First 1).detail } else { '' }
+        Expect ($at.Count -eq 2 -and $at[0].ok -eq $false -and $at[0].settled -eq $false -and (& $stp $at[0]) -ceq 'identity=False' -and $idd -match 'did not return' -and
+                (& $stp $at[1]) -ceq 'unsettled=False' -and $pb.A -eq 22 -and $pb.C -eq 22 -and $el -lt 25) `
+               "stalled identity observation: $([Math]::Round($el, 1)) s; attempts $(($at | ForEach-Object { "[$(& $stp $_) ok=$($_.ok) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
         # (p3) the bounded observation itself: the same state as Get-AvbHilState when it returns; control back at the bound when it
         #      does not (Stalled, not observable). While that worker has not returned, no second one is started (operator 2027-01-02:
         #      no competing query, no accumulating workers): the next call returns at once, stalled, naming the outstanding one, and

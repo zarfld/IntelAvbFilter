@@ -962,7 +962,15 @@ function Invoke-AvbAdapterResetSequence {
     $name = if ($pnp) { [string]$pnp.Name } else { '' }
     if (-not $name) { $steps.Add([ordered]@{ step = 'resolve'; ok = $false; detail = "no adapter name for PnP instance '$inst' in the observation: nothing sent" }); return (& $done "reset of $Key" $false $true) }
     $action = "disable+enable of '$name' ($Key)"
-    $now = try { [string](& $IdentityOf $name) } catch { "identity query failed: $($_.Exception.Message)" }
+    $now = try { & $IdentityOf $name } catch { "identity query failed: $($_.Exception.Message)" }
+    # An identity observation that did not return (Stalled; PR #606 review r5121170817): nothing is sent, and the reset is not
+    # settled - a device query of this process is still outstanding - so the caller stops every further reset (7.6) and its
+    # attempt record says not settled. The result names the stall.
+    $stl = [string](& $get $now 'Stalled')
+    if ($stl) {
+        $steps.Add([ordered]@{ step = 'identity'; ok = $false; detail = "the identity observation did not return: $stl; nothing sent" })
+        $r = & $done $action $false $false; $r | Add-Member -NotePropertyName Stalled -NotePropertyValue $stl; return $r }
+    $now = [string]$now
     if ($now -ine $inst) { $steps.Add([ordered]@{ step = 'identity'; ok = $false; detail = "the name '$name' now belongs to '$now', not to '$inst': nothing sent" }); return (& $done $action $false $true) }
     $steps.Add([ordered]@{ step = 'identity'; ok = $true; detail = "'$name' is $inst" })
     $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }

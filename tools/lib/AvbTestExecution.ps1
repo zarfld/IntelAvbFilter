@@ -2812,6 +2812,7 @@ function Invoke-AvbBaselineAdapterReset {
     param([string]$Key, $Adapter, $State, $Start)
     $identity = { param([string]$Name)
         $s = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000)
+        if ($s.Stalled) { return @{ Stalled = [string]$s.Stalled } }   # passed on, not a name mismatch (PR #606 review r5121170817)
         if (-not $s.Ok) { return "adapter state not observable: $($s.Error)" }
         $m = @($s.Adapters | Where-Object { $_ -and [string]$_.Name -ceq $Name })
         if ($m.Count -ne 1) { return "$($m.Count) adapters named '$Name'" }
