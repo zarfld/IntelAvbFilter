@@ -2847,6 +2847,7 @@ function Invoke-AvbBaselineBoundary {
         Write-Host ("  [BASELINE] after {0}: decision {1}, {2} reset attempt(s); final: {3} required predicates: {4} healthy, {5} unhealthy, {6} not verified ({7}); start {8}" -f `
                     $Display, $dec.Decision, @($res.Attempts).Count, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $startRef) -ForegroundColor DarkCyan
         if ($dec.Decision -cne 'NOT_REQUIRED') { Write-Host "  [BASELINE:DECISION] $($dec.Decision): $($dec.Reason)" -ForegroundColor Yellow }
+        if ($res.Stopped) { Write-Host "  [BASELINE:RESTORATION_STOPPED] $($res.Stopped)" -ForegroundColor Yellow }
         foreach ($k in 'ManagementUnresolved', 'LiveOperation') { if ($cond.ContainsKey($k) -and $cond[$k]) { Write-Host "  [BASELINE:BLOCK] ${k}: $($cond[$k])" -ForegroundColor Yellow } }
         foreach ($at in @($res.Attempts)) { Write-Host ("  [BASELINE:RESET] {0}: ok={1} settled={2} {3}" -f $at.Key, $at.Ok, $at.Settled, $at.Detail) -ForegroundColor $(if ($at.Ok -and $at.Settled) { 'DarkCyan' } else { 'Red' }) }
         foreach ($e in @($req | Where-Object { $_.state -ceq 'UNHEALTHY' })) { Write-Host "  [BASELINE:UNHEALTHY] $($e.id)@$(Get-AvbBaselineKey $e) --- $($e.observed)" -ForegroundColor Yellow }

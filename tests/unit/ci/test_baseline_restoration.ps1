@@ -869,6 +869,24 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         & $mod { Set-Item -Path function:script:Get-AvbBaselinePredicates -Value $script:Iso07Pred; $script:journalFile = $null }
         Expect ($sr.Calls -ge 2 -and (& $sfProblem) -eq 0 -and -not $sr.Same -and $sr.Ok -and $sr.Problem -eq 0) "boundary threw after the reset: reference unchanged=$($sr.Same) ok=$($sr.Ok) problem=$($sr.Problem) (state file $(& $sfProblem)), classify calls $($sr.Calls)"
 
+        # (x)/(y) the journal cannot be written (PR #606 review r5118434359; injected by an exclusive handle on the journal file):
+        #     before the decision is persisted no reset is sent; after a reset whose attempt was not persisted no further reset.
+        #     Restoration stops with the reason; the observation after the reset that was sent is still taken.
+        $lockJ = { param([string]$P) if (-not (Test-Path -LiteralPath $P)) { [IO.File]::WriteAllText($P, '') }; [IO.File]::Open($P, 'Open', 'ReadWrite', 'None') }
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $jp = Join-Path $tmp 'x.journal.jsonl'; $h = & $lockJ $jp
+        try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $noHook $jp 6>$null } finally { $h.Dispose() }
+        $pb = & $probs
+        Expect ($pb.A -eq 22 -and $pb.C -eq 22 -and $res.PSObject.Properties['Stopped'] -and [string]$res.Stopped -match 'journal') "journal not writable from the start: problems A=$($pb.A) C=$($pb.C) stopped '$(if ($res.PSObject.Properties['Stopped']) { $res.Stopped })'"
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $jp = Join-Path $tmp 'y.journal.jsonl'; $hy = @{ H = $null }
+        $lockHook = { param($K) if (-not $hy.H) { $hy.H = & $lockJ $jp } }.GetNewClosure()
+        try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $lockHook $jp 6>$null } finally { if ($hy.H) { $hy.H.Dispose() } }
+        $pb = & $probs
+        Expect (($pb.A + $pb.C) -eq 22 -and @($res.Attempts).Count -ge 1 -and $res.PSObject.Properties['Stopped'] -and [string]$res.Stopped -match 'journal' -and $null -ne $res.FinalState) "journal not writable after the first reset: problems A=$($pb.A) C=$($pb.C) attempts $(@($res.Attempts).Count) stopped '$(if ($res.PSObject.Properties['Stopped']) { $res.Stopped })' final $($null -ne $res.FinalState)"
+
         # (v)/(w) a test that exited normally but left a process it started running (PR #606 review r5116041401): the boundary
         #     sees it (7.6: the process tree has not ended) and sends no reset; B11 names it. Nothing is killed. Without a
         #     surviving child the tree end is observed and the reset goes ahead. The test process: cmd.exe, its child: ping.

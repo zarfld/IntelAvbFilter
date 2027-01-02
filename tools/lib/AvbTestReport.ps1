@@ -857,11 +857,19 @@ function Invoke-AvbBaselineRestoration {
     Write-AvbRecoveryDecision -Report $Report -Decision $dec.Decision -Reason $dec.Reason -Parts $dec.Parts -Targets $dec.Targets
     if ($dec.Decision -cne 'REQUIRED') {
         Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $($dec.Decision)" }))
-        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @(); FinalState = $o.State }
+        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @(); FinalState = $o.State; Stopped = '' }
     }
 
-    $atts = @()
+    # A reset is sent only while the journal holds the decision and every earlier attempt (PR #606 review r5118434359): a later
+    # suite rebuilds the unsettled stop from these records. Once a write failed, restoration of this boundary stops; a reset
+    # already sent still gets its independent observation (E2), and the replay treats its missing record as not settled.
+    $atts = @(); $stopped = ''; $sent = 0
     foreach ($key in @($dec.Targets)) {
+        if ($Report.WriteFailed) {
+            $stopped = "journal $($Report.Journal) not writable: $(if ($sent) { 'an attempt record' } else { 'the decision' }) is not persisted - no further reset in this boundary"
+            $atts += [pscustomobject]@{ Key = $key; Ok = $false; Settled = $true; Seq = $Report.Seq; Detail = "not performed: $stopped" }
+            continue
+        }
         if ($Session['Unsettled']) {
             $nat = "not performed: $($Session['Unsettled']) (7.6: no further reset after one that did not settle)"
             Write-AvbRecoveryAttempt -Report $Report -Action "reset of $key" -Ok $false -NativeResult $nat -Settled $true -DurationMs 0 -Steps @([ordered]@{ step = 'unsettled'; ok = $false; detail = $nat })
@@ -869,7 +877,7 @@ function Invoke-AvbBaselineRestoration {
             continue
         }
         $ad = @($o.Preds | Where-Object { [string]$_.scope -ceq 'adapter' -and (Get-AvbBaselineKey $_) -ceq $key }) | Select-Object -First 1
-        $t0 = $sw.ElapsedMilliseconds
+        $t0 = $sw.ElapsedMilliseconds; $sent++
         try { $r = & $Reset $key $(if ($ad) { $ad.adapter }) $o.State }
         catch { $r = @{ Action = "reset of $key"; Ok = $false; NativeResult = "reset threw: $($_.Exception.Message)"; Settled = $false; DurationMs = [int]($sw.ElapsedMilliseconds - $t0); Detail = '' } }
         $get = { param([string]$n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $r.$n } }
@@ -882,11 +890,15 @@ function Invoke-AvbBaselineRestoration {
         $atts += [pscustomobject]@{ Key = $key; Ok = $okv; Settled = $setv; Seq = $Report.Seq; Detail = [string](& $get 'Detail') }
         if (-not $setv) { $Session['Unsettled'] = "$act at $Boundary did not settle: $nat" }
     }
+    if ($sent -eq 0) {   # nothing was sent: the posttest observation stays the reference
+        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $stopped" }))
+        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = $atts; FinalState = $o.State; Stopped = $stopped }
+    }
     $f = & $look
     Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $ex ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
         reason = 'independent observation after the restoration attempt' }))
     Add-AvbRestorationMemory -Session $Session -Parts @($dec.Parts) -Attempts $atts -FinalPreds $f.Preds -Boundary $Boundary
-    return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State }
+    return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State; Stopped = $stopped }
 }
 
 # One bounded reset of one adapter (reset rule Q12, design 7.5 and 7.8; WP3 step 4, pre-push review 2026-12-31), with injected
