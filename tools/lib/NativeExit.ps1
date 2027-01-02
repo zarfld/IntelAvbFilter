@@ -137,8 +137,13 @@ function Test-AvbProcessOwned {
 # The member read and the process census are script variables, replaced by TC-ISOLATION-07 to inject a census race.
 $script:AvbJobMembersProbe = { param([IntPtr]$Handle) [AvbProcessJob]::Members($Handle) }
 $script:AvbProcessCensus = { Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate, Name }
+# Attribution (operator 2027-01-02): each process is classified by its parent chain through the census, each parent started no
+# later than its child - ownership 'invocation' when the chain reaches the test's process (RootPid; Alive/Names/Procs, as before),
+# 'earlier' when it reaches a process started before NotBefore (an earlier operation's), 'uncertain' when it breaks first (a
+# worker of an exited launcher). Only 'invocation' is the test's; the creation time alone attributes nothing. Uncertain, Earlier:
+# the same entries as Procs, with ownership.
 function Get-AvbOwnedSurvivors {
-    param([Parameter(Mandatory)][datetime]$NotBefore)
+    param([Parameter(Mandatory)][datetime]$NotBefore, [Parameter(Mandatory)][int]$RootPid)
     $j = $script:AvbProcJob
     if (-not ($j -and $j.Ok)) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "the runner's job was not established ($(if ($j) { $j.Error } else { 'never initialized' }))" } }
     try {
@@ -155,13 +160,23 @@ function Get-AvbOwnedSurvivors {
     if ($new.Count) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "the job's membership changed during the census (new member pid $($new -join ', pid ')): quiescence not verified" } }
     $noMeta = @($ids | Where-Object { $p = $_; -not @($all | Where-Object { [int]$_.ProcessId -eq $p -and $_.CreationDate }).Count })
     if ($noMeta.Count) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "job member pid $($noMeta -join ', pid ') without process metadata (creation time): quiescence not verified" } }
-    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $procs = @()
-    foreach ($c in @($all | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $nb -and [string]$_.Name -ine 'conhost.exe' })) {
+    $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $procs = @(); $unc = @(); $ear = @()
+    $byId = @{}; foreach ($c in $all) { $byId[[int]$c.ProcessId] = $c }
+    foreach ($c in @($all | Where-Object { [string]$_.Name -ine 'conhost.exe' })) {
+        $cls = 'uncertain'; $cur = $c
+        for ($hop = 0; $hop -lt 64; $hop++) {
+            if ($cur.CreationDate.ToUniversalTime() -lt $nb) { $cls = 'earlier'; break }   # first: nothing started before the test is its child (PID reuse)
+            if ([int]$cur.ProcessId -eq $RootPid -or [int]$cur.ParentProcessId -eq $RootPid) { $cls = 'invocation'; break }
+            $par = $byId[[int]$cur.ParentProcessId]
+            if ($par -and $par.CreationDate -and $par.CreationDate -le $cur.CreationDate -and $par -ne $cur) { $cur = $par; continue }
+            break
+        }
         $id = [int]$c.ProcessId
-        $alive += $id; $names += "$($c.Name) pid $id"
-        $procs += ,([ordered]@{ pid = $id; name = [string]$c.Name; startTimeUtc = $c.CreationDate.ToUniversalTime().ToString('o') })
+        $e = [ordered]@{ pid = $id; name = [string]$c.Name; startTimeUtc = $c.CreationDate.ToUniversalTime().ToString('o'); ownership = $cls }
+        if ($cls -ceq 'invocation') { $alive += $id; $names += "$($c.Name) pid $id"; $procs += ,$e }
+        elseif ($cls -ceq 'earlier') { $ear += ,$e } else { $unc += ,$e }
     }
-    return @{ Ok = $true; Alive = $alive; Names = $names; Procs = $procs; Error = '' }
+    return @{ Ok = $true; Alive = $alive; Names = $names; Procs = $procs; Uncertain = $unc; Earlier = $ear; Error = '' }
 }
 
 # Incremental capture of one redirected stream (#458, PR #485 r4629829999), plain PowerShell (no compiled helper: a

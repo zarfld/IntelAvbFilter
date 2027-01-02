@@ -2900,19 +2900,30 @@ function Invoke-AvbBaselineBoundary {
                 $treeWhy = "the processes of $Display are not owned by the runner: $(if ($own) { $own.Detail } else { 'no ownership record' }); quiescence not established"
             }
             else {
-                $tq = Get-AvbOwnedSurvivors -NotBefore $itemStart
+                $tq = Get-AvbOwnedSurvivors -NotBefore $itemStart -RootPid ([int]$runV.ProcessId)
                 if (-not $tq.Ok) { $treeWhy = "the process tree of $Display is not observable after its end: $($tq.Error)" }
-                elseif (@($tq.Alive).Count) {
-                    $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its $(if ($TimedOut) { 'termination' } else { 'exit' }): $(@($tq.Names) -join ', ')"
-                    # Also a live operation for every later non-ReadOnly item and boundary while they run (PR #606 review r5118331011):
-                    # the same tracking as a timed-out tree's survivors (PID + start time, re-checked by Get-AvbHilLiveConflict).
-                    $blSurv = @($tq.Procs)
-                    foreach ($sp in @($tq.Procs)) { $script:HilLiveOps += ,([ordered]@{ pid = [int]$sp.pid; name = [string]$sp.name; startTimeUtc = [string]$sp.startTimeUtc; notAfterUtc = ''; origin = "$Display ($(if ($TimedOut) { 'terminated' } else { 'exited' }), process left running)" }) }
+                else {
+                    # Attribution (operator 2027-01-02): a process is this test's only when its parent chain reaches the test's process.
+                    # One started during the test whose chain is broken (a worker of an exited launcher) is of uncertain invocation: this
+                    # test's tree end is not verified - never "did not end" by its creation time alone. One whose chain leads to a
+                    # process started before this test is an earlier operation's. All are live operations for every later non-ReadOnly
+                    # item and boundary while they run (PR #606 review r5118331011; PID + start time, re-checked by Get-AvbHilLiveConflict),
+                    # an earlier operation's only if not tracked already, and carried to later suites in the posttest (r5118434306).
+                    $how = if ($TimedOut) { 'terminated' } else { 'exited' }
+                    $ear = @($tq.Earlier | Where-Object { $e = $_; -not @($script:HilLiveOps | Where-Object { $_ -and [int]$_.pid -eq [int]$e.pid -and [string]$_.startTimeUtc -ceq [string]$e.startTimeUtc }).Count })
+                    $addLive = { param($E, [string]$Origin) $script:HilLiveOps += ,([ordered]@{ pid = [int]$E.pid; name = [string]$E.name; startTimeUtc = [string]$E.startTimeUtc; notAfterUtc = ''; origin = $Origin }) }
+                    foreach ($e in @($tq.Procs)) { & $addLive $e "$Display ($how, process left running)" }
+                    foreach ($e in @($tq.Uncertain)) { & $addLive $e "a process of uncertain invocation, started during $Display (its parent chain is not traceable to it)" }
+                    foreach ($e in $ear) { & $addLive $e "a process of an earlier operation, started before $Display or by a process started before it" }
+                    $blSurv = @(@($tq.Procs) + @($tq.Uncertain) + $ear)
+                    if (@($tq.Procs).Count) { $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its $(if ($TimedOut) { 'termination' } else { 'exit' }): $(@($tq.Names) -join ', ')" }
+                    elseif (@($tq.Uncertain).Count) { $treeWhy = "processes started during $Display are not traceable to it (parent chain broken): $(@($tq.Uncertain | ForEach-Object { "$($_.name) pid $($_.pid)" }) -join ', '); its tree end is not verified" }
+                    else { $blHost.TreeEnded = $termOk }
                 }
-                else { $blHost.TreeEnded = $termOk }
             }
         }
         elseif ($TimedOut) { $blHost.TreeEnded = $termOk }
+        if ($treeWhy -and -not $blHost.ContainsKey('TreeEnded')) { $blHost.TreeWhy = $treeWhy }   # B11 names why the tree end is not verified
         $sv = Get-AvbBaselineServiceState; if ($null -ne $sv) { $blHost.ServiceRunning = $sv }
         $useSession = $script:HilSession -and $script:HilSession.baseline
         $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }

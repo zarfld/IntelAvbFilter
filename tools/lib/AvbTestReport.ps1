@@ -570,7 +570,7 @@ function Get-AvbBaselinePredicateList {
     # (#461) have no readback here. B12: the network observer (#562) owns the management connection; not read at this boundary.
     $d = @(); $f = @(); $u = @('driver registry fault and hold values (#461): not read at this boundary')
     # A part the runner did not observe (no tree check after a normal exit, no service query in the sandbox) is missing readback.
-    if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += 'process tree end not observed' }
+    if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += $(if ($HostState.ContainsKey('TreeWhy') -and $HostState.TreeWhy) { "process tree end not observed: $($HostState.TreeWhy)" } else { 'process tree end not observed' }) }
     if ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $false) { $d += 'driver service not running' } elseif (-not ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $true)) { $u += 'driver service state not observed' }
     $r = Resolve-AvbBaselineParts -Deviations $d -Failed $f -Unavailable $u
     $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter' -Deviations @($d))
@@ -800,7 +800,7 @@ function Restore-AvbRestorationMemory {
         # Processes a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): a live
         # operation for this suite while they run (Get-AvbHilLiveConflict re-checks PID + start time before each use).
         foreach ($p in @($bl | Where-Object { [string]$_.kind -ceq 'posttest' -and $_.PSObject.Properties['survivors'] })) {
-            foreach ($s in @($p.survivors | Where-Object { $_ })) { $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = "$boundary (earlier suite of this session, exited, process left running)" }) }
+            foreach ($s in @($p.survivors | Where-Object { $_ })) { $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = "$boundary (earlier suite of this session, $(if ($s.PSObject.Properties['ownership'] -and [string]$s.ownership -cne 'invocation') { "a process of $($s.ownership) origin" } else { 'exited, process left running' }))" }) }
         }
         Limit-AvbRestorationMemory -Session $Session -Preds @(@($bl | Where-Object { [string]$_.kind -ceq 'posttest' })[-1].predicates)
         # An attempt that did not settle stops further resets whether or not its decision record was written (PR #606 review

@@ -1094,12 +1094,46 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $v = & $tree 'child' 'fx_child'
         Expect ($v.Kids -ge 1 -and $v.Problem -eq 22 -and $v.Decision -ceq 'NOT_POSSIBLE' -and $v.Reason -match 'process tree has not ended' -and $v.B11 -match 'did not end' -and
                 $v.Live.Conflict -match 'ping' -and $v.Live.Conflict -match 'fx_child' -and -not $v.After -and @($v.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1) "child still running after a normal exit: $(& $tx $v)"
-        # (v2) test -> launcher -> worker, both ancestors exited before the worker: the worker is the test's survivor all the same,
-        #      and the next suite gets it back from the posttest record, re-checked while it runs and dropped once it has ended.
+        # (v2) test -> launcher -> worker, both ancestors exited before the worker: the worker's parent chain no longer reaches the
+        #      test, so its invocation is uncertain (operator 2027-01-02: never attributed by its creation time alone). It is a live
+        #      competing operation all the same - no reset - and the test's tree end is not verified (B11 "process tree end not
+        #      observed" with the reason), not "did not end". The next suite gets it back from the posttest record, re-checked while
+        #      it runs and dropped once it has ended.
         $v2 = & $tree 'chain' 'fx_chain'
-        Expect ($v2.Kids -ge 1 -and $v2.Problem -eq 22 -and $v2.Decision -ceq 'NOT_POSSIBLE' -and $v2.Reason -match 'process tree has not ended' -and $v2.B11 -match 'did not end' -and
+        Expect ($v2.Kids -ge 1 -and $v2.Problem -eq 22 -and $v2.Decision -ceq 'NOT_POSSIBLE' -and $v2.Reason -match 'live competing operation' -and $v2.Reason -notmatch 'process tree has not ended' -and
+                $v2.B11 -match 'process tree end not observed' -and $v2.B11 -match 'not traceable' -and $v2.B11 -notmatch 'did not end' -and $v2.Live.Conflict -match 'uncertain' -and
                 $v2.Live.Conflict -match 'ping' -and @($v2.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1 -and
                 $v2.Replayed -ge 1 -and $v2.Recheck -match 'ping' -and -not $v2.After) "worker of an exited launcher: $(& $tx $v2)"
+        # (v5) a survivor of an earlier test starts a new process during the next test (operator 2027-01-02): that process's chain
+        #      leads to the earlier survivor, so it is not the next test's - a live competing operation of the earlier operation (no
+        #      reset), never the next test's unfinished tree. fx_seed leaves a cmd.exe that runs one ping and then a second one;
+        #      fx_next runs while the second ping starts. Killed here afterwards (the job's members started by this case).
+        & $mod { $script:HilLiveOps = @() }
+        & $write 0; $s5 = & $mod { Get-AvbHilState }
+        $d5 = Join-Path $tmp 'v5'; New-Item -ItemType Directory -Path $d5 -Force | Out-Null
+        $t5 = (Get-Date).ToUniversalTime()
+        $one = { param([string]$N, [string]$A)
+            $jpN = Join-Path $d5 "$N.journal_20270102_000000.jsonl"; $tN = (Get-Date).ToUniversalTime().ToString('o')
+            $rvN = & $mod { param($A) Invoke-AvbTestProcess -Path 'cmd.exe' -ArgumentText $A -TimeoutSeconds 30 -OutEofMs 1000 -ErrEofMs 300 } $A
+            & $mod { param($S0, $Jp, $R, [string]$T) $script:AvbBaselineSuiteStart = $S0; $script:HilBaseline = $S0; $script:journalFile = $Jp; $script:run = $R; $script:AvbItem = @{ StartedUtc = $T } } $s5 $jpN $rvN $tN
+            $null = & $mod { param($N) Invoke-AvbBaselineBoundary -Display $N -TimedOut $false } $N 6>&1
+            & $mod { $script:journalFile = $null; $script:run = $null; $script:AvbItem = $null }
+            $rr = @(Get-Content -LiteralPath $jpN | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+            $ptN = @($rr | Where-Object { $_.kind -eq 'posttest' })[0]
+            [pscustomobject]@{ B11 = [string](@(@($ptN.predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0]).observed
+                               Surv = @(if ($ptN.PSObject.Properties['survivors']) { @($ptN.survivors | ForEach-Object { "$($_.name)/$(if ($_.PSObject.Properties['ownership']) { $_.ownership })" }) }) } }
+        try {
+            $seed = & $one 'fx_seed' '/c start "" /b cmd.exe /c "ping.exe -n 6 127.0.0.1 >nul & ping.exe -n 40 127.0.0.1 >nul"'
+            $next = & $one 'fx_next' '/c ping.exe -n 7 127.0.0.1 >nul'
+            $lc = & $mod { [string](Get-AvbHilLiveConflict 6>$null) }
+        } finally {
+            & $mod { param($T) $j = $script:AvbProcJob
+                     if ($j -and $j.Ok -and $j.Handle -ne [IntPtr]::Zero) { foreach ($m in @([AvbProcessJob]::Members($j.Handle) | Where-Object { $_ -ne $PID })) {
+                         $p = Get-Process -Id $m -ErrorAction SilentlyContinue; if ($p -and $p.StartTime.ToUniversalTime() -ge $T) { Stop-Process -Id $m -Force -ErrorAction SilentlyContinue } } }
+                     $script:HilLiveOps = @() } $t5 }
+        Expect ($seed.B11 -match 'did not end' -and @($seed.Surv | Where-Object { $_ -match '^cmd\.exe/invocation$' }).Count -ge 1) "the seed's own survivor: B11 '$($seed.B11)' survivors $(@($seed.Surv) -join ', ')"
+        Expect ($next.B11 -notmatch 'did not end|process tree end not observed' -and @($next.Surv | Where-Object { $_ -match '^PING\.EXE/earlier$' }).Count -eq 1 -and $lc -match 'PING' -and $lc -match 'earlier') `
+               "a process of the seed's survivor started during the next test: B11 '$($next.B11)' survivors $(@($next.Surv) -join ', ') conflict '$lc'"
         # (v3) ownership not established (the job could not be joined): quiescence unknown, no reset, the reason recorded.
         $v3 = & $tree 'none' 'fx_noown' @{ Ok = $false; Handle = [IntPtr]::Zero; Error = 'injected: AssignProcessToJobObject failed' }
         Expect ($v3.Own -and $v3.Own.Ok -eq $false -and $v3.Problem -eq 22 -and $v3.Decision -ceq 'NOT_POSSIBLE' -and $v3.Reason -match 'not owned' -and $v3.Reason -match 'injected') "ownership not established: $(& $tx $v3)"
@@ -1117,7 +1151,7 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
                 $script:AvbProcJob = @{ Ok = $true; Handle = [IntPtr]1; Error = '' }
                 $script:AvbJobMembersProbe = { param($H) if ($q.Count) { $q.Dequeue() } else { @() } }.GetNewClosure()
                 $script:AvbProcessCensus = { $R }.GetNewClosure()
-                try { Get-AvbOwnedSurvivors -NotBefore ([datetime]::UtcNow.AddMinutes(-5)) }
+                try { Get-AvbOwnedSurvivors -NotBefore ([datetime]::UtcNow.AddMinutes(-5)) -RootPid 1 }
                 finally { $script:AvbProcJob = $sv.J; $script:AvbJobMembersProbe = $sv.M; $script:AvbProcessCensus = $sv.C } } $First $Second $Rows }
         $now = [datetime]::Now
         $row = { param([int]$Id, [int]$Parent, [string]$N) [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $now; Name = $N } }
