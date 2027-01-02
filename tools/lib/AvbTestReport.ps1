@@ -1008,10 +1008,17 @@ function Invoke-AvbBaselineRestoration {
 #   start, and the driver entry of its NET_LUID readable - or SettleSeconds have passed.
 #   Ok = both changes returned ok; Settled = both changes settled AND the adapter was observed back. Every step is recorded
 #   with its own result in Steps: identity, lock, disable, enable, settle.
+#   Total bound (T2; PR #606 review r5121722983): TotalSeconds for everything together. The enable keeps its full AdminSeconds,
+#   whatever was used before it; a helper that times out needs up to HelperCleanupSeconds more for its own end. So before the
+#   disable that time, and half the settle bound, are set aside: the disable gets what is left (at most AdminSeconds), and if
+#   that is less than half of AdminSeconds nothing is sent - never a disable that leaves no time for its enable. The checks
+#   before sending share the time up to that point (IdentityOf and Management get the rest of it in ms). AdminChange gets its
+#   timeout in seconds. The settle ends at SettleSeconds or at the total bound, whichever is first.
 function Invoke-AvbAdapterResetSequence {
     param([string]$Key, $Adapter, $State, $Start, [Parameter(Mandatory = $true)][scriptblock]$IdentityOf, [Parameter(Mandatory = $true)][scriptblock]$LockHeld,
           [Parameter(Mandatory = $true)][scriptblock]$Management, [Parameter(Mandatory = $true)][scriptblock]$AdminChange,
           [Parameter(Mandatory = $true)][scriptblock]$Observe, [int]$SettleSeconds = 60,
+          [int]$AdminSeconds = 60, [int]$HelperCleanupSeconds = 5, [int]$TotalSeconds = 180,
           [scriptblock]$Sleep = { Start-Sleep -Seconds 1 })
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
@@ -1019,12 +1026,15 @@ function Invoke-AvbAdapterResetSequence {
     $done = { param([string]$Action, [bool]$Ok, [bool]$Settled)
         [pscustomobject]@{ Action = $Action; Ok = $Ok; Settled = $Settled; NativeResult = ((@($steps) | ForEach-Object { "$($_.step): $($_.detail)" }) -join '; ')
                            DurationMs = [int]$sw.ElapsedMilliseconds; Detail = ((@($steps) | ForEach-Object { "$($_.step)=$(if ($_.ok) { 'ok' } else { 'FAILED' })" }) -join ' '); Steps = @($steps) } }
+    $reserved = $AdminSeconds + 2 * $HelperCleanupSeconds + [int][Math]::Ceiling($SettleSeconds / 2.0)   # enable, both helpers' ends, settle
+    $checkMs = ($TotalSeconds - $reserved - [int][Math]::Ceiling($AdminSeconds / 2.0)) * 1000
+    $checkLeft = { [int][Math]::Max(1, $checkMs - $sw.ElapsedMilliseconds) }
     $inst = [string](& $get $Adapter 'instance'); $luid = [string](& $get $Adapter 'luid')
     $pnp = @(& $get $State 'Adapters') | Where-Object { $_ -and $inst -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1
     $name = if ($pnp) { [string]$pnp.Name } else { '' }
     if (-not $name) { $steps.Add([ordered]@{ step = 'resolve'; ok = $false; detail = "no adapter name for PnP instance '$inst' in the observation: nothing sent" }); return (& $done "reset of $Key" $false $true) }
     $action = "disable+enable of '$name' ($Key)"
-    $now = try { & $IdentityOf $name } catch { "identity query failed: $($_.Exception.Message)" }
+    $now = try { & $IdentityOf $name (& $checkLeft) } catch { "identity query failed: $($_.Exception.Message)" }
     # An identity observation that did not return (Stalled; PR #606 review r5121170817): nothing is sent, and the reset is not
     # settled - a device query of this process is still outstanding - so the caller stops every further reset (7.6) and its
     # attempt record says not settled. The result names the stall.
@@ -1037,7 +1047,7 @@ function Invoke-AvbAdapterResetSequence {
     $steps.Add([ordered]@{ step = 'identity'; ok = $true; detail = "'$name' is $inst" })
     $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
     if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
-    $mg = try { & $Management } catch { @{ Keys = @(); Unresolved = "management query failed: $($_.Exception.Message)" } }
+    $mg = try { & $Management (& $checkLeft) } catch { @{ Keys = @(); Unresolved = "management query failed: $($_.Exception.Message)" } }
     # A management observation that did not return (PR #606 review r5121170858): nothing sent, and not settled, as for the identity.
     $mstl = [string](& $get $mg 'Stalled')
     if ($mstl) {
@@ -1048,17 +1058,23 @@ function Invoke-AvbAdapterResetSequence {
     if ($mu) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "management interface not resolved: $mu; nothing sent (P-d)" }); return (& $done $action $false $true) }
     if ($hit.Count) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the adapter carries a management interface now ($($hit -join ', ')); nothing sent (P-d)" }); return (& $done $action $false $true) }
     $steps.Add([ordered]@{ step = 'management'; ok = $true; detail = 'not a management interface in the current observation' })
+    if ($sw.ElapsedMilliseconds -gt $checkMs) {
+        $steps.Add([ordered]@{ step = 'bound'; ok = $false; detail = "the checks before sending took $([Math]::Round($sw.ElapsedMilliseconds / 1000.0, 1)) s: too little of the total bound ($TotalSeconds s) is left for disable, enable and settle; nothing sent" })
+        return (& $done $action $false $true) }
+    $disSec = [int][Math]::Max(1, [Math]::Min($AdminSeconds, [Math]::Floor($TotalSeconds - $sw.ElapsedMilliseconds / 1000.0 - $reserved)))
     $change = { param([bool]$En)
-        $r = try { & $AdminChange $name $En } catch { @{ Ok = $false; Settled = $false; Detail = "threw: $($_.Exception.Message)"; ElapsedMs = $null } }
+        $r = try { & $AdminChange $name $En $(if ($En) { $AdminSeconds } else { $disSec }) } catch { @{ Ok = $false; Settled = $false; Detail = "threw: $($_.Exception.Message)"; ElapsedMs = $null } }
         [ordered]@{ step = $(if ($En) { 'enable' } else { 'disable' }); ok = ((& $get $r 'Ok') -eq $true); settled = ((& $get $r 'Settled') -eq $true); detail = [string](& $get $r 'Detail'); durationMs = (& $get $r 'ElapsedMs') } }
     $dis = & $change $false; $steps.Add($dis)
     $en = & $change $true; $steps.Add($en)
     $sa = if ($Start) { @(& $get $Start 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1 } else { $null }
     $linkWas = [bool]($sa -and [string]$sa.MediaStatus -ceq 'Up')
     $t0 = $sw.ElapsedMilliseconds; $ready = $false; $why = 'not observed'
-    while ($true) {
+    $setMs = [int][Math]::Min($SettleSeconds * 1000, $TotalSeconds * 1000 - $t0)
+    if ($setMs -lt 0) { $why = "the total bound of $TotalSeconds s was used up before the settle" }
+    while ($setMs -ge 0) {
         # The observer gets the rest of the bound (PR #606 review r5116041431): the runner's returns control at it, with Stalled.
-        $s = try { & $Observe ([int][Math]::Max(1, $SettleSeconds * 1000 - ($sw.ElapsedMilliseconds - $t0))) } catch { $null }
+        $s = try { & $Observe ([int][Math]::Max(1, $setMs - ($sw.ElapsedMilliseconds - $t0))) } catch { $null }
         $stl = if ($s) { [string](& $get $s 'Stalled') } else { '' }
         if ($stl) { $why = "observation stalled: $stl"; break }
         $miss = @()
@@ -1073,14 +1089,14 @@ function Invoke-AvbAdapterResetSequence {
             if ($c.Count -ne 1 -or -not (& $get $c[0] 'Ok')) { $miss += "driver entry for $inst not uniquely readable" }
         }
         # Back only if this observation returned within the bound (PR #606 review r5116041431): a later one is no settle.
-        $late = ($sw.ElapsedMilliseconds - $t0) -gt ($SettleSeconds * 1000)
+        $late = ($sw.ElapsedMilliseconds - $t0) -gt $setMs
         if ($miss.Count -eq 0 -and -not $late) { $ready = $true; break }
         $why = if ($miss.Count -eq 0) { 'observed back only after the bound' } else { $miss -join ', ' }
-        if ($late -or ($sw.ElapsedMilliseconds - $t0) -ge ($SettleSeconds * 1000)) { break }
+        if ($late -or ($sw.ElapsedMilliseconds - $t0) -ge $setMs) { break }
         & $Sleep
     }
     $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)
-    $steps.Add([ordered]@{ step = 'settle'; ok = $ready; detail = $(if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $SettleSeconds s): $why" }); durationMs = [int]($sw.ElapsedMilliseconds - $t0) })
+    $steps.Add([ordered]@{ step = 'settle'; ok = $ready; detail = $(if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $([Math]::Round([Math]::Max(0, $setMs) / 1000.0, 1)) s): $why" }); durationMs = [int]($sw.ElapsedMilliseconds - $t0) })
     return (& $done $action ($dis.ok -and $en.ok) ($dis.settled -and $en.settled -and $ready))
 }
 

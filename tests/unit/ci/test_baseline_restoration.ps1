@@ -782,6 +782,34 @@ Invoke-Case 'TC-ISOLATION-03-RESET' 'reset sequence: identity, lock and name che
     $rArg = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -IdentityOf { param($N) $inst } -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } `
                -AdminChange { param($N, $E) $ok } -Observe { param($TimeoutMs) $bArg.Add($TimeoutMs); $stUp }.GetNewClosure() -SettleSeconds 5 -Sleep { }
     Expect ($rArg.Settled -and $bArg.Count -ge 1 -and [int]$bArg[0] -gt 0 -and [int]$bArg[0] -le 5000) "the observer's bound: $(@($bArg) -join ',') ms"
+    # (q1)-(q4) the total bound of one reset (design 7.5 T2, 180 s; PR #606 review r5121722983), scaled to 6 s: 2 s per change, 2 s
+    #     settle. Checks before sending, disable, enable and settle share it; the enable keeps its full bound whatever was used
+    #     before it; when too little is left for disable, enable and settle, nothing is sent - never a disable without its enable.
+    $timed = { param([int]$IdMs, [bool]$Use)
+        $inst = $inst; $ok = $ok; $stDn = $stDn; $stUp = $stUp   # GetNewClosure captures this scope only
+        $log = [System.Collections.Generic.List[object]]::new()
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -TotalSeconds 6 -AdminSeconds 2 -HelperCleanupSeconds 0 -SettleSeconds 2 `
+                -IdentityOf { param($N, $Ms) $log.Add(@{ S = 'identity'; T = $Ms }); Start-Sleep -Milliseconds $IdMs; $inst }.GetNewClosure() -LockHeld { @{ Ok = $true; Why = '' } } `
+                -Management { param($Ms) $log.Add(@{ S = 'management'; T = $Ms }); @{ Keys = @(); Unresolved = '' } }.GetNewClosure() `
+                -AdminChange { param($N, $E, $Sec) $log.Add(@{ S = $(if ($E) { 'enable' } else { 'disable' }); T = $Sec }); if ($Use) { Start-Sleep -Seconds $Sec; @{ Ok = $false; Settled = $false; Detail = 'TIMEOUT'; ElapsedMs = $Sec * 1000 } } else { $ok } }.GetNewClosure() `
+                -Observe { param($Ms) $log.Add(@{ S = 'observe'; T = $Ms }); if ($Use) { $stDn } else { $stUp } }.GetNewClosure() -Sleep { Start-Sleep -Milliseconds 200 }
+        [pscustomobject]@{ R = $r; Log = @($log); Ms = $sw.ElapsedMilliseconds } }
+    $arg = { param($t, [string]$S) $e = @($t.Log | Where-Object { $_.S -ceq $S }) | Select-Object -First 1; if ($e) { $e.T } }
+    # (q1) the checks before sending get what is left of their share (2 s here), the later one less than the first.
+    $t = & $timed 300 $false
+    Expect ($t.R.Ok -and $t.R.Settled -and (& $arg $t 'identity') -le 2000 -and (& $arg $t 'identity') -gt 1000 -and (& $arg $t 'management') -le ((& $arg $t 'identity') - 250)) "share of the checks: $(ConvertTo-Json $t.Log -Compress)"
+    # (q2) every step uses its bound: disable and enable both sent, the enable with its full 2 s, the whole reset within 6 s.
+    $t = & $timed 1300 $true
+    Expect ((& $arg $t 'disable') -eq 1 -and (& $arg $t 'enable') -eq 2 -and -not $t.R.Settled -and $t.Ms -le 6400 -and (& $stepOf $t.R 'settle').ok -eq $false) "worst case: $($t.Ms) ms $(ConvertTo-Json $t.Log -Compress) $($t.R.NativeResult)"
+    # (q3) the checks used up their share: nothing sent, settled (no work requested), the reason recorded.
+    $t = & $timed 2300 $false
+    Expect (-not $t.R.Ok -and $t.R.Settled -and $null -eq (& $arg $t 'disable') -and $null -eq (& $arg $t 'enable') -and [string]$t.R.NativeResult -match 'nothing sent' -and [string]$t.R.NativeResult -match 'bound') "share used up: $(ConvertTo-Json $t.Log -Compress) $($t.R.NativeResult)"
+    # (q4) a disable that overruns everything: the enable is still sent with its full bound, and the reset is not settled.
+    $log4 = [System.Collections.Generic.List[string]]::new()
+    $r4 = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -TotalSeconds 4 -AdminSeconds 1 -HelperCleanupSeconds 0 -SettleSeconds 1 -IdentityOf { $inst }.GetNewClosure() `
+              -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } -AdminChange { param($N, $E, $Sec) $log4.Add("$E/$Sec"); if (-not $E) { Start-Sleep -Milliseconds 4200 }; $ok }.GetNewClosure() -Observe { $stUp }.GetNewClosure()
+    Expect (($log4 -join ',') -ceq 'False/1,True/1' -and -not $r4.Settled -and [string](& $stepOf $r4 'settle').detail -match 'total bound') "overrunning disable: $($log4 -join ',') $($r4.NativeResult)"
     # (k)-(o) P-d again immediately before sending (operator 2027-01-01): the current management observation. Unresolved, the
     #     target's PnP instance or its NET_LUID among the management keys, or a failed query: nothing sent, recorded.
     $noSend = { param($x, [string]$Why) $x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and
@@ -1172,6 +1200,18 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $lockHook $jp 6>$null } finally { if ($hy.H) { $hy.H.Dispose() } }
         $pb = & $probs
         Expect (($pb.A + $pb.C) -eq 22 -and @($res.Attempts).Count -ge 1 -and $res.PSObject.Properties['Stopped'] -and [string]$res.Stopped -match 'journal' -and $null -ne $res.FinalState) "journal not writable after the first reset: problems A=$($pb.A) C=$($pb.C) attempts $(@($res.Attempts).Count) stopped '$(if ($res.PSObject.Properties['Stopped']) { $res.Stopped })' final $($null -ne $res.FinalState)"
+
+        # (q) the runner gives its bounded helper the timeout the sequence computed (total bound, r5121722983). The helper is
+        #     replaced here (an edit of the state file); the observation worker is loaded before the sandbox flag is off.
+        & $write 22; $st = & $mod { Get-AvbHilState }
+        $fq = & $mod { param($K, $A, $S)
+            $null = Invoke-AvbBoundedObservation -TimeoutMs 30000
+            $script:Iso07Adm = [System.Collections.Generic.List[string]]::new()
+            function script:Invoke-AvbAdapterAdminChange { param([string]$Name, [bool]$Enabled, [int]$TimeoutSeconds) $script:Iso07Adm.Add("$Enabled/$TimeoutSeconds"); Set-AvbSandboxAdapterAdmin -Name $Name -Enabled $Enabled }
+            $script:IsSandbox = $false; $script:AvbResetTotalSeconds = 140   # 140 - (60 + 5) - 5 - 30: less than 60 s left for the disable
+            try { $r = Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } finally { $script:IsSandbox = $true; $script:AvbResetTotalSeconds = 180; Remove-Item Function:\Invoke-AvbAdapterAdminChange }
+            @{ R = $r; Adm = @($script:Iso07Adm) } } '0x0007' $ad $st
+        Expect ($fq.R.Ok -and @($fq.Adm).Count -eq 2 -and $fq.Adm[0] -match '^False/(3\d|40)$' -and $fq.Adm[1] -ceq 'True/60') "timeouts given to the helper: $(@($fq.Adm) -join ', ') $($fq.R.NativeResult)"
 
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)

@@ -2712,6 +2712,7 @@ function Invoke-AvbTestWorkItem {
 # the wait for the adapter to be back after the enable. The restoration memory (P-c, 7.6) lives for this Run-Tests process.
 $script:AvbResetAdminSeconds = 60
 $script:AvbResetSettleSeconds = 60
+$script:AvbResetTotalSeconds = 180   # one reset: checks before sending, disable, enable, settle (Invoke-AvbAdapterResetSequence)
 $script:AvbObserveSeconds = 60       # bound of the restoration's other observations (Invoke-AvbBoundedObservation): posttest, final, identity
 $script:AvbRestorationSession = @{}
 
@@ -2801,7 +2802,8 @@ function Get-AvbBaselineManagementInterfaces {
 # is an unresolved query as before. AvbManagementScript is the worker's call (TC-ISOLATION-05-RUNNER replaces it by one that does not return).
 $script:AvbManagementScript = 'Get-AvbBaselineManagementInterfaces'
 function Get-AvbBaselineManagementBounded {
-    $r = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -Script $script:AvbManagementScript
+    param([int]$TimeoutMs = ($script:AvbObserveSeconds * 1000))
+    $r = Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs -Script $script:AvbManagementScript
     $g = { param([string]$N) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($N)) { $r[$N] } } elseif ($null -ne $r -and $r.PSObject.Properties[$N]) { $r.$N } }
     $stl = [string](& $g 'Stalled')
     if ($stl) { return @{ Interfaces = @(); Errors = @("management interfaces not observable: the management observation did not return: $stl"); Stalled = $stl } }
@@ -2847,20 +2849,21 @@ function Set-AvbSandboxAdapterAdmin {
 }
 function Invoke-AvbBaselineAdapterReset {
     param([string]$Key, $Adapter, $State, $Start)
-    $identity = { param([string]$Name)
-        $s = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000)
+    # Each check before sending: its own observation bound, or what the sequence has left for it (total bound, r5121722983).
+    $identity = { param([string]$Name, [int]$LeftMs)
+        $s = Invoke-AvbBoundedObservation -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000))
         if ($s.Stalled) { return @{ Stalled = [string]$s.Stalled } }   # passed on, not a name mismatch (PR #606 review r5121170817)
         if (-not $s.Ok) { return "adapter state not observable: $($s.Error)" }
         $m = @($s.Adapters | Where-Object { $_ -and [string]$_.Name -ceq $Name })
         if ($m.Count -ne 1) { return "$($m.Count) adapters named '$Name'" }
         return [string]($m | Select-Object -First 1).InstanceId }
     $admin = if ($script:IsSandbox) { { param([string]$N, [bool]$E) Set-AvbSandboxAdapterAdmin -Name $N -Enabled $E } }
-             else { { param([string]$N, [bool]$E) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $script:AvbResetAdminSeconds } }
+             else { { param([string]$N, [bool]$E, [int]$Seconds) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $Seconds } }
     # P-d again immediately before sending: the current management interfaces, mapped with this observation (operator 2027-01-01).
-    $mgmt = { $mi = Get-AvbBaselineManagementBounded; $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
+    $mgmt = { param([int]$LeftMs) $mi = Get-AvbBaselineManagementBounded -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000)); $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
               if ($mi.Stalled) { $m.Stalled = $mi.Stalled }; $m }   # bounded (PR #606 review r5121170858)
     return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } -Management $mgmt `
-                -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds)
+                -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds -AdminSeconds $script:AvbResetAdminSeconds -TotalSeconds $script:AvbResetTotalSeconds)
 }
 
 # Whether the driver service runs (B11): $true/$false; $null in the sandbox, which has no service (B11: not observed).

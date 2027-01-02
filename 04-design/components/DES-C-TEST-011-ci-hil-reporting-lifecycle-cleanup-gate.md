@@ -860,8 +860,12 @@ reset is attempted.
 - **Attribution, decided 2026-12-31:** a runner intervention is never a later test's cleanup failure. The session start
   record stays unchanged; after a reset attempt the independent post-restoration observation becomes the comparison
   reference of the next invocation's post-test check, as an observed difference already does today.
-- **Bounds (T2):** 60 s per disable or enable (the #510 deployment's limit) and 60 s for the adapter to be back, so at
-  most about 180 s per reset.
+- **Bounds (T2):** 180 s in total per reset: the checks before sending, disable, enable and settle together. At most
+  60 s per disable or enable (the #510 deployment's limit; a helper that times out needs up to 5 s more to end) and at most
+  60 s for the adapter to be back. The enable always keeps its full 60 s. Before the disable, 100 s are set aside for the
+  enable, the end of both helpers and 30 s of settle; the disable gets the rest, at least 30 s. If the checks before sending
+  leave less than that (they have 50 s), nothing is sent and the reason is recorded: the adapter is never disabled without
+  the time to enable it again. The independent observation after the reset has its own bound of 60 s.
 
 - **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
   before step 4.
