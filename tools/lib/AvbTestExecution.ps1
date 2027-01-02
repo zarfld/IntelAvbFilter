@@ -2811,6 +2811,13 @@ function Invoke-AvbBaselineAdapterReset {
                 -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds)
 }
 
+# Whether the driver service runs (B11): $true/$false; $null in the sandbox, which has no service (B11: not observed).
+function Get-AvbBaselineServiceState {
+    if ($script:IsSandbox) { return $null }
+    $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue
+    return [bool]($svc -and $svc.Status -eq 'Running')
+}
+
 # Attribution (operator 2026-12-31): after a reset attempt, the independent observation becomes the comparison reference of
 # the next invocation's post-test check, so a runner intervention is never a later test's cleanup failure; the session
 # start record is never changed. Without a usable observation after the attempt, one fresh observation is taken; if the
@@ -2871,7 +2878,7 @@ function Invoke-AvbBaselineBoundary {
             }
         }
         elseif ($TimedOut) { $blHost.TreeEnded = $termOk }
-        if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $blHost.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
+        $sv = Get-AvbBaselineServiceState; if ($null -ne $sv) { $blHost.ServiceRunning = $sv }
         $useSession = $script:HilSession -and $script:HilSession.baseline
         $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
         $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($blStart) { "suite start ($Suite/$Configuration)" } else { 'none' }
@@ -2883,7 +2890,10 @@ function Invoke-AvbBaselineBoundary {
         $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
         if ($treeWhy) { $cond.LiveOperation = (@($(if ($cond.ContainsKey('LiveOperation')) { $cond.LiveOperation }), $treeWhy) | Where-Object { $_ }) -join '; ' }
         $observe = { Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -PhcReads 2 -Tas }   # bounded (PR #606 review r5116041431)
-        $classify = { param($St) @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $blHost) }
+        # The service state is read again for every classification (posttest, P-b repeat, final; PR #606 review r5120972235):
+        # a service that stops or recovers during the restoration shows in the observation that follows it.
+        $classify = { param($St) $h = @{} + $blHost; $sv = Get-AvbBaselineServiceState; if ($null -ne $sv) { $h.ServiceRunning = $sv }
+                      @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $h) }
         $reset = { param([string]$Key, $Adapter, $State) $blFlags.ResetSent = $true; Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
         $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `

@@ -1019,6 +1019,18 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         # (v4) the job cannot be read at the boundary: the tree end is not observable, no reset.
         $v4 = & $tree 'none' 'fx_noquery' -BreakQuery
         Expect ($v4.Problem -eq 22 -and $v4.Decision -ceq 'NOT_POSSIBLE' -and $v4.Reason -match 'not observable') "job not readable: $(& $tx $v4)"
+        # (s1) the driver service state is read for every classification of the boundary (PR #606 review r5120972235): a service
+        #      that stops during the restoration shows in baseline-final, not the state captured before it. Injected: the
+        #      service query (the sandbox has no service) answers running, running, then stopped.
+        $svcOrig = & $mod { ${function:Get-AvbBaselineServiceState} }
+        & $mod { $script:Iso07Svc = [System.Collections.Generic.Queue[bool]]::new([bool[]]@($true, $true, $false))
+                 Set-Item -Path function:script:Get-AvbBaselineServiceState -Value { if ($script:Iso07Svc.Count -gt 1) { $script:Iso07Svc.Dequeue() } else { $script:Iso07Svc.Peek() } } }
+        try { $s1 = & $tree 'none' 'fx_svc' }
+        finally { & $mod { param($O) if ($O) { Set-Item -Path function:script:Get-AvbBaselineServiceState -Value $O } else { Remove-Item -Path function:script:Get-AvbBaselineServiceState -ErrorAction SilentlyContinue } } $svcOrig }
+        $rs1 = @(Get-Content -LiteralPath (Join-Path (Join-Path $tmp 'fx_svc') 'fx_svc.journal_20270101_000000.jsonl') | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+        $b11Of = { param($rec) [string](@(@($rec.predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0].observed) }
+        $b11P = & $b11Of (@($rs1 | Where-Object { $_.kind -eq 'posttest' })[0]); $b11F = & $b11Of (@($rs1 | Where-Object { $_.kind -eq 'baseline-final' })[0])
+        Expect ($s1.Decision -ceq 'REQUIRED' -and $b11P -notmatch 'service' -and $b11F -match 'driver service not running') "service state per classification: decision $($s1.Decision); posttest B11 '$b11P'; final B11 '$b11F'"
 
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
