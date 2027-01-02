@@ -10802,6 +10802,10 @@
       "traceability": {
         "testCases": [
           {
+            "id": "TC-ISOLATION-01",
+            "testIssue": 587
+          },
+          {
             "id": "TC-ISOLATION-02",
             "testIssue": 587
           },

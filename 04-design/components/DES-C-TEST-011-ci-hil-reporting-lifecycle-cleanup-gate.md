@@ -989,11 +989,12 @@ driver registry (#461), B12 not the management connection (#562). Release on har
 
 **State of the implementation (from master `7f74f34`):** steps 1 and 2 are implemented and checked offline:
 
-- the #587 testcases TC-ISOLATION-03 to -05, each red first. A suffix names the part that one case of the script checks;
+- the offline part of the #587 testcases TC-ISOLATION-01 to -05; -03 to -05 each red first. A suffix names the part that one case of the script checks;
   `Registry.json` maps every ID to #587. This is offline verification only; the physical part is in the table below.
 
   | #587 testcase | Offline cases |
   |---|---|
+  | TC-ISOLATION-01 | `TC-ISOLATION-01` (one init and cleanup per executable, no runner action between its cases, failed init visible) |
   | TC-ISOLATION-02 | `TC-ISOLATION-02`, `-02-SESSION` (session start read back from the session file) |
   | TC-ISOLATION-03 | `-03-DECISION`, `-03-SEQUENCE` (attempt and independent final), `-03-RESET` (reset sequence and its bounds) |
   | TC-ISOLATION-04 | `-04-OUTCOMES` (verdicts, exit codes, JUnit unchanged), `-04-PROCESS-TREE` (timeout, survivors, ownership) |
@@ -1293,6 +1294,7 @@ repairs. The verdict therefore does not rest on the runner's own claim.
 | #581 | AC3 baseline | 7.1, 7.4 | TC-ISOLATION-02 |
 | #581 | AC5 reporting, AC6 continuation | 5, 6.3 | TC-ISOLATION-04, TC-REPORT-02 |
 | #581 | AC7 gate timing | 8 | TC-CLEANUP-03 |
+| #581 | AC8 verification | 7.8, 10.3 | Offline parts of TC-ISOLATION-01 to 05 (7.8); the physical Debug and Release evidence is outstanding (note below) |
 | #543 | AC1 to AC3: independent, attributed, functional restoration | 6.2, 6.3, 8 | TC-CLEANUP-01, 04 |
 | #543 | AC4 timing, AC5 rules as clarified | 8 | TC-CLEANUP-02, 03 |
 | #543 | AC6 consumers | 6.5 | TC-CLEANUP-05 |
@@ -1428,6 +1430,10 @@ expected to expose programs that relied on a state left by an earlier test.
   #543 gate, until the defect is fixed. An open issue does not turn either green.
 - **Infrastructure scope** (operator decision, 2026-12-21): WP2 to WP5 make these gaps visible and attributable. They are done
   when that works, not when the gaps are closed. #581 stays open until its own criteria are met.
+  **Status 2027-01-02:** #581 is closed on GitHub, but not verified. It was linked to PR #600 (WP2) and was closed by the
+  merge of that PR (`7402d2f`, 2026-12-26 05:25 UTC), not by its criteria. AC8 (physical HardwareUnit and
+  HardwareIntegration evidence, Debug and Release) is outstanding, and its TEST issue #587 is open. Reopening or closing is
+  the operator's decision.
 - **Not judged here:** whether a test checks the right prerequisites. That belongs to the test and shows in its case results.
 
 ## 12. Decisions

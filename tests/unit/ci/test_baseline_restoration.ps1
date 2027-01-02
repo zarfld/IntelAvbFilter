@@ -8,6 +8,8 @@
 # it is the #587 testcase, and Registry.json maps every ID of this file to #587. Everything here is offline verification. The
 # physical part of each testcase (#587, disposable HIL state) belongs to tests/hardware/test_baseline_isolation.c (WP4).
 #
+# TC-ISOLATION-01 (offline part): one init and one cleanup per executable, no runner action between its cases.
+#
 # TC-ISOLATION-02 (WP3 step 3, #593): the neutral-baseline predicates B1-B12 of one observation, per adapter and host. Logic only:
 # synthetic observer states, plus the real SSOT headers for the field and capability definitions. Offline: no driver, no adapter,
 # no service; a fixture result proves classification logic, never a hardware state (physical evidence: the HIL run of step 3).
@@ -1526,6 +1528,73 @@ Invoke-Case 'TC-ISOLATION-04-PROCESS-TREE' 'process tree after a normal exit, a 
         $b11Of = { param($rec) [string](@(@($rec.predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0].observed) }
         $b11P = & $b11Of (@($rs1 | Where-Object { $_.kind -eq 'posttest' })[0]); $b11F = & $b11Of (@($rs1 | Where-Object { $_.kind -eq 'baseline-final' })[0])
         Expect ($s1.Decision -ceq 'REQUIRED' -and $b11P -notmatch 'service' -and $b11F -match 'driver service not running') "service state per classification: decision $($s1.Decision); posttest B11 '$b11P'; final B11 '$b11F'"
+    } finally {
+        $env:AVB_TEST_ADAPTER_STATE_FILE = $oldSf
+        Remove-Module -Name AvbIso07 -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# TC-ISOLATION-01, offline part (#587; design 5 and 11.5): the initialization and the cleanup belong to the executable, and the runner
+# does nothing between its cases. A real child process, started by the runner's executor, runs three cases of one executable with
+# one init and one cleanup; its first case leaves the sandbox adapter disabled. The physical part (real prerequisites and
+# capability-specific setup on an adapter) is tests/hardware/test_baseline_isolation.c (WP4).
+Invoke-Case 'TC-ISOLATION-01' 'one initialization and one cleanup owned by the executable: no runner reset or observation between its cases, one boundary after its end; a failed initialization separately visible' {
+    . $IsoRunnerSetup
+    try {
+        $rl = Join-Path $RepoRoot 'tools\lib\AvbTestReport.ps1'
+        $prod = { param([string]$Name, [string]$Body)
+            & $mod { $script:AvbRestorationSession = @{}; $script:HilSession = $null; $script:HilLiveOps = @() }
+            & $write 0; $s0 = & $mod { Get-AvbHilState }
+            $ps1 = Join-Path $tmp "$Name.ps1"; $jp = Join-Path $tmp "$Name.journal_20270101_000000.jsonl"
+            ("`$ErrorActionPreference = 'Stop'; . '$rl'; `$sf = '$sf'`n`$problem = { [int](@((Get-Content -LiteralPath `$sf -Raw | ConvertFrom-Json).adapters)[0].Problem) }`n`$r = New-AvbTestReport -Program '$Name'`n" + $Body) | Set-Content -LiteralPath $ps1 -Encoding UTF8
+            $ex = & $mod { param($A, $J, $S0, $N)
+                $script:HilBaseline = $S0; $script:AvbBaselineSuiteStart = $S0
+                $script:AvbItem = [pscustomobject]@{ StartedUtc = [datetime]::UtcNow.ToString('o'); Termination = $null }
+                $script:run = Invoke-AvbTestProcess -Path 'powershell.exe' -ArgumentText $A -TimeoutSeconds 60 -Journal $J -OutEofMs 2000 -ErrEofMs 1000
+                $script:journalFile = $J
+                try { Invoke-AvbBaselineBoundary -Display $N -TimedOut $false 6>$null } finally { $script:journalFile = $null }
+                @{ Exit = $script:run.ExitCode; Pid = [int]$script:run.ProcessId } } "-NoProfile -ExecutionPolicy Bypass -File `"$ps1`"" $jp $s0 $Name
+            [pscustomobject]@{ Exit = $ex.Exit; Pid = $ex.Pid; Recs = @(Get-Content -LiteralPath $jp | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }); Journal = $jp } }
+        $runnerKinds = 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final'
+        $order = { param([object[]]$Recs)   # '' when every runner record follows the executable's last one
+            $last = -1; for ($i = 0; $i -lt $Recs.Count; $i++) { if ([string]$Recs[$i].origin.type -ceq 'test') { $last = $i } }
+            $early = @(for ($i = 0; $i -lt $last; $i++) { if ($runnerKinds -contains [string]$Recs[$i].kind) { "$($Recs[$i].kind)@$i" } }); $early -join ',' }
+        $x = & $prod 'fx_iso01' @'
+Write-AvbReportInit $r -Outcome SUCCESS
+Start-AvbReportCase $r -Tc 'TC-FX-001'
+$o = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json; $o.adapters[0].Problem = 22; $o.adapters[0].PnpStatus = 'Error'; $o.adapters[0].AdminStatus = 'Down'
+($o | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8
+Complete-AvbReportCase $r -Verdict PASS
+foreach ($n in 2, 3) { Start-AvbReportCase $r -Tc "TC-FX-00$n"; $p = & $problem; Write-AvbReportAssert $r ($p -eq 22) 'the state the executable left' 22 $p; Complete-AvbReportCase $r -Verdict $(if ($p -eq 22) { 'PASS' } else { 'FAIL' }) }
+Write-AvbReportCleanup $r -Outcome FAILED -Required YES -Detail 'adapter left disabled'
+exit (Complete-AvbTestReport $r)
+'@
+        $k = { param([string]$K) @($x.Recs | Where-Object { $_.kind -ceq $K }) }
+        $bnd = { @((& $k 'posttest') | Where-Object { -not $_.PSObject.Properties['repeatOf'] }).Count }   # boundaries: a posttest that repeats (P-b) belongs to the one it repeats
+        $ends = @(& $k 'case-end')
+        Expect (((@($ends | ForEach-Object { "$($_.tc)=$($_.verdict)" }) -join ',') -ceq 'TC-FX-001=PASS,TC-FX-002=PASS,TC-FX-003=PASS')) "cases: $(@($ends | ForEach-Object { "$($_.tc)=$($_.verdict) $($_.reason)" }) -join ', ')"
+        Expect (@(& $k 'init').Count -eq 1 -and @(& $k 'cleanup').Count -eq 1 -and @(& $k 'cleanup')[0].outcome -ceq 'FAILED') "one init and one cleanup: $(@(& $k 'init').Count)/$(@(& $k 'cleanup').Count)"
+        Expect ((& $order $x.Recs) -ceq '' -and (& $bnd) -eq 1 -and @(& $k 'recovery-decision').Count -eq 1 -and @(& $k 'recovery-attempt').Count -eq 1 -and @(& $k 'baseline-final').Count -eq 1 -and (& $sfProblem) -eq 0) `
+               "one boundary after the end: early '$(& $order $x.Recs)' posttest $(& $bnd) decision $(@(& $k 'recovery-decision').Count) attempts $(@(& $k 'recovery-attempt').Count) final $(@(& $k 'baseline-final').Count) problem $(& $sfProblem)"
+        # Control of the order check: the same records with the posttest moved before the last case are rejected.
+        $pt = @(& $k 'posttest')[0]; $mv = @($x.Recs | Where-Object { $_ -ne $pt }); $mv = @($mv[0..2]) + @($pt) + @($mv[3..($mv.Count - 1)])
+        Expect ((& $order $mv) -match 'posttest') 'the order check accepts a boundary between two cases'
+        # The executable's init fails: visible as its own record with the reason; its cases are BLOCKED, never PASS or FAIL.
+        $x = & $prod 'fx_iso01i' @'
+Write-AvbReportInit $r -Outcome FAILED -Reason 'PTP clock not running after the initialization'
+foreach ($n in 1, 2) { Start-AvbReportCase $r -Tc "TC-FX-00$n"; Complete-AvbReportCase $r -Verdict BLOCKED -Reason 'INIT_FAILED' }
+Write-AvbReportCleanup $r -Outcome NOT_REQUIRED -Required NO -Detail 'nothing changed'
+exit (Complete-AvbTestReport $r)
+'@
+        $rep = Get-AvbInvocationReport -Entry 'fx_iso01i' -JournalPath $x.Journal -ProcessId $x.Pid
+        Expect (@(& $k 'init').Count -eq 1 -and @(& $k 'init')[0].outcome -ceq 'FAILED' -and [string]@(& $k 'init')[0].reason -match 'PTP clock' -and @($rep.Cases | Where-Object { $_.verdict -cne 'BLOCKED' }).Count -eq 0 -and @($rep.Cases).Count -eq 2 -and
+                @($rep.Init)[0].outcome -ceq 'FAILED' -and (& $bnd) -eq 1 -and @(& $k 'recovery-attempt').Count -eq 0) "failed init: $(ConvertTo-Json @(& $k 'init') -Compress) cases $(@($rep.Cases | ForEach-Object { "$($_.tc)=$($_.verdict)" }) -join ',') posttest $(& $bnd)"
+        # Static: the runner has one place that starts a boundary, in the function of one invocation, after the process has ended.
+        $ast1 = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
+        $calls = { param([string]$N) @($ast1.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -ieq $N }.GetNewClosure(), $true) | ForEach-Object { $_.Extent.StartLineNumber }) }
+        $cb = @(& $calls 'Invoke-AvbBaselineBoundary'); $cp = @(& $calls 'Invoke-AvbTestProcess')
+        Expect ($cb.Count -eq 1 -and $cp.Count -ge 1 -and $cb[0] -gt ($cp | Measure-Object -Maximum).Maximum) "boundary calls at lines $($cb -join ','), process starts at $($cp -join ',')"
     } finally {
         $env:AVB_TEST_ADAPTER_STATE_FILE = $oldSf
         Remove-Module -Name AvbIso07 -Force -ErrorAction SilentlyContinue
