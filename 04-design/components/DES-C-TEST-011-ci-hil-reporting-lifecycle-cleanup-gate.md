@@ -856,7 +856,9 @@ reset is attempted.
   adapter disabled during the tests stays eligible. A lost filter binding needs its own supported operation: an adapter
   reset is not assumed to restore it, so a B2 part is never eligible for the reset. P-c holds for every other
   pre-existing deviation. "Disabled at the start" is B1's start state; the start entry of an adapter without a driver
-  entry (so without a NET_LUID) is found by its PnP instance.
+  entry (so without a NET_LUID) is found by its PnP instance. If the administrative state or the filter binding at the start
+  was not read (`startEvidence` `NOT_OBSERVED` of B1 or B2), the adapter may have been disabled or unbound there: no part of it
+  is eligible, with that reason.
 - **Attribution, decided 2026-12-31:** a runner intervention is never a later test's cleanup failure. The session start
   record stays unchanged; after a reset attempt the independent post-restoration observation becomes the comparison
   reference of the next invocation's post-test check, as an observed difference already does today.

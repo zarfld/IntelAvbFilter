@@ -483,6 +483,30 @@ Invoke-Case 'TC-ISOLATION-03-DECISION' 'recovery decision per adapter: only conf
         $r = Get-AvbBaselineRecords -Observations @($bad)
         Expect (@($r.Problems | Where-Object { $_ -match 'part' }).Count -gt 0) "a part without eligibility and reason was accepted: $(ConvertTo-Json @($r.Decisions) -Compress -Depth 5)"
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # (x1)-(x7) Option A needs evidence of the start (PR #606 review r5122977501): an adapter whose administrative state or filter
+    #      binding at the session start was not read may have been disabled or unbound there. Nothing of it is eligible; the reason
+    #      names what is missing, apart from the deviation. Each start state below is followed by the same current deviation.
+    $tsnX = & $both (New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Tas (New-FxTas -Mode 2))
+    $offX = New-FxState @((New-FxPnp $I226 -Problem 22 -Admin 'Down'), (New-FxPnp $I210)) @((New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210))
+    $stX = { param($Pnp226) New-FxState @(@($Pnp226) + @((New-FxPnp $I210)) | Where-Object { $_ }) @((& $healthy226), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+    $failX = [pscustomobject]@{ Ok = $false; Error = 'iso: PnP query failed'; Adapters = @(); ClockOk = $false; ClockError = 'iso'; Clock = @(); InstancesByLuid = @{} }
+    $part = New-FxState @((New-FxPnp $I226 -Bound 'Unknown'), (New-FxPnp $I210)) @((New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210))   # not enumerated and the binding not read
+    foreach ($xc in @(
+        @{ N = 'x1 start observation failed'; S = $failX; Why = 'administrative state' }, @{ N = 'x2 admin state unreadable'; S = (& $stX (New-FxPnp $I226 -Admin 'Unknown')); Why = 'administrative state' },
+        @{ N = 'x3 binding unreadable'; S = (& $stX (New-FxPnp $I226 -Bound 'Unknown')); Why = 'filter binding' }, @{ N = 'x4 adapter missing at the start'; S = (& $stX $null); Why = 'administrative state' },
+        @{ N = 'x5 no start observation'; S = $null; Why = 'administrative state' }, @{ N = 'x6 not enumerated and binding unreadable'; S = $part; Why = 'filter binding' })) {
+        foreach ($cur in @(@{ St = $tsnX; Id = 'B4-TAS' }, @{ St = $offX; Id = 'B1-ENABLED' })) {
+            $p = @(Get-AvbBaselinePredicates -State $cur.St -Start $xc.S -Ssot $Ssot -HostState $HostOk); $d = Get-AvbRecoveryDecision -Predicates $p -State $cur.St
+            $pt = @(@($d.Parts) | Where-Object { $_.predicate -ceq $cur.Id -and $_.adapter -in $L226, $I226 })
+            Expect ($d.Decision -ceq 'NOT_POSSIBLE' -and @($d.Targets).Count -eq 0 -and $pt.Count -ge 1 -and @($pt | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'option A' -or [string]$_.reason -notmatch "$($xc.Why).*session start.*not observed" -or -not $_.deviation }).Count -eq 0) "($($xc.N), $($cur.Id)) $(& $show $d)"
+        }
+    }
+    # (x7) Control: both read as enabled at the start, also through the session file's JSON: eligible as before.
+    foreach ($s7 in @($start, ($start | ConvertTo-Json -Depth 12 | ConvertFrom-Json))) {
+        $d = Get-AvbRecoveryDecision -Predicates @(Get-AvbBaselinePredicates -State $offX -Start $s7 -Ssot $Ssot -HostState $HostOk) -State $offX
+        Expect ($d.Decision -ceq 'REQUIRED' -and (@($d.Targets) -join ',') -ceq $I226) "(x7) start evidence complete: $(& $show $d)"
+    }
 }
 
 Invoke-Case 'TC-ISOLATION-03-SEQUENCE' 'restoration sequence: posttest, decision, one bounded attempt per target and an independent baseline-final; unsettled, persisting and failed resets recorded, never retried' {

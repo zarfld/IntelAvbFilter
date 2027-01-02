@@ -395,7 +395,19 @@ function Resolve-AvbBaselineParts {
 function Get-AvbBaselinePredicates {
     param([Parameter(Mandatory = $true)]$State, $Start, [Parameter(Mandatory = $true)][hashtable]$Ssot, [hashtable]$HostState = @{})
     $list = @(Get-AvbBaselinePredicateList -State $State -Start $Start -Ssot $Ssot -HostState $HostState)
-    if ($null -eq $Start) { return $list }
+    # Option A's evidence (PR #606 review r5122977501): what the start observation read of this adapter - B1: its administrative
+    # state, B2: its filter binding - ENABLED, DISABLED or NOT_OBSERVED. Kept apart from startState, which also covers the driver's
+    # enumeration and hides an unread binding behind another deviation.
+    $sfld = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $startPnp = @{}; foreach ($sa in @(& $sfld $Start 'Adapters' | Where-Object { $_ })) { $startPnp[([string](& $sfld $sa 'InstanceId')).ToUpperInvariant()] = $sa }
+    $evidence = { param($Entries) foreach ($e in @($Entries | Where-Object { $_ -and [string]$_.id -cin 'B1-ENABLED', 'B2-FILTER' })) {
+        $sa = if ($e.adapter.instance) { $startPnp[([string]$e.adapter.instance).ToUpperInvariant()] } else { $null }
+        $ev = 'NOT_OBSERVED'
+        if ($sa -and [string]$e.id -ceq 'B1-ENABLED') {
+            if ([string](& $sfld $sa 'Problem') -ceq '22' -or [string](& $sfld $sa 'AdminStatus') -ceq 'Down') { $ev = 'DISABLED' } elseif ([string](& $sfld $sa 'AdminStatus') -ceq 'Up') { $ev = 'ENABLED' } }
+        elseif ($sa) { switch -CaseSensitive ([string](& $sfld $sa 'FilterBound')) { 'True' { $ev = 'ENABLED' } 'False' { $ev = 'DISABLED' } } }
+        $e.startEvidence = $ev } }
+    if ($null -eq $Start) { & $evidence $list; foreach ($e in $list) { $e.startState = $(if ($e.scope -ceq 'host') { $null } else { 'NOT_OBSERVED' }) }; return $list }
     $startList = @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})
     # A state that was not observed at all (operator 2027-01-02) drops no required adapter predicate: every adapter of the start
     # observation keeps its predicates with the start's identity, applicability and requiredness, NOT_VERIFIED with the observation
@@ -437,6 +449,7 @@ function Get-AvbBaselinePredicates {
         $at = if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } elseif ($ki -and $atStart.ContainsKey($ki)) { $atStart[$ki] } else { $null }
         $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($at) { $at.State } else { 'NOT_OBSERVED' })
         if ($at) { $e.startDeviations = @($at.Deviations) } }
+    & $evidence $list
     return $list
 }
 
@@ -698,6 +711,15 @@ function Get-AvbRecoveryDecision {
     foreach ($b in @($req | Where-Object { [string]$_.startState -ceq 'UNHEALTHY' -and ([string]$_.id -ceq 'B1-ENABLED' -or ([string]$_.id -ceq 'B2-FILTER' -and (& $unboundAtStart $_))) } | Sort-Object { [string]$_.id } -Descending)) {
         $offAtStart[(Get-AvbBaselineKey $b)] = $(if ([string]$b.id -ceq 'B1-ENABLED') { 'the adapter was disabled at the session start: the runner never enables or binds an adapter it found disabled (option A)' }
                                                  else { 'the adapter was unbound at the session start (B2): the runner never binds or resets an adapter it found unbound (option A)' }) }
+    # ... and only with that evidence (r5122977501): what was not read at the start may have been disabled or unbound there.
+    foreach ($ak in @($req | Where-Object { [string]$_.scope -cne 'host' } | ForEach-Object { Get-AvbBaselineKey $_ } | Select-Object -Unique)) {
+        if ($offAtStart.ContainsKey($ak)) { continue }
+        $noEv = @(foreach ($q in @(@('B1-ENABLED', 'administrative state'), @('B2-FILTER', 'filter binding'))) {
+            $b = @($req | Where-Object { [string]$_.id -ceq $q[0] -and (Get-AvbBaselineKey $_) -ceq $ak }) | Select-Object -First 1
+            $ev = if ($b -is [System.Collections.IDictionary]) { [string]$b['startEvidence'] } elseif ($b -and $b.PSObject.Properties['startEvidence']) { [string]$b.startEvidence } else { '' }
+            if ($ev -cnotin 'ENABLED', 'DISABLED') { $q[1] } })
+        if ($noEv.Count) { $offAtStart[$ak] = "$($noEv -join ' and ') of the adapter at the session start not observed: it may have been disabled or unbound there, and the runner never enables or binds such an adapter (option A)" }
+    }
     $bindWhy = 'filter binding: no supported operation restores it here, and an adapter reset is not assumed to rebind (option A)'
     $newPart = { param($P, [string]$Key, $Dev, [bool]$Eligible, [bool]$Need, [string]$Why)
         $parts.Add([ordered]@{ predicate = [string]$P.id; adapter = $Key; state = [string]$P.state; cause = $P.cause; deviation = $Dev; needed = $Need; eligible = $Eligible; reason = $Why }) }
