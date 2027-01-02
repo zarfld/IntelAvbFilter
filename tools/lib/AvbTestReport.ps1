@@ -996,7 +996,7 @@ function Invoke-AvbBaselineRestoration {
 }
 
 # One bounded reset of one adapter (reset rule Q12, design 7.5 and 7.8; WP3 step 4, pre-push review 2026-12-31), with injected
-# actions so every path is testable offline (TC-ISOLATION-06); the runner passes the real ones (Invoke-AvbBaselineAdapterReset).
+# actions so every path is testable offline (TC-ISOLATION-03-RESET); the runner passes the real ones (Invoke-AvbBaselineAdapterReset).
 #   Before anything is sent: the adapter's name from the posttest observation (by PnP instance), that name still belongs to that
 #   PnP instance (IdentityOf), the HIL lock is still held (LockHeld), and P-d again on the current observation (Management ->
 #   @{ Keys; Unresolved }, operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or

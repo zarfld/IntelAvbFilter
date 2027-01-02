@@ -667,8 +667,8 @@ The producer is WP3.
 
 **TEST issue per testcase** (#443 AC2 interface, design 9.1; TC-HIL-TRACE-IF-01). The selection index carries the
 program's `traceability.testCases`. Each testcase carries `testIssue` `#N`, or `UNMAPPED` with `testIssueReason`
-`NOT_IN_REGISTRY` or `NO_TEST_ISSUE`. The requirement is not stored. No program declares `testCases` yet, so every case
-of a real run is `UNMAPPED` until the migration.
+`NOT_IN_REGISTRY` or `NO_TEST_ISSUE`. The requirement is not stored. `test_baseline_restoration.ps1` declares its
+`testCases` (#587); a case of a program without them is `UNMAPPED` until its migration.
 
 **Eligibility of consolidated evidence** (#443 AC5 interface; TC-HIL-TRACE-IF-03, with TC-REPORT-09). Driver mismatch,
 local documents, a stale or other-revision HIL document, interrupted, in-progress and missing legs are named and never
@@ -842,7 +842,7 @@ reset is attempted.
   On the development machine both the I226 and the I210 carry a default route with equal metric (all established
   connections use the I210), so neither is reset there. P-d is checked again immediately before each reset on the current
   observation (operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or NET_LUID
-  among the management keys, means nothing is sent for that adapter (step `management`, TC-ISOLATION-06/-07).
+  among the management keys, means nothing is sent for that adapter (step `management`, TC-ISOLATION-03-RESET, TC-ISOLATION-05-RUNNER).
 - **P-e, approved 2026-12-31:** the recovery decision lists its parts with `eligible` true or false and the reason or
   evidence (for example "reset of 0x0006008006000000 at boundary N, settled and re-observed, showed TSAUXC EN_CLK0
   again"), separately from predicate health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay.
@@ -969,19 +969,30 @@ driver registry (#461), B12 not the management connection (#562). Release on har
 
 **State of the implementation (from master `7f74f34`):** steps 1 and 2 are implemented and checked offline:
 
-- TC-ISOLATION-03 to -05, each red first;
+- the #587 testcases TC-ISOLATION-03 to -05, each red first. A suffix names the part that one case of the script checks;
+  `Registry.json` maps every ID to #587. This is offline verification only; the physical part is in the table below.
+
+  | #587 testcase | Offline cases |
+  |---|---|
+  | TC-ISOLATION-02 | `TC-ISOLATION-02`, `-02-SESSION` (session start read back from the session file) |
+  | TC-ISOLATION-03 | `-03-DECISION`, `-03-SEQUENCE` (attempt and independent final), `-03-RESET` (reset sequence and its bounds) |
+  | TC-ISOLATION-04 | `-04-OUTCOMES` (verdicts, exit codes, JUnit unchanged), `-04-PROCESS-TREE` (timeout, survivors, ownership) |
+  | TC-ISOLATION-05 | `-05-RUNNER` (adapters, management, lock, handover), `-05-SESSION` (memory across the suites of a session) |
+
+  Physical part of TC-ISOLATION-01 to -05: `tests/hardware/test_baseline_isolation.c` (section 11.1), which does not exist
+  yet. Until it has run, no testcase of #587 is physically accepted.
 - option A, `FinalState`, and the P-b repeat in the report projection;
-- the reset sequence `Invoke-AvbAdapterResetSequence` (TC-ISOLATION-06): name, identity and HIL lock checked before
+- the reset sequence `Invoke-AvbAdapterResetSequence` (TC-ISOLATION-03-RESET): name, identity and HIL lock checked before
   anything is sent; disable and enable recorded apart in the `steps` of `recovery-attempt`, the enable always sent; one
   settle bound;
-- the runner wiring (TC-ISOLATION-07, the runner's own functions in sandbox mode): `Invoke-AvbBaselineAdapterReset` only
+- the runner wiring (TC-ISOLATION-05-RUNNER, the runner's own functions in sandbox mode): `Invoke-AvbBaselineAdapterReset` only
   through that sequence, `Get-AvbBaselineConditions` (fail-closed management, lock, live operation, tree ended),
   `Set-AvbBaselineReferenceAfterRestoration` (attribution), `Invoke-AvbBaselineBoundary`;
 - a reset that does not settle stops the remaining resets of the same boundary; each gets a `recovery-attempt` record
-  with nothing sent and the reason (operator 2027-01-01; TC-ISOLATION-07 (p)).
+  with nothing sent and the reason (operator 2027-01-01; TC-ISOLATION-05-RUNNER (p)).
 
-TEST-HILGATE-022 and -121 are changed for Q12 and option A. They run only in CI and have not run yet. No hardware run has
-been made with step 4. `DriverDeploy.ps1` is loaded inside the boundary on real hardware only: the sandbox administers no
+TEST-HILGATE-022 and -121 are changed for Q12 and option A. They run only in CI and passed in CI run 53278188003
+(`9be0b3d`). `DriverDeploy.ps1` is loaded inside the boundary on real hardware only: the sandbox administers no
 adapter, and six test fixtures copy only the runner's own libraries.
 
 **Expected on real hardware, not yet observed:** the I226's B3 (`EN_CLK0`) is unhealthy from the session start. Where
@@ -995,9 +1006,9 @@ evidence list of P-b; Q9 (hardware fault injection, separate approval); the oper
 
 **Sequence, one branch from master:**
 
-1. Offline, RED then GREEN: TC-ISOLATION-03 (decision per adapter from the table and P-a to P-d), TC-ISOLATION-04
+1. Offline, RED then GREEN: TC-ISOLATION-03-DECISION (decision per adapter from the table and P-a to P-d), TC-ISOLATION-03-SEQUENCE
    (`recovery-attempt` and an independent `baseline-final` for settled, not settled and timed-out resets, from injected
-   helper results), TC-ISOLATION-05 (dispatch, verdicts, exit codes and JUnit unchanged by any restoration). The CI
+   helper results), TC-ISOLATION-04-OUTCOMES (dispatch, verdicts, exit codes and JUnit unchanged by any restoration). The CI
    sandbox case TEST-HILGATE-121 is extended: the disabled fake adapter is reset and `baseline-final` is `HEALTHY`.
 2. Implementation in `Invoke-AvbBaselineBoundary`: the decision from the step 3 observation; for `REQUIRED`, one
    disable and enable of the affected adapter through `Invoke-AvbAdapterAdminChange` (#510, bounded, the only place with
@@ -1016,7 +1027,7 @@ evidence list of P-b; Q9 (hardware fault injection, separate approval); the oper
 | E2 | Independent verification: every attempt is followed by a `baseline-final` from a new observation | 100 % |
 | E3 | Deliberate deviation of Q9: `HEALTHY` in `baseline-final` after the reset | Every run |
 | E4 | Effectiveness per predicate: cleared / attempted, reported; a deviation the reset does not clear stays `UNHEALTHY` | Reported, no minimum; 0 % for one predicate means a capability-driven action is needed (S6) |
-| E5 | No influence on test results: outcomes, case verdicts, exit codes and JUnit as without restoration | No difference (TC-ISOLATION-05; hardware: verdicts come only from test records) |
+| E5 | No influence on test results: outcomes, case verdicts, exit codes and JUnit as without restoration | No difference (TC-ISOLATION-04-OUTCOMES; hardware: verdicts come only from test records) |
 | E6 | A reset that does not settle: `settled` false, recorded, next test starts, no second attempt | Every occurrence |
 
 **Runtime overhead** (T1 and T2 accepted 2026-12-31; T3 and T4 are performance targets: exceeding them requires an

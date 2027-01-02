@@ -134,7 +134,7 @@ function Test-AvbProcessOwned {
 # NotBefore (the test's start) that still run - whatever their parent chain. The runner itself is left out; conhost.exe too: it is
 # the console host of a process, not an operation of the test, and may outlive it by moments (a conhost kept alive by a real
 # survivor comes with that survivor, which is found). Nothing is killed. @{ Ok; Alive (PIDs); Names; Procs; Error }.
-# The member read and the process census are script variables, replaced by TC-ISOLATION-07 to inject a census race.
+# The member read and the process census are script variables, replaced by TC-ISOLATION-04-PROCESS-TREE to inject a census race.
 $script:AvbJobMembersProbe = { param([IntPtr]$Handle) [AvbProcessJob]::Members($Handle) }
 $script:AvbProcessCensus = { Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate, Name }
 # Attribution (operator 2027-01-02): each process is classified by its parent chain through the census, each parent started no

@@ -620,7 +620,7 @@ function Get-AvbHilState {
 # runs in a worker runspace of this process and the caller waits at most TimeoutMs, so a device query that does not return
 # (DeviceIoControl, PnP/CIM) cannot hold the runner. A worker that did not return is abandoned, never stopped or killed (its call
 # may be inside the driver); the next observation starts a new one, which loads this library once (about 1 s, inside the bound).
-# Returns the state, or an unobservable state whose Stalled names the bound. AvbObserveScript is the worker's call (TC-ISOLATION-07
+# Returns the state, or an unobservable state whose Stalled names the bound. AvbObserveScript is the worker's call (TC-ISOLATION-05-RUNNER
 # replaces it by one that does not return). Nothing is terminated and no test is bounded by this.
 # At most one worker is outstanding (operator 2027-01-02): while an abandoned worker has not returned, every call returns at once,
 # stalled, naming it - no competing query beside it and no accumulating workers. Once it has returned, it is disposed (it is no
@@ -2798,7 +2798,7 @@ function Get-AvbBaselineManagementInterfaces {
 # P-d's management observation with the restoration's execution bound (PR #606 review r5121170858): the NetTCPIP/CIM queries of
 # Get-AvbBaselineManagementInterfaces run in the bounded observation worker. A query that does not return leaves the management
 # interfaces unresolved (no reset) and names the stall (Stalled), which stops every further reset of the session; any other failure
-# is an unresolved query as before. AvbManagementScript is the worker's call (TC-ISOLATION-07 replaces it by one that does not return).
+# is an unresolved query as before. AvbManagementScript is the worker's call (TC-ISOLATION-05-RUNNER replaces it by one that does not return).
 $script:AvbManagementScript = 'Get-AvbBaselineManagementInterfaces'
 function Get-AvbBaselineManagementBounded {
     $r = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -Script $script:AvbManagementScript
@@ -2827,7 +2827,7 @@ function Get-AvbBaselineConditions {
 }
 
 # One bounded reset of one adapter (reset rule Q12; design 7.5, 7.8; WP3 step 4): ONLY through the tested sequence
-# Invoke-AvbAdapterResetSequence (AvbTestReport.ps1, TC-ISOLATION-06) - identity (a fresh observation: the name still names
+# Invoke-AvbAdapterResetSequence (AvbTestReport.ps1, TC-ISOLATION-03-RESET) - identity (a fresh observation: the name still names
 # the same PnP instance) and the HIL lock before anything is sent, disable then enable recorded apart (the enable always
 # sent), one settle bound. The admin change is the bounded helper of the #510 deployment (Invoke-AvbAdapterAdminChange, the
 # only code that may contain the adapter cmdlets), each change bounded by AvbResetAdminSeconds; settle AvbResetSettleSeconds.

@@ -1,8 +1,12 @@
 # test_baseline_restoration.ps1
 # TEST-TEST-ISOLATION-001 (#587): shared HIL baseline - predicates, observation and (from WP3 step 4) restoration.
 #
-# Verifies: #581 (REQ-NF-TEST-ISOLATION-001), AC3 baseline (design 7.1, 7.4)
+# Verifies: #581 (REQ-NF-TEST-ISOLATION-001), AC3 to AC6 (design 5, 7), offline part
 # Design: 04-design/components/DES-C-TEST-011-ci-hil-reporting-lifecycle-cleanup-gate.md, sections 7 and 8
+#
+# Case IDs: #587 specifies TC-ISOLATION-01 to -05. A suffix names the part of that testcase a case here checks; the text before
+# it is the #587 testcase, and Registry.json maps every ID of this file to #587. Everything here is offline verification. The
+# physical part of each testcase (#587, disposable HIL state) belongs to tests/hardware/test_baseline_isolation.c (WP4).
 #
 # TC-ISOLATION-02 (WP3 step 3, #593): the neutral-baseline predicates B1-B12 of one observation, per adapter and host. Logic only:
 # synthetic observer states, plus the real SSOT headers for the field and capability definitions. Offline: no driver, no adapter,
@@ -11,28 +15,28 @@
 # applicability, unknown applicability and requiredness kept explicit, missing readback never unhealthy; R1 every applicable
 # predicate required after every hardware invocation, whatever its safety class; the session start is not assumed healthy.
 #
-# TC-ISOLATION-02 session round trip (#593 prerequisite of step 4, found in HIL run 52953125282 Release): the session start that
+# TC-ISOLATION-02-SESSION, session round trip (#593 prerequisite of step 4, found in HIL run 52953125282 Release): the session start that
 # HardwareUnit writes with New-AvbHilSession and HardwareIntegration reads back with Read-AvbHilSession (ConvertFrom-Json, so
 # objects, not hashtables) must give the same predicates as the start kept in memory. Real session writer and reader on a temp
 # path; offline, no lock, no hardware.
 #
-# TC-ISOLATION-03 (WP3 step 4, #593): the recovery decision per boundary from the predicates (design 7.5, Q12 revised by the
+# TC-ISOLATION-03-DECISION (WP3 step 4, #593): the recovery decision per boundary from the predicates (design 7.5, Q12 revised by the
 # operator 2026-12-31; P-a to P-e; 7.6). Logic only, on predicates the real predicate code builds from fixture states: no reset
 # is performed or simulated here, and a GREEN result says nothing about whether a reset restores real hardware.
 #
-# TC-ISOLATION-04 (WP3 step 4, #593): the restoration sequence of one boundary (design 7.5, 8; E2, E6; P-b, P-c) with injected
+# TC-ISOLATION-03-SEQUENCE (WP3 step 4, #593): the restoration sequence of one boundary (design 7.5, 8; E2, E6; P-b, P-c) with injected
 # observe, classify and reset functions: the record order, an independent baseline-final after every attempt, a reset that does
 # not settle, P-c across boundaries of one session, the bounded repeat of P-b and a reset that throws. The reset is a fixture:
 # what a real disable and enable does to an adapter is measured on hardware only.
 #
-# TC-ISOLATION-06 (WP3 step 4, #593; pre-push review 2026-12-31): one bounded adapter reset sequence with injected actions:
+# TC-ISOLATION-03-RESET (WP3 step 4, #593; pre-push review 2026-12-31): one bounded adapter reset sequence with injected actions:
 # identity, lock and name are checked before anything is sent; disable and enable are separate steps (the enable always sent);
 # settle within one bound; every failure path recorded per step. The settle needs exactly one readable driver entry of the
 # target: by its NET_LUID, or without one by its verified PnP instance (de9412a, PR #606 review r5116041452). Fixture actions
 # only: no adapter is administered, and a
 # GREEN result says nothing about real hardware.
 #
-# TC-ISOLATION-05 (WP3 step 4, #593; E5): restoration never touches a test result. The same test journal with and without a full
+# TC-ISOLATION-04-OUTCOMES (WP3 step 4, #593; E5): restoration never touches a test result. The same test journal with and without a full
 # restoration boundary appended gives the same outcome, case verdicts, counts, exit code and JUnit.
 
 Set-StrictMode -Version Latest
@@ -286,7 +290,7 @@ Invoke-Case 'TC-ISOLATION-02-SESSION' 'session start read back from the session 
     } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed deviations and evidenced observation failures are eligible; eligibility kept apart from health (Q12 revised, P-a to P-e, 7.6)' {
+Invoke-Case 'TC-ISOLATION-03-DECISION' 'recovery decision per adapter: only confirmed deviations and evidenced observation failures are eligible; eligibility kept apart from health (Q12 revised, P-a to P-e, 7.6)' {
     $both = { param($c226) New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @($c226, (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
     $predsOf = { param($st, [hashtable]$hs = $HostOk) @(Get-AvbBaselinePredicates -State $st -Start $start -Ssot $Ssot -HostState $hs) }
     $partOf = { param($dec, [string]$Id, [string]$Key) @(@($dec.Parts) | Where-Object { $_.predicate -ceq $Id -and $_.adapter -ceq $Key }) }
@@ -479,7 +483,7 @@ Invoke-Case 'TC-ISOLATION-03' 'recovery decision per adapter: only confirmed dev
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bounded attempt per target and an independent baseline-final; unsettled, persisting and failed resets recorded, never retried' {
+Invoke-Case 'TC-ISOLATION-03-SEQUENCE' 'restoration sequence: posttest, decision, one bounded attempt per target and an independent baseline-final; unsettled, persisting and failed resets recorded, never retried' {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso04_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
@@ -634,7 +638,7 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Invoke-Case 'TC-ISOLATION-05' 'restoration records change no outcome, case verdict, count, exit code or JUnit of the test they follow (E5)' {
+Invoke-Case 'TC-ISOLATION-04-OUTCOMES' 'restoration records change no outcome, case verdict, count, exit code or JUnit of the test they follow (E5)' {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso05_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $oldJ = $env:AVB_TEST_JOURNAL
@@ -673,7 +677,7 @@ Invoke-Case 'TC-ISOLATION-05' 'restoration records change no outcome, case verdi
     } finally { $env:AVB_TEST_JOURNAL = $oldJ; Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked before sending; disable and enable recorded apart, the enable always sent; one settle bound; every failure path recorded' {
+Invoke-Case 'TC-ISOLATION-03-RESET' 'reset sequence: identity, lock and name checked before sending; disable and enable recorded apart, the enable always sent; one settle bound; every failure path recorded' {
     $inst = $I210; $name = 'fx210'
     $pnpUp = [pscustomobject]@{ InstanceId = $inst; PnpStatus = 'OK'; Problem = 0; AdminStatus = 'Up'; MediaStatus = 'Up'; FilterBound = 'True'; Name = $name }
     $pnpDn = [pscustomobject]@{ InstanceId = $inst; PnpStatus = 'Error'; Problem = 22; AdminStatus = 'Down'; MediaStatus = 'Disconnected'; FilterBound = 'True'; Name = $name }
@@ -807,32 +811,38 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# TC-ISOLATION-07 (runner integration, operator 2026-12-31): the runner's own functions (tools/lib/AvbTestExecution.ps1,
+# TC-ISOLATION-05-RUNNER (runner integration, operator 2026-12-31): the runner's own functions (tools/lib/AvbTestExecution.ps1,
 # loaded as a module exactly as Run-Tests-CI.ps1 loads it, in sandbox mode: adapters from a state file, no adapter
 # administered) - the reset goes only through the tested sequence (identity, lock, disable/enable apart, settle), the
 # decision conditions carry fail-closed P-d, the lock and a live operation, and after a reset the next test's comparison
 # reference is the observation after it (no false cleanup attribution). (g) is static: no other reset path in the runner.
-Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequence, fail-closed management, lock and live operation in the conditions, reference handed over after a reset' {
+# The runner's own functions in a module of their own, in sandbox mode on a temporary adapter state file; dot-sourced by the
+# cases that use it, each with its own module and folder.
+$IsoRunnerSetup = {
     $lib = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso07_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $oldSf = $env:AVB_TEST_ADAPTER_STATE_FILE
+    $sf = Join-Path $tmp 'state.json'; $env:AVB_TEST_ADAPTER_STATE_FILE = $sf
+    $iA = 'PCI\VEN_8086&DEV_125B&SUBSYS_0000&REV_04\ISO07A'; $iB = 'PCI\VEN_8086&DEV_125B&SUBSYS_0000&REV_04\ISO07B'
+    $write = { param([int]$Problem, [string]$Inst = $iA, $Mgmt = $null)
+        $o = [ordered]@{ adapters = @([ordered]@{ InstanceId = $Inst; PnpStatus = $(if ($Problem) { 'Error' } else { 'OK' }); Problem = $Problem; AdminStatus = $(if ($Problem) { 'Down' } else { 'Up' })
+                                                  MediaStatus = 'Disconnected'; FilterBound = 'True'; Name = 'SB I226' })
+                         clock = @([ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0; Tsauxc = 0; Luid = '0x0007'; InstanceId = $Inst }) }
+        if ($null -ne $Mgmt) { $o.management = @($Mgmt) }
+        ($o | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8 }
+    $sfProblem = { [int](@((Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json).adapters)[0].Problem) }
+    $mod = New-Module -Name AvbIso07 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+    & $mod { param($R) $script:IsSandbox = $true; $script:repoRoot = $R; $script:HilSupported = Get-AvbHilSupportedDids   # as the run start sets them
+             $script:HilLiveOps = @(); $script:HilBaselineMissing = ''; $script:Iso07Lock = @{ Ok = $true; Why = '' }
+             function script:Test-AvbHilLockStillOwned { $script:Iso07Lock } } $RepoRoot
+    $ad = @{ instance = $iA; luid = '0x0007' }
+    $steps = { param($R) (@($R.Steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',' }
+}
+
+Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the sequence, fail-closed management, lock and live operation in the conditions, reference handed over after a reset' {
+    . $IsoRunnerSetup
     try {
-        $sf = Join-Path $tmp 'state.json'; $env:AVB_TEST_ADAPTER_STATE_FILE = $sf
-        $iA = 'PCI\VEN_8086&DEV_125B&SUBSYS_0000&REV_04\ISO07A'; $iB = 'PCI\VEN_8086&DEV_125B&SUBSYS_0000&REV_04\ISO07B'
-        $write = { param([int]$Problem, [string]$Inst = $iA, $Mgmt = $null)
-            $o = [ordered]@{ adapters = @([ordered]@{ InstanceId = $Inst; PnpStatus = $(if ($Problem) { 'Error' } else { 'OK' }); Problem = $Problem; AdminStatus = $(if ($Problem) { 'Down' } else { 'Up' })
-                                                      MediaStatus = 'Disconnected'; FilterBound = 'True'; Name = 'SB I226' })
-                             clock = @([ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0; Tsauxc = 0; Luid = '0x0007'; InstanceId = $Inst }) }
-            if ($null -ne $Mgmt) { $o.management = @($Mgmt) }
-            ($o | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8 }
-        $sfProblem = { [int](@((Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json).adapters)[0].Problem) }
-        $mod = New-Module -Name AvbIso07 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
-        & $mod { param($R) $script:IsSandbox = $true; $script:repoRoot = $R; $script:HilSupported = Get-AvbHilSupportedDids   # as the run start sets them
-                 $script:HilLiveOps = @(); $script:HilBaselineMissing = ''; $script:Iso07Lock = @{ Ok = $true; Why = '' }
-                 function script:Test-AvbHilLockStillOwned { $script:Iso07Lock } } $RepoRoot
-        $ad = @{ instance = $iA; luid = '0x0007' }
-        $steps = { param($R) (@($R.Steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',' }
 
         # (a) a reset through the runner: the sequence's steps, the adapter back (state file edited, no adapter administered).
         & $write 22
@@ -1163,6 +1173,29 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $pb = & $probs
         Expect (($pb.A + $pb.C) -eq 22 -and @($res.Attempts).Count -ge 1 -and $res.PSObject.Properties['Stopped'] -and [string]$res.Stopped -match 'journal' -and $null -ne $res.FinalState) "journal not writable after the first reset: problems A=$($pb.A) C=$($pb.C) attempts $(@($res.Attempts).Count) stopped '$(if ($res.PSObject.Properties['Stopped']) { $res.Stopped })' final $($null -ne $res.FinalState)"
 
+        # (g) static: the runner has no other reset path.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
+        $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $fnOf = { param($n) $p = $n.Parent; while ($p -and $p -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $p = $p.Parent }; if ($p) { $p.Name } else { '' } }
+        $at = { param([string]$Name) @($cmds | Where-Object { $_.GetCommandName() -ieq $Name } | ForEach-Object { & $fnOf $_ }) }
+        $adm = & $at 'Invoke-AvbAdapterAdminChange'; $rst = & $at 'Invoke-AvbBaselineAdapterReset'; $seq = & $at 'Invoke-AvbAdapterResetSequence'
+        $raw = @($cmds | Where-Object { $_.GetCommandName() -match '^(Disable|Enable|Restart|Set)-NetAdapter' })
+        $old = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AvbBaselineManagementKeys' }, $true))
+        Expect ((($adm | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineAdapterReset' -and (($rst | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineBoundary' -and
+                (($seq | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineAdapterReset' -and $raw.Count -eq 0 -and $old.Count -eq 0) `
+               "reset paths (static): admin change in [$($adm -join ',')], reset in [$($rst -join ',')], sequence in [$($seq -join ',')], adapter cmdlets $($raw.Count), old management lookup $($old.Count)"
+    } finally {
+        $env:AVB_TEST_ADAPTER_STATE_FILE = $oldSf
+        Remove-Module -Name AvbIso07 -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# TC-ISOLATION-04-PROCESS-TREE: the end of a test's process tree at the boundary, with the runner's own functions (setup as in
+# TC-ISOLATION-05-RUNNER).
+Invoke-Case 'TC-ISOLATION-04-PROCESS-TREE' 'process tree after a normal exit, a timeout and an exited launcher: survivors, ownership and attribution; no reset while quiescence is not established; the service state read per classification' {
+    . $IsoRunnerSetup
+    try {
         # (v)/(w)/(v2)/(v3)/(v4) process ownership (PR #606 reviews r5116041401, r5118331111; design 7.6): the test process starts
         #     through the runner's executor (Invoke-AvbTestProcess), in the job the runner joined before its first test, so every
         #     process it creates is the job's from its creation - also a worker whose launcher exited before it (test -> launcher
@@ -1309,18 +1342,6 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $b11Of = { param($rec) [string](@(@($rec.predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0].observed) }
         $b11P = & $b11Of (@($rs1 | Where-Object { $_.kind -eq 'posttest' })[0]); $b11F = & $b11Of (@($rs1 | Where-Object { $_.kind -eq 'baseline-final' })[0])
         Expect ($s1.Decision -ceq 'REQUIRED' -and $b11P -notmatch 'service' -and $b11F -match 'driver service not running') "service state per classification: decision $($s1.Decision); posttest B11 '$b11P'; final B11 '$b11F'"
-
-        # (g) static: the runner has no other reset path.
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
-        $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
-        $fnOf = { param($n) $p = $n.Parent; while ($p -and $p -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $p = $p.Parent }; if ($p) { $p.Name } else { '' } }
-        $at = { param([string]$Name) @($cmds | Where-Object { $_.GetCommandName() -ieq $Name } | ForEach-Object { & $fnOf $_ }) }
-        $adm = & $at 'Invoke-AvbAdapterAdminChange'; $rst = & $at 'Invoke-AvbBaselineAdapterReset'; $seq = & $at 'Invoke-AvbAdapterResetSequence'
-        $raw = @($cmds | Where-Object { $_.GetCommandName() -match '^(Disable|Enable|Restart|Set)-NetAdapter' })
-        $old = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AvbBaselineManagementKeys' }, $true))
-        Expect ((($adm | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineAdapterReset' -and (($rst | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineBoundary' -and
-                (($seq | Select-Object -Unique) -join ',') -ceq 'Invoke-AvbBaselineAdapterReset' -and $raw.Count -eq 0 -and $old.Count -eq 0) `
-               "reset paths (static): admin change in [$($adm -join ',')], reset in [$($rst -join ',')], sequence in [$($seq -join ',')], adapter cmdlets $($raw.Count), old management lookup $($old.Count)"
     } finally {
         $env:AVB_TEST_ADAPTER_STATE_FILE = $oldSf
         Remove-Module -Name AvbIso07 -Force -ErrorAction SilentlyContinue
@@ -1328,11 +1349,11 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
     }
 }
 
-# TC-ISOLATION-08 (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled stop hold for the whole session
+# TC-ISOLATION-05-SESSION (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled stop hold for the whole session
 # (design 7.5, 7.6), but each suite runs in its own process (hil.yml: HardwareUnit, then HardwareIntegration with one session id).
 # The next suite rebuilds the memory from the earlier suites' journals of the same session (Restore-AvbRestorationMemory) - nothing
 # of another session and nothing of this run - and the runner does so at its start (Restore-AvbSessionRestorationMemory).
-Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from the earlier suites'' journals: unsettled stop and P-c carry over; another session, this run and a cleared part do not' {
+Invoke-Case 'TC-ISOLATION-05-SESSION' 'restoration memory of the session rebuilt from the earlier suites'' journals: unsettled stop and P-c carry over; another session, this run and a cleared part do not' {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("avbiso08_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $lib = Join-Path $RepoRoot 'tools\lib\AvbTestExecution.ps1'

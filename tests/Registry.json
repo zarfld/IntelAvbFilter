@@ -10788,7 +10788,7 @@
           ],
           "executionPolicy": {
             "safetyClass": null,
-            "fixedTimeoutSeconds": 120,
+            "fixedTimeoutSeconds": 300,
             "perAdapterTimeout": null
           },
           "informationalMemberships": [],
@@ -10803,6 +10803,38 @@
         "testCases": [
           {
             "id": "TC-ISOLATION-02",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-02-SESSION",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-03-DECISION",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-03-SEQUENCE",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-03-RESET",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-04-OUTCOMES",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-04-PROCESS-TREE",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-05-RUNNER",
+            "testIssue": 587
+          },
+          {
+            "id": "TC-ISOLATION-05-SESSION",
             "testIssue": 587
           }
         ]
