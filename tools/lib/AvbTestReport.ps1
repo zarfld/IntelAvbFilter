@@ -267,8 +267,14 @@ function Write-AvbRecoveryAttempt {
 function Get-AvbBaselineRecords {
     param([object[]]$Observations = @())
     $r = [pscustomobject]@{ Posttest = @(); Decisions = @(); Attempts = @(); Final = @(); Problems = @() }
+    $nAtt = 0   # attempt records written before a baseline-final, valid or not
     foreach ($o in @($Observations | Where-Object { $_ -and $_.kind -in 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final' })) {
         $at = "$($o.kind) record $($o.seq)"
+        if ($o.kind -eq 'recovery-attempt') { $nAtt++ }
+        if ($o.kind -eq 'baseline-final') {   # incomplete restoration evidence (PR #606 review r5118434359); the observation itself stays
+            if ($o.PSObject.Properties['incomplete'] -and [string]$o.incomplete) { $r.Problems += "${at}: restoration evidence incomplete: $($o.incomplete)" }
+            if ($o.PSObject.Properties['afterAttempt'] -and [int]$o.afterAttempt -gt $nAtt) { $r.Problems += "${at}: after $($o.afterAttempt) attempt(s), but $nAtt attempt record(s) before it: restoration evidence incomplete" }
+        }
         if ($o.origin.type -ne 'baseline') { $r.Problems += "${at}: origin '$($o.origin.type)', expected baseline"; continue }
         if ($o.kind -eq 'recovery-decision') {
             $d = if ($o.PSObject.Properties['decision']) { [string]$o.decision } else { '' }; $why = if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' }
@@ -846,6 +852,12 @@ function Invoke-AvbBaselineRestoration {
     $look = { $t0 = $sw.ElapsedMilliseconds; $s = & $Observe; $t1 = $sw.ElapsedMilliseconds; $pl = @(& $Classify $s)
               [pscustomobject]@{ State = $s; Preds = $pl; ObsMs = [int]($t1 - $t0); ClsMs = [int]($sw.ElapsedMilliseconds - $t1) } }
     $ex = { param([System.Collections.IDictionary]$More) $x = [ordered]@{}; foreach ($k in @($Extra.Keys)) { $x[$k] = $Extra[$k] }; foreach ($k in @($More.Keys)) { $x[$k] = $More[$k] }; $x }
+    # baseline-final of a boundary whose journal missed a write (PR #606 review r5118434359): still written (the observation of
+    # hardware a reset may have touched, E2), marked incomplete, so it never reads as a completed restoration.
+    $fx = { param([System.Collections.IDictionary]$More)
+        $x = & $ex $More
+        if ($Report.WriteFailed) { $x.incomplete = "journal $($Report.Journal) not written completely during this boundary: a posttest, decision or attempt record may be missing; this observation shows the adapters' state, not a completed restoration" }
+        $x }
 
     $o = & $look
     $px = [ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs }
@@ -867,7 +879,7 @@ function Invoke-AvbBaselineRestoration {
     $dec = Get-AvbRecoveryDecision -Predicates $o.Preds -State $o.State -Suppressed $Session['Suppressed'] -Conditions $cond
     Write-AvbRecoveryDecision -Report $Report -Decision $dec.Decision -Reason $dec.Reason -Parts $dec.Parts -Targets $dec.Targets
     if ($dec.Decision -cne 'REQUIRED') {
-        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $($dec.Decision)" }))
+        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $fx ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $($dec.Decision)" }))
         return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @(); FinalState = $o.State; Stopped = '' }
     }
 
@@ -902,11 +914,11 @@ function Invoke-AvbBaselineRestoration {
         if (-not $setv) { $Session['Unsettled'] = "$act at $Boundary did not settle: $nat" }
     }
     if ($sent -eq 0) {   # nothing was sent: the posttest observation stays the reference
-        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $stopped" }))
+        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $fx ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $stopped" }))
         return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = $atts; FinalState = $o.State; Stopped = $stopped }
     }
     $f = & $look
-    Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $ex ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
+    Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $fx ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
         reason = 'independent observation after the restoration attempt' }))
     Add-AvbRestorationMemory -Session $Session -Parts @($dec.Parts) -Attempts $atts -FinalPreds $f.Preds -Boundary $Boundary
     return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State; Stopped = $stopped }

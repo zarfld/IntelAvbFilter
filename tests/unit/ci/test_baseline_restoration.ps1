@@ -538,6 +538,27 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
         # (6) Nothing to restore: no reset call, one observation, baseline-final is the posttest observation (as in step 3).
         $r = & $run 'b9' @((& $ok)) $good @{}
         Expect ((($r.Calls) -join ',') -ceq 'observe' -and (($r.Kinds) -join ',') -ceq 'posttest,recovery-decision,baseline-final') "nothing to restore: calls $($r.Calls -join ','), kinds $($r.Kinds -join ',')"
+
+        # (7) The attempt record cannot be written; the journal is writable again for the final observation (PR #606 review
+        #     r5118434359; injected by an exclusive handle on the journal file, closed by the next observation). The observation
+        #     after the reset is still taken and written (E2), marked incomplete, and the projection names the missing attempt
+        #     record: the journal never reads as a completed restoration - also without the marker.
+        $jp7 = Join-Path $tmp 'b10.journal.jsonl'; $h7 = @{ H = $null }
+        $q7 = [System.Collections.Generic.Queue[object]]::new(); $q7.Enqueue((& $tsn)); $q7.Enqueue((& $ok))
+        $o7 = { if ($h7.H) { $h7.H.Dispose(); $h7.H = $null }; $q7.Dequeue() }.GetNewClosure()
+        $r7 = { param([string]$Key, $Adapter, $State) $h7.H = [IO.File]::Open($jp7, 'Open', 'ReadWrite', 'None'); return $good }.GetNewClosure()
+        $rep = New-AvbTestReport -Program 'b10' -JournalPath $jp7 -Origin 'baseline'
+        try { $out7 = Invoke-AvbBaselineRestoration -Report $rep -Observe $o7 -Classify $classify -Reset $r7 -Session @{} -Boundary 'b10' -Extra ([ordered]@{ boundary = 'invocation'; startReference = 'fx' }) 6>$null }
+        finally { if ($h7.H) { $h7.H.Dispose() } }
+        $l7 = @(Get-Content -LiteralPath $jp7 | ForEach-Object { $_ | ConvertFrom-Json })
+        $f7 = $l7 | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
+        Expect (((@($l7) | ForEach-Object { [string]$_.kind }) -join ',') -ceq 'posttest,recovery-decision,baseline-final' -and $f7 -and $f7.afterAttempt -eq 1 -and -not $f7.PSObject.Properties['sameObservationAs'] -and
+                $f7.PSObject.Properties['incomplete'] -and [string]$f7.incomplete -match 'not written') "attempt record lost, final observed and marked: $(ConvertTo-Json @($l7) -Compress -Depth 2)"
+        $pr7 = @((Get-AvbBaselineRecords -Observations $l7).Problems)
+        Expect (@($pr7 | Where-Object { $_ -match 'incomplete' }).Count -ge 1) "projection of the incomplete boundary: problems [$($pr7 -join '; ')]"
+        $l7b = @($l7 | ForEach-Object { if ($_.kind -ceq 'baseline-final' -and $_.PSObject.Properties['incomplete']) { $_.PSObject.Properties.Remove('incomplete') }; $_ })
+        $pr7b = @((Get-AvbBaselineRecords -Observations $l7b).Problems)
+        Expect (@($pr7b | Where-Object { $_ -match 'attempt record' }).Count -ge 1) "projection without the marker: problems [$($pr7b -join '; ')]"
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
