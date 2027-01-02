@@ -670,6 +670,22 @@ function Invoke-AvbBoundedObservation {
     return $o
 }
 
+# The runner's own observations outside the restoration boundary (#343 check, state before a test, suite start and end) with the same
+# bound and worker (PR #606 review r5121722874). One that does not return (What names it) leaves a device query running in this
+# process: no further reset in this session, and the next boundary's posttest or the suite-end record carries it to later suites
+# (AvbRunnerStalls). It bounds the runner's query, never a test, and no test is skipped for it.
+function Get-AvbRunnerHilState {
+    param([Parameter(Mandatory = $true)][string]$What, [int]$PhcReads = 1, [switch]$Tas)
+    $s = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -PhcReads $PhcReads -Tas:$Tas
+    if ($s.Stalled) {
+        $why = "the $What did not return: $($s.Stalled)"
+        $script:AvbRunnerStalls += $why
+        if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "$why; no further reset in this session" }
+        Write-Host "  [STATE] $why --- the tests go on; what it would have shown is not verified" -ForegroundColor Yellow
+    }
+    return $s
+}
+
 # Returns @{ Diffs = enforced differences (text, unchanged semantics); Warn = observed-only differences;
 #           Items = the same findings structured: Kind diff|unobservable, Key (incident key = adapter|component|expected|observed),
 #           Adapter, Component, Expected, Observed, IdentityVerified, Text }.
@@ -1487,7 +1503,7 @@ function Invoke-HilBaseline {
         Set-HilBaselineMissing "supported-adapter set unavailable: $($_.Exception.Message)"
         return
     }
-    $b = Get-AvbHilState -Tas   # -Tas: the start reference of the baseline predicates (WP3 step 3); the comparisons ignore it
+    $b = Get-AvbRunnerHilState -What "observation at the suite start" -Tas   # -Tas: the start reference of the baseline predicates (WP3 step 3); the comparisons ignore it
     $script:HilBaseline = $b
     $script:AvbBaselineSuiteStart = $b
     $script:HwObsStart = ConvertTo-AvbHardwareObservation -State $b -Phase 'start'   # present hardware (#444 AC6, #592 F3)
@@ -1607,15 +1623,25 @@ function Invoke-HilPostTestCheck {
                      $(if ($selfFail) { '; the test reported its own cleanup as failed' } elseif ($TimedOut) { '; timed out' } else { '' }))
         return
     }
-    $cur = Get-AvbHilState
+    $cur = Get-AvbRunnerHilState -What "post-test check after $Display"
     $cmp = Compare-AvbHilState $script:HilBaseline $cur
     $first = @($cmp.Diffs)
     $waited = 0
-    while (@($cmp.Diffs).Count -gt 0 -and $waited -lt $script:HilSettleSeconds) {
+    while (@($cmp.Diffs).Count -gt 0 -and $waited -lt $script:HilSettleSeconds -and -not $cur.Stalled) {
         Start-Sleep -Seconds 1
         $waited++
-        $cur = Get-AvbHilState
+        $cur = Get-AvbRunnerHilState -What "post-test check after $Display"
         $cmp = Compare-AvbHilState $script:HilBaseline $cur
+    }
+    if ($cur.Stalled) {
+        # The runner's own query did not return (r5121722874): nothing was compared, so this item left no observed difference.
+        # NOT_VERIFIED, not FAILED - unless the test itself reported its cleanup as failed; the reference stays for the next check.
+        if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $null }
+        $selfLines = @([regex]::Matches([string]$Output, '(?m)^\s*(\[CLEANUP:(FAILED|NOT_VERIFIED)\]|\[CLEANUP_FAILED\]).*$|^.*RESTORE FAILED.*$') | ForEach-Object { $_.Value.Trim() })
+        $selfFail = ([string]$Output -match '(?m)^\s*\[CLEANUP:FAILED\]|^\s*\[CLEANUP_FAILED\]|RESTORE FAILED')
+        Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'UNKNOWN' }) -Outcome $(if ($selfFail) { 'FAILED' } else { 'NOT_VERIFIED' }) -Observations $selfLines `
+            -Reason "the runner's post-test check did not return ($($cur.Stalled)) --- this item's end state was not compared$(if ($selfFail) { '; the test reported its own cleanup as failed' })"
+        return
     }
     foreach ($w in @($cmp.Warn)) { Write-Host "  [WARN:STATE] after ${Display}: $w (observed, not enforced)" -ForegroundColor Yellow }
     if (@($cmp.Diffs).Count -gt 0) {
@@ -1662,7 +1688,7 @@ function Invoke-HilPostTestCheck {
             return
         }
         # D1: not a restoration case when the test stopped at a failed precondition and the runner verifies no change.
-        $nm = Test-AvbHilNoMutation -Output $Output -TimedOut $TimedOut -PreState $script:HilPreTest -PostState (Get-AvbHilState -PhcReads $HilPhcReads) -Tolerances $script:HilPhcTolerance
+        $nm = Test-AvbHilNoMutation -Output $Output -TimedOut $TimedOut -PreState $script:HilPreTest -PostState (Get-AvbRunnerHilState -What "PHC check after $Display" -PhcReads $HilPhcReads) -Tolerances $script:HilPhcTolerance
         if ($nm.Ok) {
             Write-Host ("  [STATE] after {0} ({1}): no state change --- FAILED_SETUP before any mutation (test claim) independently verified: adapter/TIMINCA/TSAUXC equal to the baseline, PHC restoration evaluator per adapter: {2}" -f $Display, $Class, $nm.Why) -ForegroundColor Yellow
             Add-AvbCleanupResult -Display $Display -Class $Class -Required 'NO' -Outcome 'NOT_REQUIRED' -Reason "FAILED_SETUP before any mutation, no change independently verified: $($nm.Why)"
@@ -2483,7 +2509,7 @@ function Invoke-AvbTestWorkItem {
         Write-Host "`n  => $exeName$(if ($testArgs) { " $testArgs" } else { '' })$(if ($hilClass) { "  [$hilClass]" } else { '' })" -ForegroundColor Cyan
 
         # Pre-test state of a non-ReadOnly test: the PHC continuity reference for a verified no-mutation result (D1).
-        $script:HilPreTest = if ($IsHardwareSuite -and -not $itemOffline -and $hilClass -ne 'ReadOnly' -and $null -ne $script:HilBaseline) { Get-AvbHilState -PhcReads $HilPhcReads } else { $null }
+        $script:HilPreTest = if ($IsHardwareSuite -and -not $itemOffline -and $hilClass -ne 'ReadOnly' -and $null -ne $script:HilBaseline) { Get-AvbRunnerHilState -What "observation before $exeName" -PhcReads $HilPhcReads } else { $null }
 
         # --- Lifecycle snapshot BEFORE ---
         $script:lcyBefore = if ($IsSandbox) { $null } else { Get-AvbLifecycleSnapshot }
@@ -2715,6 +2741,7 @@ $script:AvbResetSettleSeconds = 60
 $script:AvbResetTotalSeconds = 180   # one reset: checks before sending, disable, enable, settle (Invoke-AvbAdapterResetSequence)
 $script:AvbObserveSeconds = 60       # bound of the restoration's other observations (Invoke-AvbBoundedObservation): posttest, final, identity
 $script:AvbRestorationSession = @{}
+$script:AvbRunnerStalls = @()        # observations outside a boundary that did not return, until a record carries them (Get-AvbRunnerHilState)
 
 # At the run start, once the session is known (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled
 # stop hold for the whole session, and an earlier suite of this session ran in another process. Its memory is rebuilt from its
@@ -2975,6 +3002,8 @@ function Invoke-AvbBaselineBoundary {
         # test fixtures copy only the runner's libraries. Management (P-d, fail-closed), lock and live operation: Get-AvbBaselineConditions.
         if (-not $script:IsSandbox) { . (Join-Path $PSScriptRoot 'DriverDeploy.ps1') }
         $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
+        $blStalls = @($script:AvbRunnerStalls)   # of the runner's observations since the last record: into this posttest (r5121722874)
+        if ($blStalls.Count) { $cond.Stalled = (@($(if ($cond.ContainsKey('Stalled')) { $cond.Stalled })) + $blStalls | Where-Object { $_ }) -join '; ' }
         if ($treeWhy) { $cond.LiveOperation = (@($(if ($cond.ContainsKey('LiveOperation')) { $cond.LiveOperation }), $treeWhy) | Where-Object { $_ }) -join '; ' }
         $observe = { Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -PhcReads 2 -Tas }   # bounded (PR #606 review r5116041431)
         # The service state is read again for every classification (posttest, P-b repeat, final; PR #606 review r5120972235):
@@ -2985,6 +3014,7 @@ function Invoke-AvbBaselineBoundary {
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
         $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
                    -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef }) -Survivors $blSurv
+        if (-not $bl.WriteFailed) { $script:AvbRunnerStalls = @($script:AvbRunnerStalls | Select-Object -Skip $blStalls.Count) }
         Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display -Report $bl -Session $script:AvbRestorationSession -Classify $classify; $blFlags.HandedOver = $true
         Update-AvbInvocationReport -JournalPath $journalFile
         $req = @($res.Final | Where-Object { $_.required -cne 'NO' })
@@ -3119,12 +3149,12 @@ function Complete-AvbTestRun {
     # End of suite: compare with the ORIGINAL session baseline (detects changes that escaped per-test cleanup).
     $script:endState = $null
     if ($IsHardwareSuite -and $HilSession) {
-        $script:endState = Get-AvbHilState
+        $script:endState = Get-AvbRunnerHilState -What 'observation at the suite end'
         $script:cmpE = Compare-AvbHilState $HilSession.baseline $endState
         Invoke-HilSessionCheck -Cmp $cmpE -Phase 'end' -Last $endState
     }
     # The present hardware at the end (#444 AC6, #592 F3): the session-end read when there was one, else one read of its own.
-    if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbHilState }) -Phase 'end' }
+    if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbRunnerHilState -What 'observation at the suite end' }) -Phase 'end' }
     # The session-end observation also in the journal of the last test that started (operator decision 2026-12-25), so it
     # survives a failed finalization once taken.  It is a record of the whole run, not of that test, and changes no result.
     if ($script:HwObsEnd -and $script:LastRunExecReport) {

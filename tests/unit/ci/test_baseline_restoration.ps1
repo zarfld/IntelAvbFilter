@@ -1213,6 +1213,47 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
             @{ R = $r; Adm = @($script:Iso07Adm) } } '0x0007' $ad $st
         Expect ($fq.R.Ok -and @($fq.Adm).Count -eq 2 -and $fq.Adm[0] -match '^False/(3\d|40)$' -and $fq.Adm[1] -ceq 'True/60') "timeouts given to the helper: $(@($fq.Adm) -join ', ') $($fq.R.NativeResult)"
 
+        # (t1)-(t3) the runner's own observations have the same bound (PR #606 review r5121722874): the #343 check after a test, the
+        #     state before it, suite start and suite end. One that does not return gives control back at the bound; the item's cleanup
+        #     is NOT_VERIFIED (nothing was compared, so no test is blamed), the reference stays, no further reset in the session, and
+        #     the next boundary's posttest carries the stall to later suites. Tests are neither skipped nor bounded by this.
+        $astT = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
+        $direct = @($astT.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ieq 'Get-AvbHilState' }, $true) | ForEach-Object { $_.Extent.StartLineNumber })
+        Expect ($direct.Count -eq 0) "unbounded observer calls in the runner, lines $($direct -join ', ')"
+        & $write 0
+        $t = & $mod {
+            $script:Iso07Cl = [System.Collections.Generic.List[object]]::new(); $script:Iso07Fr = [System.Collections.Generic.List[string]]::new()
+            function script:Add-AvbCleanupResult { param($Display, $Class, $Required, $Outcome, $Reason, $Observations, $Testcase, $Subject, [switch]$NoItem, $Incidents) $script:Iso07Cl.Add(@{ Outcome = $Outcome; Reason = $Reason }) }
+            function script:Add-HilFailureRecord { param($Display, $Status, $Stem, $Line) $script:Iso07Fr.Add($Line) }
+            $script:HilBaseline = Get-AvbHilState; $ref = $script:HilBaseline
+            $script:HilSettleSeconds = 10; $script:HilPhcReads = 1; $script:HilPhcTolerance = @{}; $script:HilPreTest = $null; $script:AvbItem = $null
+            $script:AvbRestorationSession = @{}; $script:AvbObserveSeconds = 2; $script:AvbObserveScript = 'param($PhcReads, $Tas) Start-Sleep -Seconds 6'
+            try {
+                $sw = [Diagnostics.Stopwatch]::StartNew(); Invoke-HilPostTestCheck -Display 'fx_t2' -Class 'Mutating' -TimedOut $false -Output '' 6>$null; $ms = $sw.ElapsedMilliseconds
+                $u2 = [string]$script:AvbRestorationSession['Unsettled']; $same = [object]::ReferenceEquals($script:HilBaseline, $ref)
+                $cl = @($script:Iso07Cl); $script:Iso07Cl.Clear()
+                Invoke-HilPostTestCheck -Display 'fx_t2r' -Class 'ReadOnly' -TimedOut $false -Output '' 6>$null; $clR = @($script:Iso07Cl)
+            } finally { $script:AvbObserveSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault }
+            @{ Ms = $ms; Unsettled = $u2; Same = $same; Cl = $cl; ClR = $clR } }
+        Expect ($t.Ms -lt 5000 -and $t.Same -and $t.Unsettled -match 'fx_t2' -and $t.Unsettled -match 'did not return' -and @($t.Cl).Count -eq 1 -and @($t.Cl)[0].Outcome -ceq 'NOT_VERIFIED' -and
+                [string]@($t.Cl)[0].Reason -match 'did not return' -and @($t.ClR).Count -eq 1 -and @($t.ClR)[0].Outcome -ceq 'NOT_VERIFIED') "stalled post-test check: $(ConvertTo-Json $t -Compress -Depth 4)"
+        & $drainObs
+        $jpT = Join-Path $tmp 'fx_t2b.journal.jsonl'; & $write 22
+        & $mod { param($J, $S) $script:journalFile = $J; $script:AvbBaselineSuiteStart = $S; $script:HilSession = $null
+                 try { Invoke-AvbBaselineBoundary -Display 'fx_t2b' -TimedOut $false 6>$null } finally { $script:journalFile = $null } } $jpT (& $mod { $script:HilBaseline })
+        $recT = @(if (Test-Path -LiteralPath $jpT) { Get-Content -LiteralPath $jpT | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } })
+        $ptT = @($recT | Where-Object { $_.kind -ceq 'posttest' }); $dcT = @($recT | Where-Object { $_.kind -ceq 'recovery-decision' })
+        Expect ($ptT.Count -ge 1 -and $ptT[0].PSObject.Properties['stalled'] -and [string]$ptT[0].stalled -match 'fx_t2' -and $dcT.Count -eq 1 -and $dcT[0].decision -ceq 'NOT_POSSIBLE' -and (& $sfProblem) -eq 22) `
+               "the stall in the next boundary: posttest stalled '$(if ($ptT.Count -and $ptT[0].PSObject.Properties['stalled']) { $ptT[0].stalled })' decision $(ConvertTo-Json $dcT -Compress -Depth 3) problem $(& $sfProblem)"
+        & $write 0
+        $t3 = & $mod {
+            $script:Iso07Fr.Clear(); $script:AvbRestorationSession = @{}; $script:AvbObserveSeconds = 2; $script:AvbObserveScript = 'param($PhcReads, $Tas) Start-Sleep -Seconds 6'
+            try { $sw = [Diagnostics.Stopwatch]::StartNew(); Invoke-HilBaseline 6>$null; $ms = $sw.ElapsedMilliseconds } finally { $script:AvbObserveSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault }
+            @{ Ms = $ms; Unsettled = [string]$script:AvbRestorationSession['Unsettled']; Rows = @($script:Iso07Fr) } }
+        & $drainObs
+        Expect ($t3.Ms -lt 5000 -and $t3.Unsettled -match 'suite start' -and @($t3.Rows | Where-Object { $_ -match 'TC-INFRA-STATE-000' -and $_ -match 'did not return' }).Count -ge 1) "stalled suite start: $(ConvertTo-Json $t3 -Compress -Depth 4)"
+        & $mod { $script:AvbRestorationSession = @{}; $script:HilBaseline = $null; $script:HilBaselineMissing = '' }
+
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)
         $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))

@@ -866,6 +866,9 @@ reset is attempted.
   enable, the end of both helpers and 30 s of settle; the disable gets the rest, at least 30 s. If the checks before sending
   leave less than that (they have 50 s), nothing is sent and the reason is recorded: the adapter is never disabled without
   the time to enable it again. The independent observation after the reset has its own bound of 60 s.
+  Every other observation of the runner has the same 60 s bound: suite start and end, the state before a test and the
+  #343 check after it. If the #343 check does not return, the item's cleanup is `NOT_VERIFIED`, the next test starts, and
+  there is no further reset in the session.
 
 - **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
   before step 4.
