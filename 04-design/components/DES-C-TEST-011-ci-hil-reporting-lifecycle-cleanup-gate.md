@@ -892,8 +892,12 @@ shows an empty job. Processes still running, a census that failed or a missing r
 `NOT_POSSIBLE` with that reason for the whole suite; no test is blocked by this alone. A process named in the record is a live
 operation while it runs, like one from a posttest.
 
-Network recovery (#562) acts only when the HIL lock is confirmed absent. Fallback runs only while the lock is held. The two
-therefore exclude each other. The final session check runs before the lock is released.
+Network recovery (#562) acts only when the HIL lock is confirmed absent, and then holds the same lock itself (kind
+`recovery`) until its result is settled. Fallback runs only while this run holds the lock, which is checked again directly
+before the disable is sent. The two therefore exclude each other, and a run cannot start during a recovery. An adapter that
+was a management interface once in a session stays protected (P-d) for that whole session, also if its route and its
+connections are gone at the moment; the suite-end record carries this to the next suite (`management`). Limit: a role that
+was already lost at the suite start and did not return since is not known. The final session check runs before the lock is released.
 
 ### 7.7 Implemented in WP3 step 3 (#593, PR #604, merged as `7f74f34`)
 

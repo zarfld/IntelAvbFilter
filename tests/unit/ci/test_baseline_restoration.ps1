@@ -719,6 +719,12 @@ Invoke-Case 'TC-ISOLATION-03-RESET' 'reset sequence: identity, lock and name che
     # (g) the lock is no longer held: nothing is sent.
     $x = & $run $ok $ok @($stUp) -Lock $false
     Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and [string]$x.R.NativeResult -match 'owner changed') "lock lost: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (g2) the lock is checked last, directly before sending (#587 TC-ISOLATION-05): the queries before it can take their whole share,
+    #      and a lock lost meanwhile may already be the observer recovery's.
+    $seq2 = [System.Collections.Generic.List[string]]::new()
+    $null = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -IdentityOf { $seq2.Add('identity'); $inst }.GetNewClosure() -LockHeld { $seq2.Add('lock'); @{ Ok = $true; Why = '' } }.GetNewClosure() `
+                -Management { $seq2.Add('management'); @{ Keys = @(); Unresolved = '' } }.GetNewClosure() -AdminChange { param($N, $E) $seq2.Add("$E"); $ok }.GetNewClosure() -Observe { $stUp }.GetNewClosure()
+    Expect (($seq2 -join ',') -ceq 'identity,management,lock,False,True') "order of the checks: $($seq2 -join ',')"
     # (h) the observation has no adapter of that instance: no name, nothing sent.
     $x = & $run $ok $ok @($stUp) -State ([pscustomobject]@{ Ok = $true; Adapters = @(); Clock = @() })
     Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(identity|disable|enable)' }).Count -eq 0) "no name: $(ConvertTo-Json $x.R -Compress -Depth 4)"
@@ -882,7 +888,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         & $mod { $script:Iso07Lock = @{ Ok = $false; Why = 'owner changed (iso07)' } }
         $r = & $mod { param($K, $A, $S) Invoke-AvbBaselineAdapterReset -Key $K -Adapter $A -State $S -Start $S } '0x0007' $ad $st
         & $mod { $script:Iso07Lock = @{ Ok = $true; Why = '' } }
-        Expect (-not $r.Ok -and (& $steps $r) -ceq 'identity=True,lock=False' -and (& $sfProblem) -eq 22) "lock lost: ok=$($r.Ok) steps $(& $steps $r) problem $(& $sfProblem)"
+        Expect (-not $r.Ok -and (& $steps $r) -ceq 'identity=True,management=True,lock=False' -and (& $sfProblem) -eq 22) "lock lost: ok=$($r.Ok) steps $(& $steps $r) problem $(& $sfProblem)"
         # (c) the name now names another PnP instance: nothing sent.
         & $write 22; $st = & $mod { Get-AvbHilState }
         & $write 22 $iB
@@ -926,6 +932,8 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
             Expect ((@($q3.Ix) -join ',') -ceq '12' -and -not $q3.Err) "(d2) unique address: interfaces $(@($q3.Ix) -join ',') errors '$($q3.Err)'"
         } finally { Remove-Module -Name AvbIso07m -Force -ErrorAction SilentlyContinue }
 
+        # A session of its own for the sub-cases below: an adapter once seen as management stays protected in its session, (o3).
+        $newSession = { & $mod { $script:AvbRestorationSession = @{} } }
         # (e) the conditions the boundary passes to the decision.
         $cond = { param($H = @{}) & $mod { param($S, $H) Get-AvbBaselineConditions -State $S -HostState $H } $st $H }
         & $write 0
@@ -934,6 +942,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         & $write 0 $iA @(@{ Index = 8; Source = 'default route 0.0.0.0/0'; Pnp = $iA; Hardware = $true })
         $c = & $cond
         Expect ((@($c.ManagementKeys) -contains $iA) -and (@($c.ManagementKeys) -contains '0x0007') -and -not $c.ContainsKey('ManagementUnresolved')) "management adapter: $(ConvertTo-Json $c -Compress)"
+        & $newSession
         & $write 0 $iA @(@{ Index = 14; Source = 'default route ::/0'; Pnp = 'SWD\MSRRAS\MS_NDISWANIP'; Hardware = $false })
         $c = & $cond
         Expect ($c.ContainsKey('ManagementUnresolved') -and [string]$c.ManagementUnresolved -match 'not a hardware interface') "unresolved management: $(ConvertTo-Json $c -Compress)"
@@ -994,7 +1003,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         $stp = { param($A) (@($A.steps) | ForEach-Object { "$($_.step)=$($_.ok)" }) -join ',' }
         $noHook = { param($K) }
         # (p) the first reset does not settle (its link stays down, bound 0 s): the second adapter is not reset, the reason recorded.
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22 'Disconnected' 'Disconnected'
         & $mod { $script:AvbResetSettleSeconds = 0 }
         $jp = Join-Path $tmp 'p.journal.jsonl'
@@ -1010,7 +1019,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         # (p2) the runner's settle observation does not return (PR #606 review r5116041431): it runs in a worker runspace with a
         #      real bound, so control comes back at the settle bound; the reset is not settled, the second adapter is not reset.
         #      Injected: the worker's call sleeps once the state file shows the first adapter enabled again (sandbox; no adapter).
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $stallCall = 'param($PhcReads, $Tas) if ((Get-Content -LiteralPath $env:AVB_TEST_ADAPTER_STATE_FILE -Raw) -match ''"Problem":\s*0\b'') { Start-Sleep -Seconds 8 }; Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
         & $mod { param($C) $script:AvbResetSettleSeconds = 3; $script:AvbObserveScript = $C } $stallCall
@@ -1024,7 +1033,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         # (p4) the runner's identity observation before sending does not return (PR #606 review r5121170817): nothing is sent to
         #      either adapter, the first attempt is recorded NOT settled with the stall, and the second adapter is not reset (7.6).
         #      Injected: the worker's call sleeps for the observations without TAS (identity, settle); the posttest runs in-process.
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         & $mod { $script:AvbObserveSeconds = 2; $script:AvbObserveScript = 'param($PhcReads, $Tas) if (-not $Tas) { Start-Sleep -Seconds 6 }; Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas' }
         $jp = Join-Path $tmp 'p4.journal.jsonl'; $swp = [Diagnostics.Stopwatch]::StartNew()
@@ -1052,7 +1061,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         Expect (-not $bs.C.Ok -and [string]$bs.C['Stalled'] -match 'has not returned' -and $bs.CMs -lt 1000 -and $bs.R1 -eq $bs.R0) "call while the first is outstanding: $($bs.CMs) ms, runspaces $($bs.R0) -> $($bs.R1), $(ConvertTo-Json $bs.C -Compress -Depth 2)"
         Expect ($bs.N.Ok -and -not $bs.N['Stalled']) "call after the outstanding worker returned: $(ConvertTo-Json $bs.N -Compress -Depth 2)"
         # (q) the first reset makes the other adapter a management interface: that adapter is not reset.
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $hk = @{ n = 0 }
         $hook = { param($K) $hk.n++; if ($hk.n -eq 1) { $other = if ($K -ieq $iA) { $iC } else { $iA }; & $setMgmt @(@{ Index = 30; Source = 'default route 0.0.0.0/0'; Pnp = $other; Hardware = $true }) } }.GetNewClosure()
@@ -1062,7 +1071,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         Expect ($at.Count -eq 2 -and $at[0].ok -and $at[0].settled -and (& $stp $at[1]) -ceq 'identity=True,management=False' -and [string]$at[1].nativeResult -match 'management' -and ($pb.A + $pb.C) -eq 22) `
                "management role after the first reset: attempts $(($at | ForEach-Object { "[$(& $stp $_) ok=$($_.ok) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
         # (r) management resolved at the decision, unresolved before sending (no adapter for the interface): no reset at all.
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $cnd = & $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }
         & $setMgmt @(@{ Index = 31; Source = 'established connection'; Pnp = ''; Hardware = $false })
@@ -1076,7 +1085,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         #      bounded worker, so control comes back at the bound; the management interfaces are unresolved (P-d: no reset), the
         #      stall stops every further reset of the session, and the posttest record carries it for later suites (replay).
         #      Injected: the worker's management call sleeps longer than the bound.
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $dR = Join-Path $tmp 'r2'; New-Item -ItemType Directory -Path $dR -Force | Out-Null; $jpR = Join-Path $dR 'fx_r2.journal_20270102_000000.jsonl'
         $r2 = & $mod { param($Start, $Jp)
@@ -1096,7 +1105,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
                "stalled management observation (conditions): $($r2.Ms) ms, unresolved '$($r2.C['ManagementUnresolved'])' stalled '$($r2.C['Stalled'])' decision $($r2.Dec) attempts $($r2.Att) session '$($r2.Ses)' posttest '$ptRs' replay '$($rmR.Unsettled)'"
         # (r3) the management observation immediately before sending does not return: the first adapter is not reset and its
         #      attempt is NOT settled; the second adapter is not reset either (7.6).
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $cnd = & $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }
         & $mod { $script:AvbObserveSeconds = 2; $script:AvbManagementScript = 'Start-Sleep -Seconds 6; Get-AvbBaselineManagementInterfaces' }
@@ -1110,7 +1119,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         # (s) the boundary itself (Invoke-AvbBaselineBoundary) throws after a reset changed the adapter (PR #606 review
         #     r5116041574): here the classification of the final observation. The next test's reference must still be the
         #     state after the runner's reset, never the reference from before it (no false cleanup attribution).
-        & $write 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $write 0; $st0 = & $mod { Get-AvbHilState }
         & $write 22; $stDis = & $mod { Get-AvbHilState }
         $jp = Join-Path $tmp 's.journal.jsonl'
         & $mod { param($S0, $SD, $Jp) $script:Suite = 'HardwareUnit'; $script:Configuration = 'Debug'; $script:HilSession = $null
@@ -1130,7 +1139,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         #      reference stays unobservable (the next check NOT_VERIFIED), the session stops every further reset, and the journal
         #      holds a baseline-final (handover, incomplete, stalled) that later suites replay. Injected: the classification of the
         #      final observation throws and sets a flag; with the flag the worker's call does not return within the bound.
-        & $write 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $write 0; $st0 = & $mod { Get-AvbHilState }
         & $write 22; $stDis = & $mod { Get-AvbHilState }
         $dS = Join-Path $tmp 's2'; New-Item -ItemType Directory -Path $dS -Force | Out-Null; $jpS = Join-Path $dS 'fx_s2.journal_20270102_000000.jsonl'
         $flag = Join-Path $tmp 's2.stall'
@@ -1187,13 +1196,13 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         #     before the decision is persisted no reset is sent; after a reset whose attempt was not persisted no further reset.
         #     Restoration stops with the reason; the observation after the reset that was sent is still taken.
         $lockJ = { param([string]$P) if (-not (Test-Path -LiteralPath $P)) { [IO.File]::WriteAllText($P, '') }; [IO.File]::Open($P, 'Open', 'ReadWrite', 'None') }
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $jp = Join-Path $tmp 'x.journal.jsonl'; $h = & $lockJ $jp
         try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $noHook $jp 6>$null } finally { $h.Dispose() }
         $pb = & $probs
         Expect ($pb.A -eq 22 -and $pb.C -eq 22 -and $res.PSObject.Properties['Stopped'] -and [string]$res.Stopped -match 'journal') "journal not writable from the start: problems A=$($pb.A) C=$($pb.C) stopped '$(if ($res.PSObject.Properties['Stopped']) { $res.Stopped })'"
-        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $newSession; & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
         $jp = Join-Path $tmp 'y.journal.jsonl'; $hy = @{ H = $null }
         $lockHook = { param($K) if (-not $hy.H) { $hy.H = & $lockJ $jp } }.GetNewClosure()
@@ -1253,6 +1262,58 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         & $drainObs
         Expect ($t3.Ms -lt 5000 -and $t3.Unsettled -match 'suite start' -and @($t3.Rows | Where-Object { $_ -match 'TC-INFRA-STATE-000' -and $_ -match 'did not return' }).Count -ge 1) "stalled suite start: $(ConvertTo-Json $t3 -Compress -Depth 4)"
         & $mod { $script:AvbRestorationSession = @{}; $script:HilBaseline = $null; $script:HilBaselineMissing = '' }
+
+        # (o1)-(o5) coordination with the #562 observer's recovery (#587 TC-ISOLATION-05, #583). It acts only under the same HIL
+        #     machine lock, kind recovery. The real lock functions on a temporary lock file; no recovery is run, no network changed.
+        $lkF = Join-Path $tmp 'hil.lock'
+        & $write 22; $stO = & $mod { Get-AvbHilState }
+        $o = & $mod { param($P, $A, $S)
+            $script:AvbRestorationSession = @{}
+            $fake = ${function:Test-AvbHilLockStillOwned}
+            Set-Item -Path function:script:Test-AvbHilLockStillOwned -Value { Test-AvbHilLockHeld -Owner $script:HilLockAcquired -Path $script:HilLockPath }
+            $script:HilLockPath = $P
+            try {
+                # (o1) the observer's recovery holds the lock: the decision is NOT_POSSIBLE and a reset sends nothing.
+                $rec = Enter-AvbHilLock -Kind 'recovery' -Label 'iso07 observer recovery' -Path $P
+                $script:HilLockAcquired = New-AvbHilLockOwner -Kind 'local' -Label 'iso07 suite'
+                $c1 = Get-AvbBaselineConditions -State $S; $r1 = Invoke-AvbBaselineAdapterReset -Key '0x0007' -Adapter $A -State $S -Start $S
+                $null = Exit-AvbHilLock -Owner $rec.Owner -Path $P
+                # (o2) the suite holds it: the recovery cannot take it, and the reset is sent.
+                $own = Enter-AvbHilLock -Kind 'local' -Label 'iso07 suite' -Path $P; $script:HilLockAcquired = $own.Owner
+                $rec2 = Enter-AvbHilLock -Kind 'recovery' -Label 'iso07 observer recovery' -Path $P
+                $c2 = Get-AvbBaselineConditions -State $S; $r2 = Invoke-AvbBaselineAdapterReset -Key '0x0007' -Adapter $A -State $S -Start $S
+                $null = Exit-AvbHilLock -Owner $own.Owner -Path $P
+            } finally { Set-Item -Path function:script:Test-AvbHilLockStillOwned -Value $fake; $script:HilLockAcquired = $null; Remove-Item -LiteralPath $P -Force -ErrorAction SilentlyContinue }
+            @{ Rec = $rec.Ok; C1 = $c1.LockHeld; R1 = $r1; Own = $own.Ok; Rec2 = $rec2.Ok; C2 = $c2.LockHeld; R2 = $r2 } } $lkF $ad $stO
+        $sent = { param($r) @(@($r.Steps) | Where-Object { $_.step -in 'disable', 'enable' }).Count }
+        Expect ($o.Rec -and -not $o.C1 -and (& $sent $o.R1) -eq 0 -and -not $o.R1.Ok -and [string]$o.R1.NativeResult -match 'another owner \(recovery') "recovery holds the lock: held $($o.C1) $(ConvertTo-Json $o.R1 -Compress -Depth 4)"
+        Expect ($o.Own -and -not $o.Rec2 -and $o.C2 -and (& $sent $o.R2) -eq 2 -and $o.R2.Ok) "the suite holds the lock: recovery acquired $($o.Rec2), held $($o.C2) $(ConvertTo-Json $o.R2 -Compress -Depth 4)"
+        # (o3) the management adapter loses its role for a while (its route and connections are gone while it is down): it stays
+        #      protected for the session, in the decision and immediately before sending. Another session starts without it.
+        $lostM = @(@{ Index = 8; Source = 'default route 0.0.0.0/0'; Pnp = $iA; Hardware = $true })
+        & $write 0 $iA $lostM
+        $o3 = & $mod { $script:AvbRestorationSession = @{}; $c = Get-AvbBaselineConditions -State (Get-AvbHilState); @($c.ManagementKeys) }
+        & $write 22 $iA @()
+        $o3b = & $mod { param($A) $s = Get-AvbHilState; $c = Get-AvbBaselineConditions -State $s; @{ Keys = @($c.ManagementKeys); R = (Invoke-AvbBaselineAdapterReset -Key '0x0007' -Adapter $A -State $s -Start $s) } } $ad
+        Expect ($o3 -contains $iA -and $o3b.Keys -contains $iA -and $o3b.Keys -contains '0x0007' -and (& $sent $o3b.R) -eq 0 -and [string]$o3b.R.NativeResult -match 'P-d' -and (& $sfProblem) -eq 22) "role lost: before $($o3 -join ',') after $($o3b.Keys -join ',') $($o3b.R.NativeResult)"
+        # (o4) ... and for the next suite of the session: the suite-end record carries it, the replay restores it.
+        $dO = Join-Path $tmp 'o4'; New-Item -ItemType Directory -Path $dO | Out-Null
+        $o4 = & $mod { param($J, $D)
+            $script:HilSession = [pscustomobject]@{ sessionId = 'O' }
+            Write-AvbObservation -Report (New-AvbTestReport -Program 'last' -JournalPath $J -Origin 'executor') -Kind 'hardware' -Fields (Add-AvbSuiteEndState -Fields ([ordered]@{ kind = 'hardware'; phase = 'end'; adapters = @() }))
+            $script:AvbRestorationSession = @{}; Start-Sleep -Milliseconds 30; $script:AvbRunStartedUtc = [datetime]::UtcNow.ToString('o')
+            $n = @((Get-AvbBaselineConditions -State (Get-AvbHilState)).ManagementKeys)
+            $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
+            $k = @((Get-AvbBaselineConditions -State (Get-AvbHilState)).ManagementKeys); $script:HilSession = $null; $script:AvbRestorationSession = @{}
+            @{ New = $n; Replayed = $k } } (Join-Path $dO 'last.journal_20270101_000000.jsonl') $dO
+        Expect (@($o4.New).Count -eq 0 -and $o4.Replayed -contains $iA) "next suite: without the session $(@($o4.New) -join ','), with it $(@($o4.Replayed) -join ',')"
+        # (o5) the role at the suite start counts too, before any boundary.
+        & $write 0 $iA $lostM
+        $null = & $mod { $script:AvbRestorationSession = @{}; Get-AvbSessionManagement -State (Get-AvbHilState) -When 'the suite start' }
+        & $write 22 $iA @()
+        $o5 = & $mod { $k = @((Get-AvbBaselineConditions -State (Get-AvbHilState)).ManagementKeys); $script:AvbRestorationSession = @{}; $k }
+        $init = @($astT.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ieq 'Get-AvbSessionManagement' -and $n.Extent.Text -match 'the suite start' }, $true))
+        Expect ($o5 -contains $iA -and $init.Count -eq 1) "role at the suite start: $(@($o5) -join ','), start query in the runner: $($init.Count)"
 
         # (g) static: the runner has no other reset path.
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$null, [ref]$null)

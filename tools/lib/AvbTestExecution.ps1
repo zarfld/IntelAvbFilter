@@ -2286,6 +2286,13 @@ function Start-AvbTestRun {
         if ($HilSessionNote) { Write-Note $HilSessionNote }
         # The restoration memory of this session's earlier suites (design 7.5, 7.6; PR #606 review r5116041394).
         if ($PriorResultsDir) { $null = Restore-AvbSessionRestorationMemory -Dir $PriorResultsDir }
+        # P-d: who carries the management connection before the first test (#587 TC-ISOLATION-05). Bounded; read only.
+        $script:mgStart = Get-AvbSessionManagement -State $script:HilBaseline -When 'the suite start'
+        if ($mgStart.Stalled) {
+            $script:AvbRunnerStalls += "the management observation at the suite start did not return: $($mgStart.Stalled)"
+            if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "$($script:AvbRunnerStalls[-1]); no further reset in this session" }
+        }
+        Write-Note "Management adapters protected from resets in this session: $(if (@($mgStart.Keys).Count) { @($mgStart.Keys | Sort-Object) -join ', ' } else { 'none observed' })$(if ($mgStart.Unresolved) { "; unresolved: $($mgStart.Unresolved)" })"
 
         # Left behind only if this process dies before Complete-AvbRun; a later suite reports it and checks this pid for
         # liveness (Get-AvbPriorEvidence, #458).  Next to
@@ -2840,16 +2847,35 @@ function Get-AvbBaselineManagementBounded {
     return @{ Interfaces = @(); Errors = @("management interfaces not observable: $(& $g 'Error')"); Stalled = '' }
 }
 
+# P-d for the whole session (#587 TC-ISOLATION-05, #583 observer coordination): an adapter that was a management interface once in
+# this session - at the suite start, at a boundary, before a reset or in an earlier suite - stays protected. While its link or
+# its stack is down, its default route and connections are gone and the current observation no longer shows its role; that is
+# exactly when a reset would compete with a recovery. @{ Keys; Unresolved; Stalled }: the current observation, Keys with the
+# remembered adapters. The suite-end record carries them to the next suite (Add-AvbSuiteEndState). A query that fails adds
+# nothing and leaves the interfaces unresolved, which already blocks the resets of that boundary.
+function Get-AvbSessionManagement {
+    param($State, [Parameter(Mandatory = $true)][string]$When, [int]$TimeoutMs = ($script:AvbObserveSeconds * 1000))
+    $mi = Get-AvbBaselineManagementBounded -TimeoutMs $TimeoutMs
+    $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
+    if ($null -eq $script:AvbRestorationSession['Management']) { $script:AvbRestorationSession['Management'] = @{} }
+    $seen = $script:AvbRestorationSession['Management']
+    foreach ($k in @($m.Keys)) { if (-not $seen.ContainsKey([string]$k)) { $seen[[string]$k] = $When } }
+    # A remembered PnP instance also by the NET_LUID the driver gives it now.
+    if ($State) { foreach ($c in @($State.Clock | Where-Object { $_ })) {
+        $ci = [string](Get-AvbHilEntryField $c 'InstanceId'); $cl = [string](Get-AvbHilEntryField $c 'Luid')
+        if ($ci -and $cl -and $seen.ContainsKey($ci) -and -not $seen.ContainsKey($cl)) { $seen[$cl] = $seen[$ci] } } }
+    return @{ Keys = @($seen.Keys); Unresolved = $m.Unresolved; Stalled = [string]$mi.Stalled }
+}
+
 # The conditions of one boundary's recovery decision (Get-AvbRecoveryDecision; 7.6 and P-d): management keys and any
 # unresolved management interface (fail-closed), the HIL lock, a live competing operation (quiescence), and whether a
 # timed-out test tree ended.
 function Get-AvbBaselineConditions {
     param($State, [hashtable]$HostState = @{})
-    $mi = Get-AvbBaselineManagementBounded
-    $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
+    $m = Get-AvbSessionManagement -State $State -When 'a boundary'
     $cond = @{ ManagementKeys = @($m.Keys); LockHeld = [bool](Test-AvbHilLockStillOwned).Ok }
     if ($m.Unresolved) { $cond.ManagementUnresolved = $m.Unresolved }
-    if ($mi.Stalled) { $cond.Stalled = "the management observation did not return: $($mi.Stalled)" }   # the session stop (Invoke-AvbBaselineRestoration)
+    if ($m.Stalled) { $cond.Stalled = "the management observation did not return: $($m.Stalled)" }   # the session stop (Invoke-AvbBaselineRestoration)
     $live = Get-AvbHilLiveConflict
     # The earlier suites' processes (Restore-AvbRestorationMemory): not shown to have ended - no reset, like a live operation.
     $live = (@($live, [string]$script:AvbRestorationSession['Quiescence']) | Where-Object { $_ }) -join '; '
@@ -2890,8 +2916,7 @@ function Invoke-AvbBaselineAdapterReset {
     $admin = if ($script:IsSandbox) { { param([string]$N, [bool]$E) Set-AvbSandboxAdapterAdmin -Name $N -Enabled $E } }
              else { { param([string]$N, [bool]$E, [int]$Seconds) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $Seconds } }
     # P-d again immediately before sending: the current management interfaces, mapped with this observation (operator 2027-01-01).
-    $mgmt = { param([int]$LeftMs) $mi = Get-AvbBaselineManagementBounded -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000)); $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
-              if ($mi.Stalled) { $m.Stalled = $mi.Stalled }; $m }   # bounded (PR #606 review r5121170858)
+    $mgmt = { param([int]$LeftMs) Get-AvbSessionManagement -State $State -When 'the check before a reset' -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000)) }   # bounded (PR #606 review r5121170858)
     return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } -Management $mgmt `
                 -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds -AdminSeconds $script:AvbResetAdminSeconds -TotalSeconds $script:AvbResetTotalSeconds)
 }
@@ -3157,6 +3182,8 @@ function Add-AvbSuiteEndState {
              [string]$script:AvbRestorationSession['Quiescence'] | Where-Object { $_ })
     if ($script:HilSession -and $script:HilSession.sessionId) { $Fields.startReference = "session $($script:HilSession.sessionId)" }
     $Fields.quiescence = [ordered]@{ ok = ($why.Count -eq 0); detail = $(if ($why.Count) { $why -join '; ' } else { "no process left in the runner's job" }); running = $run }
+    $mg = $script:AvbRestorationSession['Management']
+    if ($mg -and $mg.Count) { $Fields.management = @(foreach ($k in @($mg.Keys | Sort-Object)) { [ordered]@{ key = $k; seen = $mg[$k] } }) }
     if (@($script:AvbRunnerStalls).Count) { $Fields.stalled = @($script:AvbRunnerStalls) -join '; ' }
     return $Fields
 }

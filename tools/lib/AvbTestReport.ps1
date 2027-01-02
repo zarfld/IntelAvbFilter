@@ -895,6 +895,11 @@ function Restore-AvbRestorationMemory {
         $end = @($ends | Sort-Object Utc) | Select-Object -Last 1
         foreach ($e in @($ends | Where-Object { $_.Rec.PSObject.Properties['stalled'] -and [string]$_.Rec.stalled })) {
             if (-not $Session['Unsettled']) { $Session['Unsettled'] = "an observation of an earlier suite of this session did not return: $($e.Rec.stalled) ($($e.Name))" } }
+        # The adapters that suite saw as management (Get-AvbSessionManagement) stay protected in the whole session.
+        foreach ($m in @($ends | Where-Object { $_.Rec.PSObject.Properties['management'] } | ForEach-Object { @($_.Rec.management) } | Where-Object { $_ -and [string]$_.key })) {
+            if ($null -eq $Session['Management']) { $Session['Management'] = @{} }
+            if (-not $Session['Management'].ContainsKey([string]$m.key)) { $Session['Management'][[string]$m.key] = [string]$m.seen }
+        }
         $qz = if ($end -and $end.Utc -ge $lastBl -and $end.Rec.PSObject.Properties['quiescence']) { $end.Rec.quiescence } else { $null }
         if (-not $qz) { $Session['Quiescence'] = 'no suite-end record of an earlier suite of this session after its last boundary (it ended early): whether a process it started still runs is unknown' }
         elseif (-not ($qz.PSObject.Properties['ok'] -and $qz.ok -is [bool] -and $qz.ok)) {
@@ -1025,7 +1030,7 @@ function Invoke-AvbBaselineRestoration {
 # One bounded reset of one adapter (reset rule Q12, design 7.5 and 7.8; WP3 step 4, pre-push review 2026-12-31), with injected
 # actions so every path is testable offline (TC-ISOLATION-03-RESET); the runner passes the real ones (Invoke-AvbBaselineAdapterReset).
 #   Before anything is sent: the adapter's name from the posttest observation (by PnP instance), that name still belongs to that
-#   PnP instance (IdentityOf), the HIL lock is still held (LockHeld), and P-d again on the current observation (Management ->
+#   PnP instance (IdentityOf), the HIL lock is still held (LockHeld, checked last), and P-d again on the current observation (Management ->
 #   @{ Keys; Unresolved }, operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or
 #   NET_LUID among the management keys, or a failed query. A failed check sends nothing: not ok, settled.
 #   Disable, then enable - the enable is sent whatever the disable returned or threw. AdminChange { param($Name, [bool]$Enabled) }
@@ -1072,8 +1077,6 @@ function Invoke-AvbAdapterResetSequence {
     $now = [string]$now
     if ($now -ine $inst) { $steps.Add([ordered]@{ step = 'identity'; ok = $false; detail = "the name '$name' now belongs to '$now', not to '$inst': nothing sent" }); return (& $done $action $false $true) }
     $steps.Add([ordered]@{ step = 'identity'; ok = $true; detail = "'$name' is $inst" })
-    $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
-    if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
     $mg = try { & $Management (& $checkLeft) } catch { @{ Keys = @(); Unresolved = "management query failed: $($_.Exception.Message)" } }
     # A management observation that did not return (PR #606 review r5121170858): nothing sent, and not settled, as for the identity.
     $mstl = [string](& $get $mg 'Stalled')
@@ -1083,8 +1086,12 @@ function Invoke-AvbAdapterResetSequence {
     $mu = [string](& $get $mg 'Unresolved')
     $hit = @(@(& $get $mg 'Keys') | Where-Object { $_ } | ForEach-Object { [string]$_ } | Where-Object { $_ -ieq $inst -or ($luid -and $_ -ieq $luid) })
     if ($mu) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "management interface not resolved: $mu; nothing sent (P-d)" }); return (& $done $action $false $true) }
-    if ($hit.Count) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the adapter carries a management interface now ($($hit -join ', ')); nothing sent (P-d)" }); return (& $done $action $false $true) }
-    $steps.Add([ordered]@{ step = 'management'; ok = $true; detail = 'not a management interface in the current observation' })
+    if ($hit.Count) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the adapter carries a management interface, now or earlier in this session ($($hit -join ', ')); nothing sent (P-d)" }); return (& $done $action $false $true) }
+    $steps.Add([ordered]@{ step = 'management'; ok = $true; detail = 'not a management interface in the current observation or earlier in this session' })
+    # Last, directly before sending: the queries above may take their whole share, and the observer's recovery (#562) acts only under
+    # this lock - a lock lost meanwhile may be its own (#587 TC-ISOLATION-05).
+    $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
+    if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
     if ($sw.ElapsedMilliseconds -gt $checkMs) {
         $steps.Add([ordered]@{ step = 'bound'; ok = $false; detail = "the checks before sending took $([Math]::Round($sw.ElapsedMilliseconds / 1000.0, 1)) s: too little of the total bound ($TotalSeconds s) is left for disable, enable and settle; nothing sent" })
         return (& $done $action $false $true) }
