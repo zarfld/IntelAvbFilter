@@ -1377,6 +1377,26 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dE -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 2 -and $mem['Suppressed'].Count -eq 0 -and $s1['Suppressed'].Count -eq 0) "cleared part kept: rebuilt $(ConvertTo-Json $mem -Compress -Depth 4), live $(ConvertTo-Json $s1 -Compress -Depth 4)"
 
+        # (k) Readback that fails does not end P-c (PR #606 review r5121722964): after the learned part (as (b)), a boundary whose
+        #     I226 clock state is not readable (twice: the P-b repeat) shows nothing about the part - the memory stays, and the next
+        #     readable boundary with the same deviation sends no reset. Only a readback that establishes the part cleared (HEALTHY)
+        #     or no longer applicable ends it ((e)). The replay of the same journals keeps it too.
+        $dK = Join-Path $tmp 'k'
+        $unread = { New-FxState @((New-FxPnp $I226), (New-FxPnp $I210)) @((New-FxClock -Luid $L226 -Did '0x125B' -Inst $I226 -Caps $capsI226 -Ok $false), (New-FxClock -Luid $L210 -Did '0x1533' -Inst $I210 -Caps $capsI210)) }
+        $sK = @{}
+        $null = & $bound (Join-Path $dK 'HardwareUnit') 'u1' 'session S' @((& $tsn), (& $tsn)) $good $sK
+        Start-Sleep -Milliseconds 50
+        $k2 = & $bound (Join-Path $dK 'HardwareUnit') 'u2' 'session S' @((& $unread), (& $unread)) $good $sK
+        $b4k = @(@(@($k2.Lines | Where-Object { $_.kind -ceq 'posttest' })[-1].predicates) | Where-Object { $_.id -ceq 'B4-TAS' -and $_.adapter.luid -ceq $L226 })
+        Expect ($b4k.Count -eq 1 -and [string]$b4k[0].state -ceq 'NOT_VERIFIED' -and $sK['Suppressed'].ContainsKey($pc)) "(k) unreadable boundary: B4 $(ConvertTo-Json $b4k -Compress -Depth 3); memory $(ConvertTo-Json $sK -Compress -Depth 4)"
+        Start-Sleep -Milliseconds 50
+        $k3 = & $bound (Join-Path $dK 'HardwareUnit') 'u3' 'session S' @((& $tsn)) $good $sK
+        $ptk = @(@($k3.Out.Decision.Parts) | Where-Object { $_.predicate -ceq 'B4-TAS' -and $_.adapter -ceq $L226 })
+        Expect ($k3.Calls.Count -eq 0 -and $ptk.Count -eq 1 -and $ptk[0].eligible -eq $false -and [string]$ptk[0].reason -match 'P-c') "(k) readable again, same deviation: calls $($k3.Calls -join ','); parts $(ConvertTo-Json $ptk -Compress -Depth 3)"
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dK -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 3 -and $mem['Suppressed'].ContainsKey($pc)) "(k) replay kept the part: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+
         # (g) The journal of (a) cut inside its last record (an interrupted write; PR #606 review r5118331043): the valid records
         #     before it still count - the unsettled attempt is kept - and the incomplete rest is reported.
         $dG = Join-Path $tmp 'g'; New-Item -ItemType Directory -Path $dG | Out-Null

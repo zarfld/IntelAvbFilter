@@ -830,7 +830,10 @@ reset is attempted.
   that shows the same deviation part again. Eligibility is reconsidered when materially different state or evidence
   appears (another value of that part, another failure, a new session). The unhealthy observation itself is never
   suppressed: it stays `UNHEALTHY` in `posttest`, `baseline-final` and the gate. Other deviations of the adapter stay
-  eligible. Nothing is carried over from earlier sessions.
+  eligible. Nothing is carried over from earlier sessions. The suppression is retained until valid observation
+  establishes that the deviation cleared or materially changed (operator 2027-01-02, PR #606 review r5121722964): a
+  predicate that was not read (`NOT_VERIFIED`) or is missing ends nothing; its predicate `HEALTHY` or no longer
+  applicable ends it; another value of the part is a part of its own and eligible.
 - **P-d, approved for this step, pending Q3:** the management adapter gets `NOT_POSSIBLE` with the reason (section 7.6).
   Fail-closed (operator, pre-push review 2026-12-31: "including unresolved interface identity; do not rely solely on an
   assumed default route"): management is every interface with a default route (IPv4 and IPv6, any metric) and every

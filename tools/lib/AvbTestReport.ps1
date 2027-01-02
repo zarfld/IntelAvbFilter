@@ -760,12 +760,19 @@ function Get-AvbPredicatePartKeys {
     param([object[]]$Preds = @())
     $h = @{}; foreach ($q in @($Preds | Where-Object { $_ })) { foreach ($d in @(Get-AvbPredicateDeviations $q)) { $h["$($q.id)@$(Get-AvbBaselineKey $q)|$d"] = $true } }; $h
 }
-# P-c: the memory of a part ends at a posttest that no longer shows it (materially different state).
+# P-c: the memory of a part ends only where readback establishes that it cleared or changed (PR #606 review r5121722964): its
+# predicate is HEALTHY (every part read, none deviating) or no longer applicable. A predicate that was not read (NOT_VERIFIED) or
+# is missing shows nothing about the part; an UNHEALTHY one without it does not say that the part was read (a predicate keeps no
+# per-part readback) - the memory stays. A different deviation of the part is a key of its own, not suppressed.
 function Limit-AvbRestorationMemory {
     param([Parameter(Mandatory = $true)][hashtable]$Session, [object[]]$Preds = @())
     if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
-    $now = Get-AvbPredicatePartKeys -Preds $Preds
-    foreach ($k in @($Session['Suppressed'].Keys)) { if (-not $now.ContainsKey($k)) { $Session['Suppressed'].Remove($k) } }
+    $clear = @{}
+    foreach ($q in @($Preds | Where-Object { $_ })) {
+        $ap = if ($q -is [System.Collections.IDictionary]) { $q['applicable'] } else { $q.applicable }
+        if ([string]$q.state -ceq 'HEALTHY' -or ($ap -is [bool] -and -not $ap)) { $clear["$($q.id)@$(Get-AvbBaselineKey $q)"] = $true }
+    }
+    foreach ($k in @($Session['Suppressed'].Keys)) { if ($clear.ContainsKey(($k -split '\|', 2)[0])) { $Session['Suppressed'].Remove($k) } }
 }
 # P-c: an eligible part of a target whose reset completed and settled, shown again by the independent observation after it.
 # Attempts: @{ Key; Ok; Settled; Seq }.
