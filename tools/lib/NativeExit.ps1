@@ -134,15 +134,27 @@ function Test-AvbProcessOwned {
 # NotBefore (the test's start) that still run - whatever their parent chain. The runner itself is left out; conhost.exe too: it is
 # the console host of a process, not an operation of the test, and may outlive it by moments (a conhost kept alive by a real
 # survivor comes with that survivor, which is found). Nothing is killed. @{ Ok; Alive (PIDs); Names; Procs; Error }.
+# The member read and the process census are script variables, replaced by TC-ISOLATION-07 to inject a census race.
+$script:AvbJobMembersProbe = { param([IntPtr]$Handle) [AvbProcessJob]::Members($Handle) }
+$script:AvbProcessCensus = { Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate, Name }
 function Get-AvbOwnedSurvivors {
     param([Parameter(Mandatory)][datetime]$NotBefore)
     $j = $script:AvbProcJob
     if (-not ($j -and $j.Ok)) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "the runner's job was not established ($(if ($j) { $j.Error } else { 'never initialized' }))" } }
     try {
         if ($j.Handle -eq [IntPtr]::Zero) { throw 'no job handle' }
-        $ids = @([AvbProcessJob]::Members($j.Handle) | Where-Object { $_ -ne $PID })
-        $all = if ($ids.Count) { @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $ids -contains [int]$_.ProcessId } | Select-Object ProcessId, CreationDate, Name) } else { @() }
+        # Members, census, members again (PR #606 review r5121170842): a member that appeared between the reads (a launcher of the
+        # first read created a worker and exited before the census) or a member without process metadata leaves quiescence unknown.
+        # A member of the first read that is gone by the second merely exited.
+        $ids1 = @(& $script:AvbJobMembersProbe $j.Handle | Where-Object { $_ -ne $PID })
+        $cen = if ($ids1.Count) { @(& $script:AvbProcessCensus) } else { @() }
+        $ids = @(& $script:AvbJobMembersProbe $j.Handle | Where-Object { $_ -ne $PID })
+        $all = @($cen | Where-Object { $ids -contains [int]$_.ProcessId })
     } catch { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "job members not readable: $($_.Exception.Message)" } }
+    $new = @($ids | Where-Object { $ids1 -notcontains $_ })
+    if ($new.Count) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "the job's membership changed during the census (new member pid $($new -join ', pid ')): quiescence not verified" } }
+    $noMeta = @($ids | Where-Object { $p = $_; -not @($all | Where-Object { [int]$_.ProcessId -eq $p -and $_.CreationDate }).Count })
+    if ($noMeta.Count) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "job member pid $($noMeta -join ', pid ') without process metadata (creation time): quiescence not verified" } }
     $nb = $NotBefore.ToUniversalTime(); $alive = @(); $names = @(); $procs = @()
     foreach ($c in @($all | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $nb -and [string]$_.Name -ine 'conhost.exe' })) {
         $id = [int]$c.ProcessId

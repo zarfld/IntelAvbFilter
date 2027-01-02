@@ -1106,6 +1106,27 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         # (v4) the job cannot be read at the boundary: the tree end is not observable, no reset.
         $v4 = & $tree 'none' 'fx_noquery' -BreakQuery
         Expect ($v4.Problem -eq 22 -and $v4.Decision -ceq 'NOT_POSSIBLE' -and $v4.Reason -match 'not observable') "job not readable: $(& $tx $v4)"
+        # (m1)-(m3) the job's membership during the census (PR #606 review r5121170842): the members are read before and after the
+        #      process census. A member that appeared between the two reads (a launcher of the first read created a worker and
+        #      exited), or a member without process metadata, means quiescence is not verified; a member that merely exited between
+        #      the reads is a normal census. Injected: both reads and the census (AvbJobMembersProbe, AvbProcessCensus).
+        $census = { param([int[]]$First, [int[]]$Second, [object[]]$Rows)
+            & $mod { param($F, $S2, $R)
+                $sv = @{ J = $script:AvbProcJob; M = $script:AvbJobMembersProbe; C = $script:AvbProcessCensus }
+                $q = [System.Collections.Generic.Queue[object]]::new(); $q.Enqueue(@($F)); $q.Enqueue(@($S2))
+                $script:AvbProcJob = @{ Ok = $true; Handle = [IntPtr]1; Error = '' }
+                $script:AvbJobMembersProbe = { param($H) if ($q.Count) { $q.Dequeue() } else { @() } }.GetNewClosure()
+                $script:AvbProcessCensus = { $R }.GetNewClosure()
+                try { Get-AvbOwnedSurvivors -NotBefore ([datetime]::UtcNow.AddMinutes(-5)) }
+                finally { $script:AvbProcJob = $sv.J; $script:AvbJobMembersProbe = $sv.M; $script:AvbProcessCensus = $sv.C } } $First $Second $Rows }
+        $now = [datetime]::Now
+        $row = { param([int]$Id, [int]$Parent, [string]$N) [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $now; Name = $N } }
+        $m1 = & $census @(101) @(202) @((& $row 202 101 'worker.exe'))
+        Expect ($m1.Ok -eq $false -and [string]$m1.Error -match 'membership changed' -and [string]$m1.Error -match '202') "worker of a launcher that exited during the census: $(ConvertTo-Json $m1 -Compress -Depth 3)"
+        $m2 = & $census @(101) @(101) @()
+        Expect ($m2.Ok -eq $false -and [string]$m2.Error -match 'without process metadata' -and [string]$m2.Error -match '101') "member without metadata: $(ConvertTo-Json $m2 -Compress -Depth 3)"
+        $m3 = & $census @(101, 102) @(101) @((& $row 101 1 'child.exe'))
+        Expect ($m3.Ok -eq $true -and @($m3.Alive).Count -eq 1 -and @($m3.Alive)[0] -eq 101) "member that exited between the reads: $(ConvertTo-Json $m3 -Compress -Depth 3)"
         # (s1) the driver service state is read for every classification of the boundary (PR #606 review r5120972235): a service
         #      that stops during the restoration shows in baseline-final, not the state captured before it. Injected: the
         #      service query (the sandbox has no service) answers running, running, then stopped.
