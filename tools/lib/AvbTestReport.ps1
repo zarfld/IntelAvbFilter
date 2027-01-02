@@ -762,7 +762,7 @@ function Add-AvbRestorationMemory {
 # posttest names this session (StartReference, "session <id>") and that was written before Before (this run's start): nothing of
 # another session and nothing of this run. Per journal: its last posttest limits the memory; a REQUIRED decision's attempts map to
 # its targets in order (the boundary writes one attempt per target, in that order); an attempt that did not settle sets Unsettled
-# (the first one found); its baseline-final after the attempts teaches P-c - the same rules as the live boundary. The session
+# (the first one found), with or without its decision record; its baseline-final after the attempts teaches P-c - the same rules as the live boundary. The session
 # record is never changed. Returns @{ Journals (replayed); Unsettled; Suppressed (count); Problems (unreadable journals) }.
 function Restore-AvbRestorationMemory {
     param([Parameter(Mandatory = $true)][hashtable]$Session, [Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)][string]$StartReference,
@@ -797,14 +797,18 @@ function Restore-AvbRestorationMemory {
             foreach ($s in @($p.survivors | Where-Object { $_ })) { $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = "$boundary (earlier suite of this session, exited, process left running)" }) }
         }
         Limit-AvbRestorationMemory -Session $Session -Preds @(@($bl | Where-Object { [string]$_.kind -ceq 'posttest' })[-1].predicates)
+        # An attempt that did not settle stops further resets whether or not its decision record was written (PR #606 review
+        # r5118610278): a failed append of the decision must not hide it. Only the target mapping and P-c need the decision.
+        $ar = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-attempt' })
+        foreach ($a in $ar) {
+            if ($a.settled -ne $true -and -not $Session['Unsettled']) { $Session['Unsettled'] = "$($a.action) at $boundary did not settle: $($a.nativeResult) (earlier suite of this session, $($j.Name))" }
+        }
         $dec = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-decision' }) | Select-Object -First 1
         if (-not $dec -or [string]$dec.decision -cne 'REQUIRED') { continue }
         $tg = @($dec.targets); $atts = @()
-        $ar = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-attempt' })
         for ($i = 0; $i -lt $ar.Count; $i++) {
             $a = $ar[$i]
             $atts += [pscustomobject]@{ Key = $(if ($i -lt $tg.Count) { [string]$tg[$i] } else { '' }); Ok = ($a.ok -eq $true); Settled = ($a.settled -eq $true); Seq = $a.seq }
-            if ($a.settled -ne $true -and -not $Session['Unsettled']) { $Session['Unsettled'] = "$($a.action) at $boundary did not settle: $($a.nativeResult) (earlier suite of this session, $($j.Name))" }
         }
         $fin = @($bl | Where-Object { [string]$_.kind -ceq 'baseline-final' }) | Select-Object -Last 1
         # A target without its attempt record (PR #606 reviews r5118331076, r5118434336): the suite ended inside the boundary, or

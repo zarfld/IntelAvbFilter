@@ -1032,6 +1032,17 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $mem = @{}
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH2 -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'no completion record' -and $mem['Suppressed'].Count -eq 0) "lost attempt record before a final: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        # (h3) The decision record was lost but the unsettled attempt was written (PR #606 review r5118610278): the explicit
+        #      unsettled attempt still stops further resets; only the target mapping and P-c need the decision.
+        $dH3 = Join-Path $tmp 'h3'; New-Item -ItemType Directory -Path $dH3 | Out-Null
+        $srcA = @(Get-ChildItem -LiteralPath (Join-Path $dA 'HardwareUnit') -Filter '*.journal_*.jsonl')[0]
+        $la = @(Get-Content -LiteralPath $srcA.FullName | Where-Object { $_.Trim() })
+        $noDec = @($la | Where-Object { ($_ | ConvertFrom-Json).kind -ne 'recovery-decision' })
+        Expect ($noDec.Count -eq ($la.Count - 1) -and @($noDec | Where-Object { $o = $_ | ConvertFrom-Json; $o.kind -eq 'recovery-attempt' -and $o.settled -eq $false }).Count -eq 1) "fixture (h3): $($la.Count) records, $($noDec.Count) without the decision"
+        Set-Content -LiteralPath (Join-Path $dH3 $srcA.Name) -Value $noDec -Encoding UTF8
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH3 -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'did not settle' -and [string]$mem['Unsettled'] -match 'u1' -and $mem['Suppressed'].Count -eq 0) "lost decision, unsettled attempt kept: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
         # (i) A process that a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): the
         #     posttest records it (PID, name, start time); the replay returns it as a live operation for the next suite.
         $dI = Join-Path $tmp 'i'
