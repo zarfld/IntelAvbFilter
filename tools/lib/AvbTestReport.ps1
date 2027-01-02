@@ -809,6 +809,10 @@ function Restore-AvbRestorationMemory {
         foreach ($a in $ar) {
             if ($a.settled -ne $true -and -not $Session['Unsettled']) { $Session['Unsettled'] = "$($a.action) at $boundary did not settle: $($a.nativeResult) (earlier suite of this session, $($j.Name))" }
         }
+        # An observation of that boundary that did not return (PR #606 review r5116041431): the same stop for the session.
+        foreach ($b in @($bl | Where-Object { $_.PSObject.Properties['stalled'] -and [string]$_.stalled })) {
+            if (-not $Session['Unsettled']) { $Session['Unsettled'] = "an observation at $boundary did not return: $($b.stalled) (earlier suite of this session, $($j.Name))" }
+        }
         $dec = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-decision' }) | Select-Object -First 1
         if (-not $dec -or [string]$dec.decision -cne 'REQUIRED') { continue }
         $tg = @($dec.targets); $atts = @()
@@ -849,9 +853,14 @@ function Invoke-AvbBaselineRestoration {
           [System.Collections.IDictionary]$Extra = @{}, [object[]]$Survivors = @())
     if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    # An observation that did not return within its bound (the runner's is bounded, PR #606 review r5116041431) is recorded as
+    # such (stalled), and no further reset follows in this session: a device query of this process may still be running (7.6).
     $look = { $t0 = $sw.ElapsedMilliseconds; $s = & $Observe; $t1 = $sw.ElapsedMilliseconds; $pl = @(& $Classify $s)
-              [pscustomobject]@{ State = $s; Preds = $pl; ObsMs = [int]($t1 - $t0); ClsMs = [int]($sw.ElapsedMilliseconds - $t1) } }
+              $stl = if ($s -is [System.Collections.IDictionary]) { [string]$s['Stalled'] } elseif ($null -ne $s -and $s.PSObject.Properties['Stalled']) { [string]$s.Stalled } else { '' }
+              if ($stl -and -not $Session['Unsettled']) { $Session['Unsettled'] = "an observation at $Boundary did not return: $stl; no further reset in this session" }
+              [pscustomobject]@{ State = $s; Preds = $pl; ObsMs = [int]($t1 - $t0); ClsMs = [int]($sw.ElapsedMilliseconds - $t1); Stalled = $stl } }
     $ex = { param([System.Collections.IDictionary]$More) $x = [ordered]@{}; foreach ($k in @($Extra.Keys)) { $x[$k] = $Extra[$k] }; foreach ($k in @($More.Keys)) { $x[$k] = $More[$k] }; $x }
+    $sx = { param($Obs, [System.Collections.IDictionary]$More) if ($Obs.Stalled) { $More.stalled = $Obs.Stalled }; $More }
     # baseline-final of a boundary whose journal missed a write (PR #606 review r5118434359): still written (the observation of
     # hardware a reset may have touched, E2), marked incomplete, so it never reads as a completed restoration.
     $fx = { param([System.Collections.IDictionary]$More)
@@ -860,7 +869,7 @@ function Invoke-AvbBaselineRestoration {
         $x }
 
     $o = & $look
-    $px = [ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs }
+    $px = & $sx $o ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs })
     if (@($Survivors | Where-Object { $_ }).Count) { $px.survivors = @($Survivors | Where-Object { $_ }) }   # carried to later suites (r5118434306)
     Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex $px)
     $postSeq = $Report.Seq
@@ -868,8 +877,8 @@ function Invoke-AvbBaselineRestoration {
     if ($failed.Count) {   # P-b: one bounded repeat with the same function; both observations are recorded
         $first = $postSeq
         $o = & $look
-        Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs; repeatOf = $first
-            reason = "P-b: one repeat of a failed observation ($((@($failed | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })) -join ', '))" }))
+        Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex (& $sx $o ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs; repeatOf = $first
+            reason = "P-b: one repeat of a failed observation ($((@($failed | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })) -join ', '))" })))
         $postSeq = $Report.Seq
     }
     Limit-AvbRestorationMemory -Session $Session -Preds $o.Preds   # materially different state
@@ -918,8 +927,8 @@ function Invoke-AvbBaselineRestoration {
         return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = $atts; FinalState = $o.State; Stopped = $stopped }
     }
     $f = & $look
-    Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $fx ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
-        reason = 'independent observation after the restoration attempt' }))
+    Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $fx (& $sx $f ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
+        reason = 'independent observation after the restoration attempt' })))
     Add-AvbRestorationMemory -Session $Session -Parts @($dec.Parts) -Attempts $atts -FinalPreds $f.Preds -Boundary $Boundary
     return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State; Stopped = $stopped }
 }
@@ -973,7 +982,10 @@ function Invoke-AvbAdapterResetSequence {
     $linkWas = [bool]($sa -and [string]$sa.MediaStatus -ceq 'Up')
     $t0 = $sw.ElapsedMilliseconds; $ready = $false; $why = 'not observed'
     while ($true) {
-        $s = try { & $Observe } catch { $null }
+        # The observer gets the rest of the bound (PR #606 review r5116041431): the runner's returns control at it, with Stalled.
+        $s = try { & $Observe ([int][Math]::Max(1, $SettleSeconds * 1000 - ($sw.ElapsedMilliseconds - $t0))) } catch { $null }
+        $stl = if ($s) { [string](& $get $s 'Stalled') } else { '' }
+        if ($stl) { $why = "observation stalled: $stl"; break }
         $miss = @()
         $p = if ($s) { @(& $get $s 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1 } else { $null }
         if (-not $s) { $miss += 'observation failed' }

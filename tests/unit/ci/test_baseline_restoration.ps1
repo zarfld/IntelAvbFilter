@@ -559,6 +559,21 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
         $l7b = @($l7 | ForEach-Object { if ($_.kind -ceq 'baseline-final' -and $_.PSObject.Properties['incomplete']) { $_.PSObject.Properties.Remove('incomplete') }; $_ })
         $pr7b = @((Get-AvbBaselineRecords -Observations $l7b).Problems)
         Expect (@($pr7b | Where-Object { $_ -match 'attempt record' }).Count -ge 1) "projection without the marker: problems [$($pr7b -join '; ')]"
+
+        # (8) The observation at the boundary did not return within its bound (PR #606 review r5116041431; the runner's observer
+        #     returns a state with Stalled): recorded as such, no reset, and no further reset in the session - a device query of
+        #     this process may still run (7.6). (An unobservable state has no adapter predicates, so no P-b repeat follows.)
+        $stl = { @{ Ok = $false; Error = 'stalled'; Adapters = @(); ClockOk = $false; ClockError = 'stalled'; Clock = @(); Stalled = 'the observation did not return within 60000 ms' } }
+        $ses8 = @{}
+        $r = & $run 'b11' @((& $stl), (& $stl)) $good $ses8
+        $pt8 = @($r.Lines | Where-Object { $_.kind -ceq 'posttest' })
+        Expect ($r.Calls -notcontains "reset $L226" -and $pt8.Count -ge 1 -and @($pt8 | Where-Object { $_.PSObject.Properties['stalled'] -and [string]$_.stalled -match 'did not return' }).Count -eq $pt8.Count -and
+                [string]$ses8['Unsettled'] -match 'did not return' -and $r.Out.Decision.Decision -cne 'REQUIRED') "stalled observation: calls $($r.Calls -join ','), decision $($r.Out.Decision.Decision), session '$($ses8['Unsettled'])', posttest $(ConvertTo-Json @($pt8 | ForEach-Object { $_.PSObject.Properties['stalled'] }) -Compress -Depth 2)"
+        # ... and the final observation after a reset: recorded, the session stops further resets.
+        $ses8 = @{}
+        $r = & $run 'b12' @((& $tsn), (& $stl)) $good $ses8
+        $f8 = $r.Lines | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
+        Expect ($r.Calls -contains "reset $L226" -and $f8 -and $f8.PSObject.Properties['stalled'] -and [string]$ses8['Unsettled'] -match 'did not return') "stalled final observation: final $(ConvertTo-Json $f8 -Compress -Depth 2) session '$($ses8['Unsettled'])'"
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -685,6 +700,16 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     Expect (& $notBack $x) "LUID path, the instance's entry under another NET_LUID: $(ConvertTo-Json $x.R -Compress -Depth 4)"
     $x = & $run $ok $ok @((& $stWith @((& $ent $L210 $inst), (& $ent $L210 $inst)))) -Settle 0
     Expect (& $notBack $x) "LUID path, two entries of the NET_LUID: $(ConvertTo-Json $x.R -Compress -Depth 4)"
+    # (z) a settle observation that did not return within its bound (PR #606 review r5116041431; the runner's observer returns
+    #     a state with Stalled): not settled at once - no further observation in this sequence - and the settle step says so.
+    #     The observer gets the remaining bound in ms.
+    $stl = @{ Ok = $false; Error = 'stalled'; Adapters = @(); ClockOk = $false; ClockError = 'stalled'; Clock = @(); Stalled = 'the observation did not return within 1800 ms' }
+    $x = & $run $ok $ok @($stl) -Settle 30
+    Expect ($x.R.Ok -eq $true -and $x.R.Settled -eq $false -and [string](& $stepOf $x.R 'settle').detail -match 'did not return' -and @($x.Calls | Where-Object { $_ -eq 'observe' }).Count -eq 1) "stalled settle observation: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    $bArg = [System.Collections.Generic.List[object]]::new()
+    $rArg = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -IdentityOf { param($N) $inst } -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } `
+               -AdminChange { param($N, $E) $ok } -Observe { param($TimeoutMs) $bArg.Add($TimeoutMs); $stUp }.GetNewClosure() -SettleSeconds 5 -Sleep { }
+    Expect ($rArg.Settled -and $bArg.Count -ge 1 -and [int]$bArg[0] -gt 0 -and [int]$bArg[0] -le 5000) "the observer's bound: $(@($bArg) -join ',') ms"
     # (k)-(o) P-d again immediately before sending (operator 2027-01-01): the current management observation. Unresolved, the
     #     target's PnP instance or its NET_LUID among the management keys, or a failed query: nothing sent, recorded.
     $noSend = { param($x, [string]$Why) $x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and
@@ -850,6 +875,29 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         Expect ($res.Decision.Decision -ceq 'REQUIRED' -and @($res.Decision.Targets).Count -eq 2 -and $at.Count -eq 2 -and $at[0].settled -eq $false -and (& $stp $at[0]) -match 'disable=True,enable=True,settle=False' -and
                 (& $stp $at[1]) -ceq 'unsettled=False' -and $at[1].ok -eq $false -and $at[1].settled -eq $true -and [string]$at[1].nativeResult -match 'did not settle' -and ($pb.A + $pb.C) -eq 22) `
                "unsettled first reset: decision $($res.Decision.Decision) ($($res.Decision.Reason)) targets $(@($res.Decision.Targets).Count); attempts $(($at | ForEach-Object { "[$(& $stp $_) ok=$($_.ok) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
+        # (p2) the runner's settle observation does not return (PR #606 review r5116041431): it runs in a worker runspace with a
+        #      real bound, so control comes back at the settle bound; the reset is not settled, the second adapter is not reset.
+        #      Injected: the worker's call sleeps once the state file shows the first adapter enabled again (sandbox; no adapter).
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $stallCall = 'param($PhcReads, $Tas) if ((Get-Content -LiteralPath $env:AVB_TEST_ADAPTER_STATE_FILE -Raw) -match ''"Problem":\s*0\b'') { Start-Sleep -Seconds 40 }; Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
+        & $mod { param($C) $script:AvbResetSettleSeconds = 3; $script:AvbObserveScript = $C } $stallCall
+        $jp = Join-Path $tmp 'p2.journal.jsonl'; $swp = [Diagnostics.Stopwatch]::StartNew()
+        try { $res = & $restore $st0 (& $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }) $noHook $jp }
+        finally { & $mod { $script:AvbResetSettleSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault } }
+        $el = $swp.Elapsed.TotalSeconds; $at = @(& $attOf $jp); $pb = & $probs
+        $sd = if ($at.Count) { [string](@($at[0].steps) | Where-Object { $_.step -ceq 'settle' } | Select-Object -First 1).detail } else { '' }
+        Expect ($at.Count -eq 2 -and $at[0].settled -eq $false -and $sd -match 'did not return' -and (& $stp $at[1]) -ceq 'unsettled=False' -and $pb.A -eq 0 -and $pb.C -eq 22 -and $el -lt 25) `
+               "stalled settle observation: $([Math]::Round($el, 1)) s; attempts $(($at | ForEach-Object { "[$(& $stp $_) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
+        # (p3) the bounded observation itself: the same state as Get-AvbHilState when it returns; control back at the bound when it
+        #      does not (Stalled, not observable), and the next call works again with a new worker.
+        & $w2 0 0
+        $bo = & $mod { $d = Get-AvbHilState; $b = Invoke-AvbBoundedObservation -TimeoutMs 30000; @{ D = $d; B = $b } }
+        Expect ($bo.B.Ok -and -not $bo.B['Stalled'] -and @($bo.B.Adapters).Count -eq @($bo.D.Adapters).Count -and @($bo.B.Clock).Count -eq @($bo.D.Clock).Count -and [string]@($bo.B.Clock)[1].InstanceId -ceq $iC) "bounded observation: $(ConvertTo-Json $bo.B -Compress -Depth 3)"
+        $bs = & $mod { param($C) $script:AvbObserveScript = 'param($PhcReads, $Tas) Start-Sleep -Seconds 40'; $sw = [Diagnostics.Stopwatch]::StartNew()
+                       $b = Invoke-AvbBoundedObservation -TimeoutMs 1500; $ms = $sw.ElapsedMilliseconds
+                       $script:AvbObserveScript = $script:AvbObserveScriptDefault; $n = Invoke-AvbBoundedObservation -TimeoutMs 30000; @{ B = $b; Ms = $ms; N = $n } } ''
+        Expect (-not $bs.B.Ok -and [string]$bs.B['Stalled'] -match 'did not return within 1500 ms' -and $bs.Ms -lt 6000 -and $bs.N.Ok -and -not $bs.N['Stalled']) "stalled bounded observation: $($bs.Ms) ms $(ConvertTo-Json $bs.B -Compress -Depth 2); next ok=$($bs.N.Ok)"
         # (q) the first reset makes the other adapter a management interface: that adapter is not reset.
         & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
         & $w2 22 22
@@ -1064,6 +1112,15 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $mem = @{}
         $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH3 -StartReference 'session S' -Before (& $now)
         Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'did not settle' -and [string]$mem['Unsettled'] -match 'u1' -and $mem['Suppressed'].Count -eq 0) "lost decision, unsettled attempt kept: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        # (h4) An observation of the earlier suite's boundary that did not return (PR #606 review r5116041431): its record says so
+        #      (stalled); the replay keeps the stop of further resets for the session.
+        $dH4 = Join-Path $tmp 'h4'; New-Item -ItemType Directory -Path $dH4 | Out-Null
+        $srcB4 = @(Get-ChildItem -LiteralPath (Join-Path $dB 'HardwareUnit') -Filter '*.journal_*.jsonl')[0]
+        $l4 = @(Get-Content -LiteralPath $srcB4.FullName | Where-Object { $_.Trim() } | ForEach-Object { $o = $_ | ConvertFrom-Json; if ($o.kind -eq 'baseline-final') { $o | Add-Member -NotePropertyName stalled -NotePropertyValue 'the observation did not return within 60000 ms' }; $o | ConvertTo-Json -Depth 10 -Compress })
+        Set-Content -LiteralPath (Join-Path $dH4 $srcB4.Name) -Value $l4 -Encoding UTF8
+        $mem = @{}
+        $r = Restore-AvbRestorationMemory -Session $mem -Dir $dH4 -StartReference 'session S' -Before (& $now)
+        Expect ($r.Journals -eq 1 -and [string]$mem['Unsettled'] -match 'did not return') "stalled observation of an earlier suite: $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
         # (i) A process that a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): the
         #     posttest records it (PID, name, start time); the replay returns it as a live operation for the next suite.
         $dI = Join-Path $tmp 'i'

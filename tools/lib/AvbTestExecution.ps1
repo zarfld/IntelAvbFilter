@@ -616,6 +616,45 @@ function Get-AvbHilState {
     return $st
 }
 
+# An observation with a real execution bound (PR #606 review r5116041431), for the restoration's observations: Get-AvbHilState
+# runs in a worker runspace of this process and the caller waits at most TimeoutMs, so a device query that does not return
+# (DeviceIoControl, PnP/CIM) cannot hold the runner. A worker that did not return is abandoned, never stopped or killed (its call
+# may be inside the driver); the next observation starts a new one, which loads this library once (about 1 s, inside the bound).
+# Returns the state, or an unobservable state whose Stalled names the bound. AvbObserveScript is the worker's call (TC-ISOLATION-07
+# replaces it by one that does not return). Nothing is terminated and no test is bounded by this.
+$script:AvbObserveWorker = $null
+$script:AvbObserveScriptDefault = 'param($PhcReads, $Tas) Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
+$script:AvbObserveScript = $script:AvbObserveScriptDefault
+function Invoke-AvbBoundedObservation {
+    param([Parameter(Mandatory = $true)][int]$TimeoutMs, [int]$PhcReads = 1, [switch]$Tas)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $unobs = { param([string]$Why, [bool]$Stall) $u = @{ Ok = $false; Error = $Why; Adapters = @(); ClockOk = $false; ClockError = $Why; Clock = @() }; if ($Stall) { $u.Stalled = $Why }; $u }
+    $done = { param($Ps, $H)   # waits for the rest of the bound; a worker that did not return is dropped, not stopped
+        if ($H.AsyncWaitHandle.WaitOne([int][Math]::Max(1, $TimeoutMs - $sw.ElapsedMilliseconds))) { return $true }
+        $script:AvbObserveWorker = $null
+        return $false }
+    if (-not $script:AvbObserveWorker) {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        $null = $ps.AddScript('param($Lib, $Sb, $Sup, $Root, $Ssot) . $Lib; $script:IsSandbox = $Sb; $script:HilSupported = $Sup; $script:repoRoot = $Root; $script:AvbBaselineSsotCache = $Ssot').
+            AddArgument((Join-Path $script:AvbExecutionLibDir 'AvbTestExecution.ps1')).AddArgument([bool]$script:IsSandbox).AddArgument($script:HilSupported).AddArgument($script:repoRoot).AddArgument($script:AvbBaselineSsotCache)
+        $h = $ps.BeginInvoke()
+        if (-not (& $done $ps $h)) { return (& $unobs "the observation did not return within $TimeoutMs ms (its worker was still loading; a device query may still be running in this process)" $true) }
+        try { $null = $ps.EndInvoke($h) } catch { return (& $unobs "observation worker not loaded: $($_.Exception.Message)" $false) }
+        if ($ps.HadErrors) { $e = @($ps.Streams.Error | Select-Object -First 1 | ForEach-Object { $_.ToString() }) -join ''; return (& $unobs "observation worker not loaded: $e" $false) }
+        $script:AvbObserveWorker = $ps
+    }
+    $ps = $script:AvbObserveWorker
+    $ps.Commands.Clear(); $ps.Streams.ClearStreams()
+    $null = $ps.AddScript($script:AvbObserveScript).AddArgument($PhcReads).AddArgument([bool]$Tas)
+    $h = $ps.BeginInvoke()
+    if (-not (& $done $ps $h)) { return (& $unobs "the observation did not return within $TimeoutMs ms (a device query may still be running in this process)" $true) }
+    try { $out = @($ps.EndInvoke($h)) } catch { $script:AvbObserveWorker = $null; return (& $unobs "observation failed: $($_.Exception.Message)" $false) }
+    if ($out.Count -eq 0) { return (& $unobs 'observation returned no state' $false) }
+    $o = $out[-1]; if ($o -is [psobject] -and $o.PSObject.BaseObject -is [System.Collections.IDictionary]) { $o = $o.PSObject.BaseObject }
+    return $o
+}
+
 # Returns @{ Diffs = enforced differences (text, unchanged semantics); Warn = observed-only differences;
 #           Items = the same findings structured: Kind diff|unobservable, Key (incident key = adapter|component|expected|observed),
 #           Adapter, Component, Expected, Observed, IdentityVerified, Text }.
@@ -2658,6 +2697,7 @@ function Invoke-AvbTestWorkItem {
 # the wait for the adapter to be back after the enable. The restoration memory (P-c, 7.6) lives for this Run-Tests process.
 $script:AvbResetAdminSeconds = 60
 $script:AvbResetSettleSeconds = 60
+$script:AvbObserveSeconds = 60       # bound of the restoration's other observations (Invoke-AvbBoundedObservation): posttest, final, identity
 $script:AvbRestorationSession = @{}
 
 # At the run start, once the session is known (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled
@@ -2758,7 +2798,7 @@ function Set-AvbSandboxAdapterAdmin {
 function Invoke-AvbBaselineAdapterReset {
     param([string]$Key, $Adapter, $State, $Start)
     $identity = { param([string]$Name)
-        $s = Get-AvbHilState
+        $s = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000)
         if (-not $s.Ok) { return "adapter state not observable: $($s.Error)" }
         $m = @($s.Adapters | Where-Object { $_ -and [string]$_.Name -ceq $Name })
         if ($m.Count -ne 1) { return "$($m.Count) adapters named '$Name'" }
@@ -2768,7 +2808,7 @@ function Invoke-AvbBaselineAdapterReset {
     # P-d again immediately before sending: the current management interfaces, mapped with this observation (operator 2027-01-01).
     $mgmt = { $mi = Get-AvbBaselineManagementInterfaces; Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors) }
     return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } -Management $mgmt `
-                -AdminChange $admin -Observe { Get-AvbHilState } -SettleSeconds $script:AvbResetSettleSeconds)
+                -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds)
 }
 
 # Attribution (operator 2026-12-31): after a reset attempt, the independent observation becomes the comparison reference of
@@ -2780,7 +2820,7 @@ function Set-AvbBaselineReferenceAfterRestoration {
     param($Result, [string]$Display)
     if (@($Result.Attempts).Count -eq 0) { return }
     $ref = $Result.FinalState
-    if (-not ($ref -and $ref.Ok)) { $ref = Get-AvbHilState }
+    if (-not ($ref -and $ref.Ok)) { $ref = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) }
     $script:HilBaseline = $ref
     if (-not $ref.Ok) { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($ref.Error)" }
 }
@@ -2834,7 +2874,7 @@ function Invoke-AvbBaselineBoundary {
         if (-not $script:IsSandbox) { . (Join-Path $PSScriptRoot 'DriverDeploy.ps1') }
         $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
         if ($treeWhy) { $cond.LiveOperation = (@($(if ($cond.ContainsKey('LiveOperation')) { $cond.LiveOperation }), $treeWhy) | Where-Object { $_ }) -join '; ' }
-        $observe = { Get-AvbHilState -PhcReads 2 -Tas }
+        $observe = { Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -PhcReads 2 -Tas }   # bounded (PR #606 review r5116041431)
         $classify = { param($St) @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $blHost) }
         $reset = { param([string]$Key, $Adapter, $State) $blFlags.ResetSent = $true; Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
