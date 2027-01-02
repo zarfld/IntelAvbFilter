@@ -1411,6 +1411,48 @@ Invoke-Case 'TC-ISOLATION-04-PROCESS-TREE' 'process tree after a normal exit, a 
         Expect ($m2.Ok -eq $false -and [string]$m2.Error -match 'without process metadata' -and [string]$m2.Error -match '101') "member without metadata: $(ConvertTo-Json $m2 -Compress -Depth 3)"
         $m3 = & $census @(101, 102) @(101) @((& $row 101 1 'child.exe'))
         Expect ($m3.Ok -eq $true -and @($m3.Alive).Count -eq 1 -and @($m3.Alive)[0] -eq 101) "member that exited between the reads: $(ConvertTo-Json $m3 -Compress -Depth 3)"
+        # (w1)-(w4) the suite-end census (PR #606 review r5121722943): a test leaves a helper running, its boundary records it; the
+        #      helper then starts a worker and exits. The suite end reads the runner's job once more and finds the worker, which no
+        #      posttest names; the next suite (a new runner, another job) sends no reset. With an empty job it does.
+        $suite = { param([string]$Name, [string]$A, [int]$WaitMs)
+            $d = Join-Path $tmp $Name; New-Item -ItemType Directory -Path $d | Out-Null; $t0 = (Get-Date).ToUniversalTime()
+            & $write 0; $s0 = & $mod { Get-AvbHilState }
+            $o = & $mod { param($A, $J, $S0, $N, $W)
+                $script:AvbRestorationSession = @{}; $script:HilLiveOps = @(); $script:HilBaseline = $S0; $script:HilSession = [pscustomobject]@{ sessionId = 'W'; baseline = $S0 }; $script:AvbBaselineSuiteStart = $S0
+                $script:AvbItem = [pscustomobject]@{ StartedUtc = [datetime]::UtcNow.ToString('o'); Termination = $null }
+                $script:run = Invoke-AvbTestProcess -Path 'cmd.exe' -ArgumentText $A -TimeoutSeconds 30 -OutEofMs 1000 -ErrEofMs 300
+                $script:journalFile = $J
+                try { Invoke-AvbBaselineBoundary -Display $N -TimedOut $false 6>$null } finally { $script:journalFile = $null }
+                $rep = New-AvbTestReport -Program $N -JournalPath $J -Origin 'executor'
+                Start-Sleep -Milliseconds $W
+                $f = Add-AvbSuiteEndState -Fields ([ordered]@{ kind = 'hardware'; phase = 'end'; adapters = @() }); Write-AvbObservation -Report $rep -Kind 'hardware' -Fields $f
+                $f } $A (Join-Path $d "$Name.journal_20270101_000000.jsonl") $s0 $Name $WaitMs
+            Start-Sleep -Milliseconds 50; & $write 22
+            $n = & $mod { param($D, $J)
+                $script:AvbRunStartedUtc = [datetime]::UtcNow.ToString('o'); $script:AvbRestorationSession = @{}; $script:HilLiveOps = @(); $script:AvbItem = $null; $script:run = $null
+                $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
+                $script:HilLiveOps = @()   # as if every recorded process had ended: only the quiescence evidence decides
+                $script:journalFile = $J
+                try { Invoke-AvbBaselineBoundary -Display 'fx_next' -TimedOut $false 6>$null } finally { $script:journalFile = $null }
+                [string]$script:AvbRestorationSession['Quiescence'] } $d (Join-Path $tmp "$Name.next.jsonl")
+            $dc = @(Get-Content -LiteralPath (Join-Path $tmp "$Name.next.jsonl") | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -ceq 'recovery-decision' }) | Select-Object -First 1
+            $r = [pscustomobject]@{ Fields = $o; Quiescence = $n; Decision = [string]$dc.decision; Reason = [string]$dc.reason; Problem = (& $sfProblem) }
+            & $mod { param($T) foreach ($m in @([AvbProcessJob]::Members($script:AvbProcJob.Handle) | Where-Object { $_ -ne $PID })) {
+                         $p = Get-Process -Id $m -ErrorAction SilentlyContinue; if ($p -and $p.StartTime.ToUniversalTime() -ge $T) { Stop-Process -Id $m -Force -ErrorAction SilentlyContinue } }
+                     $script:HilLiveOps = @(); $script:HilSession = $null; $script:AvbRestorationSession = @{} } $t0
+            $r }
+        $w1 = & $suite 'fx_w1' '/c start "" /b cmd.exe /c "ping.exe -n 3 127.0.0.1 >nul & start "" /b ping.exe -n 40 127.0.0.1"' 3500
+        $run1 = @($w1.Fields.quiescence.running | ForEach-Object { "$($_.name)" })
+        Expect ($w1.Fields.quiescence.ok -eq $false -and $run1 -contains 'PING.EXE' -and $w1.Fields.startReference -ceq 'session W' -and $w1.Quiescence -match 'PING' -and $w1.Decision -ceq 'NOT_POSSIBLE' -and $w1.Reason -match 'earlier suite' -and $w1.Problem -eq 22) `
+               "a worker started after the last boundary: $(ConvertTo-Json $w1 -Compress -Depth 5)"
+        $w2 = & $suite 'fx_w2' '/c exit 0' 0
+        Expect ($w2.Fields.quiescence.ok -eq $true -and -not $w2.Quiescence -and $w2.Decision -ceq 'REQUIRED' -and $w2.Problem -eq 0) "an empty job at the suite end: $(ConvertTo-Json $w2 -Compress -Depth 5)"
+        # (w3) what this suite took over as unknown stays unknown for the next one, whatever its own job shows; (w4) pending stalls
+        #      of the runner's own observations are in the record too.
+        $w3 = & $mod { $script:AvbRestorationSession = @{ Quiescence = 'suite one has no suite-end record' }; $script:AvbRunnerStalls = @('the post-test check after z did not return: x')
+                       $f = Add-AvbSuiteEndState -Fields ([ordered]@{ kind = 'hardware' }); $script:AvbRestorationSession = @{}; $script:AvbRunnerStalls = @(); $f }
+        Expect ($w3.quiescence.ok -eq $false -and $w3.quiescence.detail -match 'suite one' -and [string]$w3.stalled -match 'after z') "taken over: $(ConvertTo-Json $w3 -Compress -Depth 4)"
+
         # (s1) the driver service state is read for every classification of the boundary (PR #606 review r5120972235): a service
         #      that stops during the restoration shows in baseline-final, not the state captured before it. Injected: the
         #      service query (the sandbox has no service) answers running, running, then stopped.
@@ -1592,6 +1634,35 @@ Invoke-Case 'TC-ISOLATION-05-SESSION' 'restoration memory of the session rebuilt
             Expect (-not $thrown -and $r -and $r.Journals -eq 1 -and $mem['Suppressed'].ContainsKey($pc) -and [string]$mem['Unsettled'] -match 'unknown' -and
                     @($r.Problems | Where-Object { $_ -match 'ux' -and $_ -match 'utc' }).Count -eq 1) "($($jc.N)) journal with utc '$($jc.Utc)' drop $($jc.Drop): thrown '$thrown' result $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
         }
+
+        # (l1)-(l7) process ownership across suites (design 7.6; PR #606 review r5121722943): each runner's job ends with its runner,
+        #     so a process the earlier suite's left-over starts later is in no job the next runner can read. The suite-end record
+        #     (kind hardware, phase end) says whether the earlier runner's job was empty. Only then are resets possible; anything
+        #     else - still running processes, a census that failed, no record (the suite ended early), a boundary after it, or the
+        #     unknown state that suite itself had taken over - blocks the reset for this session, with the reason.
+        $sEnd = { param([string]$Dir, $Q, [string]$Ref = 'session S', [string]$Stalled = '')
+            $rep = New-AvbTestReport -Program 'last' -JournalPath (Join-Path $Dir 'last.journal_20270101_000000.jsonl') -Origin 'executor'
+            $f = [ordered]@{ phase = 'end'; startReference = $Ref; adapters = @() }; if ($null -ne $Q) { $f.quiescence = $Q }; if ($Stalled) { $f.stalled = $Stalled }
+            Write-AvbObservation $rep 'hardware' $f }
+        $empty = [ordered]@{ ok = $true; detail = 'no process left in the runner''s job'; running = @() }
+        $left = [ordered]@{ ok = $false; detail = 'still running at the suite end: worker.exe pid 4243'; running = @([ordered]@{ pid = 4243; name = 'worker.exe'; startTimeUtc = '2027-01-01T10:00:00.0000000Z'; ownership = 'uncertain' }) }
+        foreach ($lc in @(
+            @{ N = 'l1'; Q = $empty; Why = '' }, @{ N = 'l2'; Q = $left; Why = 'worker.exe pid 4243' }, @{ N = 'l3'; Q = [ordered]@{ ok = $false; detail = 'job members not readable: injected'; running = @() }; Why = 'not readable' },
+            @{ N = 'l4'; None = $true; Why = 'no suite-end record' }, @{ N = 'l5'; Q = $empty; Ref = 'session other'; Why = 'no suite-end record' }, @{ N = 'l6'; Q = $empty; After = $true; Why = 'no suite-end record' })) {
+            $dL = Join-Path $tmp $lc.N
+            $null = & $bound $dL 'u1' 'session S' @((& $ok)) $good @{}; Start-Sleep -Milliseconds 30
+            if (-not $lc['None']) { & $sEnd $dL $lc.Q $(if ($lc['Ref']) { $lc.Ref } else { 'session S' }); Start-Sleep -Milliseconds 30 }
+            if ($lc['After']) { $null = & $bound $dL 'u2' 'session S' @((& $ok)) $good @{} }
+            $mem = @{}; $r = Restore-AvbRestorationMemory -Session $mem -Dir $dL -StartReference 'session S' -Before (& $now)
+            $q = [string]$mem['Quiescence']
+            Expect ($(if ($lc.Why) { $q -match $lc.Why } else { -not $q }) -and -not $mem['Unsettled'] -and @($r.Live | Where-Object { [int]$_.pid -eq 4243 }).Count -eq [int]($lc.N -ceq 'l2')) "($($lc.N)) quiescence '$q' unsettled '$($mem['Unsettled'])' live $(ConvertTo-Json @($r.Live) -Compress)"
+        }
+        # (l7) a stall the suite end recorded is the session's stop, as one of a boundary; no earlier suite: nothing unknown.
+        $dL = Join-Path $tmp 'l7'; $null = & $bound $dL 'u1' 'session S' @((& $ok)) $good @{}; Start-Sleep -Milliseconds 30
+        & $sEnd $dL $empty 'session S' 'the observation at the suite end did not return: x'
+        $mem = @{}; $null = Restore-AvbRestorationMemory -Session $mem -Dir $dL -StartReference 'session S' -Before (& $now)
+        $memN = @{}; $null = Restore-AvbRestorationMemory -Session $memN -Dir (Join-Path $tmp 'l-none') -StartReference 'session S' -Before (& $now)
+        Expect ([string]$mem['Unsettled'] -match 'suite end' -and -not $mem['Quiescence'] -and -not $memN['Quiescence']) "suite-end stall: $(ConvertTo-Json $mem -Compress -Depth 3); no earlier suite: $(ConvertTo-Json $memN -Compress)"
 
         # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
         $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }

@@ -2758,8 +2758,9 @@ function Restore-AvbSessionRestorationMemory {
                  @{ Journals = 0; Unsettled = [string]$script:AvbRestorationSession['Unsettled']; Suppressed = 0; Problems = @("replay failed: $m"); Live = @() } }
     $script:HilLiveOps += @($r.Live)   # re-checked for liveness (PID + start time) before each non-ReadOnly item and boundary
     if ($r.Journals -gt 0 -or @($r.Problems).Count -gt 0) {
-        Write-Host ("  [BASELINE:MEMORY] session {0}: {1} earlier journal(s) replayed; unsettled: {2}; P-c parts: {3}{4}" -f $script:HilSession.sessionId, $r.Journals,
-                    $(if ($r.Unsettled) { $r.Unsettled } else { 'none' }), $r.Suppressed, $(if (@($r.Problems).Count) { "; unreadable: $(@($r.Problems) -join '; ')" })) -ForegroundColor DarkCyan
+        Write-Host ("  [BASELINE:MEMORY] session {0}: {1} earlier journal(s) replayed; unsettled: {2}; P-c parts: {3}{4}{5}" -f $script:HilSession.sessionId, $r.Journals,
+                    $(if ($r.Unsettled) { $r.Unsettled } else { 'none' }), $r.Suppressed, $(if (@($r.Problems).Count) { "; unreadable: $(@($r.Problems) -join '; ')" }),
+                    $(if ($script:AvbRestorationSession['Quiescence']) { "; no reset: $($script:AvbRestorationSession['Quiescence'])" })) -ForegroundColor DarkCyan
     }
     return $r
 }
@@ -2850,6 +2851,8 @@ function Get-AvbBaselineConditions {
     if ($m.Unresolved) { $cond.ManagementUnresolved = $m.Unresolved }
     if ($mi.Stalled) { $cond.Stalled = "the management observation did not return: $($mi.Stalled)" }   # the session stop (Invoke-AvbBaselineRestoration)
     $live = Get-AvbHilLiveConflict
+    # The earlier suites' processes (Restore-AvbRestorationMemory): not shown to have ended - no reset, like a live operation.
+    $live = (@($live, [string]$script:AvbRestorationSession['Quiescence']) | Where-Object { $_ }) -join '; '
     if ($live) { $cond.LiveOperation = $live }
     if ($HostState.ContainsKey('TreeEnded')) { $cond.TreeEnded = $HostState.TreeEnded }
     return $cond
@@ -3142,6 +3145,22 @@ function Write-AvbRunJUnit {
     }
 }
 
+# What the next suite of this session must know and only this runner can read (7.6; PR #606 review r5121722943), added to the
+# suite-end hardware record: the processes still in this runner's job - the job ends with the runner, so this is the last census of
+# it - and the runner's observations that did not return since the last boundary. ok = true only for an empty job, and only if this
+# suite had itself found its predecessors quiescent. Nothing is killed.
+function Add-AvbSuiteEndState {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Fields)
+    $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID
+    $run = @(if ($q.Ok) { @($q.Procs) + @($q.Uncertain) + @($q.Earlier) | Where-Object { $_ } })
+    $why = @($(if (-not $q.Ok) { "the runner's job at the suite end: $($q.Error)" } elseif ($run.Count) { "still running at the suite end: $(@($run | ForEach-Object { "$($_.name) pid $($_.pid)" }) -join ', ')" }),
+             [string]$script:AvbRestorationSession['Quiescence'] | Where-Object { $_ })
+    if ($script:HilSession -and $script:HilSession.sessionId) { $Fields.startReference = "session $($script:HilSession.sessionId)" }
+    $Fields.quiescence = [ordered]@{ ok = ($why.Count -eq 0); detail = $(if ($why.Count) { $why -join '; ' } else { "no process left in the runner's job" }); running = $run }
+    if (@($script:AvbRunnerStalls).Count) { $Fields.stalled = @($script:AvbRunnerStalls) -join '; ' }
+    return $Fields
+}
+
 function Complete-AvbTestRun {
 
     $script:AvbItem = $null
@@ -3158,7 +3177,7 @@ function Complete-AvbTestRun {
     # The session-end observation also in the journal of the last test that started (operator decision 2026-12-25), so it
     # survives a failed finalization once taken.  It is a record of the whole run, not of that test, and changes no result.
     if ($script:HwObsEnd -and $script:LastRunExecReport) {
-        Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields $script:HwObsEnd
+        Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields (Add-AvbSuiteEndState -Fields $script:HwObsEnd)
         Update-AvbInvocationReport -JournalPath $script:LastRunExecReport.Journal
     }
 

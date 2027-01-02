@@ -810,7 +810,7 @@ function Restore-AvbRestorationMemory {
     $out = @{ Journals = 0; Unsettled = ''; Suppressed = 0; Problems = @(); Live = @() }
     if (-not (Test-Path -LiteralPath $Dir)) { return $out }
     $bUtc = if ($Before) { [datetime]::Parse($Before, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
-    $list = @(); $unknown = @()
+    $list = @(); $unknown = @(); $ends = @(); $lastBl = [datetime]::MinValue
     foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -like '*.journal_*.jsonl' })) {
         # Record by record: an interrupted write leaves the valid records before it (PR #606 review r5118331043); the rest is
         # reported as incomplete, never silently dropped.
@@ -819,6 +819,13 @@ function Restore-AvbRestorationMemory {
         foreach ($l in $lines) {
             $ln++; if (-not $l.Trim()) { continue }
             try { $recs += ($l | ConvertFrom-Json) } catch { $out.Problems += "$($f.Name): incomplete from line ${ln} of $($lines.Count) (not parsed: $($_.Exception.Message -replace '\s+', ' ')); the $($recs.Count) record(s) before it are used"; break }
+        }
+        # The suite-end record of an earlier suite (Add-AvbSuiteEndState), in the journal of the last test it started.
+        foreach ($e in @($recs | Where-Object { $_.PSObject.Properties['kind'] -and [string]$_.kind -ceq 'hardware' -and $_.PSObject.Properties['phase'] -and [string]$_.phase -ceq 'end' -and
+                                                $_.PSObject.Properties['startReference'] -and [string]$_.startReference -ceq $StartReference })) {
+            $eu = [datetime]::MinValue
+            if (-not [datetime]::TryParse([string]$e.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$eu)) { $out.Problems += "$($f.Name): suite-end record without a readable time, not used"; continue }
+            if (-not $bUtc -or $eu.ToUniversalTime() -lt $bUtc) { $ends += [pscustomobject]@{ Utc = $eu.ToUniversalTime(); Name = $f.Name; Rec = $e } }
         }
         $bl = @($recs | Where-Object { $_.PSObject.Properties['origin'] -and $_.origin -and [string]$_.origin.type -ceq 'baseline' } | Sort-Object { [int]$_.seq })
         $pts = @($bl | Where-Object { [string]$_.kind -ceq 'posttest' })
@@ -833,6 +840,8 @@ function Restore-AvbRestorationMemory {
         $first = $first.ToUniversalTime()
         if ($bUtc -and $first -ge $bUtc) { continue }
         $list += [pscustomobject]@{ First = $first; Name = $f.Name; Records = $bl }
+        foreach ($b in $bl) { $bt = [datetime]::MinValue
+            if ($b.PSObject.Properties['utc'] -and [datetime]::TryParse([string]$b.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$bt) -and $bt.ToUniversalTime() -gt $lastBl) { $lastBl = $bt.ToUniversalTime() } }
     }
     foreach ($j in @($list | Sort-Object First)) {
       # One journal's malformed records end its replay only (r5121722936): the history before it stays, the state becomes unknown.
@@ -876,6 +885,24 @@ function Restore-AvbRestorationMemory {
     }
     if ($unknown.Count -and -not $Session['Unsettled']) {
         $Session['Unsettled'] = "the restoration state of the earlier suites of this session is unknown: $(@($unknown) -join ', ') could not be replayed"
+    }
+    # Process ownership across suites (7.6; PR #606 review r5121722943). A runner's job ends with its runner, so a process that a
+    # left-over of the earlier suite starts later is in no job this runner can read. Only a suite-end record after every boundary
+    # of the earlier suites that shows an empty job is evidence of quiescence; anything else blocks the resets of this session
+    # (Session Quiescence, in the decision's conditions). It is no live operation by itself and blocks no test. The last record
+    # decides: it carries what its suite had taken over as unknown.
+    if ($list.Count -or $ends.Count) {
+        $end = @($ends | Sort-Object Utc) | Select-Object -Last 1
+        foreach ($e in @($ends | Where-Object { $_.Rec.PSObject.Properties['stalled'] -and [string]$_.Rec.stalled })) {
+            if (-not $Session['Unsettled']) { $Session['Unsettled'] = "an observation of an earlier suite of this session did not return: $($e.Rec.stalled) ($($e.Name))" } }
+        $qz = if ($end -and $end.Utc -ge $lastBl -and $end.Rec.PSObject.Properties['quiescence']) { $end.Rec.quiescence } else { $null }
+        if (-not $qz) { $Session['Quiescence'] = 'no suite-end record of an earlier suite of this session after its last boundary (it ended early): whether a process it started still runs is unknown' }
+        elseif (-not ($qz.PSObject.Properties['ok'] -and $qz.ok -is [bool] -and $qz.ok)) {
+            $Session['Quiescence'] = "a process of an earlier suite of this session may still run, or one it started since: $($qz.detail)"
+            foreach ($s in @($qz.running | Where-Object { $_ })) {
+                if (@($out.Live | Where-Object { [int]$_.pid -eq [int]$s.pid -and [string]$_.startTimeUtc -ceq [string]$s.startTimeUtc }).Count) { continue }
+                $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = 'the end of an earlier suite of this session (process left running)' }) }
+        }
     }
     $out.Unsettled = [string]$Session['Unsettled']; $out.Suppressed = $Session['Suppressed'].Count
     return $out

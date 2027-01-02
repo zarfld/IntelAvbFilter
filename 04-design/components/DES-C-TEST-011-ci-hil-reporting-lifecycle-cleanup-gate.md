@@ -883,6 +883,15 @@ The decision is `NOT_POSSIBLE`, the reason is recorded and the next test still s
 - an earlier disable or enable has not settled;
 - the affected adapter carries the management connection (pending decision Q3).
 
+**Across the suites of a session** (operator 2027-01-02; PR #606 review r5121722943): the job that owns a suite's processes
+ends with that suite's runner, and a named job cannot be opened again after that (measured 2027-01-02: error 2, also while
+a member still runs). So the runner reads its job once more at the suite end and writes the result into the suite-end
+`hardware` record: `quiescence` (`ok`, `detail`, `running`), `startReference`, and `stalled` if one of its observations did
+not return. The next suite resets adapters only if the last such record is later than every boundary of the earlier suites and
+shows an empty job. Processes still running, a census that failed or a missing record (the suite ended early) mean
+`NOT_POSSIBLE` with that reason for the whole suite; no test is blocked by this alone. A process named in the record is a live
+operation while it runs, like one from a posttest.
+
 Network recovery (#562) acts only when the HIL lock is confirmed absent. Fallback runs only while the lock is held. The two
 therefore exclude each other. The final session check runs before the lock is released.
 
