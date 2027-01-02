@@ -1258,7 +1258,7 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
         & $write 0
         $t = & $mod {
             $script:Iso07Cl = [System.Collections.Generic.List[object]]::new(); $script:Iso07Fr = [System.Collections.Generic.List[string]]::new()
-            function script:Add-AvbCleanupResult { param($Display, $Class, $Required, $Outcome, $Reason, $Observations, $Testcase, $Subject, [switch]$NoItem, $Incidents) $script:Iso07Cl.Add(@{ Outcome = $Outcome; Reason = $Reason }) }
+            function script:Add-AvbCleanupResult { param($Display, $Class, $Required, $Outcome, $Reason, $Observations, $Testcase, $Subject, [switch]$NoItem, $Incidents) $script:Iso07Cl.Add(@{ Outcome = $Outcome; Reason = $Reason; Observations = @($Observations) }) }
             function script:Add-HilFailureRecord { param($Display, $Status, $Stem, $Line) $script:Iso07Fr.Add($Line) }
             $script:HilBaseline = Get-AvbHilState; $ref = $script:HilBaseline
             $script:HilSettleSeconds = 10; $script:HilPhcReads = 1; $script:HilPhcTolerance = @{}; $script:HilPreTest = $null; $script:AvbItem = $null
@@ -1287,6 +1287,37 @@ Invoke-Case 'TC-ISOLATION-05-RUNNER' 'runner integration: reset only through the
             @{ Ms = $ms; Unsettled = [string]$script:AvbRestorationSession['Unsettled']; Rows = @($script:Iso07Fr) } }
         & $drainObs
         Expect ($t3.Ms -lt 5000 -and $t3.Unsettled -match 'suite start' -and @($t3.Rows | Where-Object { $_ -match 'TC-INFRA-STATE-000' -and $_ -match 'did not return' }).Count -ge 1) "stalled suite start: $(ConvertTo-Json $t3 -Compress -Depth 4)"
+        # (t4)-(t5) the first comparison shows a difference, a later settle observation does not return (PR #606 review r5122977519):
+        #     the difference is kept in the cleanup record and, through the stall, in the next posttest; NOT_VERIFIED, not "never
+        #     compared". (t5) the next item finds the same difference: it was there before it, so it is no cleanup failure of it.
+        & $write 0; $fl4 = Join-Path $tmp 't4.flag'; Remove-Item -LiteralPath $fl4 -Force -ErrorAction SilentlyContinue
+        $b4 = & $mod { Get-AvbHilState }; & $write 22
+        $t4 = & $mod { param($B, $Fl)
+            function script:Register-HilIncidents { param($Items, $Check, $Record, $Outcome) @() }
+            $script:Iso07Cl.Clear(); $script:AvbRestorationSession = @{}; $script:AvbRunnerStalls = @(); $script:HilBaseline = $B; $script:HilSettleSeconds = 10; $script:AvbItem = $null; $script:HilPreTest = $null
+            $script:AvbObserveSeconds = 2; $script:AvbObserveScript = "param(`$PhcReads, `$Tas) if (Test-Path -LiteralPath '$Fl') { Start-Sleep -Seconds 6 }; Set-Content -LiteralPath '$Fl' -Value x; Get-AvbHilState -PhcReads `$PhcReads -Tas:`$Tas"
+            try { Invoke-HilPostTestCheck -Display 'fx_t4' -Class 'Mutating' -TimedOut $false -Output '' 6>$null } finally { $script:AvbObserveSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault }
+            @{ Cl = @($script:Iso07Cl); Stalls = @($script:AvbRunnerStalls) } } $b4 $fl4
+        & $drainObs
+        $c4 = @($t4.Cl)[0]
+        Expect (@($t4.Cl).Count -eq 1 -and $c4.Outcome -ceq 'NOT_VERIFIED' -and (@($c4.Observations) -join ';') -match 'Problem 0 -> 22' -and (@($c4.Observations) -join ';') -match 'AdminStatus Up -> Down' -and $c4.Reason -notmatch 'was not compared' -and
+                (@($t4.Stalls) -join ';') -match 'Problem 0 -> 22') "difference before the stall: $(ConvertTo-Json $t4 -Compress -Depth 5)"
+        $t5 = & $mod { $script:Iso07Cl.Clear(); $script:AvbRunnerStalls = @(); $script:HilSettleSeconds = 1
+            Invoke-HilPostTestCheck -Display 'fx_t5' -Class 'Mutating' -TimedOut $false -Output '' 6>$null; $a = @($script:Iso07Cl); $script:Iso07Cl.Clear()
+            $same = [int]@($script:HilBaseline.Adapters)[0].Problem; @{ Cl = $a; Ref = $same } }
+        Expect (@($t5.Cl).Count -eq 1 -and @($t5.Cl)[0].Outcome -ceq 'NOT_VERIFIED' -and [string]@($t5.Cl)[0].Reason -match 'fx_t4' -and (@(@($t5.Cl)[0].Observations) -join ';') -match 'Problem 0 -> 22' -and $t5.Ref -eq 22) "the same difference at the next item: $(ConvertTo-Json $t5 -Compress -Depth 5)"
+        # (t6) a difference of the next item itself is its own, as always.
+        $b6 = & $mod { param($B) $script:HilBaseline = $B; $script:HilSettleSeconds = 1; $script:HilCarriedDiffs = @{ After = 'fx_t4'; Diffs = @('another difference') }; $script:Iso07Cl.Clear()
+            Invoke-HilPostTestCheck -Display 'fx_t6' -Class 'Mutating' -TimedOut $false -Output '' 6>$null; $a = @($script:Iso07Cl); $script:Iso07Cl.Clear(); $script:HilCarriedDiffs = $null; $a } $b4
+        # (t7) old and new together: FAILED for the new one, the old one named as not this item's. (t8) only old ones, but the test
+        #     reported its own cleanup as failed: that report is not hidden.
+        $b7 = & $mod { param($B) $script:HilSettleSeconds = 1; $script:Iso07Cl.Clear(); $d = @((Compare-AvbHilState $B (Get-AvbHilState)).Diffs); $old = @($d | Where-Object { $_ -match 'Problem' })
+            $script:HilBaseline = $B; $script:HilCarriedDiffs = @{ After = 'fx_t4'; Diffs = $old }; Invoke-HilPostTestCheck -Display 'fx_t7' -Class 'Mutating' -TimedOut $false -Output '' 6>$null
+            $script:HilBaseline = $B; $script:HilCarriedDiffs = @{ After = 'fx_t4'; Diffs = $d }; Invoke-HilPostTestCheck -Display 'fx_t8' -Class 'Mutating' -TimedOut $false -Output '[CLEANUP:FAILED] own report' 6>$null
+            $a = @($script:Iso07Cl); $script:Iso07Cl.Clear(); $script:HilCarriedDiffs = $null; $a } $b4
+        Expect (@($b7).Count -eq 2 -and $b7[0].Outcome -ceq 'FAILED' -and $b7[0].Reason -match 'already observed after fx_t4, not attributed to this item: [^;]*Problem 0 -> 22$' -and
+                $b7[1].Outcome -ceq 'FAILED' -and $b7[1].Reason -match 'reported its own cleanup as failed' -and (@($b7[1].Observations) -join ';') -match 'own report') "old and new differences: $(ConvertTo-Json @($b7) -Compress -Depth 4)"
+        Expect (@($b6).Count -eq 1 -and @($b6)[0].Outcome -ceq 'FAILED') "a new difference after a stall: $(ConvertTo-Json @($b6) -Compress -Depth 4)"
         & $mod { $script:AvbRestorationSession = @{}; $script:HilBaseline = $null; $script:HilBaselineMissing = '' }
 
         # (o1)-(o5) coordination with the #562 observer's recovery (#587 TC-ISOLATION-05, #583). It acts only under the same HIL

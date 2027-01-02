@@ -1634,6 +1634,7 @@ function Set-HilTimeoutDisposition {
     }
 }
 # After every executed test (also after a timeout kill).
+$script:HilCarriedDiffs = $null   # @{ After; Diffs }: differences seen before an observation that did not return, still against the same reference
 function Invoke-HilPostTestCheck {
     param([string]$Display, [string]$Class, [bool]$TimedOut, [string]$Output)
     if ($null -eq $script:HilBaseline -or -not $script:HilBaseline.Ok) {
@@ -1654,21 +1655,42 @@ function Invoke-HilPostTestCheck {
     $cur = Get-AvbRunnerHilState -What "post-test check after $Display"
     $cmp = Compare-AvbHilState $script:HilBaseline $cur
     $first = @($cmp.Diffs)
+    $seen = @(if (-not $cur.Stalled) { $first })   # every difference an observation that returned showed
     $waited = 0
     while (@($cmp.Diffs).Count -gt 0 -and $waited -lt $script:HilSettleSeconds -and -not $cur.Stalled) {
         Start-Sleep -Seconds 1
         $waited++
         $cur = Get-AvbRunnerHilState -What "post-test check after $Display"
         $cmp = Compare-AvbHilState $script:HilBaseline $cur
+        if (-not $cur.Stalled) { $seen += @($cmp.Diffs) }
     }
+    $seen = @($seen | Select-Object -Unique)
     if ($cur.Stalled) {
-        # The runner's own query did not return (r5121722874): nothing was compared, so this item left no observed difference.
+        # The runner's own query did not return (r5121722874): what the earlier observations of this check showed is
+        # kept (r5122977519) - in the cleanup record, in the next posttest or suite-end record, and for the next item's check - but
+        # whether it settled is unknown.
         # NOT_VERIFIED, not FAILED - unless the test itself reported its cleanup as failed; the reference stays for the next check.
         if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $null }
         $selfLines = @([regex]::Matches([string]$Output, '(?m)^\s*(\[CLEANUP:(FAILED|NOT_VERIFIED)\]|\[CLEANUP_FAILED\]).*$|^.*RESTORE FAILED.*$') | ForEach-Object { $_.Value.Trim() })
         $selfFail = ([string]$Output -match '(?m)^\s*\[CLEANUP:FAILED\]|^\s*\[CLEANUP_FAILED\]|RESTORE FAILED')
-        Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'UNKNOWN' }) -Outcome $(if ($selfFail) { 'FAILED' } else { 'NOT_VERIFIED' }) -Observations $selfLines `
-            -Reason "the runner's post-test check did not return ($($cur.Stalled)) --- this item's end state was not compared$(if ($selfFail) { '; the test reported its own cleanup as failed' })"
+        if ($seen.Count) {
+            if (@($script:AvbRunnerStalls).Count) { $script:AvbRunnerStalls[-1] += "; differences from the reference before that: $($seen -join '; ')" }
+            $script:HilCarriedDiffs = @{ After = $(if ($script:HilCarriedDiffs) { "$($script:HilCarriedDiffs.After), $Display" } else { $Display }); Diffs = @(@($(if ($script:HilCarriedDiffs) { $script:HilCarriedDiffs.Diffs })) + $seen | Where-Object { $_ } | Select-Object -Unique) }
+        }
+        Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'UNKNOWN' }) -Outcome $(if ($selfFail) { 'FAILED' } else { 'NOT_VERIFIED' }) -Observations (@($seen) + @($selfLines)) `
+            -Reason "the runner's post-test check did not return ($($cur.Stalled)) --- $(if ($seen.Count) { "before that it showed: $($seen -join '; '); whether this settled is not verified" } else { "this item's end state was not compared" })$(if ($selfFail) { '; the test reported its own cleanup as failed' })"
+        return
+    }
+    $carried = $script:HilCarriedDiffs; $script:HilCarriedDiffs = $null   # this comparison is complete
+    if ($carried -and @($cmp.Diffs).Count -gt 0 -and -not @($cmp.Diffs | Where-Object { $carried.Diffs -cnotcontains $_ }).Count) {
+        # Nothing but what was already there before this item: no cleanup failure of this item, and not verified for it either -
+        # unless the test itself reported its cleanup as failed.
+        $selfLines = @([regex]::Matches([string]$Output, '(?m)^\s*(\[CLEANUP:(FAILED|NOT_VERIFIED)\]|\[CLEANUP_FAILED\]).*$|^.*RESTORE FAILED.*$') | ForEach-Object { $_.Value.Trim() })
+        $selfFail = ([string]$Output -match '(?m)^\s*\[CLEANUP:FAILED\]|^\s*\[CLEANUP_FAILED\]|RESTORE FAILED')
+        Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'UNKNOWN' }) -Outcome $(if ($selfFail) { 'FAILED' } else { 'NOT_VERIFIED' }) -Observations (@($cmp.Diffs) + @($selfLines)) `
+            -Reason "every difference was already observed after $($carried.After), whose check did not return: $(@($cmp.Diffs) -join '; '); it is not attributed to this item, and the state this item left is not separable from it$(if ($selfFail) { '; the test reported its own cleanup as failed' })"
+        $script:HilBaseline = $cur
+        if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $cur }
         return
     }
     foreach ($w in @($cmp.Warn)) { Write-Host "  [WARN:STATE] after ${Display}: $w (observed, not enforced)" -ForegroundColor Yellow }
@@ -1677,7 +1699,7 @@ function Invoke-HilPostTestCheck {
         # correlated in the session record - never a functional failure row, a halt or a machine-safety event (Q 2026-10-28).
         $refs = Register-HilIncidents -Items $cmp.Items -Check 'per-test' -Record $Display
         Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'YES' }) -Outcome 'FAILED' -Testcase 'TC-INFRA-STATE-001' `
-            -Reason ("state differs from the baseline: {0}; the runner made no corrective change" -f (@($cmp.Diffs) -join '; ')) -Observations @($cmp.Diffs) -Incidents $refs
+            -Reason ("state differs from the baseline: {0}; the runner made no corrective change{1}" -f (@($cmp.Diffs) -join '; '), $(if ($carried) { $old = @($cmp.Diffs | Where-Object { $carried.Diffs -ccontains $_ }); if ($old.Count) { "; already observed after $($carried.After), not attributed to this item: $($old -join '; ')" } })) -Observations @($cmp.Diffs) -Incidents $refs
         $script:HilBaseline = $cur   # later differences are attributed to later tests
         if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $cur }
         return

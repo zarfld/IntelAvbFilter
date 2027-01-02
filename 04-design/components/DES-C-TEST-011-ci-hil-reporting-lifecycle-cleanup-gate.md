@@ -870,7 +870,8 @@ reset is attempted.
   the time to enable it again. The independent observation after the reset has its own bound of 60 s.
   Every other observation of the runner has the same 60 s bound: suite start and end, the state before a test and the
   #343 check after it. If the #343 check does not return, the item's cleanup is `NOT_VERIFIED`, the next test starts, and
-  there is no further reset in the session.
+  there is no further reset in the session. Differences that an earlier observation of the same check showed stay in the
+  cleanup record and in the next posttest; the next item is not blamed for them.
 
 - **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
   before step 4.
