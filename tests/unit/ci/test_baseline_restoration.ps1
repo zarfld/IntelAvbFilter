@@ -1129,9 +1129,14 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         #     record, for the next suite (replayed, re-checked by PID and start time). Ownership not established, or the job not
         #     readable: quiescence unknown, no reset, the reason recorded. The test: cmd.exe; the survivor: ping.exe (killed here).
         & $mod { if (Get-Command Initialize-AvbProcessOwnership -ErrorAction SilentlyContinue) { $null = Initialize-AvbProcessOwnership } }
-        $tree = { param([string]$Mode, [string]$Name, $Job = $null, [switch]$BreakQuery)
+        $tree = { param([string]$Mode, [string]$Name, $Job = $null, [switch]$BreakQuery, [switch]$Foreign)
             & $write 0; $s0 = & $mod { Get-AvbHilState }; & $write 22
             $t0 = (Get-Date).ToUniversalTime()
+            # PR #606 review r5121722952: a ping.exe of someone else, started during the case and outside the fixture's job (WMI
+            # creates it, not this process), is neither evidence of the case nor the fixture's to kill.
+            $fpid = 0
+            if ($Foreign) { $fc = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 60 127.0.0.1' }
+                            if ($fc.ReturnValue -ne 0) { throw "foreign ping not started: $($fc.ReturnValue)" }; $fpid = [int]$fc.ProcessId }
             $arg = switch ($Mode) { 'child' { '/c start "" /b ping.exe -n 40 127.0.0.1' } 'chain' { '/c start "" /b cmd.exe /c start "" /b ping.exe -n 40 127.0.0.1' } default { '/c exit 0' } }
             $dT = Join-Path $tmp $Name; New-Item -ItemType Directory -Path $dT -Force | Out-Null
             $jpT = Join-Path $dT "$Name.journal_20270101_000000.jsonl"
@@ -1152,18 +1157,25 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
             # The next suite (PR #606 review r5118434306): the replay of this journal gives the survivors back; re-checked while they run.
             $rm = Restore-AvbRestorationMemory -Session @{} -Dir $dT -StartReference ([string]$pt0.startReference) -Before (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o')
             $re = & $mod { param($L) $script:HilLiveOps = @($L); $c = Get-AvbHilLiveConflict 6>$null; [string]$c } @($rm.Live)
-            $pings = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $t0 })
+            # Only the fixture's own processes (PR #606 review r5121722952): members of the job this test process joined, so
+            # every one is a descendant of this test; a ping.exe of anyone else is neither counted nor killed.
+            $own7 = @(& $mod { $j = $script:AvbProcJob; if ($j -and $j.Ok -and $j.Handle -ne [IntPtr]::Zero) { @([AvbProcessJob]::Members($j.Handle)) } else { throw "fixture job not available: $($j.Error)" } })
+            $pings = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $own7 -contains [int]$_.ProcessId -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $t0 })
             foreach ($k in $pings) { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction SilentlyContinue }
             # The waiting process object is disposed: an exited process with an open handle stays listed without a readable start
             # time, which the live-operation check rightly reports as still running (seen 2027-01-02 as a timing failure of (v)).
             foreach ($k in $pings) { try { $gp = Get-Process -Id ([int]$k.ProcessId) -ErrorAction Stop; try { $null = $gp.WaitForExit(5000) } finally { $gp.Dispose() } } catch { } }
             $after = & $mod { $c = Get-AvbHilLiveConflict 6>$null; $script:HilLiveOps = @(); [string]$c }
+            $fAlive = $false; $fCounted = $false
+            if ($fpid) { $fp = Get-Process -Id $fpid -ErrorAction SilentlyContinue; $fAlive = [bool]$fp; $fCounted = @($pings | Where-Object { [int]$_.ProcessId -eq $fpid }).Count -gt 0
+                         if ($fp) { Stop-Process -Id $fpid -Force -ErrorAction SilentlyContinue; try { $null = $fp.WaitForExit(5000) } finally { $fp.Dispose() } } }
             $dec = @($recs | Where-Object { $_.kind -eq 'recovery-decision' })[0]
             $ptSv = @(if ($pt0.PSObject.Properties['survivors']) { @($pt0.survivors) })
             $b11 = @(@(@($recs | Where-Object { $_.kind -eq 'posttest' })[-1].predicates) | Where-Object { $_.id -eq 'B11-TEST-RESOURCES' })[0]
             $own = if ($rv.PSObject.Properties['Ownership']) { $rv.Ownership } else { $null }
             [pscustomobject]@{ Problem = (& $sfProblem); Kids = $pings.Count; Own = $own; Live = $live; PtSurvivors = @($ptSv | ForEach-Object { "$($_.name) $($_.pid) $($_.startTimeUtc)" })
-                               Replayed = @($rm.Live).Count; Recheck = $re; After = $after; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = [string]$b11.observed } }
+                               Replayed = @($rm.Live).Count; Recheck = $re; After = $after; Decision = [string]$dec.decision; Reason = [string]$dec.reason; B11 = [string]$b11.observed
+                               ForeignPid = $fpid; ForeignAlive = $fAlive; ForeignCounted = $fCounted } }
         $tx = { param($x) "kids $($x.Kids) problem $($x.Problem) decision $($x.Decision) ($($x.Reason)) B11 '$($x.B11)' own $(ConvertTo-Json $x.Own -Compress) live $($x.Live.Ops) '$($x.Live.Conflict)' survivors '$(@($x.PtSurvivors) -join '; ')' replayed $($x.Replayed) recheck '$($x.Recheck)' after '$($x.After)'" }
         & $mod { $script:HilLiveOps = @() }
         # (w) no process left: ownership established for the test from its creation, the tree end observed, the reset goes ahead.
@@ -1171,7 +1183,8 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         Expect ($w.Own -and $w.Own.Ok -eq $true -and $w.Kids -eq 0 -and $w.Problem -eq 0 -and $w.Decision -ceq 'REQUIRED' -and $w.B11 -notmatch 'process tree end not observed|did not end' -and
                 @($w.PtSurvivors).Count -eq 0 -and $w.Live.Ops -eq 0 -and -not $w.Live.Conflict) "no child after a normal exit: $(& $tx $w)"
         # (v) a child still running after the test's normal exit.
-        $v = & $tree 'child' 'fx_child'
+        $v = & $tree 'child' 'fx_child' -Foreign
+        Expect ($v.ForeignPid -gt 0 -and $v.ForeignAlive -and -not $v.ForeignCounted) "(v) a foreign ping outside the fixture's job: pid $($v.ForeignPid) alive after the fixture's clean-up $($v.ForeignAlive), counted $($v.ForeignCounted)"
         Expect ($v.Kids -ge 1 -and $v.Problem -eq 22 -and $v.Decision -ceq 'NOT_POSSIBLE' -and $v.Reason -match 'process tree has not ended' -and $v.B11 -match 'did not end' -and
                 $v.Live.Conflict -match 'ping' -and $v.Live.Conflict -match 'fx_child' -and -not $v.After -and @($v.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1) "child still running after a normal exit: $(& $tx $v)"
         # (v2) test -> launcher -> worker, both ancestors exited before the worker: the worker's parent chain no longer reaches the
@@ -1179,7 +1192,8 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         #      competing operation all the same - no reset - and the test's tree end is not verified (B11 "process tree end not
         #      observed" with the reason), not "did not end". The next suite gets it back from the posttest record, re-checked while
         #      it runs and dropped once it has ended.
-        $v2 = & $tree 'chain' 'fx_chain'
+        $v2 = & $tree 'chain' 'fx_chain' -Foreign
+        Expect ($v2.ForeignPid -gt 0 -and $v2.ForeignAlive -and -not $v2.ForeignCounted) "(v2) a foreign ping outside the fixture's job: pid $($v2.ForeignPid) alive after the fixture's clean-up $($v2.ForeignAlive), counted $($v2.ForeignCounted)"
         Expect ($v2.Kids -ge 1 -and $v2.Problem -eq 22 -and $v2.Decision -ceq 'NOT_POSSIBLE' -and $v2.Reason -match 'live competing operation' -and $v2.Reason -notmatch 'process tree has not ended' -and
                 $v2.B11 -match 'process tree end not observed' -and $v2.B11 -match 'not traceable' -and $v2.B11 -notmatch 'did not end' -and $v2.Live.Conflict -match 'uncertain' -and
                 $v2.Live.Conflict -match 'ping' -and @($v2.PtSurvivors | Where-Object { $_ -match '^PING\.EXE \d+ \d{4}-' }).Count -ge 1 -and
