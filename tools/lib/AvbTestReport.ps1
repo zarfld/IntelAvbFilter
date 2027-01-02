@@ -396,13 +396,31 @@ function Get-AvbBaselinePredicates {
     param([Parameter(Mandatory = $true)]$State, $Start, [Parameter(Mandatory = $true)][hashtable]$Ssot, [hashtable]$HostState = @{})
     $list = @(Get-AvbBaselinePredicateList -State $State -Start $Start -Ssot $Ssot -HostState $HostState)
     if ($null -eq $Start) { return $list }
+    $startList = @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})
+    # A state that was not observed at all (operator 2027-01-02) drops no required adapter predicate: every adapter of the start
+    # observation keeps its predicates with the start's identity, applicability and requiredness, NOT_VERIFIED with the observation
+    # failure (OBSERVATION_FAILED, the reason in observed) - never healthy, no hardware state invented. An adapter the start does not
+    # name stays unknown (Invoke-AvbBaselineRestoration reports that uncertainty when no adapter is known at all).
+    $stOk = if ($State -is [System.Collections.IDictionary]) { $State['Ok'] -eq $true } else { $null -ne $State -and $State.Ok -eq $true }
+    if (-not $stOk) {
+        $stl = if ($State -is [System.Collections.IDictionary]) { [string]$State['Stalled'] } elseif ($null -ne $State -and $State.PSObject.Properties['Stalled']) { [string]$State.Stalled } else { '' }
+        $err = if ($State -is [System.Collections.IDictionary]) { [string]$State['Error'] } elseif ($null -ne $State -and $State.PSObject.Properties['Error']) { [string]$State.Error } else { 'no state' }
+        $why = if ($stl) { "the observation did not return: $stl" } else { $err }
+        $have = @{}; foreach ($e in $list) { if ($e.scope -cne 'host') { $have["$($e.id)|$(Get-AvbBaselineKey $e)"] = $true } }
+        foreach ($s0 in @($startList | Where-Object { $_.scope -ceq 'adapter' })) {
+            if ($have.ContainsKey("$($s0.id)|$(Get-AvbBaselineKey $s0)")) { continue }
+            $ref = [ordered]@{ luid = $s0.adapter.luid; did = $s0.adapter.did; instance = $s0.adapter.instance }
+            $list += ,(New-AvbBaselinePredicate -Id $s0.id -Scope 'adapter' -Adapter $ref -Applicable $s0.applicable -State 'NOT_VERIFIED' -Cause 'OBSERVATION_FAILED' `
+                           -Observed "not observed: $why" -Source "$($s0.source); identity and applicability from the start observation - the current state was not observed")
+        }
+    }
     # The same rule for the start observation against itself: the start's own state, never assumed healthy.
     $atStart = @{}
     # An adapter without a driver entry (disabled) has no NET_LUID and is keyed by its PnP instance: the instance is the stable
     # identity, so an adapter disabled at the start and enabled now still finds its start state (option A, 2026-12-31).
     # The start entry's deviation parts are kept with its state (startDeviations): B2 UNHEALTHY at the start is either a disabled
     # binding or driver readiness, and only the first is "found unbound" (PR #606 review r5116041415).
-    foreach ($s in @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})) {
+    foreach ($s in $startList) {
         $at = @{ State = $s.state; Deviations = @(Get-AvbPredicateDeviations $s) }
         $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $at
         if ($s.scope -cne 'host' -and $s.adapter.instance) { $atStart["$($s.id)|inst|$($s.adapter.instance)"] = $at } }
@@ -880,10 +898,17 @@ function Invoke-AvbBaselineRestoration {
         $px.stalled = (@($(if ($px.Contains('stalled')) { $px.stalled }), $cstl) | Where-Object { $_ }) -join '; '
     }
     if (@($Survivors | Where-Object { $_ }).Count) { $px.survivors = @($Survivors | Where-Object { $_ }) }   # carried to later suites (r5118434306)
+    # Not observed, and no observation of this session names an adapter: which adapter predicates apply is unknown - said so.
+    $oOk = if ($o.State -is [System.Collections.IDictionary]) { $o.State['Ok'] -eq $true } else { $null -ne $o.State -and $o.State.Ok -eq $true }
+    if (-not $oOk -and -not @($o.Preds | Where-Object { $_ -and [string]$_.scope -ceq 'adapter' }).Count) {
+        $oe = if ($o.Stalled) { "did not return: $($o.Stalled)" } elseif ($o.State -is [System.Collections.IDictionary]) { [string]$o.State['Error'] } elseif ($o.State) { [string]$o.State.Error } else { 'no state' }
+        $px.adaptersUnknown = "the adapter state was not observed ($oe) and no observation of this session names a test adapter: which adapter predicates apply is unknown"
+    }
     Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex $px)
     $postSeq = $Report.Seq
     $failed = @($o.Preds | Where-Object { [string]$_.required -cne 'NO' -and $_.state -ceq 'NOT_VERIFIED' -and [string]$_.cause -ceq 'OBSERVATION_FAILED' })
-    if ($failed.Count) {   # P-b: one bounded repeat with the same function; both observations are recorded
+    # Not while an observation or a condition query is outstanding (stalled): no competing query beside it (operator 2027-01-02).
+    if ($failed.Count -and -not $o.Stalled -and -not $cstl) {   # P-b: one bounded repeat with the same function; both observations are recorded
         $first = $postSeq
         $o = & $look
         Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex (& $sx $o ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs; repeatOf = $first

@@ -211,6 +211,23 @@ Invoke-Case 'TC-ISOLATION-02' 'baseline predicates B1-B12: capability-based appl
     $nv = [ordered]@{ id = 'B7-PTM'; applicable = $true; required = 'YES'; state = 'NOT_VERIFIED'; observed = ''; source = 'fx' }
     Expect (@(Get-AvbPredicateProblems -Predicates @($nv)) -match 'cause').Count -gt 0 "a NOT_VERIFIED predicate without a cause was accepted"
 
+    # (u1)/(u2) the current state was not observed at all (operator 2027-01-02): no required adapter predicate is dropped. Every
+    #      adapter of the start observation keeps its predicates - the start's identity, applicability and requiredness -
+    #      NOT_VERIFIED with the observation failure (OBSERVATION_FAILED, the reason in observed): never healthy, nothing invented.
+    $sl = @(Get-AvbBaselinePredicates -State $start -Start $start -Ssot $Ssot -HostState $HostOk)
+    foreach ($un in @(@{ Ok = $false; Error = 'Get-PnpDevice failed: iso02'; Adapters = @(); ClockOk = $false; ClockError = 'x'; Clock = @() },
+                      @{ Ok = $false; Error = 'stalled'; Adapters = @(); ClockOk = $false; ClockError = 'stalled'; Clock = @(); Stalled = 'the observation did not return within 60000 ms' })) {
+        $why = if ($un['Stalled']) { 'did not return' } else { 'Get-PnpDevice failed: iso02' }
+        $p = @(Get-AvbBaselinePredicates -State $un -Start $start -Ssot $Ssot -HostState $HostOk)
+        $bad = @(Get-AvbPredicateProblems -Predicates $p)
+        Expect ($bad.Count -eq 0) "unobserved state ($why): the predicates do not validate: $($bad -join '; ')"
+        foreach ($l in $L226, $L210) { foreach ($id in $ids) {
+            $e = @(Get-Pred $p $id $l); $s0 = @(Get-Pred $sl $id $l)[0]
+            $good = $e.Count -eq 1 -and $e[0].state -ceq 'NOT_VERIFIED' -and "$($e[0].applicable)" -ceq "$($s0.applicable)" -and $e[0].required -ceq $s0.required -and
+                    $e[0].observed -match [regex]::Escape($why) -and $e[0].source -match 'start observation' -and $e[0].startState -and $e[0].startState -cne 'NOT_OBSERVED' -and
+                    ($s0.required -ceq 'NO' -or $e[0].cause -ceq 'OBSERVATION_FAILED')
+            Expect $good "unobserved state ($why) $id on $l`: $(if ($e.Count) { Show-Pred $e[0] } else { '(none)' }); start $(Show-Pred $s0)" } }
+    }
     # The SSOT loader on the real headers: capability bits from intel.h, field masks from the generated register headers.
     # The supported-device map comes from the runner (Get-AvbHilSupportedDids, from AvbGetIntelDeviceType); names as defined there.
     $real = Get-AvbBaselineSsot -RepoRoot $RepoRoot -Supported @{ '0x125B' = 'INTEL_DEV_I226_V'; '0x1533' = 'INTEL_DEV_I210_AT' }
@@ -562,18 +579,39 @@ Invoke-Case 'TC-ISOLATION-04' 'restoration sequence: posttest, decision, one bou
 
         # (8) The observation at the boundary did not return within its bound (PR #606 review r5116041431; the runner's observer
         #     returns a state with Stalled): recorded as such, no reset, and no further reset in the session - a device query of
-        #     this process may still run (7.6). (An unobservable state has no adapter predicates, so no P-b repeat follows.)
+        #     this process may still run (7.6). Its adapter predicates are the start's, NOT_VERIFIED (OBSERVATION_FAILED); no P-b
+        #     repeat is started beside the outstanding observation (operator 2027-01-02: no competing retry).
         $stl = { @{ Ok = $false; Error = 'stalled'; Adapters = @(); ClockOk = $false; ClockError = 'stalled'; Clock = @(); Stalled = 'the observation did not return within 60000 ms' } }
         $ses8 = @{}
         $r = & $run 'b11' @((& $stl), (& $stl)) $good $ses8
         $pt8 = @($r.Lines | Where-Object { $_.kind -ceq 'posttest' })
         Expect ($r.Calls -notcontains "reset $L226" -and $pt8.Count -ge 1 -and @($pt8 | Where-Object { $_.PSObject.Properties['stalled'] -and [string]$_.stalled -match 'did not return' }).Count -eq $pt8.Count -and
                 [string]$ses8['Unsettled'] -match 'did not return' -and $r.Out.Decision.Decision -cne 'REQUIRED') "stalled observation: calls $($r.Calls -join ','), decision $($r.Out.Decision.Decision), session '$($ses8['Unsettled'])', posttest $(ConvertTo-Json @($pt8 | ForEach-Object { $_.PSObject.Properties['stalled'] }) -Compress -Depth 2)"
+        $ad8 = @(@($pt8[0].predicates) | Where-Object { $_.scope -ceq 'adapter' })
+        Expect ($pt8.Count -eq 1 -and $r.Left -eq 1 -and $ad8.Count -ge 2 -and @($ad8 | Where-Object { $_.state -cne 'NOT_VERIFIED' }).Count -eq 0 -and
+                @($ad8 | Where-Object { $_.required -cne 'NO' -and ($_.cause -cne 'OBSERVATION_FAILED' -or $_.observed -notmatch 'did not return') }).Count -eq 0) `
+               "stalled observation: $($pt8.Count) posttest(s), $($r.Left) observation(s) left (no repeat beside the outstanding one); adapter predicates $($ad8.Count): $(($ad8 | ForEach-Object { Show-Pred $_ }) -join ' | ')"
         # ... and the final observation after a reset: recorded, the session stops further resets.
         $ses8 = @{}
         $r = & $run 'b12' @((& $tsn), (& $stl)) $good $ses8
         $f8 = $r.Lines | Where-Object { $_.kind -ceq 'baseline-final' } | Select-Object -First 1
         Expect ($r.Calls -contains "reset $L226" -and $f8 -and $f8.PSObject.Properties['stalled'] -and [string]$ses8['Unsettled'] -match 'did not return') "stalled final observation: final $(ConvertTo-Json $f8 -Compress -Depth 2) session '$($ses8['Unsettled'])'"
+        # (9) a completed observation that failed (not stalled): its adapter predicates are NOT_VERIFIED (OBSERVATION_FAILED), so
+        #     P-b repeats it once (the approved repeat for completed but failed observations); the repeated observation decides.
+        $unobs = { @{ Ok = $false; Error = 'Get-PnpDevice failed: iso04'; Adapters = @(); ClockOk = $false; ClockError = 'x'; Clock = @() } }
+        $r = & $run 'b13' @((& $unobs), (& $ok)) $good @{}
+        $pt9 = @($r.Lines | Where-Object { $_.kind -ceq 'posttest' })
+        $ad9 = @(if ($pt9.Count) { @($pt9[0].predicates) | Where-Object { $_.scope -ceq 'adapter' -and $_.cause -ceq 'OBSERVATION_FAILED' -and $_.observed -match 'iso04' } })
+        Expect ($pt9.Count -eq 2 -and $r.Left -eq 0 -and $r.Calls -notcontains "reset $L226" -and $r.Out.Decision.Decision -ceq 'NOT_REQUIRED' -and $ad9.Count -ge 2) `
+               "failed observation repeated: $($pt9.Count) posttest(s), $($r.Left) left, decision $($r.Out.Decision.Decision), first posttest's failed adapter predicates $($ad9.Count)"
+        # (10) no observation of this session names an adapter (the start was not observable either): the uncertainty is in the
+        #      posttest record (adaptersUnknown), not hidden behind an empty adapter list.
+        $jp10 = Join-Path $tmp 'b14.journal.jsonl'; $rep10 = New-AvbTestReport -Program 'b14' -JournalPath $jp10 -Origin 'baseline'; $u0 = & $unobs
+        $null = Invoke-AvbBaselineRestoration -Report $rep10 -Observe { & $unobs } -Classify { param($st) @(Get-AvbBaselinePredicates -State $st -Start $u0 -Ssot $Ssot -HostState $HostOk) } `
+                    -Reset { throw 'iso04: no reset expected' } -Session @{} -Boundary 'b14'
+        $pt10 = @(Get-Content -LiteralPath $jp10 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -ceq 'posttest' })
+        $au = if ($pt10.Count -and $pt10[0].PSObject.Properties['adaptersUnknown']) { [string]$pt10[0].adaptersUnknown } else { '' }
+        Expect ($au -match 'unknown' -and $au -match 'iso04') "no adapter known: adaptersUnknown '$au'"
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
