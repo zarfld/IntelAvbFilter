@@ -2767,11 +2767,25 @@ function Get-AvbBaselineManagementInterfaces {
     try { foreach ($r in @(Get-NetRoute -ErrorAction Stop | Where-Object { [string]$_.DestinationPrefix -in '0.0.0.0/0', '::/0' })) { & $add ([int]$r.ifIndex) "default route $($r.DestinationPrefix)" } }
     catch { $err += "default routes not readable: $($_.Exception.Message)" }
     try {
-        $byAddr = @{}; foreach ($a in @(Get-NetIPAddress -ErrorAction Stop)) { $byAddr[([string]$a.IPAddress -replace '%.*$', '')] = [int]$a.InterfaceIndex }
+        # Every interface of an address (PR #606 review r5121722907): a link-local fe80:: address repeats on several interfaces.
+        # The connection's scope id names its interface; one candidate names it; several are all protected and the query is
+        # unresolved - never the last one listed.
+        $byAddr = @{}
+        foreach ($a in @(Get-NetIPAddress -ErrorAction Stop)) {
+            $k = [string]$a.IPAddress -replace '%.*$', ''; if (-not $byAddr.ContainsKey($k)) { $byAddr[$k] = @() }
+            if ($byAddr[$k] -notcontains [int]$a.InterfaceIndex) { $byAddr[$k] += [int]$a.InterfaceIndex }
+        }
         foreach ($c in @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { [string]$_.State -eq 'Established' })) {
-            $la = ([string]$c.LocalAddress -replace '^::ffff:', '') -replace '%.*$', ''
+            $raw = [string]$c.LocalAddress -replace '^::ffff:', ''
+            $zone = if ($raw -match '%(\d+)$') { [int]$Matches[1] } else { 0 }
+            $la = $raw -replace '%.*$', ''
             if ($la -match '^127\.' -or $la -eq '::1') { continue }
-            if ($byAddr.ContainsKey($la)) { & $add $byAddr[$la] 'established connection' } else { $err += "established connection from $la`: no interface has that address" }
+            if (-not $byAddr.ContainsKey($la)) { $err += "established connection from $la`: no interface has that address"; continue }
+            $cand = @($byAddr[$la])
+            if ($zone -and $cand -contains $zone) { & $add $zone 'established connection'; continue }
+            if ($cand.Count -eq 1) { & $add $cand[0] 'established connection'; continue }
+            foreach ($ix in $cand) { & $add $ix "established connection (address $la on several interfaces)" }
+            $err += "established connection from $la`: the address is on interfaces $($cand -join ', '), the connection's interface is ambiguous"
         }
     } catch { $err += "connections not readable: $($_.Exception.Message)" }
     $ifs = foreach ($ix in @($src.Keys | Sort-Object)) {

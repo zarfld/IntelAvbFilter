@@ -846,6 +846,29 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         $m = & $res @()
         Expect (@($m.Keys).Count -eq 0 -and -not $m.Unresolved) "no management interface: keys $(@($m.Keys) -join ',') unresolved '$($m.Unresolved)'"
 
+        # (d2) the host query behind it (PR #606 review r5121722907), the network cmdlets replaced by fixture functions in a module of
+        #      its own (not the sandbox): an address on several interfaces - a link-local fe80:: repeats per interface - never names
+        #      one of them by chance. A connection with the address's scope id names its interface; one candidate names it; several
+        #      candidates are all management interfaces and the query is unresolved (ambiguous): no reset.
+        $mm = New-Module -Name AvbIso07m -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
+        try {
+            $mgq = { param([object[]]$Conn)
+                & $mm { param($C) $script:IsSandbox = $false; $script:Iso07Conn = @($C)
+                    function script:Get-NetRoute { @() }
+                    function script:Get-NetIPAddress { @([pscustomobject]@{ IPAddress = 'fe80::1%12'; InterfaceIndex = 12 }, [pscustomobject]@{ IPAddress = 'fe80::1%15'; InterfaceIndex = 15 },
+                                                        [pscustomobject]@{ IPAddress = '192.168.7.5'; InterfaceIndex = 12 }) }
+                    function script:Get-NetTCPConnection { @($script:Iso07Conn | ForEach-Object { [pscustomobject]@{ LocalAddress = $_; State = 'Established' } }) }
+                    function script:Get-NetAdapter { param([int]$InterfaceIndex, [switch]$IncludeHidden) [pscustomobject]@{ PnPDeviceID = "PCI\FX$InterfaceIndex"; HardwareInterface = $true } }
+                    $q = Get-AvbBaselineManagementInterfaces
+                    [pscustomobject]@{ Ix = @($q.Interfaces | ForEach-Object { $_.Index } | Sort-Object); Err = (@($q.Errors) -join '; ') } } $Conn }
+            $q1 = & $mgq @('fe80::1')
+            Expect ((@($q1.Ix) -join ',') -ceq '12,15' -and $q1.Err -match 'ambiguous' -and $q1.Err -match '12' -and $q1.Err -match '15') "(d2) ambiguous link-local: interfaces $(@($q1.Ix) -join ',') errors '$($q1.Err)'"
+            $q2 = & $mgq @('fe80::1%12')
+            Expect ((@($q2.Ix) -join ',') -ceq '12' -and -not $q2.Err) "(d2) scoped link-local: interfaces $(@($q2.Ix) -join ',') errors '$($q2.Err)'"
+            $q3 = & $mgq @('192.168.7.5')
+            Expect ((@($q3.Ix) -join ',') -ceq '12' -and -not $q3.Err) "(d2) unique address: interfaces $(@($q3.Ix) -join ',') errors '$($q3.Err)'"
+        } finally { Remove-Module -Name AvbIso07m -Force -ErrorAction SilentlyContinue }
+
         # (e) the conditions the boundary passes to the decision.
         $cond = { param($H = @{}) & $mod { param($S, $H) Get-AvbBaselineConditions -State $S -HostState $H } $st $H }
         & $write 0
