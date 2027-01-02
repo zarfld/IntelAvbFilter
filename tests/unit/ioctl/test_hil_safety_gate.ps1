@@ -1168,8 +1168,12 @@ function New-StateFile([string]$Path, [switch]$AllSupportedEnabled) {
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_15B7&SUBSYS_00008086&REV_31\SB03'; PnpStatus = 'Error'; Problem = 22; AdminStatus = 'Down'; MediaStatus = 'Disabled'; FilterBound = 'Unknown'; Name = 'SB I219' },
             [ordered]@{ InstanceId = 'PCI\VEN_8086&DEV_1539&SUBSYS_00008086&REV_03\SB04'; PnpStatus = 'OK';    Problem = 0;  AdminStatus = 'Up';   MediaStatus = 'Up'; FilterBound = 'False'; Name = 'SB I211' }
         )
+        # The I226 entry carries the identity the production observer reports (Get-AvbHilState): its NET_LUID, and the PnP
+        # instance that NET_LUID maps to uniquely. Without it the reset of the I226 (022/121) can never settle, because the
+        # settle needs exactly one readable driver entry of the target (de9412a, PR #606 review r5116041452). The I210 entry
+        # stays keyed by its enumeration position, the legacy form 025 and 041 still check (TIMINCA and TSAUXC of the "driver index 1" entry).
         clock = @(
-            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x08000000; Tsauxc = 0 },
+            [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x08000000; Tsauxc = 0; Luid = '0x0006008001250000'; InstanceId = 'PCI\VEN_8086&DEV_125B&SUBSYS_00008086&REV_04\SB01' },
             [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0 }
         )
     }
@@ -1347,25 +1351,53 @@ tc_check 'TEST-HILGATE-021-cleanup-failure-never-blocks-later-tests-and-is-no-sa
      $rB.Out -notmatch '\[HALT\]|state-integrity halt' -and (Get-SandboxSafetyEvents $rB) -eq 0) ("ran: {0}; safety events={1}; {2}" -f ($rB.Ran -join ' / '), (Get-SandboxSafetyEvents $rB), (Tail $rB))
 $sB = Read-State $rB
 $a125 = @($sB.adapters | Where-Object { $_.InstanceId -match 'DEV_125B' })[0]
-tc_check 'TEST-HILGATE-022-runner-never-restores-or-enables-the-adapter' (($a125.Problem -eq 22) -and ($a125.AdminStatus -eq 'Down')) ("final 125B: problem={0} admin={1}" -f $a125.Problem, $a125.AdminStatus)
-# 121 (#593 WP3 step 3, observation only): the baseline boundary after each hardware invocation writes posttest,
-#      recovery-decision and baseline-final (origin baseline) into the test's journal, and its report entry shows them. After
-#      the disabler the disabled I226 is B1-ENABLED UNHEALTHY and the decision REQUIRED; the test's own verdict stays PASSED
-#      and nothing is restored (022 above). The report entry is matched by its Entry ending (a script entry is 'ps1:<path>').
+# 022 (#593 WP3 step 4; reset rule Q12 and option A, operator 2026-12-31 - was 'the runner never restores or enables the
+#      adapter'): the I226 the disabler disabled DURING the run is reset once by the boundary (in the sandbox the reset edits the
+#      state file, no adapter is administered); the I219 that was disabled at the START is left as found (option A).
+$aSb3 = @($sB.adapters | Where-Object { $_.InstanceId -match 'DEV_15B7' })[0]
+tc_check 'TEST-HILGATE-022-runner-resets-only-an-adapter-disabled-during-the-run-never-one-disabled-at-the-start' (($a125.Problem -eq 0) -and ($a125.AdminStatus -eq 'Up') -and ($aSb3.Problem -eq 22) -and ($aSb3.AdminStatus -eq 'Down')) ("final 125B: problem={0} admin={1}; final 15B7: problem={2} admin={3}" -f $a125.Problem, $a125.AdminStatus, $aSb3.Problem, $aSb3.AdminStatus)
+# 121 (#593 WP3 step 3 observation, step 4 restoration): the baseline boundary after each hardware invocation writes posttest,
+#      recovery-decision, one recovery-attempt per reset and baseline-final (origin baseline) into the test's journal, and its
+#      report entry shows them. After the disabler the disabled I226 is B1-ENABLED UNHEALTHY and the decision REQUIRED; one
+#      bounded reset follows and baseline-final is a new observation with B1 HEALTHY. The I219 disabled at the start gets no
+#      eligible part (option A). The next test gets no cleanup failure from the reset (attribution, operator 2026-12-31). The
+#      disabler's own verdict stays PASSED. The report entry is matched by its Entry ending (a script entry is 'ps1:<path>').
 $why121 = @()
 $invB = @(Get-ResultsDocs $rB | ForEach-Object { @($_.report.invocations) } | Where-Object { [string]$_.Entry -like '*test_sbfake_disabler.ps1' })
 if ($invB.Count -ne 1) { $why121 += "report entries of the disabler: $($invB.Count), expected 1" }
 else {
     $blB = Get-Prop $invB[0] 'Baseline'
     $ptB = @(Get-Prop $blB 'Posttest' | Where-Object { $_ }); $dcB = @(Get-Prop $blB 'Decisions' | Where-Object { $_ }); $fnB = @(Get-Prop $blB 'Final' | Where-Object { $_ }); $prB = @(Get-Prop $blB 'Problems' | Where-Object { $_ })
-    if ($ptB.Count -ne 1 -or $dcB.Count -ne 1 -or $fnB.Count -ne 1) { $why121 += "baseline records: posttest $($ptB.Count), decision $($dcB.Count), final $($fnB.Count), expected 1 each" }
+    $atB = @(Get-Prop $blB 'Attempts' | Where-Object { $_ })
+    # A second posttest is the one bounded repeat of a failed observation (P-b; the I219 disabled at the start has no driver entry).
+    $ptOk = ($ptB.Count -eq 1) -or ($ptB.Count -eq 2 -and $ptB[1].PSObject.Properties['repeatOf'] -and $ptB[1].repeatOf -eq $ptB[0].seq)
+    if (-not $ptOk -or $dcB.Count -ne 1 -or $atB.Count -ne 1 -or $fnB.Count -ne 1) { $why121 += "baseline records: posttest $($ptB.Count) (a second only as the P-b repeat), decision $($dcB.Count), attempt $($atB.Count), final $($fnB.Count), expected 1 each" }
     if ($prB.Count) { $why121 += "baseline record problems: $($prB -join '; ')" }
-    if ($ptB.Count -eq 1) {
-        $b1B = @(@($ptB[0].predicates) | Where-Object { $_.id -eq 'B1-ENABLED' -and $_.adapter -and [string]$_.adapter.instance -match 'DEV_125B' })
-        if ($b1B.Count -ne 1 -or $b1B[0].state -ne 'UNHEALTHY' -or $b1B[0].required -ne 'YES') { $why121 += "B1-ENABLED of the disabled 125B: $(ConvertTo-Json @($b1B) -Compress -Depth 4)" }
+    $b1Of = { param($rec, [string]$Rx) @(@($rec.predicates) | Where-Object { $_.id -eq 'B1-ENABLED' -and $_.adapter -and [string]$_.adapter.instance -match $Rx }) }
+    if ($ptOk) {
+        $b1B = @(& $b1Of $ptB[-1] 'DEV_125B')
+        if ($b1B.Count -ne 1 -or $b1B[0].state -ne 'UNHEALTHY' -or $b1B[0].required -ne 'YES') { $why121 += "posttest B1-ENABLED of the disabled 125B: $(ConvertTo-Json @($b1B) -Compress -Depth 4)" }
     }
-    if ($dcB.Count -eq 1 -and $dcB[0].decision -ne 'REQUIRED') { $why121 += "recovery decision $($dcB[0].decision), expected REQUIRED" }
+    if ($dcB.Count -eq 1) {
+        if ($dcB[0].decision -ne 'REQUIRED') { $why121 += "recovery decision $($dcB[0].decision), expected REQUIRED" }
+        $p15 = @(@($dcB[0].parts) | Where-Object { [string]$_.adapter -match 'DEV_15B7' -and $_.needed })
+        if ($p15.Count -eq 0 -or @($p15 | Where-Object { $_.eligible -ne $false -or [string]$_.reason -notmatch 'option A' }).Count -gt 0) { $why121 += "parts of the I219 disabled at the start (option A): $(ConvertTo-Json @($p15) -Compress -Depth 4)" }
+    }
+    if ($atB.Count -eq 1 -and ($atB[0].ok -ne $true -or $atB[0].settled -ne $true)) { $why121 += "reset attempt: $(ConvertTo-Json $atB[0] -Compress -Depth 3)" }
+    if ($fnB.Count -eq 1) {
+        # sameObservationAs/afterAttempt are fields of the journal record; the report entry's projection carries only seq and
+        # predicates (Get-AvbBaselineRecords), so the record is read from the disabler's journal (CI 53125071000: the
+        # projection read threw PropertyNotFoundStrict and ended the script after 022).
+        $jrB = [string](Get-Prop $invB[0] 'Journal')
+        $fjB = @(if ($jrB -and (Test-Path -LiteralPath $jrB)) { Get-Content -LiteralPath $jrB | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { (Get-Prop $_ 'kind') -eq 'baseline-final' -and (Get-Prop $_ 'seq') -eq $fnB[0].seq } })
+        if ($fjB.Count -ne 1) { $why121 += "baseline-final record $($fnB[0].seq) not found once in the disabler's journal '$jrB' ($($fjB.Count))" }
+        elseif ((Get-Prop $fjB[0] 'sameObservationAs') -or (Get-Prop $fjB[0] 'afterAttempt') -ne 1) { $why121 += "baseline-final after the reset is not its own observation: $(ConvertTo-Json $fjB[0] -Compress -Depth 2)" }
+        $f125 = @(& $b1Of $fnB[0] 'DEV_125B')
+        if ($f125.Count -ne 1 -or $f125[0].state -ne 'HEALTHY') { $why121 += "baseline-final B1-ENABLED of the reset 125B: $(ConvertTo-Json @($f125) -Compress -Depth 4)" }
+    }
 }
+$misB = @([regex]::Matches($rB.Out, '\[CLEANUP:FAILED\] TC-INFRA-STATE-001: after test_sbfake_tgt[^\r\n]*DEV_125B[^\r\n]*') | ForEach-Object { $_.Value })
+if ($misB.Count) { $why121 += "the reset was attributed to the next test: $($misB -join ' | ')" }
 if ($rB.Out -match '\[BASELINE:ERROR\]') { $why121 += "boundary error: $(@([regex]::Matches($rB.Out, '\[BASELINE:ERROR\][^\r\n]*') | ForEach-Object { $_.Value }) -join ' | ')" }
 if ($disB.Count -ne 1 -or (Get-Prop $disB[0] 'verdict') -ne 'PASSED') { $why121 += 'the disabler verdict is not PASSED' }
 tc_check 'TEST-HILGATE-121-baseline-boundary-records-the-observation-and-changes-no-verdict' ($why121.Count -eq 0) (($why121 -join ' ### ') + ' ### ' + (Tail $rB))

@@ -616,6 +616,76 @@ function Get-AvbHilState {
     return $st
 }
 
+# An observation with a real execution bound (PR #606 review r5116041431), for the restoration's observations: Get-AvbHilState
+# runs in a worker runspace of this process and the caller waits at most TimeoutMs, so a device query that does not return
+# (DeviceIoControl, PnP/CIM) cannot hold the runner. A worker that did not return is abandoned, never stopped or killed (its call
+# may be inside the driver); the next observation starts a new one, which loads this library once (about 1 s, inside the bound).
+# Returns the state, or an unobservable state whose Stalled names the bound. AvbObserveScript is the worker's call (TC-ISOLATION-05-RUNNER
+# replaces it by one that does not return). Nothing is terminated and no test is bounded by this.
+# At most one worker is outstanding (operator 2027-01-02): while an abandoned worker has not returned, every call returns at once,
+# stalled, naming it - no competing query beside it and no accumulating workers. Once it has returned, it is disposed (it is no
+# longer running) and the next call starts a new worker.
+$script:AvbObserveWorker = $null
+$script:AvbObserveAbandoned = $null   # @{ Ps; Handle; SinceUtc; Bound } of the worker that did not return
+$script:AvbObserveScriptDefault = 'param($PhcReads, $Tas) Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
+$script:AvbObserveScript = $script:AvbObserveScriptDefault
+# Script: another query of this library for the same worker and bound (P-d's management query, Get-AvbBaselineManagementBounded),
+# instead of the state observation.
+function Invoke-AvbBoundedObservation {
+    param([Parameter(Mandatory = $true)][int]$TimeoutMs, [int]$PhcReads = 1, [switch]$Tas, [string]$Script = '')
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $unobs = { param([string]$Why, [bool]$Stall) $u = @{ Ok = $false; Error = $Why; Adapters = @(); ClockOk = $false; ClockError = $Why; Clock = @() }; if ($Stall) { $u.Stalled = $Why }; $u }
+    $done = { param($Ps, $H)   # waits for the rest of the bound; a worker that did not return is kept as abandoned, not stopped
+        if ($H.AsyncWaitHandle.WaitOne([int][Math]::Max(1, $TimeoutMs - $sw.ElapsedMilliseconds))) { return $true }
+        $script:AvbObserveWorker = $null
+        $script:AvbObserveAbandoned = @{ Ps = $Ps; Handle = $H; SinceUtc = [datetime]::UtcNow.ToString('o'); Bound = $TimeoutMs }
+        return $false }
+    $ab = $script:AvbObserveAbandoned
+    if ($ab) {
+        if (-not $ab.Handle.IsCompleted) {
+            return (& $unobs "an earlier observation (abandoned at its bound of $($ab.Bound) ms, $($ab.SinceUtc)) has not returned: no new observation is started beside it (a device query may still be running in this process)" $true) }
+        try { $null = $ab.Ps.EndInvoke($ab.Handle) } catch { }   # it returned late; its result belongs to no one
+        try { $ab.Ps.Runspace.Dispose(); $ab.Ps.Dispose() } catch { }
+        $script:AvbObserveAbandoned = $null
+    }
+    if (-not $script:AvbObserveWorker) {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        $null = $ps.AddScript('param($Lib, $Sb, $Sup, $Root, $Ssot) . $Lib; $script:IsSandbox = $Sb; $script:HilSupported = $Sup; $script:repoRoot = $Root; $script:AvbBaselineSsotCache = $Ssot').
+            AddArgument((Join-Path $script:AvbExecutionLibDir 'AvbTestExecution.ps1')).AddArgument([bool]$script:IsSandbox).AddArgument($script:HilSupported).AddArgument($script:repoRoot).AddArgument($script:AvbBaselineSsotCache)
+        $h = $ps.BeginInvoke()
+        if (-not (& $done $ps $h)) { return (& $unobs "the observation did not return within $TimeoutMs ms (its worker was still loading; a device query may still be running in this process)" $true) }
+        try { $null = $ps.EndInvoke($h) } catch { return (& $unobs "observation worker not loaded: $($_.Exception.Message)" $false) }
+        if ($ps.HadErrors) { $e = @($ps.Streams.Error | Select-Object -First 1 | ForEach-Object { $_.ToString() }) -join ''; return (& $unobs "observation worker not loaded: $e" $false) }
+        $script:AvbObserveWorker = $ps
+    }
+    $ps = $script:AvbObserveWorker
+    $ps.Commands.Clear(); $ps.Streams.ClearStreams()
+    if ($Script) { $null = $ps.AddScript($Script) } else { $null = $ps.AddScript($script:AvbObserveScript).AddArgument($PhcReads).AddArgument([bool]$Tas) }
+    $h = $ps.BeginInvoke()
+    if (-not (& $done $ps $h)) { return (& $unobs "the observation did not return within $TimeoutMs ms (a device query may still be running in this process)" $true) }
+    try { $out = @($ps.EndInvoke($h)) } catch { $script:AvbObserveWorker = $null; return (& $unobs "observation failed: $($_.Exception.Message)" $false) }
+    if ($out.Count -eq 0) { return (& $unobs 'observation returned no state' $false) }
+    $o = $out[-1]; if ($o -is [psobject] -and $o.PSObject.BaseObject -is [System.Collections.IDictionary]) { $o = $o.PSObject.BaseObject }
+    return $o
+}
+
+# The runner's own observations outside the restoration boundary (#343 check, state before a test, suite start and end) with the same
+# bound and worker (PR #606 review r5121722874). One that does not return (What names it) leaves a device query running in this
+# process: no further reset in this session, and the next boundary's posttest or the suite-end record carries it to later suites
+# (AvbRunnerStalls). It bounds the runner's query, never a test, and no test is skipped for it.
+function Get-AvbRunnerHilState {
+    param([Parameter(Mandatory = $true)][string]$What, [int]$PhcReads = 1, [switch]$Tas)
+    $s = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -PhcReads $PhcReads -Tas:$Tas
+    if ($s.Stalled) {
+        $why = "the $What did not return: $($s.Stalled)"
+        $script:AvbRunnerStalls += $why
+        if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "$why; no further reset in this session" }
+        Write-Host "  [STATE] $why --- the tests go on; what it would have shown is not verified" -ForegroundColor Yellow
+    }
+    return $s
+}
+
 # Returns @{ Diffs = enforced differences (text, unchanged semantics); Warn = observed-only differences;
 #           Items = the same findings structured: Kind diff|unobservable, Key (incident key = adapter|component|expected|observed),
 #           Adapter, Component, Expected, Observed, IdentityVerified, Text }.
@@ -1011,7 +1081,52 @@ function Get-AvbPriorEvidence {
     }
     return $res
 }
+# The live operations of this runner, brought up to date from its job (PR #606 review r5122977466): a process an earlier test left
+# running can have started another one since the last boundary and have exited. At the call no test of this runner runs, so a job
+# member is left over if its parent chain breaks (its starter exited) or leads to a recorded live operation; the runner's own
+# helpers lead to the runner. Returns @{ Why = '' or why the job could not be read (after one repeat: membership may change during
+# it); Stalled = the census did not return }. All its process queries together have the bound TimeoutMs, through the worker of
+# Invoke-AvbBoundedObservation: a CIM query has none of its own.
+# An empty job stays empty until the runner starts something, so the check holds until the operation that follows it.
+function Update-AvbHilLiveOps {
+    param([int]$TimeoutMs = ($script:AvbObserveSeconds * 1000))
+    $jobSw = [System.Diagnostics.Stopwatch]::StartNew(); $jobRead = @{ Why = ''; Stalled = '' }
+    $census = {
+        $left = [int]($TimeoutMs - $jobSw.ElapsedMilliseconds)
+        if ($left -lt 20) { throw "no time left of the bound of $TimeoutMs ms for the process census" }   # not started: it could only be abandoned
+        $o = Invoke-AvbBoundedObservation -TimeoutMs $left -Script "@{ Ok = `$true; Rows = @(& { $($script:AvbProcessCensus) }) }"
+        if ($o.Stalled) { $jobRead.Stalled = [string]$o.Stalled; throw "process census: $($o.Stalled)" }
+        if (-not $o.Ok) { throw "process census: $($o.Error)" }
+        $o.Rows }
+    if (-not ($script:AvbProcJob -and $script:AvbProcJob.Ok)) { return $jobRead }   # no test of this runner has started yet, or no ownership (the boundary reports it)
+    $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID -Census $census
+    if (-not $q.Ok -and -not $jobRead.Stalled) { $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID -Census $census }
+    if (-not $q.Ok) { $jobRead.Why = [string]$q.Error; return $jobRead }
+    $found = @($q.Uncertain | Where-Object { $_ }); $here = @($q.Procs | Where-Object { $_ })
+    foreach ($o in @($script:HilLiveOps | Where-Object { $_ -and $_.startTimeUtc })) {
+        if (-not @($here | Where-Object { [int]$_.pid -eq [int]$o.pid }).Count) { continue }
+        $d = Get-AvbOwnedSurvivors -NotBefore ([DateTime]::Parse([string]$o.startTimeUtc).ToUniversalTime().AddSeconds(-2)) -RootPid ([int]$o.pid) -Census $census
+        if (-not $d.Ok) { $jobRead.Why = [string]$d.Error; return $jobRead }
+        $found += @($d.Procs | Where-Object { $_ })
+    }
+    foreach ($f in $found) {
+        $st = [DateTime]::Parse([string]$f.startTimeUtc).ToUniversalTime()
+        if (@($script:HilLiveOps | Where-Object { $_ -and [int]$_.pid -eq [int]$f.pid -and (-not $_.startTimeUtc -or [Math]::Abs(([DateTime]::Parse([string]$_.startTimeUtc).ToUniversalTime() - $st).TotalSeconds) -le 2) }).Count) { continue }
+        $script:HilLiveOps += ,([ordered]@{ pid = [int]$f.pid; name = [string]$f.name; startTimeUtc = [string]$f.startTimeUtc; notAfterUtc = ''; origin = 'a process an earlier test of this suite left running, or one started by it since' })
+    }
+    return $jobRead
+}
 function Get-AvbHilLiveConflict {
+    param([switch]$JobRead)   # the caller has just read the job
+    # A job that cannot be read is no evidence of a running process: reported, no conflict by itself (#458).
+    $jobWhy = ''
+    if (-not $JobRead) {
+        $jr = Update-AvbHilLiveOps; $jobWhy = $jr.Why
+        if ($jr.Stalled) {   # as for the runner's other observations (Get-AvbRunnerHilState): recorded, no further reset, the tests go on
+            $script:AvbRunnerStalls += "the process census for left-over processes did not return: $($jr.Stalled)"
+            if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "$($script:AvbRunnerStalls[-1]); no further reset in this session" } }
+    }
+    if ($jobWhy) { Write-Host "  [STATE] the runner's job could not be read for left-over processes: $jobWhy --- no conflict by itself (#458)" -ForegroundColor Yellow }
     $keep = @(); $alive = @()
     foreach ($o in @($script:HilLiveOps)) {
         $p = Get-Process -Id ([int]$o.pid) -ErrorAction SilentlyContinue
@@ -1424,7 +1539,7 @@ function Set-HilBaselineMissing([string]$Why) {
 }
 
 function Invoke-HilBaseline {
-    Write-Step "HIL safety gate: adapter + PHC baseline (observation only; the runner never enables, disables or rebinds an adapter)"
+    Write-Step "HIL safety gate: adapter + PHC baseline (observation; an adapter unavailable here is never enabled or rebound by the runner; after a test only the reset rule Q12 may reset one)"
     try {
         $script:HilSupported = Get-AvbHilSupportedDids
     } catch {
@@ -1433,7 +1548,7 @@ function Invoke-HilBaseline {
         Set-HilBaselineMissing "supported-adapter set unavailable: $($_.Exception.Message)"
         return
     }
-    $b = Get-AvbHilState -Tas   # -Tas: the start reference of the baseline predicates (WP3 step 3); the comparisons ignore it
+    $b = Get-AvbRunnerHilState -What "observation at the suite start" -Tas   # -Tas: the start reference of the baseline predicates (WP3 step 3); the comparisons ignore it
     $script:HilBaseline = $b
     $script:AvbBaselineSuiteStart = $b
     $script:HwObsStart = ConvertTo-AvbHardwareObservation -State $b -Phase 'start'   # present hardware (#444 AC6, #592 F3)
@@ -1469,7 +1584,7 @@ function Invoke-HilBaseline {
         if ($why.Count -gt 0) {
             $tag = if ($blocked) { 'BLOCKED' } else { 'INFRA_FAILURE' }
             Add-HilFailureRecord -Display ("adapter {0}" -f $a.Did) -Status $tag -Stem 'TC-INFRA-ADAPTER' `
-                -Line ("[{0}] TC-INFRA-ADAPTER-001/adapter:{1}: DID {2} ({3}) {4}: {5} --- supported adapter unavailable; the runner never enables or rebinds adapters, restore it manually to regain coverage" -f `
+                -Line ("[{0}] TC-INFRA-ADAPTER-001/adapter:{1}: DID {2} ({3}) {4}: {5} --- supported adapter unavailable; the runner never enables or rebinds an adapter it finds unavailable (option A), restore it manually to regain coverage" -f `
                        $tag, $n, $a.Did, $script:HilSupported[$a.Did], $a.InstanceId, ($why -join ', '))
         } else {
             $healthy += $a.Did
@@ -1536,6 +1651,7 @@ function Set-HilTimeoutDisposition {
     }
 }
 # After every executed test (also after a timeout kill).
+$script:HilCarriedDiffs = $null   # @{ After; Diffs }: differences seen before an observation that did not return, still against the same reference
 function Invoke-HilPostTestCheck {
     param([string]$Display, [string]$Class, [bool]$TimedOut, [string]$Output)
     if ($null -eq $script:HilBaseline -or -not $script:HilBaseline.Ok) {
@@ -1553,15 +1669,46 @@ function Invoke-HilPostTestCheck {
                      $(if ($selfFail) { '; the test reported its own cleanup as failed' } elseif ($TimedOut) { '; timed out' } else { '' }))
         return
     }
-    $cur = Get-AvbHilState
+    $cur = Get-AvbRunnerHilState -What "post-test check after $Display"
     $cmp = Compare-AvbHilState $script:HilBaseline $cur
     $first = @($cmp.Diffs)
+    $seen = @(if (-not $cur.Stalled) { $first })   # every difference an observation that returned showed
     $waited = 0
-    while (@($cmp.Diffs).Count -gt 0 -and $waited -lt $script:HilSettleSeconds) {
+    while (@($cmp.Diffs).Count -gt 0 -and $waited -lt $script:HilSettleSeconds -and -not $cur.Stalled) {
         Start-Sleep -Seconds 1
         $waited++
-        $cur = Get-AvbHilState
+        $cur = Get-AvbRunnerHilState -What "post-test check after $Display"
         $cmp = Compare-AvbHilState $script:HilBaseline $cur
+        if (-not $cur.Stalled) { $seen += @($cmp.Diffs) }
+    }
+    $seen = @($seen | Select-Object -Unique)
+    if ($cur.Stalled) {
+        # The runner's own query did not return (r5121722874): what the earlier observations of this check showed is
+        # kept (r5122977519) - in the cleanup record, in the next posttest or suite-end record, and for the next item's check - but
+        # whether it settled is unknown.
+        # NOT_VERIFIED, not FAILED - unless the test itself reported its cleanup as failed; the reference stays for the next check.
+        if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $null }
+        $selfLines = @([regex]::Matches([string]$Output, '(?m)^\s*(\[CLEANUP:(FAILED|NOT_VERIFIED)\]|\[CLEANUP_FAILED\]).*$|^.*RESTORE FAILED.*$') | ForEach-Object { $_.Value.Trim() })
+        $selfFail = ([string]$Output -match '(?m)^\s*\[CLEANUP:FAILED\]|^\s*\[CLEANUP_FAILED\]|RESTORE FAILED')
+        if ($seen.Count) {
+            if (@($script:AvbRunnerStalls).Count) { $script:AvbRunnerStalls[-1] += "; differences from the reference before that: $($seen -join '; ')" }
+            $script:HilCarriedDiffs = @{ After = $(if ($script:HilCarriedDiffs) { "$($script:HilCarriedDiffs.After), $Display" } else { $Display }); Diffs = @(@($(if ($script:HilCarriedDiffs) { $script:HilCarriedDiffs.Diffs })) + $seen | Where-Object { $_ } | Select-Object -Unique) }
+        }
+        Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'UNKNOWN' }) -Outcome $(if ($selfFail) { 'FAILED' } else { 'NOT_VERIFIED' }) -Observations (@($seen) + @($selfLines)) `
+            -Reason "the runner's post-test check did not return ($($cur.Stalled)) --- $(if ($seen.Count) { "before that it showed: $($seen -join '; '); whether this settled is not verified" } else { "this item's end state was not compared" })$(if ($selfFail) { '; the test reported its own cleanup as failed' })"
+        return
+    }
+    $carried = $script:HilCarriedDiffs; $script:HilCarriedDiffs = $null   # this comparison is complete
+    if ($carried -and @($cmp.Diffs).Count -gt 0 -and -not @($cmp.Diffs | Where-Object { $carried.Diffs -cnotcontains $_ }).Count) {
+        # Nothing but what was already there before this item: no cleanup failure of this item, and not verified for it either -
+        # unless the test itself reported its cleanup as failed.
+        $selfLines = @([regex]::Matches([string]$Output, '(?m)^\s*(\[CLEANUP:(FAILED|NOT_VERIFIED)\]|\[CLEANUP_FAILED\]).*$|^.*RESTORE FAILED.*$') | ForEach-Object { $_.Value.Trim() })
+        $selfFail = ([string]$Output -match '(?m)^\s*\[CLEANUP:FAILED\]|^\s*\[CLEANUP_FAILED\]|RESTORE FAILED')
+        Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'UNKNOWN' }) -Outcome $(if ($selfFail) { 'FAILED' } else { 'NOT_VERIFIED' }) -Observations (@($cmp.Diffs) + @($selfLines)) `
+            -Reason "every difference was already observed after $($carried.After), whose check did not return: $(@($cmp.Diffs) -join '; '); it is not attributed to this item, and the state this item left is not separable from it$(if ($selfFail) { '; the test reported its own cleanup as failed' })"
+        $script:HilBaseline = $cur
+        if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $cur }
+        return
     }
     foreach ($w in @($cmp.Warn)) { Write-Host "  [WARN:STATE] after ${Display}: $w (observed, not enforced)" -ForegroundColor Yellow }
     if (@($cmp.Diffs).Count -gt 0) {
@@ -1569,7 +1716,7 @@ function Invoke-HilPostTestCheck {
         # correlated in the session record - never a functional failure row, a halt or a machine-safety event (Q 2026-10-28).
         $refs = Register-HilIncidents -Items $cmp.Items -Check 'per-test' -Record $Display
         Add-AvbCleanupResult -Display $Display -Class $Class -Required $(if ($Class -eq 'ReadOnly') { 'NO' } else { 'YES' }) -Outcome 'FAILED' -Testcase 'TC-INFRA-STATE-001' `
-            -Reason ("state differs from the baseline: {0}; the runner made no corrective change" -f (@($cmp.Diffs) -join '; ')) -Observations @($cmp.Diffs) -Incidents $refs
+            -Reason ("state differs from the baseline: {0}; the runner made no corrective change{1}" -f (@($cmp.Diffs) -join '; '), $(if ($carried) { $old = @($cmp.Diffs | Where-Object { $carried.Diffs -ccontains $_ }); if ($old.Count) { "; already observed after $($carried.After), not attributed to this item: $($old -join '; ')" } })) -Observations @($cmp.Diffs) -Incidents $refs
         $script:HilBaseline = $cur   # later differences are attributed to later tests
         if ($TimedOut) { Set-HilTimeoutDisposition -Display $Display -Class $Class -StateVerified $false -Last $cur }
         return
@@ -1608,7 +1755,7 @@ function Invoke-HilPostTestCheck {
             return
         }
         # D1: not a restoration case when the test stopped at a failed precondition and the runner verifies no change.
-        $nm = Test-AvbHilNoMutation -Output $Output -TimedOut $TimedOut -PreState $script:HilPreTest -PostState (Get-AvbHilState -PhcReads $HilPhcReads) -Tolerances $script:HilPhcTolerance
+        $nm = Test-AvbHilNoMutation -Output $Output -TimedOut $TimedOut -PreState $script:HilPreTest -PostState (Get-AvbRunnerHilState -What "PHC check after $Display" -PhcReads $HilPhcReads) -Tolerances $script:HilPhcTolerance
         if ($nm.Ok) {
             Write-Host ("  [STATE] after {0} ({1}): no state change --- FAILED_SETUP before any mutation (test claim) independently verified: adapter/TIMINCA/TSAUXC equal to the baseline, PHC restoration evaluator per adapter: {2}" -f $Display, $Class, $nm.Why) -ForegroundColor Yellow
             Add-AvbCleanupResult -Display $Display -Class $Class -Required 'NO' -Outcome 'NOT_REQUIRED' -Reason "FAILED_SETUP before any mutation, no change independently verified: $($nm.Why)"
@@ -1981,8 +2128,9 @@ function Start-AvbTestRun {
     # ===========================
     # HIL safety gate + state integrity (#343)
     # ===========================
-    # OBSERVATION ONLY: the runner never enables, disables, restarts or rebinds an adapter, a binding or the
-    # driver.  A supported adapter that is unavailable is reported (BLOCKED / INFRA_FAILURE) and left as found.
+    # The runner never enables or rebinds an adapter, a binding or the driver it finds unavailable: a supported adapter
+    # that is unavailable is reported (BLOCKED / INFRA_FAILURE) and left as found (option A, 2026-12-31).  The only
+    # runner intervention is the bounded reset after a test under the reset rule Q12 (Invoke-AvbBaselineBoundary).
     #
     #   baseline   supported-DID set from the SSOT (AvbGetIntelDeviceType + intel_pci_ids.h), PnP status /
     #              problem code, NetAdapter admin status, IntelAvbFilter binding, and per-adapter TIMINCA/TSAUXC
@@ -2203,6 +2351,15 @@ function Start-AvbTestRun {
             }
         }
         if ($HilSessionNote) { Write-Note $HilSessionNote }
+        # The restoration memory of this session's earlier suites (design 7.5, 7.6; PR #606 review r5116041394).
+        if ($PriorResultsDir) { $null = Restore-AvbSessionRestorationMemory -Dir $PriorResultsDir }
+        # P-d: who carries the management connection before the first test (#587 TC-ISOLATION-05). Bounded; read only.
+        $script:mgStart = Get-AvbSessionManagement -State $script:HilBaseline -When 'the suite start'
+        if ($mgStart.Stalled) {
+            $script:AvbRunnerStalls += "the management observation at the suite start did not return: $($mgStart.Stalled)"
+            if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "$($script:AvbRunnerStalls[-1]); no further reset in this session" }
+        }
+        Write-Note "Management adapters protected from resets in this session: $(if (@($mgStart.Keys).Count) { @($mgStart.Keys | Sort-Object) -join ', ' } else { 'none observed' })$(if ($mgStart.Unresolved) { "; unresolved: $($mgStart.Unresolved)" })"
 
         # Left behind only if this process dies before Complete-AvbRun; a later suite reports it and checks this pid for
         # liveness (Get-AvbPriorEvidence, #458).  Next to
@@ -2426,7 +2583,7 @@ function Invoke-AvbTestWorkItem {
         Write-Host "`n  => $exeName$(if ($testArgs) { " $testArgs" } else { '' })$(if ($hilClass) { "  [$hilClass]" } else { '' })" -ForegroundColor Cyan
 
         # Pre-test state of a non-ReadOnly test: the PHC continuity reference for a verified no-mutation result (D1).
-        $script:HilPreTest = if ($IsHardwareSuite -and -not $itemOffline -and $hilClass -ne 'ReadOnly' -and $null -ne $script:HilBaseline) { Get-AvbHilState -PhcReads $HilPhcReads } else { $null }
+        $script:HilPreTest = if ($IsHardwareSuite -and -not $itemOffline -and $hilClass -ne 'ReadOnly' -and $null -ne $script:HilBaseline) { Get-AvbRunnerHilState -What "observation before $exeName" -PhcReads $HilPhcReads } else { $null }
 
         # --- Lifecycle snapshot BEFORE ---
         $script:lcyBefore = if ($IsSandbox) { $null } else { Get-AvbLifecycleSnapshot }
@@ -2651,45 +2808,337 @@ function Invoke-AvbTestWorkItem {
         if ($failFastStop) { $script:AvbFailFastStop = $true; return }
 }
 
-# The restoration boundary of one hardware invocation, observation only (WP3 step 3, #593; design 7.4, 7.5, 8; #583 observe):
-# after the test process has ended and the existing post-test check, one observation (adapters, driver entries, two PHC samples,
-# TAS_QUERY_HW where the capability names it) becomes the predicates B1-B12 (Get-AvbBaselinePredicates), compared exactly with the
-# original session start (decision Q5) or, without a session record, with this suite's start. Written into the test's journal as
-# origin 'baseline': posttest, the recovery decision the reset rule (Q12) would take, and baseline-final. Step 3 performs no
-# restoration, so baseline-final is the same observation. Nothing here changes a verdict, an exit code, the JUnit or the
+# WP3 step 4 bounds (design 7.8, T2): each administrative change of the bounded helper (as the #510 deployment uses it) and
+# the wait for the adapter to be back after the enable. The restoration memory (P-c, 7.6) lives for this Run-Tests process.
+$script:AvbResetAdminSeconds = 60
+$script:AvbResetSettleSeconds = 60
+$script:AvbResetTotalSeconds = 180   # one reset: checks before sending, disable, enable, settle (Invoke-AvbAdapterResetSequence)
+$script:AvbObserveSeconds = 60       # bound of the restoration's other observations (Invoke-AvbBoundedObservation): posttest, final, identity
+$script:AvbRestorationSession = @{}
+$script:AvbRunnerStalls = @()        # observations outside a boundary that did not return, until a record carries them (Get-AvbRunnerHilState)
+
+# At the run start, once the session is known (PR #606 review r5116041394; operator 2027-01-01, option a): P-c and the unsettled
+# stop hold for the whole session, and an earlier suite of this session ran in another process. Its memory is rebuilt from its
+# journals under -PriorResultsDir (Restore-AvbRestorationMemory: only this session, only journals from before this run). Without a
+# session record (no lock owner, or a local suite with its own session) there is nothing to carry. The session record is unchanged.
+function Restore-AvbSessionRestorationMemory {
+    param([string]$Dir)
+    if (-not $Dir -or -not $script:HilSession -or -not $script:HilSession.sessionId) { return $null }
+    # Whatever the replay throws, the run goes on to its tests (PR #606 review r5121722936): this is before the test loop's
+    # try/finally, so an exception here would end the suite before any test; the restoration state is then unknown - no reset.
+    $r = try { Restore-AvbRestorationMemory -Session $script:AvbRestorationSession -Dir $Dir -StartReference "session $($script:HilSession.sessionId)" -Before $script:AvbRunStartedUtc }
+         catch { $m = $_.Exception.Message -replace '\s+', ' '
+                 if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "the restoration memory replay failed ($m): the restoration state of the earlier suites of this session is unknown" }
+                 @{ Journals = 0; Unsettled = [string]$script:AvbRestorationSession['Unsettled']; Suppressed = 0; Problems = @("replay failed: $m"); Live = @() } }
+    $script:HilLiveOps += @($r.Live)   # re-checked for liveness (PID + start time) before each non-ReadOnly item and boundary
+    if ($r.Journals -gt 0 -or @($r.Problems).Count -gt 0) {
+        Write-Host ("  [BASELINE:MEMORY] session {0}: {1} earlier journal(s) replayed; unsettled: {2}; P-c parts: {3}{4}{5}" -f $script:HilSession.sessionId, $r.Journals,
+                    $(if ($r.Unsettled) { $r.Unsettled } else { 'none' }), $r.Suppressed, $(if (@($r.Problems).Count) { "; unreadable: $(@($r.Problems) -join '; ')" }),
+                    $(if ($script:AvbRestorationSession['Quiescence']) { "; no reset: $($script:AvbRestorationSession['Quiescence'])" })) -ForegroundColor DarkCyan
+    }
+    return $r
+}
+
+# P-d, fail-closed (operator 2026-12-31: "protects the actual management interface, including unresolved interface
+# identity; do not rely solely on an assumed default route"): the management interfaces are EVERY interface that carries a
+# default route (IPv4 and IPv6, any metric) and every interface with an established non-loopback TCP connection. Each is
+# resolved to its adapter's PnP instance and NET_LUID (ManagementKeys: that adapter is never reset). An interface that cannot
+# be resolved - no adapter, or not a hardware interface (the physical adapter below it is unknown), or a query error - is
+# ManagementUnresolved, and that blocks every reset of the boundary (Get-AvbRecoveryDecision). Interfaces: @{ Index; Source;
+# Pnp; Hardware } (the sandbox reads them from the optional 'management' list of its state file; none = no management).
+function Resolve-AvbBaselineManagement {
+    param($State, [object[]]$Interfaces = @(), [string[]]$Errors = @())
+    $keys = @(); $unres = @($Errors | Where-Object { $_ })
+    foreach ($i in @($Interfaces | Where-Object { $_ })) {
+        $pnp = [string](Get-AvbHilEntryField $i 'Pnp'); $src = [string](Get-AvbHilEntryField $i 'Source'); $ix = Get-AvbHilEntryField $i 'Index'
+        if (-not $pnp) { $unres += "interface $ix ($src): no adapter found"; continue }
+        if ((Get-AvbHilEntryField $i 'Hardware') -ne $true) { $unres += "interface $ix ($src): '$pnp' is not a hardware interface, the adapter below it is unknown"; continue }
+        $keys += $pnp
+        if ($State) { foreach ($c in @($State.Clock | Where-Object { $_ -and [string](Get-AvbHilEntryField $_ 'InstanceId') -ieq $pnp })) { $keys += [string](Get-AvbHilEntryField $c 'Luid') } }
+    }
+    return @{ Keys = @($keys | Where-Object { $_ } | Select-Object -Unique); Unresolved = (@($unres | Select-Object -Unique) -join '; ') }
+}
+function Get-AvbBaselineManagementInterfaces {
+    if ($script:IsSandbox) {
+        $sf = $env:AVB_TEST_ADAPTER_STATE_FILE
+        if (-not $sf -or -not (Test-Path -LiteralPath $sf)) { return @{ Interfaces = @(); Errors = @("sandbox state file not found: '$sf'") } }
+        $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+        return @{ Interfaces = @(if ($j.PSObject.Properties['management']) { @($j.management) }); Errors = @() }
+    }
+    $src = @{}; $err = @()
+    $add = { param([int]$Ix, [string]$Why) if (-not $src.ContainsKey($Ix)) { $src[$Ix] = @() }; if ($src[$Ix] -notcontains $Why) { $src[$Ix] += $Why } }
+    try { foreach ($r in @(Get-NetRoute -ErrorAction Stop | Where-Object { [string]$_.DestinationPrefix -in '0.0.0.0/0', '::/0' })) { & $add ([int]$r.ifIndex) "default route $($r.DestinationPrefix)" } }
+    catch { $err += "default routes not readable: $($_.Exception.Message)" }
+    try {
+        # Every interface of an address (PR #606 review r5121722907): a link-local fe80:: address repeats on several interfaces.
+        # The connection's scope id names its interface; one candidate names it; several are all protected and the query is
+        # unresolved - never the last one listed.
+        $byAddr = @{}
+        foreach ($a in @(Get-NetIPAddress -ErrorAction Stop)) {
+            $k = [string]$a.IPAddress -replace '%.*$', ''; if (-not $byAddr.ContainsKey($k)) { $byAddr[$k] = @() }
+            if ($byAddr[$k] -notcontains [int]$a.InterfaceIndex) { $byAddr[$k] += [int]$a.InterfaceIndex }
+        }
+        foreach ($c in @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { [string]$_.State -eq 'Established' })) {
+            $raw = [string]$c.LocalAddress -replace '^::ffff:', ''
+            $zone = if ($raw -match '%(\d+)$') { [int]$Matches[1] } else { 0 }
+            $la = $raw -replace '%.*$', ''
+            if ($la -match '^127\.' -or $la -eq '::1') { continue }
+            if (-not $byAddr.ContainsKey($la)) { $err += "established connection from $la`: no interface has that address"; continue }
+            $cand = @($byAddr[$la])
+            if ($zone -and $cand -contains $zone) { & $add $zone 'established connection'; continue }
+            if ($cand.Count -eq 1) { & $add $cand[0] 'established connection'; continue }
+            foreach ($ix in $cand) { & $add $ix "established connection (address $la on several interfaces)" }
+            $err += "established connection from $la`: the address is on interfaces $($cand -join ', '), the connection's interface is ambiguous"
+        }
+    } catch { $err += "connections not readable: $($_.Exception.Message)" }
+    $ifs = foreach ($ix in @($src.Keys | Sort-Object)) {
+        $na = Get-NetAdapter -InterfaceIndex $ix -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -First 1
+        @{ Index = $ix; Source = ($src[$ix] -join ', '); Pnp = $(if ($na) { [string]$na.PnPDeviceID } else { '' }); Hardware = $(if ($na) { [bool]$na.HardwareInterface } else { $false }) }
+    }
+    return @{ Interfaces = @($ifs); Errors = @($err | Select-Object -Unique) }
+}
+
+# P-d's management observation with the restoration's execution bound (PR #606 review r5121170858): the NetTCPIP/CIM queries of
+# Get-AvbBaselineManagementInterfaces run in the bounded observation worker. A query that does not return leaves the management
+# interfaces unresolved (no reset) and names the stall (Stalled), which stops every further reset of the session; any other failure
+# is an unresolved query as before. AvbManagementScript is the worker's call (TC-ISOLATION-05-RUNNER replaces it by one that does not return).
+$script:AvbManagementScript = 'Get-AvbBaselineManagementInterfaces'
+function Get-AvbBaselineManagementBounded {
+    param([int]$TimeoutMs = ($script:AvbObserveSeconds * 1000))
+    $r = Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs -Script $script:AvbManagementScript
+    $g = { param([string]$N) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($N)) { $r[$N] } } elseif ($null -ne $r -and $r.PSObject.Properties[$N]) { $r.$N } }
+    $stl = [string](& $g 'Stalled')
+    if ($stl) { return @{ Interfaces = @(); Errors = @("management interfaces not observable: the management observation did not return: $stl"); Stalled = $stl } }
+    # Keys, not values: an empty list comes back from the getter as nothing.
+    if ($r -is [System.Collections.IDictionary] -and ($r.Contains('Interfaces') -or $r.Contains('Errors'))) { return @{ Interfaces = @(& $g 'Interfaces' | Where-Object { $_ }); Errors = @(& $g 'Errors' | Where-Object { $_ }); Stalled = '' } }
+    return @{ Interfaces = @(); Errors = @("management interfaces not observable: $(& $g 'Error')"); Stalled = '' }
+}
+
+# P-d for the whole session (#587 TC-ISOLATION-05, #583 observer coordination): an adapter that was a management interface once in
+# this session - at the suite start, at a boundary, before a reset or in an earlier suite - stays protected. While its link or
+# its stack is down, its default route and connections are gone and the current observation no longer shows its role; that is
+# exactly when a reset would compete with a recovery. @{ Keys; Unresolved; Stalled }: the current observation, Keys with the
+# remembered adapters. The suite-end record carries them to the next suite (Add-AvbSuiteEndState). A query that fails adds
+# nothing and leaves the interfaces unresolved, which already blocks the resets of that boundary.
+function Get-AvbSessionManagement {
+    param($State, [Parameter(Mandatory = $true)][string]$When, [int]$TimeoutMs = ($script:AvbObserveSeconds * 1000))
+    $mi = Get-AvbBaselineManagementBounded -TimeoutMs $TimeoutMs
+    $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
+    if ($null -eq $script:AvbRestorationSession['Management']) { $script:AvbRestorationSession['Management'] = @{} }
+    $seen = $script:AvbRestorationSession['Management']
+    foreach ($k in @($m.Keys)) { if (-not $seen.ContainsKey([string]$k)) { $seen[[string]$k] = $When } }
+    # A remembered PnP instance also by the NET_LUID the driver gives it now.
+    if ($State) { foreach ($c in @($State.Clock | Where-Object { $_ })) {
+        $ci = [string](Get-AvbHilEntryField $c 'InstanceId'); $cl = [string](Get-AvbHilEntryField $c 'Luid')
+        if ($ci -and $cl -and $seen.ContainsKey($ci) -and -not $seen.ContainsKey($cl)) { $seen[$cl] = $seen[$ci] } } }
+    return @{ Keys = @($seen.Keys); Unresolved = $m.Unresolved; Stalled = [string]$mi.Stalled }
+}
+
+# The conditions of one boundary's recovery decision (Get-AvbRecoveryDecision; 7.6 and P-d): management keys and any
+# unresolved management interface (fail-closed), the HIL lock, a live competing operation (quiescence), and whether a
+# timed-out test tree ended.
+function Get-AvbBaselineConditions {
+    param($State, [hashtable]$HostState = @{})
+    $m = Get-AvbSessionManagement -State $State -When 'a boundary'
+    $cond = @{ ManagementKeys = @($m.Keys); LockHeld = [bool](Test-AvbHilLockStillOwned).Ok }
+    if ($m.Unresolved) { $cond.ManagementUnresolved = $m.Unresolved }
+    if ($m.Stalled) { $cond.Stalled = "the management observation did not return: $($m.Stalled)" }   # the session stop (Invoke-AvbBaselineRestoration)
+    $live = Get-AvbHilLiveConflict
+    # The earlier suites' processes (Restore-AvbRestorationMemory): not shown to have ended - no reset, like a live operation.
+    $live = (@($live, [string]$script:AvbRestorationSession['Quiescence']) | Where-Object { $_ }) -join '; '
+    if ($live) { $cond.LiveOperation = $live }
+    if ($HostState.ContainsKey('TreeEnded')) { $cond.TreeEnded = $HostState.TreeEnded }
+    return $cond
+}
+
+# One bounded reset of one adapter (reset rule Q12; design 7.5, 7.8; WP3 step 4): ONLY through the tested sequence
+# Invoke-AvbAdapterResetSequence (AvbTestReport.ps1, TC-ISOLATION-03-RESET) - identity (a fresh observation: the name still names
+# the same PnP instance) and the HIL lock before anything is sent, disable then enable recorded apart (the enable always
+# sent), one settle bound. The admin change is the bounded helper of the #510 deployment (Invoke-AvbAdapterAdminChange, the
+# only code that may contain the adapter cmdlets), each change bounded by AvbResetAdminSeconds; settle AvbResetSettleSeconds.
+# In the sandbox the admin change is an edit of the sandbox state file: no adapter is administered.
+function Set-AvbSandboxAdapterAdmin {
+    param([string]$Name, [bool]$Enabled)
+    $sf = $env:AVB_TEST_ADAPTER_STATE_FILE
+    $j = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+    $sa = @($j.adapters | Where-Object { [string]$_.Name -ceq $Name }) | Select-Object -First 1
+    if (-not $sa) { return @{ Ok = $false; Settled = $true; Detail = "sandbox: '$Name' not in the state file, nothing changed"; ElapsedMs = 0 } }
+    # Assigned as one list: a literal "...Status = '<value>'" here would read as a runner status to TEST-RESULTSJSON-002,
+    # which requires every status the executor emits to have a results verdict; these are sandbox PnP/admin values.
+    $v = if ($Enabled) { 0, 'OK', 'Up' } else { 22, 'Error', 'Down' }
+    $sa.Problem, $sa.PnpStatus, $sa.AdminStatus = $v
+    ($j | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $sf -Encoding UTF8
+    return @{ Ok = $true; Settled = $true; Detail = "sandbox: state file edited ($(if ($Enabled) { 'problem 0, admin Up' } else { 'problem 22, admin Down' })); no adapter administered"; ElapsedMs = 0 }
+}
+function Invoke-AvbBaselineAdapterReset {
+    param([string]$Key, $Adapter, $State, $Start)
+    # Each check before sending: its own observation bound, or what the sequence has left for it (total bound, r5121722983).
+    $identity = { param([string]$Name, [int]$LeftMs)
+        $s = Invoke-AvbBoundedObservation -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000))
+        if ($s.Stalled) { return @{ Stalled = [string]$s.Stalled } }   # passed on, not a name mismatch (PR #606 review r5121170817)
+        if (-not $s.Ok) { return "adapter state not observable: $($s.Error)" }
+        $m = @($s.Adapters | Where-Object { $_ -and [string]$_.Name -ceq $Name })
+        if ($m.Count -ne 1) { return "$($m.Count) adapters named '$Name'" }
+        return [string]($m | Select-Object -First 1).InstanceId }
+    $admin = if ($script:IsSandbox) { { param([string]$N, [bool]$E) Set-AvbSandboxAdapterAdmin -Name $N -Enabled $E } }
+             else { { param([string]$N, [bool]$E, [int]$Seconds) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $Seconds } }
+    # P-d again immediately before sending: the current management interfaces, mapped with this observation (operator 2027-01-01).
+    $mgmt = { param([int]$LeftMs) Get-AvbSessionManagement -State $State -When 'the check before a reset' -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000)) }   # bounded (PR #606 review r5121170858)
+    # Exclusive ownership directly before sending: no process an earlier test left running (r5122977466), and the lock - read last, it
+    # is what the observer's recovery acts under. For a reset a job that cannot be read is a reason not to send.
+    $exclusive = { param([int]$LeftMs)   # what is left of the checks' share of the reset's bound
+                   $jr = Update-AvbHilLiveOps -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000))
+                   if ($jr.Why) { return @{ Ok = $false; Why = "left-over processes not excluded: $($jr.Why)"; Stalled = $jr.Stalled } }
+                   $c = Get-AvbHilLiveConflict -JobRead; if ($c) { return @{ Ok = $false; Why = $c } }
+                   Test-AvbHilLockStillOwned }
+    return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld $exclusive -Management $mgmt `
+                -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds -AdminSeconds $script:AvbResetAdminSeconds -TotalSeconds $script:AvbResetTotalSeconds)
+}
+
+# Whether the driver service runs (B11): $true/$false; $null in the sandbox, which has no service (B11: not observed).
+function Get-AvbBaselineServiceState {
+    if ($script:IsSandbox) { return $null }
+    $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue
+    return [bool]($svc -and $svc.Status -eq 'Running')
+}
+
+# Attribution (operator 2026-12-31): after a reset attempt, the independent observation becomes the comparison reference of
+# the next invocation's post-test check, so a runner intervention is never a later test's cleanup failure; the session
+# start record is never changed. Without a usable observation after the attempt, one fresh observation is taken; if the
+# state is still not observable, it becomes the reference with its reason, and the next check is NOT_VERIFIED - never a
+# failure attributed to the next test. Without an attempt the reference stays as the post-test check left it.
+# The fresh observation is journaled in the boundary's report (PR #606 review r5121170830): a baseline-final marked handover (the
+# next comparison reference; incomplete when the boundary failed after a reset; classificationError when it could not be
+# classified), and when it does not return it stops every further reset of the session (Session Unsettled) - for later suites
+# through its stalled field. After a final observation that itself did not return, no second one is started: its worker is still
+# outstanding and its stall is already recorded.
+function Set-AvbBaselineReferenceAfterRestoration {
+    param($Result, [string]$Display, $Report = $null, [hashtable]$Session = $null, [scriptblock]$Classify = $null, [string]$Incomplete = '')
+    if (@($Result.Attempts).Count -eq 0) { return }
+    $ref = $Result.FinalState
+    $finalStall = if ($ref -is [System.Collections.IDictionary]) { [string]$ref['Stalled'] } elseif ($ref -and $ref.PSObject.Properties['Stalled']) { [string]$ref.Stalled } else { '' }
+    if (-not ($ref -and $ref.Ok) -and -not $finalStall) {
+        $ref = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000)
+        $stl = [string]$ref.Stalled
+        if ($stl -and $Session -and -not $Session['Unsettled']) { $Session['Unsettled'] = "the handover observation after ${Display} did not return: $stl; no further reset in this session" }
+        if ($Report) {
+            try {
+                $x = [ordered]@{ handover = "comparison reference for the next invocation after the runner's reset after ${Display}: $(if ($Incomplete) { $Incomplete } else { 'the final observation was not usable' })" }
+                if ($stl) { $x.stalled = $stl }
+                if ($Incomplete) { $x.incomplete = $Incomplete }
+                $preds = $null
+                try { $preds = @(& $Classify $ref) } catch { $x.classificationError = ($_.Exception.Message -replace '\s+', ' ').Trim() }
+                if ($x.Contains('classificationError')) { $f = [ordered]@{ predicates = @() }; foreach ($k in @($x.Keys)) { $f[$k] = $x[$k] }; Write-AvbObservation $Report 'baseline-final' $f }
+                else { Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $preds -Extra $x }
+            } catch { Write-Host "  [BASELINE:ERROR] handover record after ${Display} not written --- $(($_.Exception.Message -replace '\s+', ' ').Trim())" -ForegroundColor Red }
+        }
+    }
+    $script:HilBaseline = $ref
+    if (-not $ref.Ok) { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($ref.Error)" }
+}
+
+# The restoration boundary of one hardware invocation (WP3 step 4, #593; design 7.4, 7.5, 8; reset rule Q12 revised
+# 2026-12-31, P-a to P-e, option A): after the test process has ended and the existing post-test check, Invoke-AvbBaselineRestoration
+# observes (adapters, driver entries, two PHC samples, TAS_QUERY_HW where the capability names it), classifies B1-B12 against
+# the original session start (or, without a session record, this suite's start), decides, performs at most one bounded reset per
+# target adapter (Invoke-AvbBaselineAdapterReset) and observes again independently. Records into the test's journal (origin
+# baseline). Attribution (operator 2026-12-31): after a reset attempt the independent observation becomes the comparison
+# reference of the next invocation's post-test check ($script:HilBaseline), so a runner intervention is never a later test's
+# cleanup failure; the session start record is never changed. Nothing here changes a verdict, an exit code, the JUnit or the
 # dispatch of the next test; a failure of this step is named on the console and leaves the records missing (visible).
 function Invoke-AvbBaselineBoundary {
     param([string]$Display, [bool]$TimedOut)
     if (-not $journalFile) { return }
+    # A reset sent here changes the hardware whatever happens after it: if the boundary then fails before the reference is handed
+    # over, the finally below observes anew and hands that over, so the next test is never judged against the state before the
+    # runner's intervention (PR #606 review r5116041574).
+    $blFlags = @{ ResetSent = $false; HandedOver = $false; Error = '' }
     try {
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $cur = Get-AvbHilState -PhcReads 2 -Tas
-        $obsMs = [int]$sw.ElapsedMilliseconds
-        $hostState = @{}
-        if ($TimedOut) { $hostState.TreeEnded = [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) }
-        if (-not $script:IsSandbox) { $svc = Get-Service -Name 'IntelAvbFilter' -ErrorAction SilentlyContinue; $hostState.ServiceRunning = [bool]($svc -and $svc.Status -eq 'Running') }
+        $blHost = @{}
+        $treeWhy = ''; $blSurv = @()
+        # Quiescence of the test's processes (design 7.6; PR #606 reviews r5116041401, r5118331111): the processes of the runner's
+        # job started since the test started, whatever their parent chain (a worker of an exited launcher included), after a
+        # normal exit and after a timeout's termination alike. Nothing is killed here. A survivor = the tree has not ended (B11),
+        # and a live operation for later items and, through the posttest record, later suites. Ownership not established, or the
+        # job not readable: quiescence is unknown (B11 not observed) and blocks the reset as a live operation, with the reason.
+        $termOk = if ($TimedOut) { [bool]($script:AvbItem -and $script:AvbItem.Termination -and $script:AvbItem.Termination.Ok) } else { $true }
+        $runV = Get-Variable -Name run -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        $itemStart = if ($script:AvbItem -and $script:AvbItem.StartedUtc) { [datetime]::Parse([string]$script:AvbItem.StartedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
+        $own = if ($runV -and $runV.PSObject.Properties['Ownership']) { $runV.Ownership } else { $null }
+        if ($runV -and $runV.ProcessId -and $itemStart) {
+            if (-not ($own -and $own.Ok)) {
+                $treeWhy = "the processes of $Display are not owned by the runner: $(if ($own) { $own.Detail } else { 'no ownership record' }); quiescence not established"
+            }
+            else {
+                $tq = Get-AvbOwnedSurvivors -NotBefore $itemStart -RootPid ([int]$runV.ProcessId)
+                if (-not $tq.Ok) { $treeWhy = "the process tree of $Display is not observable after its end: $($tq.Error)" }
+                else {
+                    # Attribution (operator 2027-01-02): a process is this test's only when its parent chain reaches the test's process.
+                    # One started during the test whose chain is broken (a worker of an exited launcher) is of uncertain invocation: this
+                    # test's tree end is not verified - never "did not end" by its creation time alone. One whose chain leads to a
+                    # process started before this test is an earlier operation's. All are live operations for every later non-ReadOnly
+                    # item and boundary while they run (PR #606 review r5118331011; PID + start time, re-checked by Get-AvbHilLiveConflict),
+                    # an earlier operation's only if not tracked already, and carried to later suites in the posttest (r5118434306).
+                    $how = if ($TimedOut) { 'terminated' } else { 'exited' }
+                    $ear = @($tq.Earlier | Where-Object { $e = $_; -not @($script:HilLiveOps | Where-Object { $_ -and [int]$_.pid -eq [int]$e.pid -and [string]$_.startTimeUtc -ceq [string]$e.startTimeUtc }).Count })
+                    $addLive = { param($E, [string]$Origin) $script:HilLiveOps += ,([ordered]@{ pid = [int]$E.pid; name = [string]$E.name; startTimeUtc = [string]$E.startTimeUtc; notAfterUtc = ''; origin = $Origin }) }
+                    foreach ($e in @($tq.Procs)) { & $addLive $e "$Display ($how, process left running)" }
+                    foreach ($e in @($tq.Uncertain)) { & $addLive $e "a process of uncertain invocation, started during $Display (its parent chain is not traceable to it)" }
+                    foreach ($e in $ear) { & $addLive $e "a process of an earlier operation, started before $Display or by a process started before it" }
+                    $blSurv = @(@($tq.Procs) + @($tq.Uncertain) + $ear)
+                    if (@($tq.Procs).Count) { $blHost.TreeEnded = $false; $treeWhy = "processes started by $Display still run after its $(if ($TimedOut) { 'termination' } else { 'exit' }): $(@($tq.Names) -join ', ')" }
+                    elseif (@($tq.Uncertain).Count) { $treeWhy = "processes started during $Display are not traceable to it (parent chain broken): $(@($tq.Uncertain | ForEach-Object { "$($_.name) pid $($_.pid)" }) -join ', '); its tree end is not verified" }
+                    else { $blHost.TreeEnded = $termOk }
+                }
+            }
+        }
+        elseif ($TimedOut) { $blHost.TreeEnded = $termOk }
+        if ($treeWhy -and -not $blHost.ContainsKey('TreeEnded')) { $blHost.TreeWhy = $treeWhy }   # B11 names why the tree end is not verified
+        $sv = Get-AvbBaselineServiceState; if ($null -ne $sv) { $blHost.ServiceRunning = $sv }
         $useSession = $script:HilSession -and $script:HilSession.baseline
-        $start = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
-        $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($start) { "suite start ($Suite/$Configuration)" } else { 'none' }
-        $preds = @(Get-AvbBaselinePredicates -State $cur -Start $start -Ssot (Get-AvbHilBaselineSsot) -HostState $hostState)
-        $need = Get-AvbRecoveryNeed -Predicates $preds
-        $clsMs = [int]$sw.ElapsedMilliseconds - $obsMs
+        $blStart = if ($useSession) { $script:HilSession.baseline } else { $script:AvbBaselineSuiteStart }
+        $startRef = if ($useSession) { "session $($script:HilSession.sessionId)" } elseif ($blStart) { "suite start ($Suite/$Configuration)" } else { 'none' }
+        $blSsot = Get-AvbHilBaselineSsot
+        # Real hardware only: the bounded adapter administration of the #510 deployment (Invoke-AvbAdapterAdminChange), loaded
+        # into this function's scope, so the reset sequence called from here sees it. The sandbox administers no adapter and the
+        # test fixtures copy only the runner's libraries. Management (P-d, fail-closed), lock and live operation: Get-AvbBaselineConditions.
+        if (-not $script:IsSandbox) { . (Join-Path $PSScriptRoot 'DriverDeploy.ps1') }
+        $cond = Get-AvbBaselineConditions -State $script:HilBaseline -HostState $blHost
+        $blStalls = @($script:AvbRunnerStalls)   # of the runner's observations since the last record: into this posttest (r5121722874)
+        if ($blStalls.Count) { $cond.Stalled = (@($(if ($cond.ContainsKey('Stalled')) { $cond.Stalled })) + $blStalls | Where-Object { $_ }) -join '; ' }
+        if ($treeWhy) { $cond.LiveOperation = (@($(if ($cond.ContainsKey('LiveOperation')) { $cond.LiveOperation }), $treeWhy) | Where-Object { $_ }) -join '; ' }
+        $observe = { Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -PhcReads 2 -Tas }   # bounded (PR #606 review r5116041431)
+        # The service state is read again for every classification (posttest, P-b repeat, final; PR #606 review r5120972235):
+        # a service that stops or recovers during the restoration shows in the observation that follows it.
+        $classify = { param($St) $h = @{} + $blHost; $sv = Get-AvbBaselineServiceState; if ($null -ne $sv) { $h.ServiceRunning = $sv }
+                      @(Get-AvbBaselinePredicates -State $St -Start $blStart -Ssot $blSsot -HostState $h) }
+        $reset = { param([string]$Key, $Adapter, $State) $blFlags.ResetSent = $true; Invoke-AvbBaselineAdapterReset -Key $Key -Adapter $Adapter -State $State -Start $blStart }
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
-        $extra = [ordered]@{ boundary = 'invocation'; startReference = $startRef; observationMs = $obsMs; classificationMs = $clsMs }
-        Write-AvbBaselinePredicates -Report $bl -Kind 'posttest' -Predicates $preds -Extra $extra
-        $why = if ($need.Decision -ceq 'NOT_REQUIRED') { $need.Reason } else { "$($need.Reason) --- restoration not performed: WP3 step 3 observes only (reset rule Q12 from step 4)" }
-        Write-AvbRecoveryDecision -Report $bl -Decision $need.Decision -Reason $why
-        Write-AvbBaselinePredicates -Report $bl -Kind 'baseline-final' -Predicates $preds -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef; sameObservationAs = 'posttest'; reason = 'no restoration action in step 3' })
+        $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
+                   -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef }) -Survivors $blSurv
+        if (-not $bl.WriteFailed) { $script:AvbRunnerStalls = @($script:AvbRunnerStalls | Select-Object -Skip $blStalls.Count) }
+        Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display -Report $bl -Session $script:AvbRestorationSession -Classify $classify; $blFlags.HandedOver = $true
         Update-AvbInvocationReport -JournalPath $journalFile
-        $req = @($preds | Where-Object { $_.required -cne 'NO' })
+        $req = @($res.Final | Where-Object { $_.required -cne 'NO' })
         $cnt = { param([string]$S) @($req | Where-Object { $_.state -ceq $S }).Count }
         $causes = (@($req | Where-Object { $_.state -ceq 'NOT_VERIFIED' } | Group-Object { $_.cause } | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ')
-        Write-Host ("  [BASELINE] after {0}: {1} required predicates: {2} healthy, {3} unhealthy, {4} not verified ({5}); Q12 would restore: {6} ({7} confirmed, {8} unverified); observation {9} ms, start {10}" -f `
-                    $Display, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $(if ($need.Decision -ceq 'REQUIRED') { 'yes' } else { 'no' }),
-                    @($need.Confirmed).Count, @($need.Unverified).Count, $obsMs, $startRef) -ForegroundColor DarkCyan
-        foreach ($c in @($need.Confirmed)) { $e = @($preds | Where-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" -ceq $c })[0]; Write-Host "  [BASELINE:UNHEALTHY] $c --- $($e.observed)" -ForegroundColor Yellow }
+        $dec = $res.Decision
+        Write-Host ("  [BASELINE] after {0}: decision {1}, {2} reset attempt(s); final: {3} required predicates: {4} healthy, {5} unhealthy, {6} not verified ({7}); start {8}" -f `
+                    $Display, $dec.Decision, @($res.Attempts).Count, $req.Count, (& $cnt 'HEALTHY'), (& $cnt 'UNHEALTHY'), (& $cnt 'NOT_VERIFIED'), $causes, $startRef) -ForegroundColor DarkCyan
+        if ($dec.Decision -cne 'NOT_REQUIRED') { Write-Host "  [BASELINE:DECISION] $($dec.Decision): $($dec.Reason)" -ForegroundColor Yellow }
+        if ($res.Stopped) { Write-Host "  [BASELINE:RESTORATION_STOPPED] $($res.Stopped)" -ForegroundColor Yellow }
+        foreach ($k in 'ManagementUnresolved', 'LiveOperation') { if ($cond.ContainsKey($k) -and $cond[$k]) { Write-Host "  [BASELINE:BLOCK] ${k}: $($cond[$k])" -ForegroundColor Yellow } }
+        foreach ($at in @($res.Attempts)) { Write-Host ("  [BASELINE:RESET] {0}: ok={1} settled={2} {3}" -f $at.Key, $at.Ok, $at.Settled, $at.Detail) -ForegroundColor $(if ($at.Ok -and $at.Settled) { 'DarkCyan' } else { 'Red' }) }
+        foreach ($e in @($req | Where-Object { $_.state -ceq 'UNHEALTHY' })) { Write-Host "  [BASELINE:UNHEALTHY] $($e.id)@$(Get-AvbBaselineKey $e) --- $($e.observed)" -ForegroundColor Yellow }
     } catch {
-        Write-Host ("  [BASELINE:ERROR] after {0}: baseline observation not recorded --- {1}" -f $Display, ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Red
+        $blFlags.Error = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        Write-Host ("  [BASELINE:ERROR] after {0}: baseline boundary not completed --- {1}" -f $Display, $blFlags.Error) -ForegroundColor Red
+    } finally {
+        if ($blFlags.ResetSent -and -not $blFlags.HandedOver) {
+            try { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'boundary failed after a reset' }); FinalState = $null }) -Display $Display `
+                      -Report $bl -Session $script:AvbRestorationSession -Classify $classify -Incomplete "the boundary failed after a reset: $($blFlags.Error)" }
+            catch { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($_.Exception.Message)" }
+        }
     }
 }
 
@@ -2795,6 +3244,24 @@ function Write-AvbRunJUnit {
     }
 }
 
+# What the next suite of this session must know and only this runner can read (7.6; PR #606 review r5121722943), added to the
+# suite-end hardware record: the processes still in this runner's job - the job ends with the runner, so this is the last census of
+# it - and the runner's observations that did not return since the last boundary. ok = true only for an empty job, and only if this
+# suite had itself found its predecessors quiescent. Nothing is killed.
+function Add-AvbSuiteEndState {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Fields)
+    $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID
+    $run = @(if ($q.Ok) { @($q.Procs) + @($q.Uncertain) + @($q.Earlier) | Where-Object { $_ } })
+    $why = @($(if (-not $q.Ok) { "the runner's job at the suite end: $($q.Error)" } elseif ($run.Count) { "still running at the suite end: $(@($run | ForEach-Object { "$($_.name) pid $($_.pid)" }) -join ', ')" }),
+             [string]$script:AvbRestorationSession['Quiescence'] | Where-Object { $_ })
+    if ($script:HilSession -and $script:HilSession.sessionId) { $Fields.startReference = "session $($script:HilSession.sessionId)" }
+    $Fields.quiescence = [ordered]@{ ok = ($why.Count -eq 0); detail = $(if ($why.Count) { $why -join '; ' } else { "no process left in the runner's job" }); running = $run }
+    $mg = $script:AvbRestorationSession['Management']
+    if ($mg -and $mg.Count) { $Fields.management = @(foreach ($k in @($mg.Keys | Sort-Object)) { [ordered]@{ key = $k; seen = $mg[$k] } }) }
+    if (@($script:AvbRunnerStalls).Count) { $Fields.stalled = @($script:AvbRunnerStalls) -join '; ' }
+    return $Fields
+}
+
 function Complete-AvbTestRun {
 
     $script:AvbItem = $null
@@ -2802,16 +3269,16 @@ function Complete-AvbTestRun {
     # End of suite: compare with the ORIGINAL session baseline (detects changes that escaped per-test cleanup).
     $script:endState = $null
     if ($IsHardwareSuite -and $HilSession) {
-        $script:endState = Get-AvbHilState
+        $script:endState = Get-AvbRunnerHilState -What 'observation at the suite end'
         $script:cmpE = Compare-AvbHilState $HilSession.baseline $endState
         Invoke-HilSessionCheck -Cmp $cmpE -Phase 'end' -Last $endState
     }
     # The present hardware at the end (#444 AC6, #592 F3): the session-end read when there was one, else one read of its own.
-    if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbHilState }) -Phase 'end' }
+    if ($script:HwObsStart) { $script:HwObsEnd = ConvertTo-AvbHardwareObservation -State $(if ($script:endState) { $script:endState } else { Get-AvbRunnerHilState -What 'observation at the suite end' }) -Phase 'end' }
     # The session-end observation also in the journal of the last test that started (operator decision 2026-12-25), so it
     # survives a failed finalization once taken.  It is a record of the whole run, not of that test, and changes no result.
     if ($script:HwObsEnd -and $script:LastRunExecReport) {
-        Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields $script:HwObsEnd
+        Write-AvbObservation -Report $script:LastRunExecReport -Kind 'hardware' -Fields (Add-AvbSuiteEndState -Fields $script:HwObsEnd)
         Update-AvbInvocationReport -JournalPath $script:LastRunExecReport.Journal
     }
 

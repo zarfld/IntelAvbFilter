@@ -236,39 +236,55 @@ function Write-AvbBaselinePredicates {
 
 $script:AvbRecoveryDecisions = @('NOT_REQUIRED', 'REQUIRED', 'NOT_POSSIBLE')
 
-# Whether the boundary needs a repair, with its reason (design 6.3, 7.5).
+# Whether the boundary needs a repair, with its reason (design 6.3, 7.5). Parts (WP3 step 4, P-e): one entry per unhealthy
+# deviation part or not-verified predicate with eligible true/false and its reason, apart from predicate health; Targets: the
+# adapter keys a reset is attempted for. Both optional: step 3 records carry neither.
 function Write-AvbRecoveryDecision {
-    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Decision, [string]$Reason)
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Decision, [string]$Reason, [object[]]$Parts = @(), [string[]]$Targets = @())
     if ($Report.Origin -ne 'baseline') { throw "a recovery-decision record is written by the baseline component, not by origin '$($Report.Origin)'" }
     if ($script:AvbRecoveryDecisions -cnotcontains $Decision) { throw "recovery decision '$Decision' is not one of $($script:AvbRecoveryDecisions -join '/')" }
     if (-not $Reason) { throw "recovery decision '$Decision' without a reason" }
-    Write-AvbObservation $Report 'recovery-decision' ([ordered]@{ decision = $Decision; reason = $Reason })
+    $bad = @(Get-AvbDecisionPartProblems -Parts $Parts)
+    if ($bad) { throw "recovery decision '$Decision' not written: $($bad -join '; ')" }
+    Write-AvbObservation $Report 'recovery-decision' ([ordered]@{ decision = $Decision; reason = $Reason; parts = @($Parts | Where-Object { $_ }); targets = @($Targets | Where-Object { $_ }) })
 }
 
 # One repair attempt (design 7.5): the action, its native result (ok and the return code as reported), whether the adapter
 # settled, and the duration. Only the second read (baseline-final) counts; nothing here says the repair succeeded.
 function Write-AvbRecoveryAttempt {
     param([Parameter(Mandatory = $true)]$Report, [string]$Action, [Parameter(Mandatory = $true)][bool]$Ok, [string]$NativeResult,
-          [Parameter(Mandatory = $true)][bool]$Settled, [Parameter(Mandatory = $true)][int]$DurationMs)
+          [Parameter(Mandatory = $true)][bool]$Settled, [Parameter(Mandatory = $true)][int]$DurationMs, [object[]]$Steps = @())
     if ($Report.Origin -ne 'baseline') { throw "a recovery-attempt record is written by the baseline component, not by origin '$($Report.Origin)'" }
     if (-not $Action) { throw 'recovery attempt without an action' }
     if (-not $NativeResult) { throw "recovery attempt '$Action' without its native result" }
     if ($DurationMs -lt 0) { throw "recovery attempt '$Action' with a negative duration ($DurationMs ms)" }
-    Write-AvbObservation $Report 'recovery-attempt' ([ordered]@{ action = $Action; ok = $Ok; nativeResult = $NativeResult; settled = $Settled; durationMs = $DurationMs })
+    $rec = [ordered]@{ action = $Action; ok = $Ok; nativeResult = $NativeResult; settled = $Settled; durationMs = $DurationMs }
+    if (@($Steps | Where-Object { $_ }).Count) { $rec.steps = @($Steps | Where-Object { $_ }) }   # identity, lock, disable, enable, settle: each its own result
+    Write-AvbObservation $Report 'recovery-attempt' $rec
 }
 
 # The baseline records of one journal's runner observations, in journal order, and the problems of the others.
 function Get-AvbBaselineRecords {
     param([object[]]$Observations = @())
     $r = [pscustomobject]@{ Posttest = @(); Decisions = @(); Attempts = @(); Final = @(); Problems = @() }
+    $nAtt = 0   # attempt records written before a baseline-final, valid or not
     foreach ($o in @($Observations | Where-Object { $_ -and $_.kind -in 'posttest', 'recovery-decision', 'recovery-attempt', 'baseline-final' })) {
         $at = "$($o.kind) record $($o.seq)"
+        if ($o.kind -eq 'recovery-attempt') { $nAtt++ }
+        if ($o.kind -eq 'baseline-final') {   # incomplete restoration evidence (PR #606 review r5118434359); the observation itself stays
+            if ($o.PSObject.Properties['incomplete'] -and [string]$o.incomplete) { $r.Problems += "${at}: restoration evidence incomplete: $($o.incomplete)" }
+            if ($o.PSObject.Properties['afterAttempt'] -and [int]$o.afterAttempt -gt $nAtt) { $r.Problems += "${at}: after $($o.afterAttempt) attempt(s), but $nAtt attempt record(s) before it: restoration evidence incomplete" }
+        }
         if ($o.origin.type -ne 'baseline') { $r.Problems += "${at}: origin '$($o.origin.type)', expected baseline"; continue }
         if ($o.kind -eq 'recovery-decision') {
             $d = if ($o.PSObject.Properties['decision']) { [string]$o.decision } else { '' }; $why = if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' }
             if ($script:AvbRecoveryDecisions -cnotcontains $d) { $r.Problems += "${at}: decision '$d' is not one of $($script:AvbRecoveryDecisions -join '/')"; continue }
             if (-not $why) { $r.Problems += "${at}: decision '$d' without a reason"; continue }
-            $r.Decisions += [pscustomobject]@{ seq = $o.seq; decision = $d; reason = $why }; continue
+            $pts = if ($o.PSObject.Properties['parts']) { @($o.parts | Where-Object { $_ }) } else { @() }
+            $tgs = if ($o.PSObject.Properties['targets']) { @($o.targets | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
+            $bad = @(Get-AvbDecisionPartProblems -Parts $pts)
+            if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
+            $r.Decisions += [pscustomobject]@{ seq = $o.seq; decision = $d; reason = $why; parts = $pts; targets = $tgs }; continue
         }
         if ($o.kind -eq 'recovery-attempt') {
             $f = { param([string]$k) if ($o.PSObject.Properties[$k]) { $o.$k } }
@@ -276,13 +292,25 @@ function Get-AvbBaselineRecords {
             $bad = @(foreach ($k in 'ok', 'settled') { if ((& $f $k) -isnot [bool]) { "$k '$(& $f $k)' is not true or false" } })
             if ($null -eq (& $f 'nativeResult') -or "$(& $f 'nativeResult')" -eq '') { $bad += 'no native result' }
             $ms = & $f 'durationMs'; if ($ms -isnot [int] -and $ms -isnot [long] -or $ms -lt 0) { $bad += "duration '$ms' is not a non-negative number of ms" }
+            $sts = if ($o.PSObject.Properties['steps']) { @($o.steps | Where-Object { $_ }) } else { @() }
+            $i = 0; foreach ($s in $sts) { $i++; if (-not ($s.PSObject.Properties['step'] -and [string]$s.step) -or -not ($s.PSObject.Properties['ok'] -and $s.ok -is [bool])) { $bad += "step $i without a name or without ok true/false" } }
             if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
-            $r.Attempts += [pscustomobject]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms }; continue
+            $pa = [ordered]@{ seq = $o.seq; action = [string]$o.action; ok = $o.ok; nativeResult = $o.nativeResult; settled = $o.settled; durationMs = $ms }
+            if ($o.PSObject.Properties['steps']) { $pa.steps = $sts }   # only as written: the collector derives no field (TC-ISOLATION-IF-03)
+            $r.Attempts += [pscustomobject]$pa; continue
         }
         $bad = @(Get-AvbPredicateProblems -Predicates $(if ($o.PSObject.Properties['predicates']) { @($o.predicates) } else { @() }))
         if ($bad) { $r.Problems += @($bad | ForEach-Object { "${at}: $_" }); continue }
         if ($o.kind -eq 'baseline-final') { $r.Final += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
-        else { $r.Posttest += [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) } }
+        else {
+            $pt = [pscustomobject]@{ seq = $o.seq; predicates = @($o.predicates) }
+            if ($o.PSObject.Properties['repeatOf']) {   # the one bounded repeat of a failed observation (P-b) names the posttest it repeats
+                if (@($r.Posttest | Where-Object { $_.seq -eq $o.repeatOf }).Count -ne 1) { $r.Problems += "${at}: repeatOf $($o.repeatOf) names no earlier posttest"; continue }
+                $pt | Add-Member -NotePropertyName repeatOf -NotePropertyValue $o.repeatOf
+                $pt | Add-Member -NotePropertyName reason -NotePropertyValue $(if ($o.PSObject.Properties['reason']) { [string]$o.reason } else { '' })
+            }
+            $r.Posttest += $pt
+        }
     }
     return $r
 }
@@ -342,12 +370,14 @@ function Get-AvbBaselineSsot {
 function Get-AvbBaselineFamily { param([string]$Name) if ($Name -match '^INTEL_DEV_(I\d{3})') { return $Matches[1] } return $null }
 
 # One predicate entry. Requiredness follows applicability (R1): applicable -> YES, not applicable -> NO, UNKNOWN -> UNKNOWN.
+# deviations: the confirmed deviation parts, each as one text with its value (WP3 step 4: the parts the reset rule's P-c
+# compares exactly; empty unless UNHEALTHY).
 function New-AvbBaselinePredicate {
-    param([string]$Id, [string]$Scope, $Adapter, $Applicable, [string]$State, [string]$Cause, [string]$Observed, [string]$Source)
+    param([string]$Id, [string]$Scope, $Adapter, $Applicable, [string]$State, [string]$Cause, [string]$Observed, [string]$Source, [string[]]$Deviations = @())
     $req = if ($Applicable -is [bool]) { if ($Applicable) { 'YES' } else { 'NO' } } else { 'UNKNOWN' }
     $e = [ordered]@{ id = $Id; scope = $Scope; adapter = $Adapter; applicable = $Applicable; required = $req; state = $State }
     $e.cause = $(if ($State -ceq 'NOT_VERIFIED' -and -not ($Applicable -is [bool] -and -not $Applicable)) { $Cause } else { $null })   # null unless NOT_VERIFIED and not ruled out
-    $e.observed = $Observed; $e.source = $Source
+    $e.deviations = @($Deviations | Where-Object { $_ }); $e.observed = $Observed; $e.source = $Source
     return $e
 }
 
@@ -365,11 +395,61 @@ function Resolve-AvbBaselineParts {
 function Get-AvbBaselinePredicates {
     param([Parameter(Mandatory = $true)]$State, $Start, [Parameter(Mandatory = $true)][hashtable]$Ssot, [hashtable]$HostState = @{})
     $list = @(Get-AvbBaselinePredicateList -State $State -Start $Start -Ssot $Ssot -HostState $HostState)
-    if ($null -eq $Start) { return $list }
+    # Option A's evidence (PR #606 review r5122977501): what the start observation read of this adapter - B1: its administrative
+    # state, B2: its filter binding - ENABLED, DISABLED or NOT_OBSERVED. Kept apart from startState, which also covers the driver's
+    # enumeration and hides an unread binding behind another deviation.
+    $sfld = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $startPnp = @{}; foreach ($sa in @(& $sfld $Start 'Adapters' | Where-Object { $_ })) { $startPnp[([string](& $sfld $sa 'InstanceId')).ToUpperInvariant()] = $sa }
+    $evidence = { param($Entries) foreach ($e in @($Entries | Where-Object { $_ -and [string]$_.id -cin 'B1-ENABLED', 'B2-FILTER' })) {
+        $sa = if ($e.adapter.instance) { $startPnp[([string]$e.adapter.instance).ToUpperInvariant()] } else { $null }
+        $ev = 'NOT_OBSERVED'
+        if ($sa -and [string]$e.id -ceq 'B1-ENABLED') {
+            if ([string](& $sfld $sa 'Problem') -ceq '22' -or [string](& $sfld $sa 'AdminStatus') -ceq 'Down') { $ev = 'DISABLED' } elseif ([string](& $sfld $sa 'AdminStatus') -ceq 'Up') { $ev = 'ENABLED' } }
+        elseif ($sa) { switch -CaseSensitive ([string](& $sfld $sa 'FilterBound')) { 'True' { $ev = 'ENABLED' } 'False' { $ev = 'DISABLED' } } }
+        $e.startEvidence = $ev } }
+    if ($null -eq $Start) { & $evidence $list; foreach ($e in $list) { $e.startState = $(if ($e.scope -ceq 'host') { $null } else { 'NOT_OBSERVED' }) }; return $list }
+    $startList = @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})
+    # A state that was not observed at all (operator 2027-01-02) drops no required adapter predicate: every adapter of the start
+    # observation keeps its predicates with the start's identity, applicability and requiredness, NOT_VERIFIED with the observation
+    # failure (OBSERVATION_FAILED, the reason in observed) - never healthy, no hardware state invented. An adapter the start does not
+    # name stays unknown (Invoke-AvbBaselineRestoration reports that uncertainty when no adapter is known at all).
+    # The same for an observation that succeeded but no longer lists an adapter of the start (PR #606 review r5121722919): State.Ok
+    # says the enumeration ran, not that every session adapter was found. The start's predicate is present when the current list
+    # has it for the same adapter - its NET_LUID or its PnP instance (a disabled adapter has no NET_LUID, option A) - otherwise it
+    # is kept NOT_VERIFIED as missing from this observation.
+    $stOk = if ($State -is [System.Collections.IDictionary]) { $State['Ok'] -eq $true } else { $null -ne $State -and $State.Ok -eq $true }
+    $why = if ($stOk) { 'the adapter is missing from this observation (neither PnP nor the driver lists it)' } else {
+        $stl = if ($State -is [System.Collections.IDictionary]) { [string]$State['Stalled'] } elseif ($null -ne $State -and $State.PSObject.Properties['Stalled']) { [string]$State.Stalled } else { '' }
+        $err = if ($State -is [System.Collections.IDictionary]) { [string]$State['Error'] } elseif ($null -ne $State -and $State.PSObject.Properties['Error']) { [string]$State.Error } else { 'no state' }
+        if ($stl) { "the observation did not return: $stl" } else { $err } }
+    $have = @{}
+    foreach ($e in @($list | Where-Object { $_.scope -cne 'host' -and $_.adapter })) {
+        if ($e.adapter.luid) { $have["$($e.id)|l|$($e.adapter.luid)"] = $true }
+        if ($e.adapter.instance) { $have["$($e.id)|i|$(([string]$e.adapter.instance).ToUpperInvariant())"] = $true }
+    }
+    foreach ($s0 in @($startList | Where-Object { $_.scope -ceq 'adapter' -and $_.adapter })) {
+        if (($s0.adapter.luid -and $have.ContainsKey("$($s0.id)|l|$($s0.adapter.luid)")) -or
+            ($s0.adapter.instance -and $have.ContainsKey("$($s0.id)|i|$(([string]$s0.adapter.instance).ToUpperInvariant())"))) { continue }
+        $ref = [ordered]@{ luid = $s0.adapter.luid; did = $s0.adapter.did; instance = $s0.adapter.instance }
+        $list += ,(New-AvbBaselinePredicate -Id $s0.id -Scope 'adapter' -Adapter $ref -Applicable $s0.applicable -State 'NOT_VERIFIED' -Cause 'OBSERVATION_FAILED' `
+                       -Observed "not observed: $why" -Source "$($s0.source); identity and applicability from the start observation - the current state was not observed")
+    }
     # The same rule for the start observation against itself: the start's own state, never assumed healthy.
     $atStart = @{}
-    foreach ($s in @(Get-AvbBaselinePredicateList -State $Start -Start $Start -Ssot $Ssot -HostState @{})) { $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $s.state }
-    foreach ($e in $list) { $k = "$($e.id)|$(Get-AvbBaselineKey $e)"; $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } else { 'NOT_OBSERVED' }) }
+    # An adapter without a driver entry (disabled) has no NET_LUID and is keyed by its PnP instance: the instance is the stable
+    # identity, so an adapter disabled at the start and enabled now still finds its start state (option A, 2026-12-31).
+    # The start entry's deviation parts are kept with its state (startDeviations): B2 UNHEALTHY at the start is either a disabled
+    # binding or driver readiness, and only the first is "found unbound" (PR #606 review r5116041415).
+    foreach ($s in $startList) {
+        $at = @{ State = $s.state; Deviations = @(Get-AvbPredicateDeviations $s) }
+        $atStart["$($s.id)|$(Get-AvbBaselineKey $s)"] = $at
+        if ($s.scope -cne 'host' -and $s.adapter.instance) { $atStart["$($s.id)|inst|$($s.adapter.instance)"] = $at } }
+    foreach ($e in $list) {
+        $k = "$($e.id)|$(Get-AvbBaselineKey $e)"; $ki = if ($e.scope -cne 'host' -and $e.adapter.instance) { "$($e.id)|inst|$($e.adapter.instance)" } else { $null }
+        $at = if ($e.scope -ceq 'host') { $null } elseif ($atStart.ContainsKey($k)) { $atStart[$k] } elseif ($ki -and $atStart.ContainsKey($ki)) { $atStart[$ki] } else { $null }
+        $e.startState = $(if ($e.scope -ceq 'host') { $null } elseif ($at) { $at.State } else { 'NOT_OBSERVED' })
+        if ($at) { $e.startDeviations = @($at.Deviations) } }
+    & $evidence $list
     return $list
 }
 
@@ -379,7 +459,7 @@ function Get-AvbBaselineKey { param($Entry) if ($Entry.scope -ceq 'host') { retu
 function Get-AvbBaselinePredicateList {
     param($State, $Start, [hashtable]$Ssot, [hashtable]$HostState)
     $hw = ConvertTo-AvbHardwareObservation -State $State -Phase 'end'
-    $clockOf = { param($St, [string]$Luid) if ($St -and $Luid) { @($St.Clock | Where-Object { $_ -and [string]$_.Luid -ceq $Luid })[0] } }
+    $clockOf = { param($St, [string]$Luid) if ($St -and $Luid) { @($St.Clock | Where-Object { $_ -and [string]$_.Luid -ceq $Luid }) | Select-Object -First 1 } }
     $field = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $hex = { param($v) if ($null -eq $v) { 'none' } else { '0x{0:X8}' -f [uint32]$v } }
     # A snapshot register without a value: the driver's AVB_HWREG_STATE says why. NOT_IN_SSOT, NO_MMIO and NO_HAL: no
@@ -407,7 +487,8 @@ function Get-AvbBaselinePredicateList {
         $applSrc = { param([string]$Bit, $Ap) if ($Ap -is [bool]) { "$capSrc, $Bit $(if ($Ap) { 'set' } else { 'clear' })" } elseif ($null -eq $caps) { "capabilities not observed ($(if ($a.identityReason) { $a.identityReason } else { 'no driver entry' }))" } else { "$Bit not defined in the SSOT" } }
         $add = { param([string]$Id, $Ap, [hashtable]$Parts, [string]$Observed, [string]$Source)
             $r = Resolve-AvbBaselineParts @Parts
-            $script:__pl += ,(New-AvbBaselinePredicate -Id $Id -Scope 'adapter' -Adapter $ref -Applicable $Ap -State $r.State -Cause $r.Cause -Observed $Observed -Source $Source) }
+            $dv = if ($Parts.ContainsKey('Deviations')) { @($Parts.Deviations) } else { @() }
+            $script:__pl += ,(New-AvbBaselinePredicate -Id $Id -Scope 'adapter' -Adapter $ref -Applicable $Ap -State $r.State -Cause $r.Cause -Observed $Observed -Source $Source -Deviations $dv) }
         $script:__pl = @()
         $noClock = if (-not $ce) { 'no driver entry for this adapter' } elseif (-not $ce.Ok) { "clock state not read: $($ce.Error)" } else { $null }
 
@@ -528,10 +609,10 @@ function Get-AvbBaselinePredicateList {
     # (#461) have no readback here. B12: the network observer (#562) owns the management connection; not read at this boundary.
     $d = @(); $f = @(); $u = @('driver registry fault and hold values (#461): not read at this boundary')
     # A part the runner did not observe (no tree check after a normal exit, no service query in the sandbox) is missing readback.
-    if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += 'process tree end not observed' }
+    if ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $false) { $d += 'the test process tree did not end' } elseif (-not ($HostState.ContainsKey('TreeEnded') -and $HostState.TreeEnded -eq $true)) { $u += $(if ($HostState.ContainsKey('TreeWhy') -and $HostState.TreeWhy) { "process tree end not observed: $($HostState.TreeWhy)" } else { 'process tree end not observed' }) }
     if ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $false) { $d += 'driver service not running' } elseif (-not ($HostState.ContainsKey('ServiceRunning') -and $HostState.ServiceRunning -eq $true)) { $u += 'driver service state not observed' }
     $r = Resolve-AvbBaselineParts -Deviations $d -Failed $f -Unavailable $u
-    $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter')
+    $out += ,(New-AvbBaselinePredicate -Id 'B11-TEST-RESOURCES' -Scope 'host' -Adapter $null -Applicable $true -State $r.State -Cause $r.Cause -Observed ((@($d) + @($f) + @($u)) -join '; ') -Source 'runner process tree, Get-Service IntelAvbFilter' -Deviations @($d))
     $out += ,(New-AvbBaselinePredicate -Id 'B12-MANAGEMENT' -Scope 'host' -Adapter $null -Applicable $true -State 'NOT_VERIFIED' -Cause 'READBACK_UNAVAILABLE' `
                   -Observed 'management connection: observed by the network observer (#562), not read at this boundary' -Source 'design 7.4 B12')
     return $out
@@ -548,6 +629,540 @@ function Get-AvbRecoveryNeed {
     if ($conf.Count -eq 0 -and $unv.Count -eq 0) { return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Confirmed = @(); Unverified = @(); Reason = "every required predicate healthy ($($req.Count))" } }
     $why = @(); if ($conf.Count) { $why += "confirmed deviation: $($conf -join ', ')" }; if ($unv.Count) { $why += "not verified: $($unv -join ', ')" }
     return [pscustomobject]@{ Decision = 'REQUIRED'; Confirmed = $conf; Unverified = $unv; Reason = ($why -join '; ') }
+}
+
+# Problems of the parts of one recovery decision (P-e): each names its predicate, is eligible true or false, and gives its reason.
+function Get-AvbDecisionPartProblems {
+    param([object[]]$Parts = @())
+    $out = @()
+    foreach ($pt in @($Parts | Where-Object { $null -ne $_ })) {
+        $get = { param([string]$n) if ($pt -is [System.Collections.IDictionary]) { if ($pt.Contains($n)) { $pt[$n] } } elseif ($pt.PSObject.Properties[$n]) { $pt.$n } }
+        $id = [string](& $get 'predicate')
+        if (-not $id) { $out += 'decision part without a predicate'; continue }
+        if ((& $get 'eligible') -isnot [bool]) { $out += "decision part '$id' eligible '$(& $get 'eligible')' is not true or false" }
+        if (-not [string](& $get 'reason')) { $out += "decision part '$id' without a reason" }
+    }
+    return $out
+}
+
+# The deviation parts of one predicate entry (a live entry or one read back from a journal); empty when it has none.
+function Get-AvbPredicateDeviations {
+    param($P)
+    if ($null -eq $P) { return @() }
+    $has = if ($P -is [System.Collections.IDictionary]) { $P.Contains('deviations') } else { [bool]$P.PSObject.Properties['deviations'] }
+    if (-not $has) { return @() }
+    return @($P.deviations | Where-Object { $_ } | ForEach-Object { [string]$_ })
+}
+
+# Evidence of a recoverable condition for an adapter whose observation failed (design 7.5 P-b, decided 2026-12-31): the driver
+# reports the adapter's hardware as not ready (STATUS_DEVICE_NOT_READY, read as Win32 21) while PnP shows the adapter present and
+# administratively up, or PnP enumerates the adapter (present, up) but the driver does not. The evidence text, or $null. Reads
+# only the observation it is given; never a model or adapter list.
+function Get-AvbRecoverableEvidence {
+    param($State, $Adapter)
+    if ($null -eq $State -or $null -eq $Adapter) { return $null }
+    $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $inst = [string](& $get $Adapter 'instance'); $luid = [string](& $get $Adapter 'luid')
+    if (-not $inst) { return $null }
+    $pnp = @(& $get $State 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ceq $inst } | Select-Object -First 1
+    if (-not $pnp -or [int]$pnp.Problem -ne 0 -or [string]$pnp.AdminStatus -cne 'Up') { return $null }
+    $ce = if ($luid) { @(& $get $State 'Clock') | Where-Object { $_ -and [string]$_.Luid -ceq $luid } | Select-Object -First 1 } else { $null }
+    if ($ce -and -not $ce.Ok -and [string]$ce.Error -match '\(Win32 21\)') { return "the driver reports the hardware not ready ($($ce.Error)) while PnP shows the adapter present and enabled" }
+    $row = @((ConvertTo-AvbHardwareObservation -State $State -Phase 'end').adapters) | Where-Object { [string]$_.instance -ceq $inst } | Select-Object -First 1
+    # Only with the filter binding enabled: without a binding the driver cannot enumerate the adapter, which is a missing
+    # binding (its own operation, option A), not a driver-readiness condition (operator 2026-12-31).
+    if ($row -and $row.enumeratedByDriver -eq $false -and [string]$pnp.FilterBound -ceq 'True') { return 'PnP enumerates the adapter (present, enabled, filter bound) but the driver does not' }
+    return $null
+}
+
+# The reset rule for one boundary (design 7.5, Q12 revised by the operator 2026-12-31, P-a to P-e; 7.6). Pure: from the
+# predicates of the observation (after the bounded repeat of P-b, done by the caller) and that observation's state.
+#   Parts: one entry per deviation part of an UNHEALTHY required predicate and per NOT_VERIFIED required predicate, with
+#     eligible true/false and the reason (P-e), apart from health: the decision never changes a predicate.
+#   UNHEALTHY part of an adapter predicate: eligible, unless P-c suppresses that exact part (Suppressed["id@key|part"] = the
+#     evidence of a settled, independently observed reset in this session that showed it again; another value is another
+#     key) or the adapter carries the management connection (P-d, Conditions.ManagementKeys). A host predicate has no
+#     adapter restoration.
+#   NOT_VERIFIED: READBACK_UNAVAILABLE never (a reset cannot verify it), NEUTRAL_UNDEFINED never (P-a), OBSERVATION_FAILED
+#     only with evidence of a recoverable condition (P-b, Get-AvbRecoverableEvidence).
+#   Option A (operator 2026-12-31): an adapter whose B1 was already UNHEALTHY at the session start (disabled there) is never
+#     enabled or bound by the runner: none of its parts is eligible; B1 stays UNHEALTHY. An adapter disabled during the tests
+#     stays eligible. A B2 part (binding disabled, not enumerated) is never eligible: no supported operation restores a
+#     binding here, and an adapter reset is not assumed to rebind.
+#   B2: a disabled binding is never eligible; 'not enumerated by the driver' only with driver-readiness evidence (binding
+#     enabled, adapter present and up; Get-AvbRecoverableEvidence). Option A covers B2 already UNHEALTHY at the start (unbound).
+#   7.6 (Conditions.TreeEnded false, LockHeld false, Unsettled text, LiveOperation text) and P-d (ManagementUnresolved text):
+#     no part is eligible.
+#   Decision: REQUIRED when a part is eligible (Targets = its adapters); NOT_POSSIBLE when a restoration is needed (an
+#   unhealthy part, or an evidenced observation failure) but none is eligible; NOT_REQUIRED otherwise, also when required
+#   predicates stay NOT_VERIFIED: that is no verified healthy baseline, and the reason says so.
+function Get-AvbRecoveryDecision {
+    param([object[]]$Predicates = @(), $State, [hashtable]$Suppressed = @{}, [hashtable]$Conditions = @{})
+    $req = @($Predicates | Where-Object { $_ -and [string]$_.required -cne 'NO' })
+    $mgmt = if ($Conditions.ContainsKey('ManagementKeys')) { @($Conditions.ManagementKeys | Where-Object { $_ } | ForEach-Object { [string]$_ }) } else { @() }
+    $parts = [System.Collections.Generic.List[object]]::new(); $needed = 0
+    # Option A: B1 already UNHEALTHY at the start = disabled there; B2 UNHEALTHY at the start with its binding disabled there =
+    # unbound. The runner leaves such an adapter as found. B2 UNHEALTHY at the start only because the driver did not enumerate a
+    # bound, enabled adapter is driver readiness, a pre-existing deviation under P-c (PR #606 review r5116041415). Without
+    # recorded start deviations the start binding is unknown: treated as unbound (fail-closed).
+    $unboundAtStart = { param($B) $has = if ($B -is [System.Collections.IDictionary]) { $B.Contains('startDeviations') } else { [bool]$B.PSObject.Properties['startDeviations'] }
+                        (-not $has) -or (@($B.startDeviations) -ccontains 'IntelAvbFilter binding disabled') }
+    $offAtStart = @{}
+    foreach ($b in @($req | Where-Object { [string]$_.startState -ceq 'UNHEALTHY' -and ([string]$_.id -ceq 'B1-ENABLED' -or ([string]$_.id -ceq 'B2-FILTER' -and (& $unboundAtStart $_))) } | Sort-Object { [string]$_.id } -Descending)) {
+        $offAtStart[(Get-AvbBaselineKey $b)] = $(if ([string]$b.id -ceq 'B1-ENABLED') { 'the adapter was disabled at the session start: the runner never enables or binds an adapter it found disabled (option A)' }
+                                                 else { 'the adapter was unbound at the session start (B2): the runner never binds or resets an adapter it found unbound (option A)' }) }
+    # ... and only with that evidence (r5122977501): what was not read at the start may have been disabled or unbound there.
+    foreach ($ak in @($req | Where-Object { [string]$_.scope -cne 'host' } | ForEach-Object { Get-AvbBaselineKey $_ } | Select-Object -Unique)) {
+        if ($offAtStart.ContainsKey($ak)) { continue }
+        $noEv = @(foreach ($q in @(@('B1-ENABLED', 'administrative state'), @('B2-FILTER', 'filter binding'))) {
+            $b = @($req | Where-Object { [string]$_.id -ceq $q[0] -and (Get-AvbBaselineKey $_) -ceq $ak }) | Select-Object -First 1
+            $ev = if ($b -is [System.Collections.IDictionary]) { [string]$b['startEvidence'] } elseif ($b -and $b.PSObject.Properties['startEvidence']) { [string]$b.startEvidence } else { '' }
+            if ($ev -cnotin 'ENABLED', 'DISABLED') { $q[1] } })
+        if ($noEv.Count) { $offAtStart[$ak] = "$($noEv -join ' and ') of the adapter at the session start not observed: it may have been disabled or unbound there, and the runner never enables or binds such an adapter (option A)" }
+    }
+    $bindWhy = 'filter binding: no supported operation restores it here, and an adapter reset is not assumed to rebind (option A)'
+    $newPart = { param($P, [string]$Key, $Dev, [bool]$Eligible, [bool]$Need, [string]$Why)
+        $parts.Add([ordered]@{ predicate = [string]$P.id; adapter = $Key; state = [string]$P.state; cause = $P.cause; deviation = $Dev; needed = $Need; eligible = $Eligible; reason = $Why }) }
+    foreach ($p in $req) {
+        $key = Get-AvbBaselineKey $p; $isHost = ([string]$p.scope -ceq 'host')
+        if ($p.state -ceq 'UNHEALTHY') {
+            $devs = @(Get-AvbPredicateDeviations $p); if ($devs.Count -eq 0) { $devs = @([string]$p.observed) }   # a step 3 record has no parts
+            foreach ($dv in $devs) {
+                $needed++
+                if ($isHost) { & $newPart $p $key $dv $false $true 'host predicate: no adapter restoration applies'; continue }
+                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $dv $false $true $offAtStart[$key]; continue }
+                $sk = "$($p.id)@$key|$dv"
+                if ($Suppressed.ContainsKey($sk)) { & $newPart $p $key $dv $false $true "P-c: the same deviation part came back after a settled, independently observed reset: $($Suppressed[$sk])"; continue }
+                if ([string]$p.id -ceq 'B2-FILTER') {   # a missing binding is not a driver-readiness condition (operator 2026-12-31)
+                    $ev = if ($dv -ceq 'not enumerated by the driver') { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter } else { $null }
+                    if (-not $ev) { & $newPart $p $key $dv $false $true $bindWhy; continue }
+                    if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true "driver readiness: $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; continue }
+                    & $newPart $p $key $dv $true $true "driver readiness: $ev (P-b)"; continue
+                }
+                if ($mgmt -ccontains $key) { & $newPart $p $key $dv $false $true 'the adapter carries the management connection: no reset (P-d, pending Q3)'; continue }
+                & $newPart $p $key $dv $true $true 'confirmed deviation (Q12)'
+            }
+            continue
+        }
+        if ($p.state -cne 'NOT_VERIFIED') { continue }
+        switch ([string]$p.cause) {
+            'READBACK_UNAVAILABLE' { & $newPart $p $key $null $false $false 'readback unavailable: a reset cannot be shown to restore it (Q12); stays NOT_VERIFIED' }
+            'NEUTRAL_UNDEFINED'    { & $newPart $p $key $null $false $false 'no neutral value defined (Q5): no reset on its own (P-a); stays NOT_VERIFIED' }
+            default {
+                $ev = if ($isHost) { $null } else { Get-AvbRecoverableEvidence -State $State -Adapter $p.adapter }
+                if (-not $ev) { & $newPart $p $key $null $false $false 'observation failed, no evidence of a recoverable condition (P-b); stays NOT_VERIFIED'; break }
+                $needed++
+                if ($offAtStart.ContainsKey($key)) { & $newPart $p $key $null $false $true "observation failed, $ev; $($offAtStart[$key])"; break }
+                if ($mgmt -ccontains $key) { & $newPart $p $key $null $false $true "observation failed, $ev; the adapter carries the management connection: no reset (P-d, pending Q3)"; break }
+                & $newPart $p $key $null $true $true "observation failed after one repeat; evidence of a recoverable condition: $ev (P-b)"
+            }
+        }
+    }
+    $block = @()
+    if ($Conditions.ContainsKey('TreeEnded') -and $Conditions.TreeEnded -eq $false) { $block += 'the test process tree has not ended (7.6)' }
+    if ($Conditions.ContainsKey('LockHeld') -and $Conditions.LockHeld -eq $false) { $block += 'the HIL lock is no longer held by this run (7.6)' }
+    if ($Conditions.ContainsKey('Unsettled') -and $Conditions.Unsettled) { $block += "an earlier disable or enable has not settled: $($Conditions.Unsettled) (7.6)" }
+    if ($Conditions.ContainsKey('LiveOperation') -and $Conditions.LiveOperation) { $block += "$($Conditions.LiveOperation) (7.6, quiescence)" }
+    if ($Conditions.ContainsKey('ManagementUnresolved') -and $Conditions.ManagementUnresolved) { $block += "management interface not resolved: $($Conditions.ManagementUnresolved) (P-d: no reset while it may be a test adapter)" }
+    if ($block) { foreach ($pt in $parts) { if ($pt.eligible) { $pt.eligible = $false; $pt.reason = "$($pt.reason); not attempted: $($block -join '; ')" } } }
+    $elig = @($parts | Where-Object { $_.eligible })
+    $loc = { param($x) "$($x.predicate)@$($x.adapter)$(if ($x.deviation) { " ($($x.deviation))" })" }
+    $conf = @($req | Where-Object { $_.state -ceq 'UNHEALTHY' } | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })
+    $unv = @($req | Where-Object { $_.state -ceq 'NOT_VERIFIED' } | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })
+    if ($elig.Count) {
+        $targets = @($elig | ForEach-Object { [string]$_.adapter } | Select-Object -Unique)
+        $why = "one bounded reset of $($targets -join ', '): $($elig.Count) eligible part(s): $((@($elig | ForEach-Object { & $loc $_ })) -join ', ')"
+        $no = @($parts | Where-Object { -not $_.eligible -and $_.needed }); if ($no.Count) { $why += "; needed but not eligible: $((@($no | ForEach-Object { & $loc $_ })) -join ', ')" }
+        return [pscustomobject]@{ Decision = 'REQUIRED'; Reason = $why; Parts = @($parts); Targets = $targets; Confirmed = $conf; Unverified = $unv }
+    }
+    if ($needed) {
+        $no = @($parts | Where-Object { $_.needed })
+        $why = "restoration needed, no eligible action: $((@($no | ForEach-Object { "$(& $loc $_): $($_.reason)" })) -join '; ')"
+        return [pscustomobject]@{ Decision = 'NOT_POSSIBLE'; Reason = $why; Parts = @($parts); Targets = @(); Confirmed = $conf; Unverified = $unv }
+    }
+    $why = if ($unv.Count) { "no restoration: $($unv.Count) required predicate(s) not verified ($((@($parts | Group-Object { $_.cause } | ForEach-Object { "$($_.Name) $($_.Count)" })) -join ', ')); a reset cannot verify them, they stay NOT_VERIFIED" } else { "every required predicate healthy ($($req.Count))" }
+    return [pscustomobject]@{ Decision = 'NOT_REQUIRED'; Reason = $why; Parts = @($parts); Targets = @(); Confirmed = $conf; Unverified = $unv }
+}
+
+# The restoration memory of a session (design 7.5 P-c, 7.6), shared by the live boundary (Invoke-AvbBaselineRestoration) and its
+# rebuild from earlier journals of the same session (Restore-AvbRestorationMemory). Keys: "predicate@adapter|deviation part".
+function Get-AvbPredicatePartKeys {
+    param([object[]]$Preds = @())
+    $h = @{}; foreach ($q in @($Preds | Where-Object { $_ })) { foreach ($d in @(Get-AvbPredicateDeviations $q)) { $h["$($q.id)@$(Get-AvbBaselineKey $q)|$d"] = $true } }; $h
+}
+# P-c: the memory of a part ends only where readback establishes that it cleared or changed (PR #606 review r5121722964): its
+# predicate is HEALTHY (every part read, none deviating) or no longer applicable. A predicate that was not read (NOT_VERIFIED) or
+# is missing shows nothing about the part; an UNHEALTHY one without it does not say that the part was read (a predicate keeps no
+# per-part readback) - the memory stays. A different deviation of the part is a key of its own, not suppressed.
+function Limit-AvbRestorationMemory {
+    param([Parameter(Mandatory = $true)][hashtable]$Session, [object[]]$Preds = @())
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $clear = @{}
+    foreach ($q in @($Preds | Where-Object { $_ })) {
+        $ap = if ($q -is [System.Collections.IDictionary]) { $q['applicable'] } else { $q.applicable }
+        if ([string]$q.state -ceq 'HEALTHY' -or ($ap -is [bool] -and -not $ap)) { $clear["$($q.id)@$(Get-AvbBaselineKey $q)"] = $true }
+    }
+    foreach ($k in @($Session['Suppressed'].Keys)) { if ($clear.ContainsKey(($k -split '\|', 2)[0])) { $Session['Suppressed'].Remove($k) } }
+}
+# P-c: an eligible part of a target whose reset completed and settled, shown again by the independent observation after it.
+# Attempts: @{ Key; Ok; Settled; Seq }.
+function Add-AvbRestorationMemory {
+    param([Parameter(Mandatory = $true)][hashtable]$Session, [object[]]$Parts = @(), [object[]]$Attempts = @(), [object[]]$FinalPreds = @(), [string]$Boundary = '')
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $again = Get-AvbPredicatePartKeys -Preds $FinalPreds
+    foreach ($pt in @($Parts | Where-Object { $_ -and $_.eligible -and $_.deviation })) {
+        $a = @($Attempts | Where-Object { $_ -and [string]$_.Key -ceq [string]$pt.adapter }) | Select-Object -First 1
+        $k = "$($pt.predicate)@$($pt.adapter)|$($pt.deviation)"
+        if ($a -and $a.Ok -and $a.Settled -and $again.ContainsKey($k)) { $Session['Suppressed'][$k] = "reset of $($pt.adapter) at $Boundary (attempt record $($a.Seq)) completed, settled and was re-observed with the same deviation" }
+    }
+}
+
+# The memory of the session's earlier suites (PR #606 review r5116041394): P-c and the unsettled stop hold for the whole session
+# (design 7.5, 7.6), but each suite runs in its own process (hil.yml: HardwareUnit, then HardwareIntegration, one session id).
+# Rebuilt by replaying, in the order of their records, the baseline records of every journal (*.journal_*.jsonl) under Dir whose
+# posttest names this session (StartReference, "session <id>") and that was written before Before (this run's start): nothing of
+# another session and nothing of this run. Per journal: its last posttest limits the memory; a REQUIRED decision's attempts map to
+# its targets in order (the boundary writes one attempt per target, in that order); an attempt that did not settle sets Unsettled
+# (the first one found), with or without its decision record; its baseline-final after the attempts teaches P-c - the same rules as the live boundary. The session
+# record is never changed. Returns @{ Journals (replayed); Unsettled; Suppressed (count); Problems (unreadable journals) }.
+function Restore-AvbRestorationMemory {
+    param([Parameter(Mandatory = $true)][hashtable]$Session, [Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)][string]$StartReference,
+          [string]$Before = '')
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $out = @{ Journals = 0; Unsettled = ''; Suppressed = 0; Problems = @(); Live = @() }
+    if (-not (Test-Path -LiteralPath $Dir)) { return $out }
+    $bUtc = if ($Before) { [datetime]::Parse($Before, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
+    $list = @(); $unknown = @(); $ends = @(); $lastBl = [datetime]::MinValue
+    foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -like '*.journal_*.jsonl' })) {
+        # Record by record: an interrupted write leaves the valid records before it (PR #606 review r5118331043); the rest is
+        # reported as incomplete, never silently dropped.
+        $lines = try { @(Get-Content -LiteralPath $f.FullName -ErrorAction Stop) } catch { $out.Problems += "$($f.Name): not readable: $($_.Exception.Message)"; continue }
+        $recs = @(); $ln = 0
+        foreach ($l in $lines) {
+            $ln++; if (-not $l.Trim()) { continue }
+            try { $recs += ($l | ConvertFrom-Json) } catch { $out.Problems += "$($f.Name): incomplete from line ${ln} of $($lines.Count) (not parsed: $($_.Exception.Message -replace '\s+', ' ')); the $($recs.Count) record(s) before it are used"; break }
+        }
+        # The suite-end record of an earlier suite (Add-AvbSuiteEndState), in the journal of the last test it started.
+        foreach ($e in @($recs | Where-Object { $_.PSObject.Properties['kind'] -and [string]$_.kind -ceq 'hardware' -and $_.PSObject.Properties['phase'] -and [string]$_.phase -ceq 'end' -and
+                                                $_.PSObject.Properties['startReference'] -and [string]$_.startReference -ceq $StartReference })) {
+            $eu = [datetime]::MinValue
+            if (-not [datetime]::TryParse([string]$e.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$eu)) { $out.Problems += "$($f.Name): suite-end record without a readable time, not used"; continue }
+            if (-not $bUtc -or $eu.ToUniversalTime() -lt $bUtc) { $ends += [pscustomobject]@{ Utc = $eu.ToUniversalTime(); Name = $f.Name; Rec = $e } }
+        }
+        $bl = @($recs | Where-Object { $_.PSObject.Properties['origin'] -and $_.origin -and [string]$_.origin.type -ceq 'baseline' } | Sort-Object { [int]$_.seq })
+        $pts = @($bl | Where-Object { [string]$_.kind -ceq 'posttest' })
+        if ($pts.Count -eq 0 -or [string]$pts[0].startReference -cne $StartReference) { continue }
+        # A journal of this session without a readable time (PR #606 review r5121722936): a replay problem, never an exception
+        # that aborts the next suite's start. Its place in the session is unknown, so the restoration state is too (below).
+        $utc0 = if ($bl[0].PSObject.Properties['utc']) { [string]$bl[0].utc } else { '' }
+        $first = [datetime]::MinValue
+        if (-not [datetime]::TryParse($utc0, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$first)) {
+            $out.Problems += "$($f.Name): record utc '$utc0' is not a time, the journal's place in the session is unknown"; $unknown += $f.Name; continue
+        }
+        $first = $first.ToUniversalTime()
+        if ($bUtc -and $first -ge $bUtc) { continue }
+        $list += [pscustomobject]@{ First = $first; Name = $f.Name; Records = $bl }
+        foreach ($b in $bl) { $bt = [datetime]::MinValue
+            if ($b.PSObject.Properties['utc'] -and [datetime]::TryParse([string]$b.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$bt) -and $bt.ToUniversalTime() -gt $lastBl) { $lastBl = $bt.ToUniversalTime() } }
+    }
+    foreach ($j in @($list | Sort-Object First)) {
+      # One journal's malformed records end its replay only (r5121722936): the history before it stays, the state becomes unknown.
+      try {
+        $bl = $j.Records; $out.Journals++
+        $boundary = [string]$bl[0].program
+        # Processes a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): a live
+        # operation for this suite while they run (Get-AvbHilLiveConflict re-checks PID + start time before each use).
+        foreach ($p in @($bl | Where-Object { [string]$_.kind -ceq 'posttest' -and $_.PSObject.Properties['survivors'] })) {
+            foreach ($s in @($p.survivors | Where-Object { $_ })) { $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = "$boundary (earlier suite of this session, $(if ($s.PSObject.Properties['ownership'] -and [string]$s.ownership -cne 'invocation') { "a process of $($s.ownership) origin" } else { 'exited, process left running' }))" }) }
+        }
+        Limit-AvbRestorationMemory -Session $Session -Preds @(@($bl | Where-Object { [string]$_.kind -ceq 'posttest' })[-1].predicates)
+        # An attempt that did not settle stops further resets whether or not its decision record was written (PR #606 review
+        # r5118610278): a failed append of the decision must not hide it. Only the target mapping and P-c need the decision.
+        $ar = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-attempt' })
+        foreach ($a in $ar) {
+            if ($a.settled -ne $true -and -not $Session['Unsettled']) { $Session['Unsettled'] = "$($a.action) at $boundary did not settle: $($a.nativeResult) (earlier suite of this session, $($j.Name))" }
+        }
+        # An observation of that boundary that did not return (PR #606 review r5116041431): the same stop for the session.
+        foreach ($b in @($bl | Where-Object { $_.PSObject.Properties['stalled'] -and [string]$_.stalled })) {
+            if (-not $Session['Unsettled']) { $Session['Unsettled'] = "an observation at $boundary did not return: $($b.stalled) (earlier suite of this session, $($j.Name))" }
+        }
+        $dec = @($bl | Where-Object { [string]$_.kind -ceq 'recovery-decision' }) | Select-Object -First 1
+        if (-not $dec -or [string]$dec.decision -cne 'REQUIRED') { continue }
+        $tg = @($dec.targets); $atts = @()
+        for ($i = 0; $i -lt $ar.Count; $i++) {
+            $a = $ar[$i]
+            $atts += [pscustomobject]@{ Key = $(if ($i -lt $tg.Count) { [string]$tg[$i] } else { '' }); Ok = ($a.ok -eq $true); Settled = ($a.settled -eq $true); Seq = $a.seq }
+        }
+        # The handover observation (a later baseline-final, PR #606 review r5121170830) teaches P-c nothing: the live boundary learns
+        # from its own final observation only.
+        $fin = @($bl | Where-Object { [string]$_.kind -ceq 'baseline-final' -and -not $_.PSObject.Properties['handover'] }) | Select-Object -Last 1
+        # A target without its attempt record (PR #606 reviews r5118331076, r5118434336): the suite ended inside the boundary, or
+        # the record was not written. An attempt is written when its reset returns, so that reset's outcome is unknown: not
+        # settled (7.6) - also when a later baseline-final exists, which does not show the reset completed.
+        if ($ar.Count -lt $tg.Count -and -not $Session['Unsettled']) {
+            $Session['Unsettled'] = "reset of $($tg[$ar.Count]) at $boundary has no completion record: the suite ended or the journal was not written during the boundary, its outcome is unknown (earlier suite of this session, $($j.Name))"
+        }
+        if ($fin) { Add-AvbRestorationMemory -Session $Session -Parts @($dec.parts) -Attempts $atts -FinalPreds @($fin.predicates) -Boundary $boundary }
+      } catch { $out.Problems += "$($j.Name): not replayable: $($_.Exception.Message -replace '\s+', ' ')"; $unknown += $j.Name }
+    }
+    if ($unknown.Count -and -not $Session['Unsettled']) {
+        $Session['Unsettled'] = "the restoration state of the earlier suites of this session is unknown: $(@($unknown) -join ', ') could not be replayed"
+    }
+    # Process ownership across suites (7.6; PR #606 review r5121722943). A runner's job ends with its runner, so a process that a
+    # left-over of the earlier suite starts later is in no job this runner can read. Only a suite-end record after every boundary
+    # of the earlier suites that shows an empty job is evidence of quiescence; anything else blocks the resets of this session
+    # (Session Quiescence, in the decision's conditions). It is no live operation by itself and blocks no test. The last record
+    # decides: it carries what its suite had taken over as unknown.
+    if ($list.Count -or $ends.Count) {
+        $end = @($ends | Sort-Object Utc) | Select-Object -Last 1
+        foreach ($e in @($ends | Where-Object { $_.Rec.PSObject.Properties['stalled'] -and [string]$_.Rec.stalled })) {
+            if (-not $Session['Unsettled']) { $Session['Unsettled'] = "an observation of an earlier suite of this session did not return: $($e.Rec.stalled) ($($e.Name))" } }
+        # The adapters that suite saw as management (Get-AvbSessionManagement) stay protected in the whole session.
+        foreach ($m in @($ends | Where-Object { $_.Rec.PSObject.Properties['management'] } | ForEach-Object { @($_.Rec.management) } | Where-Object { $_ -and [string]$_.key })) {
+            if ($null -eq $Session['Management']) { $Session['Management'] = @{} }
+            if (-not $Session['Management'].ContainsKey([string]$m.key)) { $Session['Management'][[string]$m.key] = [string]$m.seen }
+        }
+        $qz = if ($end -and $end.Utc -ge $lastBl -and $end.Rec.PSObject.Properties['quiescence']) { $end.Rec.quiescence } else { $null }
+        if (-not $qz) { $Session['Quiescence'] = 'no suite-end record of an earlier suite of this session after its last boundary (it ended early): whether a process it started still runs is unknown' }
+        elseif (-not ($qz.PSObject.Properties['ok'] -and $qz.ok -is [bool] -and $qz.ok)) {
+            $Session['Quiescence'] = "a process of an earlier suite of this session may still run, or one it started since: $($qz.detail)"
+            foreach ($s in @($qz.running | Where-Object { $_ })) {
+                if (@($out.Live | Where-Object { [int]$_.pid -eq [int]$s.pid -and [string]$_.startTimeUtc -ceq [string]$s.startTimeUtc }).Count) { continue }
+                $out.Live += ,([ordered]@{ pid = [int]$s.pid; name = [string]$s.name; startTimeUtc = [string]$s.startTimeUtc; notAfterUtc = ''; origin = 'the end of an earlier suite of this session (process left running)' }) }
+        }
+    }
+    $out.Unsettled = [string]$Session['Unsettled']; $out.Suppressed = $Session['Suppressed'].Count
+    return $out
+}
+
+# One restoration boundary (design 7.5, 8; WP3 step 4, #593): observation, the reset rule's decision, at most one bounded reset per
+# target adapter, and an independent observation after it. Injected, so the sequence is testable without hardware: Observe {} ->
+# state; Classify { param($State) } -> predicates; Reset { param($Key, $Adapter, $State) } -> @{ Action; Ok; NativeResult; Settled;
+# DurationMs; Detail } (the runner passes Get-AvbHilState and its bounded adapter reset). Session: the run's memory, Suppressed
+# (P-c parts) and Unsettled (7.6). Records into the journal of the test that just ended (origin baseline): posttest (a second one
+# with repeatOf when P-b repeats a failed observation once), recovery-decision, one recovery-attempt per reset, baseline-final.
+#   - Only baseline-final after an attempt is a new observation (E2); without an attempt it names the posttest it repeats.
+#   - A reset is never repeated in the boundary. A throwing reset is a failed, unsettled attempt. A reset that does not settle
+#     (E6) blocks every further attempt in the session (7.6), the remaining targets of this boundary included: each gets a
+#     recovery-attempt record with nothing sent and the reason (operator 2027-01-01); it teaches P-c nothing.
+#   - P-c: a part of a target that the independent observation shows again after a completed, settled reset is remembered with
+#     that evidence; the memory of a part ends at a posttest that no longer shows it. Nothing outlives the session.
+# Changes no verdict, exit code or dispatch. Returns the decision, the final predicates, the attempts and FinalState: the
+# observed state of baseline-final (after an attempt the new observation, the runner's next comparison reference).
+function Invoke-AvbBaselineRestoration {
+    param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][scriptblock]$Observe, [Parameter(Mandatory = $true)][scriptblock]$Classify,
+          [Parameter(Mandatory = $true)][scriptblock]$Reset, [hashtable]$Session = @{}, [hashtable]$Conditions = @{}, [string]$Boundary = '',
+          [System.Collections.IDictionary]$Extra = @{}, [object[]]$Survivors = @())
+    if (-not $Session.ContainsKey('Suppressed') -or $null -eq $Session['Suppressed']) { $Session['Suppressed'] = @{} }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    # An observation that did not return within its bound (the runner's is bounded, PR #606 review r5116041431) is recorded as
+    # such (stalled), and no further reset follows in this session: a device query of this process may still be running (7.6).
+    $look = { $t0 = $sw.ElapsedMilliseconds; $s = & $Observe; $t1 = $sw.ElapsedMilliseconds; $pl = @(& $Classify $s)
+              $stl = if ($s -is [System.Collections.IDictionary]) { [string]$s['Stalled'] } elseif ($null -ne $s -and $s.PSObject.Properties['Stalled']) { [string]$s.Stalled } else { '' }
+              if ($stl -and -not $Session['Unsettled']) { $Session['Unsettled'] = "an observation at $Boundary did not return: $stl; no further reset in this session" }
+              [pscustomobject]@{ State = $s; Preds = $pl; ObsMs = [int]($t1 - $t0); ClsMs = [int]($sw.ElapsedMilliseconds - $t1); Stalled = $stl } }
+    $ex = { param([System.Collections.IDictionary]$More) $x = [ordered]@{}; foreach ($k in @($Extra.Keys)) { $x[$k] = $Extra[$k] }; foreach ($k in @($More.Keys)) { $x[$k] = $More[$k] }; $x }
+    $sx = { param($Obs, [System.Collections.IDictionary]$More) if ($Obs.Stalled) { $More.stalled = $Obs.Stalled }; $More }
+    # baseline-final of a boundary whose journal missed a write (PR #606 review r5118434359): still written (the observation of
+    # hardware a reset may have touched, E2), marked incomplete, so it never reads as a completed restoration.
+    $fx = { param([System.Collections.IDictionary]$More)
+        $x = & $ex $More
+        if ($Report.WriteFailed) { $x.incomplete = "journal $($Report.Journal) not written completely during this boundary: a posttest, decision or attempt record may be missing; this observation shows the adapters' state, not a completed restoration" }
+        $x }
+
+    $o = & $look
+    $px = & $sx $o ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs })
+    # A condition query that did not return (the management observation, PR #606 review r5121170858): the same session stop, in
+    # the posttest record for later suites.
+    $cstl = if ($Conditions.ContainsKey('Stalled')) { [string]$Conditions['Stalled'] } else { '' }
+    if ($cstl) {
+        if (-not $Session['Unsettled']) { $Session['Unsettled'] = "$cstl at $Boundary; no further reset in this session" }
+        $px.stalled = (@($(if ($px.Contains('stalled')) { $px.stalled }), $cstl) | Where-Object { $_ }) -join '; '
+    }
+    if (@($Survivors | Where-Object { $_ }).Count) { $px.survivors = @($Survivors | Where-Object { $_ }) }   # carried to later suites (r5118434306)
+    # Not observed, and no observation of this session names an adapter: which adapter predicates apply is unknown - said so.
+    $oOk = if ($o.State -is [System.Collections.IDictionary]) { $o.State['Ok'] -eq $true } else { $null -ne $o.State -and $o.State.Ok -eq $true }
+    if (-not $oOk -and -not @($o.Preds | Where-Object { $_ -and [string]$_.scope -ceq 'adapter' }).Count) {
+        $oe = if ($o.Stalled) { "did not return: $($o.Stalled)" } elseif ($o.State -is [System.Collections.IDictionary]) { [string]$o.State['Error'] } elseif ($o.State) { [string]$o.State.Error } else { 'no state' }
+        $px.adaptersUnknown = "the adapter state was not observed ($oe) and no observation of this session names a test adapter: which adapter predicates apply is unknown"
+    }
+    Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex $px)
+    $postSeq = $Report.Seq
+    $failed = @($o.Preds | Where-Object { [string]$_.required -cne 'NO' -and $_.state -ceq 'NOT_VERIFIED' -and [string]$_.cause -ceq 'OBSERVATION_FAILED' })
+    # Not while an observation or a condition query is outstanding (stalled): no competing query beside it (operator 2027-01-02).
+    if ($failed.Count -and -not $o.Stalled -and -not $cstl) {   # P-b: one bounded repeat with the same function; both observations are recorded
+        $first = $postSeq
+        $o = & $look
+        Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex (& $sx $o ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs; repeatOf = $first
+            reason = "P-b: one repeat of a failed observation ($((@($failed | ForEach-Object { "$($_.id)@$(Get-AvbBaselineKey $_)" })) -join ', '))" })))
+        $postSeq = $Report.Seq
+    }
+    Limit-AvbRestorationMemory -Session $Session -Preds $o.Preds   # materially different state
+
+    $cond = @{}; foreach ($k in @($Conditions.Keys)) { $cond[$k] = $Conditions[$k] }
+    if ($Session['Unsettled']) { $cond['Unsettled'] = $Session['Unsettled'] }
+    $dec = Get-AvbRecoveryDecision -Predicates $o.Preds -State $o.State -Suppressed $Session['Suppressed'] -Conditions $cond
+    Write-AvbRecoveryDecision -Report $Report -Decision $dec.Decision -Reason $dec.Reason -Parts $dec.Parts -Targets $dec.Targets
+    if ($dec.Decision -cne 'REQUIRED') {
+        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $fx ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $($dec.Decision)" }))
+        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = @(); FinalState = $o.State; Stopped = '' }
+    }
+
+    # A reset is sent only while the journal holds the decision and every earlier attempt (PR #606 review r5118434359): a later
+    # suite rebuilds the unsettled stop from these records. Once a write failed, restoration of this boundary stops; a reset
+    # already sent still gets its independent observation (E2), and the replay treats its missing record as not settled.
+    $atts = @(); $stopped = ''; $sent = 0
+    foreach ($key in @($dec.Targets)) {
+        if ($Report.WriteFailed) {
+            $stopped = "journal $($Report.Journal) not writable: $(if ($sent) { 'an attempt record' } else { 'the decision' }) is not persisted - no further reset in this boundary"
+            $atts += [pscustomobject]@{ Key = $key; Ok = $false; Settled = $true; Seq = $Report.Seq; Detail = "not performed: $stopped" }
+            continue
+        }
+        if ($Session['Unsettled']) {
+            $nat = "not performed: $($Session['Unsettled']) (7.6: no further reset after one that did not settle)"
+            Write-AvbRecoveryAttempt -Report $Report -Action "reset of $key" -Ok $false -NativeResult $nat -Settled $true -DurationMs 0 -Steps @([ordered]@{ step = 'unsettled'; ok = $false; detail = $nat })
+            $atts += [pscustomobject]@{ Key = $key; Ok = $false; Settled = $true; Seq = $Report.Seq; Detail = 'not performed: an earlier reset did not settle' }
+            continue
+        }
+        $ad = @($o.Preds | Where-Object { [string]$_.scope -ceq 'adapter' -and (Get-AvbBaselineKey $_) -ceq $key }) | Select-Object -First 1
+        $t0 = $sw.ElapsedMilliseconds; $sent++
+        try { $r = & $Reset $key $(if ($ad) { $ad.adapter }) $o.State }
+        catch { $r = @{ Action = "reset of $key"; Ok = $false; NativeResult = "reset threw: $($_.Exception.Message)"; Settled = $false; DurationMs = [int]($sw.ElapsedMilliseconds - $t0); Detail = '' } }
+        $get = { param([string]$n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $r.$n } }
+        $act = [string](& $get 'Action'); if (-not $act) { $act = "reset of $key" }
+        $nat = [string](& $get 'NativeResult'); if (-not $nat) { $nat = 'no native result reported' }
+        $okv = ((& $get 'Ok') -eq $true); $setv = ((& $get 'Settled') -eq $true)
+        $dms = & $get 'DurationMs'; if ($null -eq $dms) { $dms = $sw.ElapsedMilliseconds - $t0 }
+        $stp = @(& $get 'Steps')
+        Write-AvbRecoveryAttempt -Report $Report -Action $act -Ok $okv -NativeResult $nat -Settled $setv -DurationMs ([int]$dms) -Steps $stp
+        $atts += [pscustomobject]@{ Key = $key; Ok = $okv; Settled = $setv; Seq = $Report.Seq; Detail = [string](& $get 'Detail') }
+        if (-not $setv) { $Session['Unsettled'] = "$act at $Boundary did not settle: $nat" }
+    }
+    if ($sent -eq 0) {   # nothing was sent: the posttest observation stays the reference
+        Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $o.Preds -Extra (& $fx ([ordered]@{ sameObservationAs = 'posttest'; observedSeq = $postSeq; reason = "no restoration attempted: $stopped" }))
+        return [pscustomobject]@{ Decision = $dec; Final = $o.Preds; Attempts = $atts; FinalState = $o.State; Stopped = $stopped }
+    }
+    $f = & $look
+    Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $f.Preds -Extra (& $fx (& $sx $f ([ordered]@{ observationMs = $f.ObsMs; classificationMs = $f.ClsMs; afterAttempt = $atts.Count
+        reason = 'independent observation after the restoration attempt' })))
+    Add-AvbRestorationMemory -Session $Session -Parts @($dec.Parts) -Attempts $atts -FinalPreds $f.Preds -Boundary $Boundary
+    return [pscustomobject]@{ Decision = $dec; Final = $f.Preds; Attempts = $atts; FinalState = $f.State; Stopped = $stopped }
+}
+
+# One bounded reset of one adapter (reset rule Q12, design 7.5 and 7.8; WP3 step 4, pre-push review 2026-12-31), with injected
+# actions so every path is testable offline (TC-ISOLATION-03-RESET); the runner passes the real ones (Invoke-AvbBaselineAdapterReset).
+#   Before anything is sent: the adapter's name from the posttest observation (by PnP instance), that name still belongs to that
+#   PnP instance (IdentityOf), the HIL lock is still held (LockHeld, checked last), and P-d again on the current observation (Management ->
+#   @{ Keys; Unresolved }, operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or
+#   NET_LUID among the management keys, or a failed query. A failed check sends nothing: not ok, settled.
+#   Disable, then enable - the enable is sent whatever the disable returned or threw. AdminChange { param($Name, [bool]$Enabled) }
+#   returns @{ Ok; Settled; Detail; ElapsedMs } (Invoke-AvbAdapterAdminChange, bounded per change); a throw is a failed,
+#   unsettled step (its work may still run).
+#   Settle: observations (Observe) until the adapter is back - present, problem 0, admin Up, its link Up when it was Up at the
+#   start, and the driver entry of its NET_LUID readable - or SettleSeconds have passed.
+#   Ok = both changes returned ok; Settled = both changes settled AND the adapter was observed back. Every step is recorded
+#   with its own result in Steps: identity, lock, disable, enable, settle.
+#   Total bound (T2; PR #606 review r5121722983): TotalSeconds for everything together. The enable keeps its full AdminSeconds,
+#   whatever was used before it; a helper that times out needs up to HelperCleanupSeconds more for its own end. So before the
+#   disable that time, and half the settle bound, are set aside: the disable gets what is left (at most AdminSeconds), and if
+#   that is less than half of AdminSeconds nothing is sent - never a disable that leaves no time for its enable. The checks
+#   before sending share the time up to that point (IdentityOf and Management get the rest of it in ms). AdminChange gets its
+#   timeout in seconds. The settle ends at SettleSeconds or at the total bound, whichever is first.
+function Invoke-AvbAdapterResetSequence {
+    param([string]$Key, $Adapter, $State, $Start, [Parameter(Mandatory = $true)][scriptblock]$IdentityOf, [Parameter(Mandatory = $true)][scriptblock]$LockHeld,
+          [Parameter(Mandatory = $true)][scriptblock]$Management, [Parameter(Mandatory = $true)][scriptblock]$AdminChange,
+          [Parameter(Mandatory = $true)][scriptblock]$Observe, [int]$SettleSeconds = 60,
+          [int]$AdminSeconds = 60, [int]$HelperCleanupSeconds = 5, [int]$TotalSeconds = 180,
+          [scriptblock]$Sleep = { param([int]$Ms) Start-Sleep -Milliseconds $Ms })
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $steps = [System.Collections.Generic.List[object]]::new()
+    $done = { param([string]$Action, [bool]$Ok, [bool]$Settled)
+        [pscustomobject]@{ Action = $Action; Ok = $Ok; Settled = $Settled; NativeResult = ((@($steps) | ForEach-Object { "$($_.step): $($_.detail)" }) -join '; ')
+                           DurationMs = [int]$sw.ElapsedMilliseconds; Detail = ((@($steps) | ForEach-Object { "$($_.step)=$(if ($_.ok) { 'ok' } else { 'FAILED' })" }) -join ' '); Steps = @($steps) } }
+    $reserved = $AdminSeconds + 2 * $HelperCleanupSeconds + [int][Math]::Ceiling($SettleSeconds / 2.0)   # enable, both helpers' ends, settle
+    $checkMs = ($TotalSeconds - $reserved - [int][Math]::Ceiling($AdminSeconds / 2.0)) * 1000
+    $checkLeft = { [int][Math]::Max(1, $checkMs - $sw.ElapsedMilliseconds) }
+    $inst = [string](& $get $Adapter 'instance'); $luid = [string](& $get $Adapter 'luid')
+    $pnp = @(& $get $State 'Adapters') | Where-Object { $_ -and $inst -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1
+    $name = if ($pnp) { [string]$pnp.Name } else { '' }
+    if (-not $name) { $steps.Add([ordered]@{ step = 'resolve'; ok = $false; detail = "no adapter name for PnP instance '$inst' in the observation: nothing sent" }); return (& $done "reset of $Key" $false $true) }
+    $action = "disable+enable of '$name' ($Key)"
+    $now = try { & $IdentityOf $name (& $checkLeft) } catch { "identity query failed: $($_.Exception.Message)" }
+    # An identity observation that did not return (Stalled; PR #606 review r5121170817): nothing is sent, and the reset is not
+    # settled - a device query of this process is still outstanding - so the caller stops every further reset (7.6) and its
+    # attempt record says not settled. The result names the stall.
+    $stl = [string](& $get $now 'Stalled')
+    if ($stl) {
+        $steps.Add([ordered]@{ step = 'identity'; ok = $false; detail = "the identity observation did not return: $stl; nothing sent" })
+        $r = & $done $action $false $false; $r | Add-Member -NotePropertyName Stalled -NotePropertyValue $stl; return $r }
+    $now = [string]$now
+    if ($now -ine $inst) { $steps.Add([ordered]@{ step = 'identity'; ok = $false; detail = "the name '$name' now belongs to '$now', not to '$inst': nothing sent" }); return (& $done $action $false $true) }
+    $steps.Add([ordered]@{ step = 'identity'; ok = $true; detail = "'$name' is $inst" })
+    $mg = try { & $Management (& $checkLeft) } catch { @{ Keys = @(); Unresolved = "management query failed: $($_.Exception.Message)" } }
+    # A management observation that did not return (PR #606 review r5121170858): nothing sent, and not settled, as for the identity.
+    $mstl = [string](& $get $mg 'Stalled')
+    if ($mstl) {
+        $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the management observation did not return: $mstl; nothing sent (P-d)" })
+        $r = & $done $action $false $false; $r | Add-Member -NotePropertyName Stalled -NotePropertyValue $mstl; return $r }
+    $mu = [string](& $get $mg 'Unresolved')
+    $hit = @(@(& $get $mg 'Keys') | Where-Object { $_ } | ForEach-Object { [string]$_ } | Where-Object { $_ -ieq $inst -or ($luid -and $_ -ieq $luid) })
+    if ($mu) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "management interface not resolved: $mu; nothing sent (P-d)" }); return (& $done $action $false $true) }
+    if ($hit.Count) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the adapter carries a management interface, now or earlier in this session ($($hit -join ', ')); nothing sent (P-d)" }); return (& $done $action $false $true) }
+    $steps.Add([ordered]@{ step = 'management'; ok = $true; detail = 'not a management interface in the current observation or earlier in this session' })
+    # Last, directly before sending: the queries above may take their whole share, and the observer's recovery (#562) acts only under
+    # this lock - a lock lost meanwhile may be its own (#587 TC-ISOLATION-05).
+    $lk = try { & $LockHeld (& $checkLeft) } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
+    $lstl = [string](& $get $lk 'Stalled')   # a process census that did not return: not settled, as for the identity
+    if ($lstl) {
+        $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "exclusive hardware ownership not established: $(& $get $lk 'Why'); nothing sent" })
+        $r = & $done $action $false $false; $r | Add-Member -NotePropertyName Stalled -NotePropertyValue $lstl; return $r }
+    if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "exclusive hardware ownership not established: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
+    if ($sw.ElapsedMilliseconds -gt $checkMs) {
+        $steps.Add([ordered]@{ step = 'bound'; ok = $false; detail = "the checks before sending took $([Math]::Round($sw.ElapsedMilliseconds / 1000.0, 1)) s: too little of the total bound ($TotalSeconds s) is left for disable, enable and settle; nothing sent" })
+        return (& $done $action $false $true) }
+    $disSec = [int][Math]::Max(1, [Math]::Min($AdminSeconds, [Math]::Floor($TotalSeconds - $sw.ElapsedMilliseconds / 1000.0 - $reserved)))
+    $change = { param([bool]$En)
+        $r = try { & $AdminChange $name $En $(if ($En) { $AdminSeconds } else { $disSec }) } catch { @{ Ok = $false; Settled = $false; Detail = "threw: $($_.Exception.Message)"; ElapsedMs = $null } }
+        [ordered]@{ step = $(if ($En) { 'enable' } else { 'disable' }); ok = ((& $get $r 'Ok') -eq $true); settled = ((& $get $r 'Settled') -eq $true); detail = [string](& $get $r 'Detail'); durationMs = (& $get $r 'ElapsedMs') } }
+    $dis = & $change $false; $steps.Add($dis)
+    $en = & $change $true; $steps.Add($en)
+    $sa = if ($Start) { @(& $get $Start 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1 } else { $null }
+    $linkWas = [bool]($sa -and [string]$sa.MediaStatus -ceq 'Up')
+    $t0 = $sw.ElapsedMilliseconds; $ready = $false; $why = 'not observed'
+    $setMs = [int][Math]::Min($SettleSeconds * 1000, $TotalSeconds * 1000 - $t0)
+    if ($setMs -lt 0) { $why = "the total bound of $TotalSeconds s was used up before the settle" }
+    while ($setMs -ge 0) {
+        # The observer gets the rest of the bound (PR #606 review r5116041431): the runner's returns control at it, with Stalled.
+        $s = try { & $Observe ([int][Math]::Max(1, $setMs - ($sw.ElapsedMilliseconds - $t0))) } catch { $null }
+        $stl = if ($s) { [string](& $get $s 'Stalled') } else { '' }
+        if ($stl) { $why = "observation stalled: $stl"; break }
+        $miss = @()
+        $p = if ($s) { @(& $get $s 'Adapters') | Where-Object { $_ -and [string]$_.InstanceId -ieq $inst } | Select-Object -First 1 } else { $null }
+        if (-not $s) { $miss += 'observation failed' }
+        elseif (-not $p) { $miss += 'adapter not present' }
+        else {
+            if ([int]$p.Problem -ne 0) { $miss += "problem $($p.Problem)" }
+            if ([string]$p.AdminStatus -cne 'Up') { $miss += "admin $($p.AdminStatus)" }
+            if ($linkWas -and [string]$p.MediaStatus -cne 'Up') { $miss += "link $($p.MediaStatus)" }
+            $c = @(@(& $get $s 'Clock') | Where-Object { $_ -and $(if ($luid) { [string](& $get $_ 'Luid') -ceq $luid } else { [string](& $get $_ 'InstanceId') -ieq $inst }) })
+            if ($c.Count -ne 1 -or -not (& $get $c[0] 'Ok')) { $miss += "driver entry for $inst not uniquely readable" }
+        }
+        # Back only if this observation returned within the bound (PR #606 review r5116041431): a later one is no settle.
+        $late = ($sw.ElapsedMilliseconds - $t0) -gt $setMs
+        if ($miss.Count -eq 0 -and -not $late) { $ready = $true; break }
+        $why = if ($miss.Count -eq 0) { 'observed back only after the bound' } else { $miss -join ', ' }
+        if ($late -or ($sw.ElapsedMilliseconds - $t0) -ge $setMs) { break }
+        # The pause ends with the remaining budget, and without one no observation is started (it could only be abandoned).
+        & $Sleep ([int][Math]::Max(1, [Math]::Min(1000, $setMs - ($sw.ElapsedMilliseconds - $t0))))
+        if (($setMs - ($sw.ElapsedMilliseconds - $t0)) -lt 20) { break }
+    }
+    $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)
+    $steps.Add([ordered]@{ step = 'settle'; ok = $ready; detail = $(if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $([Math]::Round([Math]::Max(0, $setMs) / 1000.0, 1)) s): $why" }); durationMs = [int]($sw.ElapsedMilliseconds - $t0) })
+    # An overrun (a change that took longer than its timeout) is reported with the time it took; the enable was sent all the same.
+    $took = [int]$sw.ElapsedMilliseconds
+    if ($took -gt $TotalSeconds * 1000) { $steps.Add([ordered]@{ step = 'bound'; ok = $false; detail = "the reset took $took ms, longer than its total bound of $TotalSeconds s"; durationMs = $took }) }
+    return (& $done $action ($dis.ok -and $en.ok) ($dis.settled -and $en.settled -and $ready))
 }
 
 # The process exit code follows from the case verdicts only: 1 = FAIL, 3 = BLOCKED or INCONCLUSIVE, 2 = only skipped,
@@ -591,7 +1206,11 @@ function ConvertTo-AvbHardwareObservation {
     param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('start', 'end')][string]$Phase)
     $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $didOf = { param([string]$Inst) if ($Inst -match 'DEV_([0-9A-Fa-f]{4})') { '0x' + $Matches[1].ToUpperInvariant() } else { $null } }
-    $map = & $get $State 'InstancesByLuid'; if ($null -eq $map) { $map = @{} }
+    # A state read back from JSON (the HIL session start in a later suite, Read-AvbHilSession) carries the NET_LUID map as an
+    # object; Resolve-AvbReportAdapter takes a hashtable (HIL run 52953125282, Release HardwareIntegration, #593).
+    $map = & $get $State 'InstancesByLuid'
+    if ($null -eq $map) { $map = @{} }
+    elseif ($map -isnot [System.Collections.IDictionary]) { $h = @{}; foreach ($pp in $map.PSObject.Properties) { $h[$pp.Name] = @($pp.Value) }; $map = $h }
     $pnp = @{}; foreach ($p in @(& $get $State 'Adapters')) { if ($p) { $pnp[[string]$p.InstanceId] = $p } }
     $clockOk = [bool](& $get $State 'ClockOk')
     $out = [System.Collections.Generic.List[object]]::new(); $claimed = @{}; $candidate = @{}; $unplaced = 0

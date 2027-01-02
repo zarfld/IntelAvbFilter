@@ -135,6 +135,12 @@ function New-StateFile([string]$Path) {
             [ordered]@{ Index = 0; Did = '0x125B'; Ok = $true; Timinca = 0x18000000; Tsauxc = 0; Capabilities = 0x11111111 },
             [ordered]@{ Index = 1; Did = '0x1533'; Ok = $true; Timinca = 0;          Tsauxc = 0; Capabilities = 0x22222222 }
         )
+        # RJ02 carries the (sandbox) management interface, so the runner never resets it (P-d, #593 step 4): rj_cleanup's
+        # Down stays until the session end, and 017/018/031 keep checking one incident with two observations and the end
+        # observation as a read of its own (operator decision 2027-01-01, option a). Restoration itself: TEST-HILGATE-121.
+        management = @(
+            [ordered]@{ Index = 2; Source = 'default route 0.0.0.0/0 (sandbox)'; Pnp = 'PCI\VEN_8086&DEV_1533&SUBSYS_00008086&REV_03\RJ02'; Hardware = $true }
+        )
     }
     ($state | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $Path -Encoding UTF8
 }

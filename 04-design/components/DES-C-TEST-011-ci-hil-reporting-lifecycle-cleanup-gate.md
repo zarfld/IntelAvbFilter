@@ -667,8 +667,8 @@ The producer is WP3.
 
 **TEST issue per testcase** (#443 AC2 interface, design 9.1; TC-HIL-TRACE-IF-01). The selection index carries the
 program's `traceability.testCases`. Each testcase carries `testIssue` `#N`, or `UNMAPPED` with `testIssueReason`
-`NOT_IN_REGISTRY` or `NO_TEST_ISSUE`. The requirement is not stored. No program declares `testCases` yet, so every case
-of a real run is `UNMAPPED` until the migration.
+`NOT_IN_REGISTRY` or `NO_TEST_ISSUE`. The requirement is not stored. `test_baseline_restoration.ps1` declares its
+`testCases` (#587); a case of a program without them is `UNMAPPED` until its migration.
 
 **Eligibility of consolidated evidence** (#443 AC5 interface; TC-HIL-TRACE-IF-03, with TC-REPORT-09). Driver mismatch,
 local documents, a stale or other-revision HIL document, interrupted, in-progress and missing legs are named and never
@@ -781,27 +781,102 @@ difference from the session start in these registers counts as `UNHEALTHY`, also
 B10, and the I210, I217 and I219 at B6, B9 and B10. B7, B9 and B10 use the session start and not the previous test, because
 otherwise gap A6 would return.
 
-### 7.5 Reset rule
+### 7.5 Reset rule (Q12 revised by the operator, 2026-12-31)
 
-After each hardware test process the runner reads the baseline.
+After each hardware test process the runner reads the baseline (section 7.7). The decision is taken per adapter from the
+required predicates (`required` `YES` or `UNKNOWN`, R1):
 
-- **Verified healthy:** nothing to do.
-- **Anything else:** reset the affected adapter once (disable, enable), wait for it, read the baseline again, record the result.
+| Observation | Recovery decision |
+|---|---|
+| `HEALTHY` | No restoration required |
+| Not applicable | No restoration required |
+| `UNHEALTHY` | Simplest effective, supported restoration of the affected adapter |
+| `NOT_VERIFIED`, readback unavailable | No reset solely because verification is unavailable |
+| `NOT_VERIFIED`, observation failed unexpectedly | Restore only where evidence indicates a recoverable condition |
 
-Then the next test starts, whatever the result. Nothing turns red at this point: the result is only recorded, and the test's own
-verdict stays as the test reported it. The gate judges the records once, after all executables have finished (section 8).
+A reset cannot compensate for a missing observation interface. Required unverified predicates stay `NOT_VERIFIED` and
+prevent a positive cleanup-gate result (section 8). This replaces the rule of 2026-12-21 ("not verified healthy means
+one reset").
 
-There is one reset function for all features, no list of special cases, no
-second attempt and no per-feature command. "Anything else" includes a state that could not be verified, as #583 requires.
+**Conflict with #583, to be recorded there by the operator:** #583 says "if not verified or unhealthy, attempt the simplest
+supported effective recovery". The revision narrows that: a state that cannot be read is no reason for a reset, because a
+reset cannot be shown to be effective for it. Until the operator's comment is on #583, the issue text and this section
+disagree.
+
+The restoration is one bounded reset of the affected adapter (disable, enable) through the existing bounded helper
+(`Invoke-AvbAdapterAdminChange`, #510), then the same observation as before, independently, recorded as
+`recovery-attempt` and `baseline-final`. No second attempt, no per-feature or per-model command, no register write. Then
+the next test starts, whatever the result. Nothing turns red at this point: the gate judges the records after all
+executables (section 8). The test's own initialization and cleanup stay the test's.
 
 After the reset the runner waits, with one time limit, until the adapter is found again by its interface GUID, the driver
 reports the hardware as ready and the link is up again, if it was up before. The second read uses the same function as the
 first. The return code of the reset is recorded, but only the second read counts.
 
-- **Cost today:** some states cannot be read (section 7.4), so the reset runs after nearly every hardware test. It becomes rare
-  when the driver can report these states; the rule stays the same. The pilot measures the time.
-- **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured. If
-  a state is still unhealthy after the reset, that is recorded for the gate at the end.
+**Refinements (operator, 2026-12-31).** Restoration eligibility is decided separately from baseline health: every
+`UNHEALTHY` and `NOT_VERIFIED` predicate stays as observed in `posttest`, `baseline-final` and the gate, whether or not a
+reset is attempted.
+
+- **P-a, approved:** an undefined neutral value (`NEUTRAL_UNDEFINED`, Q5) does not by itself justify a reset.
+- **P-b, decided 2026-12-31:** an observation failure of one adapter is diagnostic evidence, not by itself proof that a
+  reset helps. The runner repeats that adapter's observation once, bounded, with the same function; both attempts are
+  recorded. Accepted evidence for considering a recovery: the driver reports the adapter's hardware as not ready while
+  PnP shows it present and enabled, or PnP enumerates the adapter but the driver does not. Recovery is then still
+  subject to ownership, process quiescence and an applicable supported recovery operation (section 7.6). Without such
+  evidence the predicate stays `NOT_VERIFIED` `OBSERVATION_FAILED` and no reset is attempted.
+- **P-c, decided 2026-12-31:** a deviation present at session start is not excluded automatically. A further reset of an
+  adapter for a deviation part (same predicate, adapter and field, bit or register name) is suppressed only after a
+  reset of that adapter in this session completed successfully, settled, and was followed by an independent observation
+  that shows the same deviation part again. Eligibility is reconsidered when materially different state or evidence
+  appears (another value of that part, another failure, a new session). The unhealthy observation itself is never
+  suppressed: it stays `UNHEALTHY` in `posttest`, `baseline-final` and the gate. Other deviations of the adapter stay
+  eligible. Nothing is carried over from earlier sessions. The suppression is retained until valid observation
+  establishes that the deviation cleared or materially changed (operator 2027-01-02, PR #606 review r5121722964): a
+  predicate that was not read (`NOT_VERIFIED`) or is missing ends nothing; its predicate `HEALTHY` or no longer
+  applicable ends it; another value of the part is a part of its own and eligible.
+- **P-d, approved for this step, pending Q3:** the management adapter gets `NOT_POSSIBLE` with the reason (section 7.6).
+  Fail-closed (operator, pre-push review 2026-12-31: "including unresolved interface identity; do not rely solely on an
+  assumed default route"): management is every interface with a default route (IPv4 and IPv6, any metric) and every
+  interface with an established non-loopback TCP connection. An interface that cannot be resolved to a hardware adapter
+  (no adapter, a virtual interface whose physical adapter is unknown, a query error) blocks every reset of the boundary.
+  On the development machine both the I226 and the I210 carry a default route with equal metric (all established
+  connections use the I210), so neither is reset there. P-d is checked again immediately before each reset on the current
+  observation (operator 2027-01-01): an unresolved management interface, or the target's verified PnP instance or NET_LUID
+  among the management keys, means nothing is sent for that adapter (step `management`, TC-ISOLATION-03-RESET, TC-ISOLATION-05-RUNNER).
+- **P-e, approved 2026-12-31:** the recovery decision lists its parts with `eligible` true or false and the reason or
+  evidence (for example "reset of 0x0006008006000000 at boundary N, settled and re-observed, showed TSAUXC EN_CLK0
+  again"), separately from predicate health. The decision values `NOT_REQUIRED`, `REQUIRED` and `NOT_POSSIBLE` stay.
+  `NOT_POSSIBLE` is used where restoration is needed but no eligible action exists; it never means, and is never shown
+  as, a verified healthy baseline.
+- **I226 `EN_CLK0`:** tracked as a separate driver investigation (section 7.7). B3 is not redefined, and the driver
+  initialization is not changed under #593.
+- **Option A, decided 2026-12-31:** the runner never enables or binds an adapter it found disabled or unbound at the
+  session start. Such an adapter's B1 or B2 stays `UNHEALTHY`, none of its parts is eligible, and the decision is
+  `NOT_POSSIBLE` with that reason. This creates no test exclusion, no reduced adapter coverage and no healthy baseline. An
+  adapter disabled during the tests stays eligible. A lost filter binding needs its own supported operation: an adapter
+  reset is not assumed to restore it, so a B2 part is never eligible for the reset. P-c holds for every other
+  pre-existing deviation. "Disabled at the start" is B1's start state; the start entry of an adapter without a driver
+  entry (so without a NET_LUID) is found by its PnP instance. If the administrative state or the filter binding at the start
+  was not read (`startEvidence` `NOT_OBSERVED` of B1 or B2), the adapter may have been disabled or unbound there: no part of it
+  is eligible, with that reason.
+- **Attribution, decided 2026-12-31:** a runner intervention is never a later test's cleanup failure. The session start
+  record stays unchanged; after a reset attempt the independent post-restoration observation becomes the comparison
+  reference of the next invocation's post-test check, as an observed difference already does today.
+- **Bounds (T2):** 180 s in total per reset: the checks before sending, disable, enable and settle together. At most
+  60 s per disable or enable (the #510 deployment's limit; a helper that times out needs up to 5 s more to end) and at most
+  60 s for the adapter to be back. The enable always keeps its full 60 s. Before the disable, 100 s are set aside for the
+  enable, the end of both helpers and 30 s of settle; the disable gets the rest, at least 30 s. If the checks before sending
+  leave less than that (they have 50 s), nothing is sent and the reason is recorded: the adapter is never disabled without
+  the time to enable it again. The pause between two settle observations ends with the remaining budget. If a change takes
+  longer than its timeout all the same, the enable is still sent and the attempt record names the overrun (step `bound`) with
+  the time the reset took. The independent observation after the reset has its own bound of 60 s.
+  Every other observation of the runner has the same 60 s bound: suite start and end, the state before a test and the
+  #343 check after it. If the #343 check does not return, the item's cleanup is `NOT_VERIFIED`, the next test starts, and
+  there is no further reset in the session. Differences that an earlier observation of the same check showed stay in the
+  cleanup record and in the next posttest; the next item is not blamed for them.
+
+- **Known limit:** a reset cleared the TAS schedule in 40 of 41 comparisons (#361). For other features nothing was measured
+  before step 4.
 - **PHC restart:** recorded as information, never as a cleanup failure, which agrees with #361.
 
 ### 7.6 When a repair is not allowed
@@ -813,10 +888,36 @@ The decision is `NOT_POSSIBLE`, the reason is recorded and the next test still s
 - an earlier disable or enable has not settled;
 - the affected adapter carries the management connection (pending decision Q3).
 
-Network recovery (#562) acts only when the HIL lock is confirmed absent. Fallback runs only while the lock is held. The two
-therefore exclude each other. The final session check runs before the lock is released.
+**Within a suite** the runner reads its job again before each non-ReadOnly test and directly before each reset, so a process
+that a left-over started since the last boundary is found also when its starter has exited (PR #606 review r5122977466). It
+blocks only while it runs (#458). A job that cannot be read blocks a reset, never a test. The process query has the 60 s bound of
+the other observations, before a reset at most what is left of the checks' 50 s; one that does not return is a stall: nothing is
+sent, and there is no further reset in the session.
 
-### 7.7 Implemented in WP3 step 3 (#593, branch `feat/593-baseline-observation`, not merged)
+**Across the suites of a session** (operator 2027-01-02; PR #606 review r5121722943): the job that owns a suite's processes
+ends with that suite's runner, and a named job cannot be opened again after that (measured 2027-01-02: error 2, also while
+a member still runs). So the runner reads its job once more at the suite end and writes the result into the suite-end
+`hardware` record: `quiescence` (`ok`, `detail`, `running`), `startReference`, and `stalled` if one of its observations did
+not return. The next suite resets adapters only if the last such record is later than every boundary of the earlier suites and
+shows an empty job. Processes still running, a census that failed or a missing record (the suite ended early) mean
+`NOT_POSSIBLE` with that reason for the whole suite; no test is blocked by this alone. A process named in the record is a live
+operation while it runs, like one from a posttest.
+
+Network recovery (#562) acts only when the HIL lock is confirmed absent, and then holds the same lock itself (kind
+`recovery`) until its result is settled. Fallback runs only while this run holds the lock, which is checked again directly
+before the disable is sent. The two therefore exclude each other, and a run cannot start during a recovery. An adapter that
+was a management interface once in a session stays protected (P-d) for that whole session, also if its route and its
+connections are gone at the moment; the suite-end record carries this to the next suite (`management`). Limit: a role that
+was already lost at the suite start and did not return since is not known. The final session check runs before the lock is released.
+
+### 7.7 Implemented in WP3 step 3 (#593, PR #604, merged as `7f74f34`)
+
+**Defect found after the merge (HIL run 52953125282, Release):** HardwareUnit had baseline records for all 89 invocations,
+HardwareIntegration for none of 75: every boundary printed `BASELINE:ERROR`. HardwareUnit creates the session and keeps its
+start state in memory; HardwareIntegration has the same CI session id and reads it back from JSON, so the NET_LUID map is an
+object, not a hashtable, and binding it to `Resolve-AvbReportAdapter` threw before `posttest` was written. Local runs did
+not show it: each local suite has its own session id. Fixed on the step 4 branch (`f98cd10`, TC-ISOLATION-02-SESSION on
+the real session writer and reader); HIL confirmation of the Integration leg is pending.
 
 Operator decisions of 2026-12-30: Q5 (exact comparison, no mask), Q11 (applicability from capabilities, actual driver
 implementation and the interfaces that exist; missing readback is never unhealthy; unknown stays unknown), R1 (every
@@ -873,12 +974,103 @@ read by `TAS_QUERY_HW`. The 170 I226 B5a observations stay as recorded (`NOT_VER
 not relabelled; they show only that the TXQCTL Preemptable bits were read and clear. Since the correction, B5a takes
 `PREEMPT_ENA` from the SSOT field and the TQAVCTRL readback: both clear is `HEALTHY`, either set is `UNHEALTHY`, an
 incomplete TAS read is `OBSERVATION_FAILED`, a family without the field is `READBACK_UNAVAILABLE`. B5a alone never shows
-that frame preemption was cleaned up; B5b (`FP_CONFIG`) stays `NOT_VERIFIED`. Hardware confirmation of the correction is
-recorded below when done.
+that frame preemption was cleaned up; B5b (`FP_CONFIG`) stays `NOT_VERIFIED`. Confirmed on hardware 2026-12-31 (Debug, `device_open_test` at
+`a39aecf`): I226 B5a `HEALTHY` with TQAVCTRL `PREEMPT_ENA` clear (`0x00000000`) and every TXQCTL Preemptable bit
+clear; B5b `NOT_VERIFIED`; I210 and I219 not applicable.
+
+**Origin of the I226 B3 deviation at session start (investigated 2026-12-31).** The driver's own PTP initialization
+sets `EN_CLK0` on the I226 (`init_ptp_reported`, `devices/intel_i226_impl.c` step 4: read TSAUXC, clear bit 31, set
+`EN_CLK0`). Hardware evidence that this is the state right after attach: in HIL run 51910632328 the driver was installed
+fresh, and the second test of the run (`test_ioctl_simple`, read-only) already saw `TSAUXC=0x78000004` with
+`SYSTIM=0x29B34DB13D` (about 179 s after the PHC seed). The same value is seen in every local run. So the deviation is not
+a test leftover; a reset is expected to reproduce it (expected, not yet observed: no adapter reset ran in these runs).
+Whether `EN_CLK0` is needed by the driver (its comment calls bit 2 "auto-adjust") or is a clock output that the
+initialization should leave off is a driver question; B3 keeps it `UNHEALTHY` until it is decided.
+
+**Expected resets under the revised Q12** (from the step 3 records; no reset ran): applied without P-c, 170 of 170
+boundaries, because the I226 B3 deviation is always present. With P-c as refined, a deviation that a reset re-creates
+costs one reset per adapter and session; the others between 12 boundaries (only 5 + 7 tests introduce a deviation that
+was not there before, if each reset removes it) and 155 (if resets remove nothing). Step 4 measures where reality lies.
 
 **Known gaps, not repaired here.** The I210, I217 and
 I219 headers define no TSAUXC enable field, so B3 on them rests on target times and the PHC only. B11 does not read the
 driver registry (#461), B12 not the management connection (#562). Release on hardware is not observed.
+
+### 7.8 Step 4 plan and acceptance criteria (approved 2026-12-31; implementation on `feat/593-step4-restoration`)
+
+**State of the implementation (from master `7f74f34`):** steps 1 and 2 are implemented and checked offline:
+
+- the offline part of the #587 testcases TC-ISOLATION-01 to -05; -03 to -05 each red first. A suffix names the part that one case of the script checks;
+  `Registry.json` maps every ID to #587. This is offline verification only; the physical part is in the table below.
+
+  | #587 testcase | Offline cases |
+  |---|---|
+  | TC-ISOLATION-01 | `TC-ISOLATION-01` (one init and cleanup per executable, no runner action between its cases, failed init visible) |
+  | TC-ISOLATION-02 | `TC-ISOLATION-02`, `-02-SESSION` (session start read back from the session file) |
+  | TC-ISOLATION-03 | `-03-DECISION`, `-03-SEQUENCE` (attempt and independent final), `-03-RESET` (reset sequence and its bounds) |
+  | TC-ISOLATION-04 | `-04-OUTCOMES` (verdicts, exit codes, JUnit unchanged), `-04-PROCESS-TREE` (timeout, survivors, ownership) |
+  | TC-ISOLATION-05 | `-05-RUNNER` (adapters, management, lock, handover), `-05-SESSION` (memory across the suites of a session) |
+
+  Physical part of TC-ISOLATION-01 to -05: `tests/hardware/test_baseline_isolation.c` (section 11.1), which does not exist
+  yet. Until it has run, no testcase of #587 is physically accepted.
+- option A, `FinalState`, and the P-b repeat in the report projection;
+- the reset sequence `Invoke-AvbAdapterResetSequence` (TC-ISOLATION-03-RESET): name, identity and HIL lock checked before
+  anything is sent; disable and enable recorded apart in the `steps` of `recovery-attempt`, the enable always sent; one
+  settle bound;
+- the runner wiring (TC-ISOLATION-05-RUNNER, the runner's own functions in sandbox mode): `Invoke-AvbBaselineAdapterReset` only
+  through that sequence, `Get-AvbBaselineConditions` (fail-closed management, lock, live operation, tree ended),
+  `Set-AvbBaselineReferenceAfterRestoration` (attribution), `Invoke-AvbBaselineBoundary`;
+- a reset that does not settle stops the remaining resets of the same boundary; each gets a `recovery-attempt` record
+  with nothing sent and the reason (operator 2027-01-01; TC-ISOLATION-05-RUNNER (p)).
+
+TEST-HILGATE-022 and -121 are changed for Q12 and option A. They run only in CI and passed in CI run 53278188003
+(`9be0b3d`). `DriverDeploy.ps1` is loaded inside the boundary on real hardware only: the sandbox administers no
+adapter, and six test fixtures copy only the runner's own libraries.
+
+**Expected on real hardware, not yet observed:** the I226's B3 (`EN_CLK0`) is unhealthy from the session start. Where
+the I226 is not a management interface, the first boundary resets it; if the reset brings `EN_CLK0` back, P-c suppresses
+further resets for that part, and B4 (TAS left in TSN mode) is reset where it occurs. Each reset takes the adapter down
+for its duration. On the development machine the I226 carries a default route, so the decision is `NOT_POSSIBLE` (P-d)
+for it there and no reset of it happens.
+
+**Before implementation:** PR #604 merged; the operator's approval of this design for step 4, including P-e and the
+evidence list of P-b; Q9 (hardware fault injection, separate approval); the operator's comment on #583.
+
+**Sequence, one branch from master:**
+
+1. Offline, RED then GREEN: TC-ISOLATION-03-DECISION (decision per adapter from the table and P-a to P-d), TC-ISOLATION-03-SEQUENCE
+   (`recovery-attempt` and an independent `baseline-final` for settled, not settled and timed-out resets, from injected
+   helper results), TC-ISOLATION-04-OUTCOMES (dispatch, verdicts, exit codes and JUnit unchanged by any restoration). The CI
+   sandbox case TEST-HILGATE-121 is extended: the disabled fake adapter is reset and `baseline-final` is `HEALTHY`.
+2. Implementation in `Invoke-AvbBaselineBoundary`: the decision from the step 3 observation; for `REQUIRED`, one
+   disable and enable of the affected adapter through `Invoke-AvbAdapterAdminChange` (#510, bounded, the only place with
+   adapter cmdlets), the settle wait of section 7.5, then `Get-AvbHilState` again. The runner's start text "never enables,
+   disables or rebinds an adapter" changes with it. Local and CI runner keep their own policies and share these functions;
+   normal CI stays without hardware.
+3. Hardware, Debug, targeted first (operator-approved operation): the deliberate deviation of Q9 on a non-management
+   adapter, RED before the implementation (`REQUIRED`, no attempt) and GREEN after. Then HardwareUnit and
+   HardwareIntegration in Debug to measure; Release after that.
+
+**Effectiveness, measured from the records** (per predicate and adapter, never per model; E1 to E6 accepted by the operator 2026-12-31):
+
+| # | Criterion | Target |
+|---|---|---|
+| E1 | Triggering: an attempt exactly where section 7.5 requires one, none elsewhere | 100 % and 0, checked from every journal |
+| E2 | Independent verification: every attempt is followed by a `baseline-final` from a new observation | 100 % |
+| E3 | Deliberate deviation of Q9: `HEALTHY` in `baseline-final` after the reset | Every run |
+| E4 | Effectiveness per predicate: cleared / attempted, reported; a deviation the reset does not clear stays `UNHEALTHY` | Reported, no minimum; 0 % for one predicate means a capability-driven action is needed (S6) |
+| E5 | No influence on test results: outcomes, case verdicts, exit codes and JUnit as without restoration | No difference (TC-ISOLATION-04-OUTCOMES; hardware: verdicts come only from test records) |
+| E6 | A reset that does not settle: `settled` false, recorded, next test starts, no second attempt | Every occurrence |
+
+**Runtime overhead** (T1 and T2 accepted 2026-12-31; T3 and T4 are performance targets: exceeding them requires an
+investigation, never reduced coverage, skipped tests or relaxed acceptance criteria):
+
+| # | Criterion | Proposed threshold |
+|---|---|---|
+| T1 | Duration of each reset (disable, enable, settle, observation) recorded; median and maximum reported per adapter | Always |
+| T2 | One bound per reset (the helper's limit plus the settle limit); exceeding it is E6, never a hang | Always |
+| T3 | Added time of observation and restoration per configuration, against the step 3 run (Unit 46 min, Integration 35 min) | At most 25 % (about 20 min) |
+| T4 | One configuration's HIL job, both suites, stays below the job limit with margin | At most 240 of 300 min |
 
 ## 8. Cleanup gate
 
@@ -1113,6 +1305,7 @@ repairs. The verdict therefore does not rest on the runner's own claim.
 | #581 | AC3 baseline | 7.1, 7.4 | TC-ISOLATION-02 |
 | #581 | AC5 reporting, AC6 continuation | 5, 6.3 | TC-ISOLATION-04, TC-REPORT-02 |
 | #581 | AC7 gate timing | 8 | TC-CLEANUP-03 |
+| #581 | AC8 verification | 7.8, 10.3 | Offline parts of TC-ISOLATION-01 to 05 (7.8); the physical Debug and Release evidence is outstanding (note below) |
 | #543 | AC1 to AC3: independent, attributed, functional restoration | 6.2, 6.3, 8 | TC-CLEANUP-01, 04 |
 | #543 | AC4 timing, AC5 rules as clarified | 8 | TC-CLEANUP-02, 03 |
 | #543 | AC6 consumers | 6.5 | TC-CLEANUP-05 |
@@ -1248,6 +1441,10 @@ expected to expose programs that relied on a state left by an earlier test.
   #543 gate, until the defect is fixed. An open issue does not turn either green.
 - **Infrastructure scope** (operator decision, 2026-12-21): WP2 to WP5 make these gaps visible and attributable. They are done
   when that works, not when the gaps are closed. #581 stays open until its own criteria are met.
+  **Status 2027-01-02:** #581 is closed on GitHub, but not verified. It was linked to PR #600 (WP2) and was closed by the
+  merge of that PR (`7402d2f`, 2026-12-26 05:25 UTC), not by its criteria. AC8 (physical HardwareUnit and
+  HardwareIntegration evidence, Debug and Release) is outstanding, and its TEST issue #587 is open. Reopening or closing is
+  the operator's decision.
 - **Not judged here:** whether a test checks the right prerequisites. That belongs to the test and shows in its case results.
 
 ## 12. Decisions
@@ -1266,7 +1463,7 @@ expected to expose programs that relied on a state left by an earlier test.
 | Q10 | Who assigns IDs to programs without any? | Open | Proposed in each migration pull request, approved by review; no TEST issue is invented | WP5 |
 | Q11 | Is a baseline state applicable if the driver cannot switch the feature on? | **Decided 2026-12-30** | Applicability from capabilities, the actual driver implementation and the observation interfaces that exist. Missing readback is never unhealthy. A missing capability bit for a feature that has no defined bit is no proof of non-support: such a predicate stays applicability `UNKNOWN` (B6, B10). Original recommendation: not applicable only with two proofs (`NOT_IMPLEMENTED` and no raw register write in Release) | – |
 | R1 | When is a baseline predicate required? | **Decided 2026-12-30** | Every applicable predicate after every hardware invocation, independent of the safety class; `UNKNOWN` requiredness is counted like `YES` | – |
-| Q12 | Reset for a state that no query can return? | **Decided 2026-12-21:** keep it simple | One rule: not verified healthy means one reset (section 7.5). This follows #583 without an exception | – |
+| Q12 | Reset for a state that no query can return? | **Revised by the operator 2026-12-31** | Per section 7.5: only `UNHEALTHY` and evidenced recoverable observation failures lead to one bounded adapter reset; missing readback never does and stays `NOT_VERIFIED`; eligibility apart from health. P-a, P-b, P-c and P-e decided; P-d decided pending Q3 | Step 4 |
 
 Scope decisions from the reconciliation (section 13). The operator approved the design with these recommendations and decided S1 on 2026-12-21.
 
@@ -1290,6 +1487,8 @@ Decisions during WP2 (operator, 2026-12-23 to 2026-12-26).
 | AC2 (#533) | A historical log without a recognised result | **Decided 2026-12-23: B** | One error `(no recognized result)` | 6.6 |
 | P4 | A program without a verdict line in the canonical report | **Decided 2026-12-24: B** | One skipped `(no recognized result)` with the exit code | 6.6 |
 | F6 | Entry point of the interface cases | **Decided 2026-12-24: B** | Temporarily cases of #588, own IDs | 10.1 |
+| Option A | An adapter disabled or unbound at the session start | **Decided 2026-12-31** | Never enabled or bound by the runner; B1/B2 stay `UNHEALTHY`, decision `NOT_POSSIBLE` with the reason; disabled during the tests stays eligible; a reset is not assumed to rebind | 7.5 |
+| Attribution | State changed by a runner reset and the next test's post-test check | **Decided 2026-12-31** | The post-restoration observation is the next comparison reference; the session start stays unchanged | 7.5 |
 | W2 | A failed driver health check in the report section | **Decided 2026-12-26: A** | Executor record `health` in the journal of the test it followed; one error test case there, functional verdicts unchanged; converter JUnit keeps the record's `<failure>` | 6.3, 6.6 |
 
 ## 13. Scope allocation
