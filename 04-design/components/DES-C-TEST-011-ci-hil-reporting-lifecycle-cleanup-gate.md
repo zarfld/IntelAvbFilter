@@ -867,7 +867,9 @@ reset is attempted.
   60 s for the adapter to be back. The enable always keeps its full 60 s. Before the disable, 100 s are set aside for the
   enable, the end of both helpers and 30 s of settle; the disable gets the rest, at least 30 s. If the checks before sending
   leave less than that (they have 50 s), nothing is sent and the reason is recorded: the adapter is never disabled without
-  the time to enable it again. The independent observation after the reset has its own bound of 60 s.
+  the time to enable it again. The pause between two settle observations ends with the remaining budget. If a change takes
+  longer than its timeout all the same, the enable is still sent and the attempt record names the overrun (step `bound`) with
+  the time the reset took. The independent observation after the reset has its own bound of 60 s.
   Every other observation of the runner has the same 60 s bound: suite start and end, the state before a test and the
   #343 check after it. If the #343 check does not return, the item's cleanup is `NOT_VERIFIED`, the next test starts, and
   there is no further reset in the session. Differences that an earlier observation of the same check showed stay in the

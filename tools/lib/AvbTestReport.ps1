@@ -1073,7 +1073,7 @@ function Invoke-AvbAdapterResetSequence {
           [Parameter(Mandatory = $true)][scriptblock]$Management, [Parameter(Mandatory = $true)][scriptblock]$AdminChange,
           [Parameter(Mandatory = $true)][scriptblock]$Observe, [int]$SettleSeconds = 60,
           [int]$AdminSeconds = 60, [int]$HelperCleanupSeconds = 5, [int]$TotalSeconds = 180,
-          [scriptblock]$Sleep = { Start-Sleep -Seconds 1 })
+          [scriptblock]$Sleep = { param([int]$Ms) Start-Sleep -Milliseconds $Ms })
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $get = { param($o, [string]$n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $steps = [System.Collections.Generic.List[object]]::new()
@@ -1149,10 +1149,15 @@ function Invoke-AvbAdapterResetSequence {
         if ($miss.Count -eq 0 -and -not $late) { $ready = $true; break }
         $why = if ($miss.Count -eq 0) { 'observed back only after the bound' } else { $miss -join ', ' }
         if ($late -or ($sw.ElapsedMilliseconds - $t0) -ge $setMs) { break }
-        & $Sleep
+        # The pause ends with the remaining budget, and without one no observation is started (it could only be abandoned).
+        & $Sleep ([int][Math]::Max(1, [Math]::Min(1000, $setMs - ($sw.ElapsedMilliseconds - $t0))))
+        if (($setMs - ($sw.ElapsedMilliseconds - $t0)) -lt 20) { break }
     }
     $waitS = [Math]::Round(($sw.ElapsedMilliseconds - $t0) / 1000.0, 1)
     $steps.Add([ordered]@{ step = 'settle'; ok = $ready; detail = $(if ($ready) { "back after $waitS s" } else { "not back after $waitS s (bound $([Math]::Round([Math]::Max(0, $setMs) / 1000.0, 1)) s): $why" }); durationMs = [int]($sw.ElapsedMilliseconds - $t0) })
+    # An overrun (a change that took longer than its timeout) is reported with the time it took; the enable was sent all the same.
+    $took = [int]$sw.ElapsedMilliseconds
+    if ($took -gt $TotalSeconds * 1000) { $steps.Add([ordered]@{ step = 'bound'; ok = $false; detail = "the reset took $took ms, longer than its total bound of $TotalSeconds s"; durationMs = $took }) }
     return (& $done $action ($dis.ok -and $en.ok) ($dis.settled -and $en.settled -and $ready))
 }
 

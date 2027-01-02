@@ -842,6 +842,15 @@ Invoke-Case 'TC-ISOLATION-03-RESET' 'reset sequence: identity, lock and name che
     $r4 = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -TotalSeconds 4 -AdminSeconds 1 -HelperCleanupSeconds 0 -SettleSeconds 1 -IdentityOf { $inst }.GetNewClosure() `
               -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } -AdminChange { param($N, $E, $Sec) $log4.Add("$E/$Sec"); if (-not $E) { Start-Sleep -Milliseconds 4200 }; $ok }.GetNewClosure() -Observe { $stUp }.GetNewClosure()
     Expect (($log4 -join ',') -ceq 'False/1,True/1' -and -not $r4.Settled -and [string](& $stepOf $r4 'settle').detail -match 'total bound') "overrunning disable: $($log4 -join ',') $($r4.NativeResult)"
+    # (q5) the pause between two settle observations ends with the remaining budget, and no observation is started without one
+    #      (a query given 1 ms would only be abandoned). (q6) a reset that took longer than its total bound says so, with the time.
+    $slp = [System.Collections.Generic.List[int]]::new(); $ob5 = [System.Collections.Generic.List[int]]::new(); $sw5 = [Diagnostics.Stopwatch]::StartNew()
+    $r5 = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -SettleSeconds 1 -IdentityOf { $inst }.GetNewClosure() -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } `
+              -AdminChange { $ok }.GetNewClosure() -Observe { param($Ms) $ob5.Add($Ms); Start-Sleep -Milliseconds 300; $stDn }.GetNewClosure() -Sleep { param($Ms) $slp.Add([int]$Ms); Start-Sleep -Milliseconds $Ms }.GetNewClosure()
+    $ms5 = $sw5.ElapsedMilliseconds
+    Expect ($slp.Count -ge 1 -and $slp[0] -gt 0 -and $slp[0] -le 720 -and @($ob5 | Where-Object { $_ -lt 20 }).Count -eq 0 -and $ms5 -lt 1250 -and -not $r5.Settled) "final pause: sleeps $($slp -join ',') observer budgets $($ob5 -join ',') total $ms5 ms"
+    $ov = & $stepOf $r4 'bound'; $ovOk = & $stepOf $r5 'bound'
+    Expect ($ov -and $ov.ok -eq $false -and [string]$ov.detail -match 'total bound of 4 s' -and [int]$ov.durationMs -gt 4000 -and $r4.DurationMs -gt 4000 -and $null -eq $ovOk) "overrun reported: $(ConvertTo-Json $ov -Compress) in time: $(ConvertTo-Json $ovOk -Compress)"
     # (k)-(o) P-d again immediately before sending (operator 2027-01-01): the current management observation. Unresolved, the
     #     target's PnP instance or its NET_LUID among the management keys, or a failed query: nothing sent, recorded.
     $noSend = { param($x, [string]$Why) $x.R.Ok -eq $false -and $x.R.Settled -eq $true -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0 -and
