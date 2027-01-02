@@ -1474,6 +1474,36 @@ Invoke-Case 'TC-ISOLATION-04-PROCESS-TREE' 'process tree after a normal exit, a 
         Expect ($m2.Ok -eq $false -and [string]$m2.Error -match 'without process metadata' -and [string]$m2.Error -match '101') "member without metadata: $(ConvertTo-Json $m2 -Compress -Depth 3)"
         $m3 = & $census @(101, 102) @(101) @((& $row 101 1 'child.exe'))
         Expect ($m3.Ok -eq $true -and @($m3.Alive).Count -eq 1 -and @($m3.Alive)[0] -eq 101) "member that exited between the reads: $(ConvertTo-Json $m3 -Compress -Depth 3)"
+        # (y1)-(y4) current job membership right before an operation that needs exclusive hardware (PR #606 review r5122977466): the
+        #      helper the boundary recorded starts a worker and exits; no record names the worker. The dispatch check of the next
+        #      non-ReadOnly item and the last check before a reset read the job again and find it. #458: only a process that runs NOW
+        #      is a conflict - with the worker gone nothing blocks, and a census that fails blocks no test (it does block a reset).
+        $t0y = (Get-Date).ToUniversalTime(); & $write 0; $s0 = & $mod { Get-AvbHilState }; & $write 22; $stY = & $mod { Get-AvbHilState }
+        $jy = Join-Path $tmp 'fx_y.journal.jsonl'
+        $y = & $mod { param($J, $S0, $A, $S)
+            $script:AvbRestorationSession = @{}; $script:HilLiveOps = @(); $script:HilBaseline = $S0; $script:AvbBaselineSuiteStart = $S0; $script:HilSession = $null
+            $script:AvbItem = [pscustomobject]@{ StartedUtc = [datetime]::UtcNow.ToString('o'); Termination = $null }
+            $script:run = Invoke-AvbTestProcess -Path 'cmd.exe' -ArgumentText '/c start "" /b cmd.exe /c "ping.exe -n 4 127.0.0.1 >nul & start "" /b ping.exe -n 40 127.0.0.1"' -TimeoutSeconds 30 -OutEofMs 1000 -ErrEofMs 300
+            $script:journalFile = $J
+            try { Invoke-AvbBaselineBoundary -Display 'fx_y' -TimedOut $false 6>$null } finally { $script:journalFile = $null }
+            $script:run = $null; $script:AvbItem = $null
+            $rec = @($script:HilLiveOps | ForEach-Object { [int]$_.pid }); Start-Sleep -Milliseconds 4500
+            $c = [string](Get-AvbHilLiveConflict 6>$null); $now = @($script:HilLiveOps | ForEach-Object { [int]$_.pid })
+            $script:HilLiveOps = @(); $r = Invoke-AvbBaselineAdapterReset -Key '0x0007' -Adapter $A -State $S -Start $S
+            @{ Rec = $rec; Conflict = $c; New = @($now | Where-Object { $rec -notcontains $_ }); R = $r } } $jy $s0 $ad $stY
+        Expect (@($y.Rec).Count -ge 1 -and @($y.New).Count -ge 1 -and $y.Conflict -match 'PING' -and $y.Conflict -match 'still running') "(y1) worker of a recorded helper, dispatch check: $(ConvertTo-Json @{ Rec = $y.Rec; New = $y.New; C = $y.Conflict } -Compress)"
+        Expect (-not $y.R.Ok -and @(@($y.R.Steps) | Where-Object { $_.step -in 'disable', 'enable' }).Count -eq 0 -and [string]$y.R.NativeResult -match 'PING' -and (& $sfProblem) -eq 22) "(y2) the same before a reset: $($y.R.NativeResult)"
+        & $mod { param($T) foreach ($m in @([AvbProcessJob]::Members($script:AvbProcJob.Handle) | Where-Object { $_ -ne $PID })) {
+                     $p = Get-Process -Id $m -ErrorAction SilentlyContinue; if ($p) { try { if ($p.StartTime.ToUniversalTime() -ge $T) { Stop-Process -Id $m -Force -ErrorAction SilentlyContinue; $null = $p.WaitForExit(5000) } } finally { $p.Dispose() } } } } $t0y
+        # (y5) the lock is still read after the job: nothing can be lost between it and the disable.
+        $src = & $mod { ${function:Invoke-AvbBaselineAdapterReset}.ToString() }; $ex = [regex]::Match($src, '(?s)\$exclusive = \{.*?Test-AvbHilLockStillOwned \}').Value
+        Expect ($ex -and $ex.IndexOf('Update-AvbHilLiveOps') -lt $ex.IndexOf('Test-AvbHilLockStillOwned')) "(y5) order of the last checks: $ex"
+        $y3 = & $mod { $script:AvbCleanup = @(@{ outcome = 'FAILED' }); [string](Get-AvbHilLiveConflict 6>$null) }
+        Expect (-not $y3) "(y3) no process left, an earlier cleanup failed: '$y3'"
+        $y4 = & $mod { param($A, $S) $sv = $script:AvbJobMembersProbe; $script:AvbJobMembersProbe = { throw 'injected: members not readable' }
+            try { @{ C = [string](Get-AvbHilLiveConflict 6>$null); R = (Invoke-AvbBaselineAdapterReset -Key '0x0007' -Adapter $A -State $S -Start $S) } } finally { $script:AvbJobMembersProbe = $sv; $script:HilLiveOps = @() } } $ad $stY
+        Expect (-not $y4.C -and -not $y4.R.Ok -and [string]$y4.R.NativeResult -match 'not readable' -and (& $sfProblem) -eq 22) "(y4) census failed: dispatch '$($y4.C)' reset $($y4.R.NativeResult)"
+
         # (w1)-(w4) the suite-end census (PR #606 review r5121722943): a test leaves a helper running, its boundary records it; the
         #      helper then starts a worker and exits. The suite end reads the runner's job once more and finds the worker, which no
         #      posttest names; the next suite (a new runner, another job) sends no reset. With an empty job it does.

@@ -1091,7 +1091,7 @@ function Invoke-AvbAdapterResetSequence {
     # Last, directly before sending: the queries above may take their whole share, and the observer's recovery (#562) acts only under
     # this lock - a lock lost meanwhile may be its own (#587 TC-ISOLATION-05).
     $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
-    if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
+    if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "exclusive hardware ownership not established: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
     if ($sw.ElapsedMilliseconds -gt $checkMs) {
         $steps.Add([ordered]@{ step = 'bound'; ok = $false; detail = "the checks before sending took $([Math]::Round($sw.ElapsedMilliseconds / 1000.0, 1)) s: too little of the total bound ($TotalSeconds s) is left for disable, enable and settle; nothing sent" })
         return (& $done $action $false $true) }
