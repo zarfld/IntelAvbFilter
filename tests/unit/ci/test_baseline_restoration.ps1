@@ -712,6 +712,11 @@ Invoke-Case 'TC-ISOLATION-06' 'reset sequence: identity, lock and name checked b
     $x = & $run $ok $ok @($stUp) -Ident @{ Stalled = 'the observation did not return within 60000 ms' }
     Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $false -and [string]$x.R.Stalled -match 'did not return' -and (& $stepOf $x.R 'identity').ok -eq $false -and
             [string](& $stepOf $x.R 'identity').detail -match 'did not return' -and @($x.Calls | Where-Object { $_ -match '^(disable|enable|management)' }).Count -eq 0) "stalled identity observation: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
+    # (z3) the management observation before sending did not return (PR #606 review r5121170858; the runner's bounded management
+    #      query passes its Stalled on): nothing sent (P-d unresolved), and the reset is NOT settled, as for the identity (z2).
+    $x = & $run $ok $ok @($stUp) -Mgmt @{ Keys = @(); Unresolved = 'management interfaces not observable: did not return'; Stalled = 'the observation did not return within 60000 ms' }
+    Expect ($x.R.Ok -eq $false -and $x.R.Settled -eq $false -and [string]$x.R.Stalled -match 'did not return' -and (& $stepOf $x.R 'management').ok -eq $false -and
+            [string](& $stepOf $x.R 'management').detail -match 'did not return' -and @($x.Calls | Where-Object { $_ -match '^(disable|enable)' }).Count -eq 0) "stalled management observation: $(ConvertTo-Json $x.R -Compress -Depth 4) calls $($x.Calls -join ',')"
     $bArg = [System.Collections.Generic.List[object]]::new()
     $rArg = Invoke-AvbAdapterResetSequence -Key $L210 -Adapter $ad -State $stUp -Start $stUp -IdentityOf { param($N) $inst } -LockHeld { @{ Ok = $true; Why = '' } } -Management { @{ Keys = @(); Unresolved = '' } } `
                -AdminChange { param($N, $E) $ok } -Observe { param($TimeoutMs) $bArg.Add($TimeoutMs); $stUp }.GetNewClosure() -SettleSeconds 5 -Sleep { }
@@ -949,6 +954,41 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         Expect ($res.Decision.Decision -ceq 'REQUIRED' -and $at.Count -eq 2 -and @($at | Where-Object { (& $stp $_) -cne 'identity=True,management=False' -or [string]$_.nativeResult -notmatch 'not resolved' }).Count -eq 0 -and $pb.A -eq 22 -and $pb.C -eq 22) `
                "management unresolved before sending: decision $($res.Decision.Decision); attempts $(($at | ForEach-Object { "[$(& $stp $_) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
 
+        # (r2) the management observation of the decision's conditions does not return (PR #606 review r5121170858): it runs in the
+        #      bounded worker, so control comes back at the bound; the management interfaces are unresolved (P-d: no reset), the
+        #      stall stops every further reset of the session, and the posttest record carries it for later suites (replay).
+        #      Injected: the worker's management call sleeps longer than the bound.
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $dR = Join-Path $tmp 'r2'; New-Item -ItemType Directory -Path $dR -Force | Out-Null; $jpR = Join-Path $dR 'fx_r2.journal_20270102_000000.jsonl'
+        $r2 = & $mod { param($Start, $Jp)
+            $script:AvbObserveSeconds = 2; $script:AvbManagementScript = 'Start-Sleep -Seconds 6; Get-AvbBaselineManagementInterfaces'
+            try { $sw = [Diagnostics.Stopwatch]::StartNew(); $c = Get-AvbBaselineConditions -State (Get-AvbHilState); $ms = $sw.ElapsedMilliseconds }
+            finally { $script:AvbObserveSeconds = 60; $script:AvbManagementScript = 'Get-AvbBaselineManagementInterfaces' }
+            $rep = New-AvbTestReport -Program 'fx_r2' -JournalPath $Jp -Origin 'baseline'; $ssot = Get-AvbHilBaselineSsot; $ses = @{}
+            $res = Invoke-AvbBaselineRestoration -Report $rep -Observe { Get-AvbHilState } -Classify { param($S) @(Get-AvbBaselinePredicates -State $S -Start $Start -Ssot $ssot -HostState @{ ServiceRunning = $true }) } `
+                       -Reset { param($K, $A, $S) throw 'iso07: no reset expected' } -Session $ses -Conditions $c -Boundary 'fx_r2' -Extra ([ordered]@{ startReference = 'session iso07r2' })
+            @{ C = $c; Ms = $ms; Dec = [string]$res.Decision.Decision; Att = @($res.Attempts).Count; Ses = [string]$ses['Unsettled'] } } $st0 $jpR
+        & $drainObs
+        $ptR = @(Get-Content -LiteralPath $jpR | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq 'posttest' })[0]
+        $ptRs = if ($ptR -and $ptR.PSObject.Properties['stalled']) { [string]$ptR.stalled } else { '' }
+        $rmR = Restore-AvbRestorationMemory -Session @{} -Dir $dR -StartReference 'session iso07r2' -Before (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o')
+        Expect ([string]$r2.C['ManagementUnresolved'] -match 'did not return' -and [string]$r2.C['Stalled'] -match 'did not return' -and $r2.Ms -lt 5000 -and $r2.Dec -cne 'REQUIRED' -and $r2.Att -eq 0 -and
+                $r2.Ses -match 'management' -and $ptRs -match 'management' -and [string]$rmR.Unsettled -match 'management') `
+               "stalled management observation (conditions): $($r2.Ms) ms, unresolved '$($r2.C['ManagementUnresolved'])' stalled '$($r2.C['Stalled'])' decision $($r2.Dec) attempts $($r2.Att) session '$($r2.Ses)' posttest '$ptRs' replay '$($rmR.Unsettled)'"
+        # (r3) the management observation immediately before sending does not return: the first adapter is not reset and its
+        #      attempt is NOT settled; the second adapter is not reset either (7.6).
+        & $w2 0 0; $st0 = & $mod { Get-AvbHilState }
+        & $w2 22 22
+        $cnd = & $mod { Get-AvbBaselineConditions -State (Get-AvbHilState) }
+        & $mod { $script:AvbObserveSeconds = 2; $script:AvbManagementScript = 'Start-Sleep -Seconds 6; Get-AvbBaselineManagementInterfaces' }
+        $jp = Join-Path $tmp 'r3.journal.jsonl'
+        try { $res = & $restore $st0 $cnd $noHook $jp }
+        finally { & $mod { $script:AvbObserveSeconds = 60; $script:AvbManagementScript = 'Get-AvbBaselineManagementInterfaces' } }
+        & $drainObs; $at = @(& $attOf $jp); $pb = & $probs
+        $md = if ($at.Count) { [string](@($at[0].steps) | Where-Object { $_.step -ceq 'management' } | Select-Object -First 1).detail } else { '' }
+        Expect ($at.Count -eq 2 -and $at[0].settled -eq $false -and (& $stp $at[0]) -ceq 'identity=True,management=False' -and $md -match 'did not return' -and (& $stp $at[1]) -ceq 'unsettled=False' -and $pb.A -eq 22 -and $pb.C -eq 22) `
+               "stalled management observation before sending: attempts $(($at | ForEach-Object { "[$(& $stp $_) settled=$($_.settled) $($_.nativeResult)]" }) -join ' ') problems A=$($pb.A) C=$($pb.C)"
         # (s) the boundary itself (Invoke-AvbBaselineBoundary) throws after a reset changed the adapter (PR #606 review
         #     r5116041574): here the classification of the final observation. The next test's reference must still be the
         #     state after the runner's reset, never the reference from before it (no false cleanup attribution).

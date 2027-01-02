@@ -629,8 +629,10 @@ $script:AvbObserveWorker = $null
 $script:AvbObserveAbandoned = $null   # @{ Ps; Handle; SinceUtc; Bound } of the worker that did not return
 $script:AvbObserveScriptDefault = 'param($PhcReads, $Tas) Get-AvbHilState -PhcReads $PhcReads -Tas:$Tas'
 $script:AvbObserveScript = $script:AvbObserveScriptDefault
+# Script: another query of this library for the same worker and bound (P-d's management query, Get-AvbBaselineManagementBounded),
+# instead of the state observation.
 function Invoke-AvbBoundedObservation {
-    param([Parameter(Mandatory = $true)][int]$TimeoutMs, [int]$PhcReads = 1, [switch]$Tas)
+    param([Parameter(Mandatory = $true)][int]$TimeoutMs, [int]$PhcReads = 1, [switch]$Tas, [string]$Script = '')
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $unobs = { param([string]$Why, [bool]$Stall) $u = @{ Ok = $false; Error = $Why; Adapters = @(); ClockOk = $false; ClockError = $Why; Clock = @() }; if ($Stall) { $u.Stalled = $Why }; $u }
     $done = { param($Ps, $H)   # waits for the rest of the bound; a worker that did not return is kept as abandoned, not stopped
@@ -659,7 +661,7 @@ function Invoke-AvbBoundedObservation {
     }
     $ps = $script:AvbObserveWorker
     $ps.Commands.Clear(); $ps.Streams.ClearStreams()
-    $null = $ps.AddScript($script:AvbObserveScript).AddArgument($PhcReads).AddArgument([bool]$Tas)
+    if ($Script) { $null = $ps.AddScript($Script) } else { $null = $ps.AddScript($script:AvbObserveScript).AddArgument($PhcReads).AddArgument([bool]$Tas) }
     $h = $ps.BeginInvoke()
     if (-not (& $done $ps $h)) { return (& $unobs "the observation did not return within $TimeoutMs ms (a device query may still be running in this process)" $true) }
     try { $out = @($ps.EndInvoke($h)) } catch { $script:AvbObserveWorker = $null; return (& $unobs "observation failed: $($_.Exception.Message)" $false) }
@@ -2774,15 +2776,31 @@ function Get-AvbBaselineManagementInterfaces {
     return @{ Interfaces = @($ifs); Errors = @($err | Select-Object -Unique) }
 }
 
+# P-d's management observation with the restoration's execution bound (PR #606 review r5121170858): the NetTCPIP/CIM queries of
+# Get-AvbBaselineManagementInterfaces run in the bounded observation worker. A query that does not return leaves the management
+# interfaces unresolved (no reset) and names the stall (Stalled), which stops every further reset of the session; any other failure
+# is an unresolved query as before. AvbManagementScript is the worker's call (TC-ISOLATION-07 replaces it by one that does not return).
+$script:AvbManagementScript = 'Get-AvbBaselineManagementInterfaces'
+function Get-AvbBaselineManagementBounded {
+    $r = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) -Script $script:AvbManagementScript
+    $g = { param([string]$N) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($N)) { $r[$N] } } elseif ($null -ne $r -and $r.PSObject.Properties[$N]) { $r.$N } }
+    $stl = [string](& $g 'Stalled')
+    if ($stl) { return @{ Interfaces = @(); Errors = @("management interfaces not observable: the management observation did not return: $stl"); Stalled = $stl } }
+    # Keys, not values: an empty list comes back from the getter as nothing.
+    if ($r -is [System.Collections.IDictionary] -and ($r.Contains('Interfaces') -or $r.Contains('Errors'))) { return @{ Interfaces = @(& $g 'Interfaces' | Where-Object { $_ }); Errors = @(& $g 'Errors' | Where-Object { $_ }); Stalled = '' } }
+    return @{ Interfaces = @(); Errors = @("management interfaces not observable: $(& $g 'Error')"); Stalled = '' }
+}
+
 # The conditions of one boundary's recovery decision (Get-AvbRecoveryDecision; 7.6 and P-d): management keys and any
 # unresolved management interface (fail-closed), the HIL lock, a live competing operation (quiescence), and whether a
 # timed-out test tree ended.
 function Get-AvbBaselineConditions {
     param($State, [hashtable]$HostState = @{})
-    $mi = Get-AvbBaselineManagementInterfaces
+    $mi = Get-AvbBaselineManagementBounded
     $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
     $cond = @{ ManagementKeys = @($m.Keys); LockHeld = [bool](Test-AvbHilLockStillOwned).Ok }
     if ($m.Unresolved) { $cond.ManagementUnresolved = $m.Unresolved }
+    if ($mi.Stalled) { $cond.Stalled = "the management observation did not return: $($mi.Stalled)" }   # the session stop (Invoke-AvbBaselineRestoration)
     $live = Get-AvbHilLiveConflict
     if ($live) { $cond.LiveOperation = $live }
     if ($HostState.ContainsKey('TreeEnded')) { $cond.TreeEnded = $HostState.TreeEnded }
@@ -2820,7 +2838,8 @@ function Invoke-AvbBaselineAdapterReset {
     $admin = if ($script:IsSandbox) { { param([string]$N, [bool]$E) Set-AvbSandboxAdapterAdmin -Name $N -Enabled $E } }
              else { { param([string]$N, [bool]$E) Invoke-AvbAdapterAdminChange -Name $N -Enabled $E -TimeoutSeconds $script:AvbResetAdminSeconds } }
     # P-d again immediately before sending: the current management interfaces, mapped with this observation (operator 2027-01-01).
-    $mgmt = { $mi = Get-AvbBaselineManagementInterfaces; Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors) }
+    $mgmt = { $mi = Get-AvbBaselineManagementBounded; $m = Resolve-AvbBaselineManagement -State $State -Interfaces @($mi.Interfaces) -Errors @($mi.Errors)
+              if ($mi.Stalled) { $m.Stalled = $mi.Stalled }; $m }   # bounded (PR #606 review r5121170858)
     return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld { Test-AvbHilLockStillOwned } -Management $mgmt `
                 -AdminChange $admin -Observe { param([int]$TimeoutMs) Invoke-AvbBoundedObservation -TimeoutMs $TimeoutMs } -SettleSeconds $script:AvbResetSettleSeconds)
 }

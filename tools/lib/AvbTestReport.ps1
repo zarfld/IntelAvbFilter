@@ -872,6 +872,13 @@ function Invoke-AvbBaselineRestoration {
 
     $o = & $look
     $px = & $sx $o ([ordered]@{ observationMs = $o.ObsMs; classificationMs = $o.ClsMs })
+    # A condition query that did not return (the management observation, PR #606 review r5121170858): the same session stop, in
+    # the posttest record for later suites.
+    $cstl = if ($Conditions.ContainsKey('Stalled')) { [string]$Conditions['Stalled'] } else { '' }
+    if ($cstl) {
+        if (-not $Session['Unsettled']) { $Session['Unsettled'] = "$cstl at $Boundary; no further reset in this session" }
+        $px.stalled = (@($(if ($px.Contains('stalled')) { $px.stalled }), $cstl) | Where-Object { $_ }) -join '; '
+    }
     if (@($Survivors | Where-Object { $_ }).Count) { $px.survivors = @($Survivors | Where-Object { $_ }) }   # carried to later suites (r5118434306)
     Write-AvbBaselinePredicates -Report $Report -Kind 'posttest' -Predicates $o.Preds -Extra (& $ex $px)
     $postSeq = $Report.Seq
@@ -978,6 +985,11 @@ function Invoke-AvbAdapterResetSequence {
     $lk = try { & $LockHeld } catch { @{ Ok = $false; Why = "lock check failed: $($_.Exception.Message)" } }
     if (-not (& $get $lk 'Ok')) { $steps.Add([ordered]@{ step = 'lock'; ok = $false; detail = "HIL lock not held: $(& $get $lk 'Why'); nothing sent" }); return (& $done $action $false $true) }
     $mg = try { & $Management } catch { @{ Keys = @(); Unresolved = "management query failed: $($_.Exception.Message)" } }
+    # A management observation that did not return (PR #606 review r5121170858): nothing sent, and not settled, as for the identity.
+    $mstl = [string](& $get $mg 'Stalled')
+    if ($mstl) {
+        $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "the management observation did not return: $mstl; nothing sent (P-d)" })
+        $r = & $done $action $false $false; $r | Add-Member -NotePropertyName Stalled -NotePropertyValue $mstl; return $r }
     $mu = [string](& $get $mg 'Unresolved')
     $hit = @(@(& $get $mg 'Keys') | Where-Object { $_ } | ForEach-Object { [string]$_ } | Where-Object { $_ -ieq $inst -or ($luid -and $_ -ieq $luid) })
     if ($mu) { $steps.Add([ordered]@{ step = 'management'; ok = $false; detail = "management interface not resolved: $mu; nothing sent (P-d)" }); return (& $done $action $false $true) }
