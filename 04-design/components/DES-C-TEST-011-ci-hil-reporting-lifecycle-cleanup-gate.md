@@ -890,7 +890,9 @@ The decision is `NOT_POSSIBLE`, the reason is recorded and the next test still s
 
 **Within a suite** the runner reads its job again before each non-ReadOnly test and directly before each reset, so a process
 that a left-over started since the last boundary is found also when its starter has exited (PR #606 review r5122977466). It
-blocks only while it runs (#458). A job that cannot be read blocks a reset, never a test.
+blocks only while it runs (#458). A job that cannot be read blocks a reset, never a test. The process query has the 60 s bound of
+the other observations, before a reset at most what is left of the checks' 50 s; one that does not return is a stall: nothing is
+sent, and there is no further reset in the session.
 
 **Across the suites of a session** (operator 2027-01-02; PR #606 review r5121722943): the job that owns a suite's processes
 ends with that suite's runner, and a named job cannot be opened again after that (measured 2027-01-02: error 2, also while

@@ -1084,18 +1084,29 @@ function Get-AvbPriorEvidence {
 # The live operations of this runner, brought up to date from its job (PR #606 review r5122977466): a process an earlier test left
 # running can have started another one since the last boundary and have exited. At the call no test of this runner runs, so a job
 # member is left over if its parent chain breaks (its starter exited) or leads to a recorded live operation; the runner's own
-# helpers lead to the runner. Returns '' or why the job could not be read (after one repeat: membership may change during it).
+# helpers lead to the runner. Returns @{ Why = '' or why the job could not be read (after one repeat: membership may change during
+# it); Stalled = the census did not return }. All its process queries together have the bound TimeoutMs, through the worker of
+# Invoke-AvbBoundedObservation: a CIM query has none of its own.
 # An empty job stays empty until the runner starts something, so the check holds until the operation that follows it.
 function Update-AvbHilLiveOps {
-    if (-not ($script:AvbProcJob -and $script:AvbProcJob.Ok)) { return '' }   # no test of this runner has started yet, or no ownership (the boundary reports it)
-    $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID
-    if (-not $q.Ok) { $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID }
-    if (-not $q.Ok) { return [string]$q.Error }
+    param([int]$TimeoutMs = ($script:AvbObserveSeconds * 1000))
+    $jobSw = [System.Diagnostics.Stopwatch]::StartNew(); $jobRead = @{ Why = ''; Stalled = '' }
+    $census = {
+        $left = [int]($TimeoutMs - $jobSw.ElapsedMilliseconds)
+        if ($left -lt 20) { throw "no time left of the bound of $TimeoutMs ms for the process census" }   # not started: it could only be abandoned
+        $o = Invoke-AvbBoundedObservation -TimeoutMs $left -Script "@{ Ok = `$true; Rows = @(& { $($script:AvbProcessCensus) }) }"
+        if ($o.Stalled) { $jobRead.Stalled = [string]$o.Stalled; throw "process census: $($o.Stalled)" }
+        if (-not $o.Ok) { throw "process census: $($o.Error)" }
+        $o.Rows }
+    if (-not ($script:AvbProcJob -and $script:AvbProcJob.Ok)) { return $jobRead }   # no test of this runner has started yet, or no ownership (the boundary reports it)
+    $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID -Census $census
+    if (-not $q.Ok -and -not $jobRead.Stalled) { $q = Get-AvbOwnedSurvivors -NotBefore ([datetime]::MinValue) -RootPid $PID -Census $census }
+    if (-not $q.Ok) { $jobRead.Why = [string]$q.Error; return $jobRead }
     $found = @($q.Uncertain | Where-Object { $_ }); $here = @($q.Procs | Where-Object { $_ })
     foreach ($o in @($script:HilLiveOps | Where-Object { $_ -and $_.startTimeUtc })) {
         if (-not @($here | Where-Object { [int]$_.pid -eq [int]$o.pid }).Count) { continue }
-        $d = Get-AvbOwnedSurvivors -NotBefore ([DateTime]::Parse([string]$o.startTimeUtc).ToUniversalTime().AddSeconds(-2)) -RootPid ([int]$o.pid)
-        if (-not $d.Ok) { return [string]$d.Error }
+        $d = Get-AvbOwnedSurvivors -NotBefore ([DateTime]::Parse([string]$o.startTimeUtc).ToUniversalTime().AddSeconds(-2)) -RootPid ([int]$o.pid) -Census $census
+        if (-not $d.Ok) { $jobRead.Why = [string]$d.Error; return $jobRead }
         $found += @($d.Procs | Where-Object { $_ })
     }
     foreach ($f in $found) {
@@ -1103,12 +1114,18 @@ function Update-AvbHilLiveOps {
         if (@($script:HilLiveOps | Where-Object { $_ -and [int]$_.pid -eq [int]$f.pid -and (-not $_.startTimeUtc -or [Math]::Abs(([DateTime]::Parse([string]$_.startTimeUtc).ToUniversalTime() - $st).TotalSeconds) -le 2) }).Count) { continue }
         $script:HilLiveOps += ,([ordered]@{ pid = [int]$f.pid; name = [string]$f.name; startTimeUtc = [string]$f.startTimeUtc; notAfterUtc = ''; origin = 'a process an earlier test of this suite left running, or one started by it since' })
     }
-    return ''
+    return $jobRead
 }
 function Get-AvbHilLiveConflict {
     param([switch]$JobRead)   # the caller has just read the job
     # A job that cannot be read is no evidence of a running process: reported, no conflict by itself (#458).
-    $jobWhy = if ($JobRead) { '' } else { Update-AvbHilLiveOps }
+    $jobWhy = ''
+    if (-not $JobRead) {
+        $jr = Update-AvbHilLiveOps; $jobWhy = $jr.Why
+        if ($jr.Stalled) {   # as for the runner's other observations (Get-AvbRunnerHilState): recorded, no further reset, the tests go on
+            $script:AvbRunnerStalls += "the process census for left-over processes did not return: $($jr.Stalled)"
+            if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "$($script:AvbRunnerStalls[-1]); no further reset in this session" } }
+    }
     if ($jobWhy) { Write-Host "  [STATE] the runner's job could not be read for left-over processes: $jobWhy --- no conflict by itself (#458)" -ForegroundColor Yellow }
     $keep = @(); $alive = @()
     foreach ($o in @($script:HilLiveOps)) {
@@ -2969,7 +2986,9 @@ function Invoke-AvbBaselineAdapterReset {
     $mgmt = { param([int]$LeftMs) Get-AvbSessionManagement -State $State -When 'the check before a reset' -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000)) }   # bounded (PR #606 review r5121170858)
     # Exclusive ownership directly before sending: no process an earlier test left running (r5122977466), and the lock - read last, it
     # is what the observer's recovery acts under. For a reset a job that cannot be read is a reason not to send.
-    $exclusive = { $why = Update-AvbHilLiveOps; if ($why) { return @{ Ok = $false; Why = "left-over processes not excluded: $why" } }
+    $exclusive = { param([int]$LeftMs)   # what is left of the checks' share of the reset's bound
+                   $jr = Update-AvbHilLiveOps -TimeoutMs ([Math]::Min($LeftMs, $script:AvbObserveSeconds * 1000))
+                   if ($jr.Why) { return @{ Ok = $false; Why = "left-over processes not excluded: $($jr.Why)"; Stalled = $jr.Stalled } }
                    $c = Get-AvbHilLiveConflict -JobRead; if ($c) { return @{ Ok = $false; Why = $c } }
                    Test-AvbHilLockStillOwned }
     return (Invoke-AvbAdapterResetSequence -Key $Key -Adapter $Adapter -State $State -Start $Start -IdentityOf $identity -LockHeld $exclusive -Management $mgmt `

@@ -143,7 +143,7 @@ $script:AvbProcessCensus = { Get-CimInstance Win32_Process -ErrorAction Stop | S
 # worker of an exited launcher). Only 'invocation' is the test's; the creation time alone attributes nothing. Uncertain, Earlier:
 # the same entries as Procs, with ownership.
 function Get-AvbOwnedSurvivors {
-    param([Parameter(Mandatory)][datetime]$NotBefore, [Parameter(Mandatory)][int]$RootPid)
+    param([Parameter(Mandatory)][datetime]$NotBefore, [Parameter(Mandatory)][int]$RootPid, [scriptblock]$Census = $script:AvbProcessCensus)   # Census: the same query with a time bound
     $j = $script:AvbProcJob
     if (-not ($j -and $j.Ok)) { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "the runner's job was not established ($(if ($j) { $j.Error } else { 'never initialized' }))" } }
     try {
@@ -152,7 +152,7 @@ function Get-AvbOwnedSurvivors {
         # first read created a worker and exited before the census) or a member without process metadata leaves quiescence unknown.
         # A member of the first read that is gone by the second merely exited.
         $ids1 = @(& $script:AvbJobMembersProbe $j.Handle | Where-Object { $_ -ne $PID })
-        $cen = if ($ids1.Count) { @(& $script:AvbProcessCensus) } else { @() }
+        $cen = if ($ids1.Count) { @(& $Census) } else { @() }
         $ids = @(& $script:AvbJobMembersProbe $j.Handle | Where-Object { $_ -ne $PID })
         $all = @($cen | Where-Object { $ids -contains [int]$_.ProcessId })
     } catch { return @{ Ok = $false; Alive = @(); Names = @(); Procs = @(); Error = "job members not readable: $($_.Exception.Message)" } }
