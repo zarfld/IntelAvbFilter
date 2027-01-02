@@ -1411,6 +1411,24 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
         $lv = @(if ($r.Contains('Live')) { $r.Live })
         Expect ($pt.PSObject.Properties['survivors'] -and @($pt.survivors)[0].pid -eq 4242 -and $lv.Count -eq 1 -and $lv[0].pid -eq 4242 -and [string]$lv[0].startTimeUtc -match '2027-01-01T10:00' -and [string]$lv[0].origin -match 'u9') "survivor not carried to the next suite: posttest $(ConvertTo-Json $pt.survivors -Compress), live $(ConvertTo-Json $lv -Compress)"
 
+        # (j) A journal of this session with an invalid or a missing utc (PR #606 review r5121722936): a replay problem, never an
+        #     exception. Its place in the session is unknown, so the restoration state is unknown: further resets stop. A valid
+        #     journal beside it (the P-c of (b)) is still replayed.
+        $bad = { param([string]$Dir, [string]$Utc, [switch]$Drop)
+            New-Item -ItemType Directory -Path $Dir | Out-Null
+            Copy-Item -LiteralPath $srcB.FullName -Destination (Join-Path $Dir $srcB.Name)
+            $lx = @(Get-Content -LiteralPath $srcA.FullName | Where-Object { $_.Trim() } | ForEach-Object { $o = $_ | ConvertFrom-Json
+                    if ($Drop) { $o.PSObject.Properties.Remove('utc') } else { $o.utc = $Utc }; $o | ConvertTo-Json -Compress -Depth 20 })
+            Set-Content -LiteralPath (Join-Path $Dir ($srcA.Name -replace '^u1', 'ux')) -Value $lx -Encoding UTF8 }
+        foreach ($jc in @(@{ N = 'j1'; Utc = 'not-a-time'; Drop = $false }, @{ N = 'j2'; Utc = ''; Drop = $true })) {
+            $dJ = Join-Path $tmp $jc.N
+            & $bad $dJ $jc.Utc -Drop:$jc.Drop
+            $mem = @{}; $thrown = ''
+            $r = try { Restore-AvbRestorationMemory -Session $mem -Dir $dJ -StartReference 'session S' -Before (& $now) } catch { $thrown = $_.Exception.Message; $null }
+            Expect (-not $thrown -and $r -and $r.Journals -eq 1 -and $mem['Suppressed'].ContainsKey($pc) -and [string]$mem['Unsettled'] -match 'unknown' -and
+                    @($r.Problems | Where-Object { $_ -match 'ux' -and $_ -match 'utc' }).Count -eq 1) "($($jc.N)) journal with utc '$($jc.Utc)' drop $($jc.Drop): thrown '$thrown' result $(ConvertTo-Json $r -Compress) memory $(ConvertTo-Json $mem -Compress -Depth 4)"
+        }
+
         # (f) The runner at its start: its memory is rebuilt from -PriorResultsDir for its own session; without a session nothing.
         $mod = New-Module -Name AvbIso08 -ArgumentList $lib -ScriptBlock { param([string]$Lib) $ErrorActionPreference = 'Stop'; . $Lib; Export-ModuleMember -Function @() }
         $f = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = $T; $script:AvbRestorationSession = @{}
@@ -1425,6 +1443,17 @@ Invoke-Case 'TC-ISOLATION-08' 'restoration memory of the session rebuilt from th
                        $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1
                        $l = @($script:HilLiveOps); $script:HilSession = $null; $script:HilLiveOps = @(); $l } $dI (& $now)
         Expect (@($fl).Count -eq 1 -and @($fl)[0].pid -eq 4242 -and [string]@($fl)[0].origin -match 'u9') "runner start: live operations $(ConvertTo-Json @($fl) -Compress)"
+        # (j3) ... and a malformed journal (j1) does not abort the runner's start (r5121722936): the run goes on to its tests with
+        #      the restoration state unknown, whatever the replay throws.
+        $fj = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = $T; $script:AvbRestorationSession = @{}; $script:HilLiveOps = @()
+                       $e = ''; try { $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1 } catch { $e = $_.Exception.Message }
+                       $u = [string]$script:AvbRestorationSession['Unsettled']; $script:HilSession = $null; $script:AvbRestorationSession = @{}; @{ Thrown = $e; Unsettled = $u } } (Join-Path $tmp 'j1') (& $now)
+        Expect (-not $fj.Thrown -and $fj.Unsettled -match 'unknown') "runner start with a malformed journal: thrown '$($fj.Thrown)', unsettled '$($fj.Unsettled)'"
+        # (j4) whatever the replay throws (injected), the runner's start records it and stops resets instead of aborting.
+        $fk = & $mod { param($D, $T) $script:HilSession = [pscustomobject]@{ sessionId = 'S' }; $script:AvbRunStartedUtc = 'not-a-time'; $script:AvbRestorationSession = @{}; $script:HilLiveOps = @()
+                       $e = ''; try { $null = Restore-AvbSessionRestorationMemory -Dir $D 6>&1 } catch { $e = $_.Exception.Message }
+                       $u = [string]$script:AvbRestorationSession['Unsettled']; $script:HilSession = $null; $script:AvbRestorationSession = @{}; $script:AvbRunStartedUtc = $T; @{ Thrown = $e; Unsettled = $u } } $dA (& $now)
+        Expect (-not $fk.Thrown -and $fk.Unsettled -match 'replay' -and $fk.Unsettled -match 'unknown') "runner start with a failing replay: thrown '$($fk.Thrown)', unsettled '$($fk.Unsettled)'"
     } finally {
         Remove-Module -Name AvbIso08 -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

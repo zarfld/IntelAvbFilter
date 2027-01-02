@@ -2722,7 +2722,12 @@ $script:AvbRestorationSession = @{}
 function Restore-AvbSessionRestorationMemory {
     param([string]$Dir)
     if (-not $Dir -or -not $script:HilSession -or -not $script:HilSession.sessionId) { return $null }
-    $r = Restore-AvbRestorationMemory -Session $script:AvbRestorationSession -Dir $Dir -StartReference "session $($script:HilSession.sessionId)" -Before $script:AvbRunStartedUtc
+    # Whatever the replay throws, the run goes on to its tests (PR #606 review r5121722936): this is before the test loop's
+    # try/finally, so an exception here would end the suite before any test; the restoration state is then unknown - no reset.
+    $r = try { Restore-AvbRestorationMemory -Session $script:AvbRestorationSession -Dir $Dir -StartReference "session $($script:HilSession.sessionId)" -Before $script:AvbRunStartedUtc }
+         catch { $m = $_.Exception.Message -replace '\s+', ' '
+                 if (-not $script:AvbRestorationSession['Unsettled']) { $script:AvbRestorationSession['Unsettled'] = "the restoration memory replay failed ($m): the restoration state of the earlier suites of this session is unknown" }
+                 @{ Journals = 0; Unsettled = [string]$script:AvbRestorationSession['Unsettled']; Suppressed = 0; Problems = @("replay failed: $m"); Live = @() } }
     $script:HilLiveOps += @($r.Live)   # re-checked for liveness (PID + start time) before each non-ReadOnly item and boundary
     if ($r.Journals -gt 0 -or @($r.Problems).Count -gt 0) {
         Write-Host ("  [BASELINE:MEMORY] session {0}: {1} earlier journal(s) replayed; unsettled: {2}; P-c parts: {3}{4}" -f $script:HilSession.sessionId, $r.Journals,

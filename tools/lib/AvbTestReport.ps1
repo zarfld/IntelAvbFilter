@@ -795,7 +795,7 @@ function Restore-AvbRestorationMemory {
     $out = @{ Journals = 0; Unsettled = ''; Suppressed = 0; Problems = @(); Live = @() }
     if (-not (Test-Path -LiteralPath $Dir)) { return $out }
     $bUtc = if ($Before) { [datetime]::Parse($Before, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
-    $list = @()
+    $list = @(); $unknown = @()
     foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -like '*.journal_*.jsonl' })) {
         # Record by record: an interrupted write leaves the valid records before it (PR #606 review r5118331043); the rest is
         # reported as incomplete, never silently dropped.
@@ -808,11 +808,20 @@ function Restore-AvbRestorationMemory {
         $bl = @($recs | Where-Object { $_.PSObject.Properties['origin'] -and $_.origin -and [string]$_.origin.type -ceq 'baseline' } | Sort-Object { [int]$_.seq })
         $pts = @($bl | Where-Object { [string]$_.kind -ceq 'posttest' })
         if ($pts.Count -eq 0 -or [string]$pts[0].startReference -cne $StartReference) { continue }
-        $first = [datetime]::Parse([string]$bl[0].utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        # A journal of this session without a readable time (PR #606 review r5121722936): a replay problem, never an exception
+        # that aborts the next suite's start. Its place in the session is unknown, so the restoration state is too (below).
+        $utc0 = if ($bl[0].PSObject.Properties['utc']) { [string]$bl[0].utc } else { '' }
+        $first = [datetime]::MinValue
+        if (-not [datetime]::TryParse($utc0, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$first)) {
+            $out.Problems += "$($f.Name): record utc '$utc0' is not a time, the journal's place in the session is unknown"; $unknown += $f.Name; continue
+        }
+        $first = $first.ToUniversalTime()
         if ($bUtc -and $first -ge $bUtc) { continue }
         $list += [pscustomobject]@{ First = $first; Name = $f.Name; Records = $bl }
     }
     foreach ($j in @($list | Sort-Object First)) {
+      # One journal's malformed records end its replay only (r5121722936): the history before it stays, the state becomes unknown.
+      try {
         $bl = $j.Records; $out.Journals++
         $boundary = [string]$bl[0].program
         # Processes a test of the earlier suite left running after its normal exit (PR #606 review r5118434306): a live
@@ -848,6 +857,10 @@ function Restore-AvbRestorationMemory {
             $Session['Unsettled'] = "reset of $($tg[$ar.Count]) at $boundary has no completion record: the suite ended or the journal was not written during the boundary, its outcome is unknown (earlier suite of this session, $($j.Name))"
         }
         if ($fin) { Add-AvbRestorationMemory -Session $Session -Parts @($dec.parts) -Attempts $atts -FinalPreds @($fin.predicates) -Boundary $boundary }
+      } catch { $out.Problems += "$($j.Name): not replayable: $($_.Exception.Message -replace '\s+', ' ')"; $unknown += $j.Name }
+    }
+    if ($unknown.Count -and -not $Session['Unsettled']) {
+        $Session['Unsettled'] = "the restoration state of the earlier suites of this session is unknown: $(@($unknown) -join ', ') could not be replayed"
     }
     $out.Unsettled = [string]$Session['Unsettled']; $out.Suppressed = $Session['Suppressed'].Count
     return $out
