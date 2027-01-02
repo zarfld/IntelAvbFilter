@@ -968,6 +968,63 @@ Invoke-Case 'TC-ISOLATION-07' 'runner integration: reset only through the sequen
         & $mod { Set-Item -Path function:script:Get-AvbBaselinePredicates -Value $script:Iso07Pred; $script:journalFile = $null }
         Expect ($sr.Calls -ge 2 -and (& $sfProblem) -eq 0 -and -not $sr.Same -and $sr.Ok -and $sr.Problem -eq 0) "boundary threw after the reset: reference unchanged=$($sr.Same) ok=$($sr.Ok) problem=$($sr.Problem) (state file $(& $sfProblem)), classify calls $($sr.Calls)"
 
+        # (s2) the same failure, and the handover observation of the finally does not return (PR #606 review r5121170830): the
+        #      reference stays unobservable (the next check NOT_VERIFIED), the session stops every further reset, and the journal
+        #      holds a baseline-final (handover, incomplete, stalled) that later suites replay. Injected: the classification of the
+        #      final observation throws and sets a flag; with the flag the worker's call does not return within the bound.
+        & $write 0; $st0 = & $mod { Get-AvbHilState }
+        & $write 22; $stDis = & $mod { Get-AvbHilState }
+        $dS = Join-Path $tmp 's2'; New-Item -ItemType Directory -Path $dS -Force | Out-Null; $jpS = Join-Path $dS 'fx_s2.journal_20270102_000000.jsonl'
+        $flag = Join-Path $tmp 's2.stall'
+        & $mod { param($S0, $SD, $Jp, $Fl) $script:Suite = 'HardwareUnit'; $script:Configuration = 'Debug'; $script:HilSession = $null
+                 $script:AvbBaselineSuiteStart = $S0; $script:HilBaseline = $SD; $script:journalFile = $Jp; $script:HilBaselineMissing = ''
+                 $script:AvbRestorationSession = @{}; $script:AvbObserveSeconds = 2; $script:Iso07Flag = $Fl
+                 $script:AvbObserveScript = "param(`$PhcReads, `$Tas) if (Test-Path -LiteralPath '$Fl') { Start-Sleep -Seconds 6 }; Get-AvbHilState -PhcReads `$PhcReads -Tas:`$Tas"
+                 $script:Iso07Pred = ${function:Get-AvbBaselinePredicates}
+                 function script:Get-AvbBaselinePredicates {
+                     if ([int](@((Get-Content -LiteralPath $env:AVB_TEST_ADAPTER_STATE_FILE -Raw | ConvertFrom-Json).adapters)[0].Problem) -eq 0) { [IO.File]::WriteAllText($script:Iso07Flag, ''); throw 'iso07: classification of the final observation failed' }
+                     & $script:Iso07Pred @args } } $st0 $stDis $jpS $flag
+        try { $null = & $mod { Invoke-AvbBaselineBoundary -Display 'fx_s2' -TimedOut $false } 6>&1 }
+        finally { & $mod { Set-Item -Path function:script:Get-AvbBaselinePredicates -Value $script:Iso07Pred; $script:journalFile = $null; $script:AvbObserveSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault } }
+        & $drainObs; Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
+        $s2 = & $mod { @{ Ses = [string]$script:AvbRestorationSession['Unsettled']; Ok = [bool]($script:HilBaseline -and $script:HilBaseline.Ok); Missing = [string]$script:HilBaselineMissing } }
+        & $mod { $script:AvbRestorationSession = @{} }   # the session stop is meant to last the session: later cases start a new one
+        $rS = @(Get-Content -LiteralPath $jpS | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+        $hoS = @($rS | Where-Object { $_.kind -eq 'baseline-final' -and $_.PSObject.Properties['handover'] })
+        $ptS = @($rS | Where-Object { $_.kind -eq 'posttest' })[0]
+        $rmS = Restore-AvbRestorationMemory -Session @{} -Dir $dS -StartReference ([string]$ptS.startReference) -Before (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o')
+        Expect ($s2.Ses -match 'handover observation after fx_s2 did not return' -and -not $s2.Ok -and $s2.Missing -match "after the runner's reset after fx_s2" -and $hoS.Count -eq 1 -and
+                [string]$hoS[0].stalled -match 'did not return' -and [string]$hoS[0].incomplete -match 'boundary failed after a reset' -and [string]$hoS[0].classificationError -match 'classification' -and
+                [string]$rmS.Unsettled -match 'did not return') "stalled handover after a failed boundary: session '$($s2.Ses)' ok=$($s2.Ok) missing '$($s2.Missing)' handover $($hoS.Count) $(ConvertTo-Json $hoS -Compress -Depth 2) replay '$($rmS.Unsettled)'"
+        # (f2)/(f3) the handover observation (PR #606 review r5121170830): after an attempt whose final observation is not usable,
+        #      the runner observes once more for the next test's reference. That observation is journaled (baseline-final, handover)
+        #      and, when it does not return, stops every further reset of the session - live and, through the record, for later
+        #      suites. After a final observation that itself did not return, no second one is started (its stall is recorded).
+        & $write 0; $stF = & $mod { Get-AvbHilState }
+        $dF = Join-Path $tmp 'f2'; New-Item -ItemType Directory -Path $dF -Force | Out-Null; $jpF = Join-Path $dF 'fx_f2.journal_20270102_000000.jsonl'
+        $f2 = & $mod { param($S0, $Jp)
+            $rep = New-AvbTestReport -Program 'fx_f2' -JournalPath $Jp -Origin 'baseline'; $ssot = Get-AvbHilBaselineSsot
+            $cls = { param($S) @(Get-AvbBaselinePredicates -State $S -Start $S0 -Ssot $ssot -HostState @{ ServiceRunning = $true }) }
+            Write-AvbBaselinePredicates -Report $rep -Kind 'posttest' -Predicates (& $cls $S0) -Extra ([ordered]@{ startReference = 'session iso07f2' })
+            $ses = @{}; $script:HilBaselineMissing = ''; $script:AvbObserveSeconds = 2; $script:AvbObserveScript = 'param($PhcReads, $Tas) Start-Sleep -Seconds 6'
+            try { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'x' }); FinalState = @{ Ok = $false; Error = 'iso07: final not readable' } }) -Display 'fx_f2' -Report $rep -Session $ses -Classify $cls }
+            finally { $script:AvbObserveSeconds = 60; $script:AvbObserveScript = $script:AvbObserveScriptDefault }
+            @{ Ses = [string]$ses['Unsettled']; RefStalled = [string]$script:HilBaseline.Stalled; Missing = [string]$script:HilBaselineMissing } } $stF $jpF
+        & $drainObs
+        $rF = @(Get-Content -LiteralPath $jpF | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+        $hoF = @($rF | Where-Object { $_.kind -eq 'baseline-final' -and $_.PSObject.Properties['handover'] })
+        $rmF = Restore-AvbRestorationMemory -Session @{} -Dir $dF -StartReference 'session iso07f2' -Before (Get-Date).ToUniversalTime().AddSeconds(1).ToString('o')
+        Expect ($f2.Ses -match 'handover observation after fx_f2 did not return' -and $f2.RefStalled -and $f2.Missing -match "after the runner's reset after fx_f2" -and
+                $hoF.Count -eq 1 -and [string]$hoF[0].stalled -match 'did not return' -and @($hoF[0].predicates).Count -ge 1 -and [string]$rmF.Unsettled -match 'did not return') `
+               "stalled handover observation: session '$($f2.Ses)' ref stalled '$($f2.RefStalled)' missing '$($f2.Missing)' handover $($hoF.Count) $(ConvertTo-Json $hoF -Compress -Depth 2) replay '$($rmF.Unsettled)'"
+        $jp3 = Join-Path $tmp 'fx_f3.journal.jsonl'
+        $f3 = & $mod { param($Jp)
+            $rep = New-AvbTestReport -Program 'fx_f3' -JournalPath $Jp -Origin 'baseline'; $ses = @{}
+            $fs = @{ Ok = $false; Error = 'stalled'; Adapters = @(); ClockOk = $false; ClockError = 'stalled'; Clock = @(); Stalled = 'the observation did not return within 60000 ms' }
+            Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'x' }); FinalState = $fs }) -Display 'fx_f3' -Report $rep -Session $ses -Classify { param($S) @() }
+            @{ Same = [object]::ReferenceEquals($script:HilBaseline, $fs); Missing = [string]$script:HilBaselineMissing } } $jp3
+        $n3 = if (Test-Path -LiteralPath $jp3) { @(Get-Content -LiteralPath $jp3 | Where-Object { $_.Trim() }).Count } else { 0 }
+        Expect ($f3.Same -and $n3 -eq 0 -and $f3.Missing -match 'fx_f3') "after a stalled final: reference is the final state=$($f3.Same), records $n3, missing '$($f3.Missing)'"
         # (x)/(y) the journal cannot be written (PR #606 review r5118434359; injected by an exclusive handle on the journal file):
         #     before the decision is persisted no reset is sent; after a reset whose attempt was not persisted no further reset.
         #     Restoration stops with the reason; the observation after the reset that was sent is still taken.

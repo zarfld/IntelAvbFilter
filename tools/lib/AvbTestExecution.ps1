@@ -2837,11 +2837,32 @@ function Get-AvbBaselineServiceState {
 # start record is never changed. Without a usable observation after the attempt, one fresh observation is taken; if the
 # state is still not observable, it becomes the reference with its reason, and the next check is NOT_VERIFIED - never a
 # failure attributed to the next test. Without an attempt the reference stays as the post-test check left it.
+# The fresh observation is journaled in the boundary's report (PR #606 review r5121170830): a baseline-final marked handover (the
+# next comparison reference; incomplete when the boundary failed after a reset; classificationError when it could not be
+# classified), and when it does not return it stops every further reset of the session (Session Unsettled) - for later suites
+# through its stalled field. After a final observation that itself did not return, no second one is started: its worker is still
+# outstanding and its stall is already recorded.
 function Set-AvbBaselineReferenceAfterRestoration {
-    param($Result, [string]$Display)
+    param($Result, [string]$Display, $Report = $null, [hashtable]$Session = $null, [scriptblock]$Classify = $null, [string]$Incomplete = '')
     if (@($Result.Attempts).Count -eq 0) { return }
     $ref = $Result.FinalState
-    if (-not ($ref -and $ref.Ok)) { $ref = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000) }
+    $finalStall = if ($ref -is [System.Collections.IDictionary]) { [string]$ref['Stalled'] } elseif ($ref -and $ref.PSObject.Properties['Stalled']) { [string]$ref.Stalled } else { '' }
+    if (-not ($ref -and $ref.Ok) -and -not $finalStall) {
+        $ref = Invoke-AvbBoundedObservation -TimeoutMs ($script:AvbObserveSeconds * 1000)
+        $stl = [string]$ref.Stalled
+        if ($stl -and $Session -and -not $Session['Unsettled']) { $Session['Unsettled'] = "the handover observation after ${Display} did not return: $stl; no further reset in this session" }
+        if ($Report) {
+            try {
+                $x = [ordered]@{ handover = "comparison reference for the next invocation after the runner's reset after ${Display}: $(if ($Incomplete) { $Incomplete } else { 'the final observation was not usable' })" }
+                if ($stl) { $x.stalled = $stl }
+                if ($Incomplete) { $x.incomplete = $Incomplete }
+                $preds = $null
+                try { $preds = @(& $Classify $ref) } catch { $x.classificationError = ($_.Exception.Message -replace '\s+', ' ').Trim() }
+                if ($x.Contains('classificationError')) { $f = [ordered]@{ predicates = @() }; foreach ($k in @($x.Keys)) { $f[$k] = $x[$k] }; Write-AvbObservation $Report 'baseline-final' $f }
+                else { Write-AvbBaselinePredicates -Report $Report -Kind 'baseline-final' -Predicates $preds -Extra $x }
+            } catch { Write-Host "  [BASELINE:ERROR] handover record after ${Display} not written --- $(($_.Exception.Message -replace '\s+', ' ').Trim())" -ForegroundColor Red }
+        }
+    }
     $script:HilBaseline = $ref
     if (-not $ref.Ok) { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($ref.Error)" }
 }
@@ -2861,7 +2882,7 @@ function Invoke-AvbBaselineBoundary {
     # A reset sent here changes the hardware whatever happens after it: if the boundary then fails before the reference is handed
     # over, the finally below observes anew and hands that over, so the next test is never judged against the state before the
     # runner's intervention (PR #606 review r5116041574).
-    $blFlags = @{ ResetSent = $false; HandedOver = $false }
+    $blFlags = @{ ResetSent = $false; HandedOver = $false; Error = '' }
     try {
         $blHost = @{}
         $treeWhy = ''; $blSurv = @()
@@ -2912,7 +2933,7 @@ function Invoke-AvbBaselineBoundary {
         $bl = New-AvbTestReport -Program $Display -JournalPath $journalFile -Origin 'baseline'
         $res = Invoke-AvbBaselineRestoration -Report $bl -Observe $observe -Classify $classify -Reset $reset -Session $script:AvbRestorationSession `
                    -Conditions $cond -Boundary $Display -Extra ([ordered]@{ boundary = 'invocation'; startReference = $startRef }) -Survivors $blSurv
-        Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display; $blFlags.HandedOver = $true
+        Set-AvbBaselineReferenceAfterRestoration -Result $res -Display $Display -Report $bl -Session $script:AvbRestorationSession -Classify $classify; $blFlags.HandedOver = $true
         Update-AvbInvocationReport -JournalPath $journalFile
         $req = @($res.Final | Where-Object { $_.required -cne 'NO' })
         $cnt = { param([string]$S) @($req | Where-Object { $_.state -ceq $S }).Count }
@@ -2926,10 +2947,12 @@ function Invoke-AvbBaselineBoundary {
         foreach ($at in @($res.Attempts)) { Write-Host ("  [BASELINE:RESET] {0}: ok={1} settled={2} {3}" -f $at.Key, $at.Ok, $at.Settled, $at.Detail) -ForegroundColor $(if ($at.Ok -and $at.Settled) { 'DarkCyan' } else { 'Red' }) }
         foreach ($e in @($req | Where-Object { $_.state -ceq 'UNHEALTHY' })) { Write-Host "  [BASELINE:UNHEALTHY] $($e.id)@$(Get-AvbBaselineKey $e) --- $($e.observed)" -ForegroundColor Yellow }
     } catch {
-        Write-Host ("  [BASELINE:ERROR] after {0}: baseline boundary not completed --- {1}" -f $Display, ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Red
+        $blFlags.Error = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        Write-Host ("  [BASELINE:ERROR] after {0}: baseline boundary not completed --- {1}" -f $Display, $blFlags.Error) -ForegroundColor Red
     } finally {
         if ($blFlags.ResetSent -and -not $blFlags.HandedOver) {
-            try { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'boundary failed after a reset' }); FinalState = $null }) -Display $Display }
+            try { Set-AvbBaselineReferenceAfterRestoration -Result ([pscustomobject]@{ Attempts = @(@{ Key = 'boundary failed after a reset' }); FinalState = $null }) -Display $Display `
+                      -Report $bl -Session $script:AvbRestorationSession -Classify $classify -Incomplete "the boundary failed after a reset: $($blFlags.Error)" }
             catch { Set-HilBaselineMissing "adapter state not observable after the runner's reset after ${Display}: $($_.Exception.Message)" }
         }
     }

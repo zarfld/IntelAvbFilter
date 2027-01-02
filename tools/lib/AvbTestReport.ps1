@@ -820,7 +820,9 @@ function Restore-AvbRestorationMemory {
             $a = $ar[$i]
             $atts += [pscustomobject]@{ Key = $(if ($i -lt $tg.Count) { [string]$tg[$i] } else { '' }); Ok = ($a.ok -eq $true); Settled = ($a.settled -eq $true); Seq = $a.seq }
         }
-        $fin = @($bl | Where-Object { [string]$_.kind -ceq 'baseline-final' }) | Select-Object -Last 1
+        # The handover observation (a later baseline-final, PR #606 review r5121170830) teaches P-c nothing: the live boundary learns
+        # from its own final observation only.
+        $fin = @($bl | Where-Object { [string]$_.kind -ceq 'baseline-final' -and -not $_.PSObject.Properties['handover'] }) | Select-Object -Last 1
         # A target without its attempt record (PR #606 reviews r5118331076, r5118434336): the suite ended inside the boundary, or
         # the record was not written. An attempt is written when its reset returns, so that reset's outcome is unknown: not
         # settled (7.6) - also when a later baseline-final exists, which does not show the reset completed.
